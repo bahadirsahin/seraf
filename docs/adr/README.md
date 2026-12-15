@@ -16,3 +16,4 @@ Each file records one decision: the context, what was decided and what follows f
 | [0010](0010-a-cli-for-runners-secrets-stay-out-of-argv-and-files.md) | A CLI for runners; secrets stay out of argv and files | Accepted |
 | [0011](0011-distribution-and-signing.md) | Distribution and signing | Accepted |
 | [0012](0012-repository-practices.md) | Repository practices | Accepted |
+| [0013](0013-release-tags-are-created-locally-and-signed.md) | Release tags are created locally and signed | Accepted |

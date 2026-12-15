@@ -16,4 +16,4 @@ Users must be able to install Seraf easily and verify that what they run was bui
 ## Consequences
 
 - No long-lived signing key to protect; trust is tied to the release workflow identity, recorded in a public transparency log.
-- The release workflow, tags and `release` environment must be tightly protected (ADR 0012).
+- The release workflow, tags and `release` environment must be tightly protected (ADR 0012). Release tags are created locally and signed by the maintainer (ADR 0013).
