@@ -1,5 +1,9 @@
 # Seraf
 
+[![CI](https://github.com/bahadirsahin/seraf/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bahadirsahin/seraf/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/bahadirsahin/seraf/badge)](https://scorecard.dev/viewer/?uri=github.com/bahadirsahin/seraf)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 **Self-hosted secrets and config server for CI runners.**
 Replace plaintext `pipeline.env` files on your Linux runners with values fetched on demand, over mutual TLS, from a single hardened container.
 

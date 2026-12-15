@@ -58,6 +58,10 @@ workflows:
 secrets:
     gitleaks git --redact --no-banner
 
+# Test coverage summary (needs: rustup component add llvm-tools; cargo install cargo-llvm-cov)
+coverage:
+    cargo llvm-cov nextest --workspace --all-features --locked --no-tests=pass --summary-only
+
 # Build release binaries
 build:
     cargo build --workspace --release --locked

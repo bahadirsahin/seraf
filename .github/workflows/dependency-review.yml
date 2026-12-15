@@ -1,0 +1,32 @@
+name: Dependency review
+
+# Blocks pull requests that add dependencies with known vulnerabilities
+# or licenses outside the allow-list (kept in sync with deny.toml).
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Dependency review
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: low
+          allow-licenses: >-
+            Apache-2.0, Apache-2.0 WITH LLVM-exception, MIT, BSD-2-Clause,
+            BSD-3-Clause, ISC, Zlib, Unicode-3.0, CDLA-Permissive-2.0
