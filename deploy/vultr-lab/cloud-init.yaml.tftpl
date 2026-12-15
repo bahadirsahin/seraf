@@ -1,0 +1,39 @@
+#cloud-config
+# Have cloud-init itself write PasswordAuthentication no and block root login.
+ssh_pwauth: false
+disable_root: true
+package_update: true
+package_upgrade: true
+packages:
+  - docker.io
+  - unattended-upgrades
+
+users:
+  - default
+  - name: seraf
+    groups: [sudo, docker]
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ${ssh_public_key}
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/00-seraf-lab.conf
+    permissions: "0644"
+    # 00- so it is read first: sshd keeps the first value it reads for each setting.
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+  - path: /etc/sysctl.d/60-seraf-lab.conf
+    permissions: "0644"
+    content: |
+      fs.suid_dumpable = 0
+
+runcmd:
+  - swapoff -a
+  - sed -i '/\sswap\s/d' /etc/fstab
+  - sysctl --system
+  - systemctl enable --now docker
+  - systemctl restart ssh

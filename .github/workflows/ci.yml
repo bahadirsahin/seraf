@@ -159,6 +159,25 @@ jobs:
           persona: pedantic
       - uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
 
+  infra:
+    name: Infrastructure lint (OpenTofu)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+      - run: tofu fmt -check -recursive deploy
+      - run: tofu -chdir=deploy/vultr-lab init -backend=false -input=false >/dev/null && tofu -chdir=deploy/vultr-lab validate
+
   secrets:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-24.04
@@ -212,7 +231,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [fmt, clippy, test, msrv, deny, machete, typos, workflows, secrets]
+    needs: [fmt, clippy, test, msrv, deny, machete, typos, workflows, infra, secrets]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
