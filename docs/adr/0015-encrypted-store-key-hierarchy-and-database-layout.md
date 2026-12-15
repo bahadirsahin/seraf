@@ -60,11 +60,12 @@ Context of a variable value:
 
     lp8("variable") | scope (u8: 1 workspace, 2 repository, 3 deployment)
     | repository_id (u64, 0 if none) | environment_id (u64, 0 if none)
+    | lp8(repository_slug, empty if none) | lp8(environment_name, empty if none)
     | secured (u8: 0 or 1) | version (u32) | lp8(name)
 
 Every variable-length field is length-prefixed, so the encoding is unambiguous. A blob with an unknown version is an error, never a guess. Released formats are never changed: a change gets a new version byte, and old versions stay readable.
 
-The context identifies a variable by its scope, the internal ids of its repository and environment (so renaming those needs no re-encryption), its name and its version. It also includes the `secured` flag, so clearing the flag in the database makes the value unreadable instead of visible. Making a variable secured, or renaming it, re-encrypts all its stored versions.
+The context identifies a variable by its scope, the internal ids and the names of its repository and environment, its own name and its version. Lookups go by repository slug and environment name, which are stored in plaintext, so binding only the ids would let someone who swaps two environment names in the database (for example production and staging) receive one environment's values under the other's name. Binding the names makes that fail instead; renaming a repository or environment therefore re-encrypts its variables. It also includes the `secured` flag, so clearing the flag in the database makes the value unreadable instead of visible. Making a variable secured, or renaming it, re-encrypts all its stored versions.
 
 ### What is encrypted
 
@@ -117,7 +118,7 @@ The minimum supported Rust version rises to 1.89, because `rusqlite` 0.41 and la
 - If the passphrase is lost, the data is lost. A recovery key or auto-unseal can be added later as another wrapped copy of the master key, without touching stored values.
 - Changing the passphrase does not protect copies taken earlier: every backup opens with the passphrase that was valid when it was taken.
 - Changing the passphrase keeps the same master key. Anyone who combined a leaked passphrase with any copy of the database already has that master key, and it opens every later copy too. After a passphrase leak, the master key must be replaced (a new master key, with every data key re-wrapped) before the secrets themselves are rotated. M1 has no master-key rotation, so until it exists the only recovery is to re-initialize a new store and enter the secrets again. Master-key rotation is to be decided before v0.1.0, together with the recovery key.
-- Swapped, moved or modified values, and a changed `secured` flag, are detected and refused. Deleted variables and rollbacks to older rows or older copies of the database are not.
+- Swapped, moved or modified values, renamed or swapped repositories and environments, and a changed `secured` flag, are detected and refused. Deleted variables and rollbacks to older rows or older copies of the database are not.
 - Plaintext never reaches SQLite, so the database, WAL and backups contain only ciphertext and metadata.
 - Only one process can open the database. Until a backup command exists, take backups with the container stopped.
 - The container needs a tmpfs at `/run/serafd`, `--ulimit core=0`, room for 128 MiB more memory while unsealing, and `docker exec` as the image's own user.
