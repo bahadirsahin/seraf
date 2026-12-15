@@ -1,7 +1,7 @@
 variable "region" {
   description = "Vultr region id for the lab VM."
   type        = string
-  default     = "fra"
+  default     = "waw"
 }
 
 variable "plan" {
@@ -11,9 +11,9 @@ variable "plan" {
 }
 
 variable "os_id" {
-  description = "Vultr OS id (2284 is Ubuntu 24.04 LTS x64)."
+  description = "Vultr OS id (2760 is Ubuntu 26.04 LTS x64)."
   type        = number
-  default     = 2284
+  default     = 2760
 }
 
 variable "ssh_key_name" {

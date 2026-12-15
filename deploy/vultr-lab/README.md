@@ -5,7 +5,8 @@ host with Docker. Defined with OpenTofu; created and destroyed on demand.
 
 ## Cost
 
-One `vc2-1c-1gb` instance (1 vCPU, 1 GB RAM, 25 GB disk) in `fra` by default (override with `TF_VAR_region`): about
+One `vc2-1c-1gb` instance (1 vCPU, 1 GB RAM, 25 GB disk) in `waw` (Warsaw) by default, running Ubuntu 26.04 LTS (override with
+`TF_VAR_region` / `TF_VAR_os_id`): about
 5 USD per month, billed hourly. Destroy it when you are done (`just lab-down`).
 
 ## Prerequisites
