@@ -10,15 +10,13 @@
 use aes_gcm::aead::inout::InOutBuf;
 use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
+use seraf_core::MAX_VALUE_LEN;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::aad::{FORMAT_V1, data_key_aad, master_key_aad, value_aad};
 use crate::error::StoreError;
 use crate::kdf::{KdfParams, Kek};
-
-/// Longest value the store accepts, in bytes. Moves to `seraf-core` with `SecretValue`.
-pub(crate) const MAX_VALUE_LEN: usize = 65_536;
 
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
