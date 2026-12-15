@@ -493,6 +493,21 @@ fn a_dropped_index_is_refused_at_open() {
 }
 
 #[test]
+fn a_planted_sqlite_prefixed_trigger_is_refused_at_open() {
+    let (_dir, path) = two_of_each();
+    edit(
+        &path,
+        "PRAGMA writable_schema = ON; \
+         INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) VALUES \
+         ('trigger', 'sqlite_x', 'variables', 0, \
+          'CREATE TRIGGER sqlite_x AFTER UPDATE OF current_version ON variables \
+           BEGIN UPDATE variables SET current_version = 1 WHERE id = NEW.id; END'); \
+         PRAGMA writable_schema = OFF;",
+    );
+    assert_schema_mismatch(&path);
+}
+
+#[test]
 fn a_changed_check_constraint_is_refused_at_open() {
     let (_dir, path) = two_of_each();
     edit(

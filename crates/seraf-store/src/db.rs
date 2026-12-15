@@ -62,11 +62,15 @@ fn configure(mut conn: Connection, is_file: bool) -> Result<Connection, StoreErr
 
 type SchemaEntry = (String, String, String, Option<String>);
 
-/// Every schema object except SQLite's internal ones, in a fixed order.
+/// Every schema object, in a fixed order. Only SQLite's statistics and
+/// sequence tables are skipped, by exact name: a prefix filter such as
+/// `sqlite_%` would let a planted `sqlite_x` trigger or view through.
 fn schema_of(conn: &Connection) -> Result<Vec<SchemaEntry>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT type, name, tbl_name, sql FROM sqlite_schema \
-         WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY type, name",
+         WHERE NOT (type = 'table' AND name IN \
+             ('sqlite_stat1', 'sqlite_stat2', 'sqlite_stat3', 'sqlite_stat4', 'sqlite_sequence')) \
+         ORDER BY type, name",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
