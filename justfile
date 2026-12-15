@@ -48,9 +48,10 @@ machete:
 typos:
     typos
 
-# Lint GitHub Actions workflows
+# Lint GitHub Actions workflows and Dependabot config, exactly as CI does
+# (whole repo; online audits when a GitHub token is available via GH_TOKEN or gh)
 workflows:
-    zizmor --persona pedantic .github/workflows
+    GH_TOKEN="${GH_TOKEN:-$(gh auth token 2>/dev/null || true)}" zizmor --persona pedantic .
     actionlint
 
 # Scan the git history for leaked secrets
