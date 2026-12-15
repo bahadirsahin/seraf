@@ -37,3 +37,5 @@ runcmd:
   - sysctl --system
   - systemctl enable --now docker
   - systemctl restart ssh
+  # Vultr's Ubuntu image enables ufw with only 22/tcp; the Vultr firewall still limits the source.
+  - ufw allow 8443/tcp

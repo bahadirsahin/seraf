@@ -45,6 +45,9 @@ One `vc2-1c-1gb` instance (1 vCPU, 1 GB RAM, 25 GB disk) in `waw` (Warsaw) by de
 ## What is hardened
 
 - Firewall group: default deny, SSH and 8443 from the admin IP only.
+  The rules are created before the instance; rules added while it was being
+  created were not applied until a later rule change. Inside the VM, ufw (on in
+  Vultr's image) allows 22 and 8443.
 - No IPv6, no backups, no DDoS add-on, no activation email.
 - SSH: root login, password and keyboard-interactive authentication disabled
   (cloud-init `ssh_pwauth: false`, `disable_root: true`, plus an `00-` sshd drop-in
