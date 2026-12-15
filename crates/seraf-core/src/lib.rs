@@ -9,6 +9,9 @@ use std::str::FromStr;
 /// Maximum length of a variable name, in bytes.
 pub const MAX_NAME_LEN: usize = 128;
 
+// Names are length-prefixed with a single byte in the store's encrypted-value format.
+const _: () = assert!(MAX_NAME_LEN <= 255);
+
 /// A validated variable name, such as `CRED_1` or `DB_PASSWORD`.
 ///
 /// Names follow environment-variable rules so they can be exported as-is by

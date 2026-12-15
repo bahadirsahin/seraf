@@ -21,7 +21,7 @@ Thanks for your interest! Seraf is in early development, so please **open an iss
 - The **pull request title becomes the commit message on `main`**, so it must follow [Conventional Commits](https://www.conventionalcommits.org):
   `type(scope): summary`, for example `feat(cli): add run --only flag` or `fix(ui): reject reused TOTP codes`.
   - Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `security`, `revert`.
-  - Scopes (optional): `server`, `cli`, `core`, `proto`, `ui`, `deps`, `ci`, `container`, `release`.
+  - Scopes (optional): `server`, `cli`, `core`, `store`, `proto`, `ui`, `deps`, `ci`, `container`, `release`.
   - Mark breaking changes with `!`: `feat(proto)!: rename scope field`.
 - Versions and the changelog are generated from these titles, so choose the type carefully: `feat` bumps the minor version, `fix` the patch version.
 - Commits must be **signed** (SSH or GPG) so GitHub shows them as *Verified*.

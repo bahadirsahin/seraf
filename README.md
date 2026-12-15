@@ -35,6 +35,7 @@ seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh
 | `crates/serafd` | Server daemon |
 | `crates/seraf` | Runner CLI |
 | `crates/seraf-core` | Shared types (variable names, scopes) |
+| `crates/seraf-store` | Encrypted store: keystore, key hierarchy and SQLite layer |
 | `crates/seraf-proto` | gRPC API (`proto/seraf/v1`) |
 | `docker` | Container image (`Dockerfile`), see [docs/container.md](docs/container.md) |
 | `scripts` | Helper scripts (image build, commit check) |
