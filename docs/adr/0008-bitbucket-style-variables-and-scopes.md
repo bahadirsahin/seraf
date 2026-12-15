@@ -1,0 +1,17 @@
+# 8. Bitbucket-style variables and scopes
+
+- Status: Accepted
+- Date: 2026-12-15
+
+## Context
+
+Users already know CI variables from Bitbucket Pipelines. Plain configuration and secrets should be managed in one place.
+
+## Decision
+
+Variables have **flat names** (`CRED_1`; letters, digits and `_`, not starting with a digit) in three scopes: **workspace**, **repository** and **deployment** (environment). The most specific scope wins: deployment > repository > workspace. A variable is either plain configuration or **secured**; secured values are write-only in the UI and can't be made plain again. The CLI finds its context from flags, `SERAF_*` variables, CI variables (e.g. `BITBUCKET_REPO_SLUG`) and `client.toml`, in that order.
+
+## Consequences
+
+- Names are valid environment variable names, so `seraf run` can export them directly.
+- Access is still decided by the runner's grants on the server, not by the context the runner claims.

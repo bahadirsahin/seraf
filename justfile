@@ -1,0 +1,62 @@
+# Seraf development tasks. Run `just` to list them.
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# List available recipes
+default:
+    @just --list
+
+# Install the git hooks (prek)
+setup:
+    prek install --install-hooks
+
+# Run everything CI runs
+check: fmt-check clippy test msrv deny machete typos workflows secrets
+
+# Format all code
+fmt:
+    cargo fmt --all
+
+# Check formatting
+fmt-check:
+    cargo fmt --all -- --check
+
+# Lint with clippy (warnings are errors)
+clippy:
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+# Run unit, integration and doc tests
+test:
+    cargo nextest run --workspace --all-features --locked --no-tests=pass
+    cargo test --workspace --all-features --locked --doc
+
+# Check that the minimum supported Rust version (rust-version in Cargo.toml) still builds
+msrv:
+    msrv="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"; \
+    rustup toolchain install "$msrv" --profile minimal >/dev/null; \
+    cargo "+$msrv" check --workspace --all-targets --all-features --locked
+
+# Check dependencies: advisories, licenses, bans, sources
+deny:
+    cargo deny --all-features check
+
+# Find unused dependencies
+machete:
+    cargo machete
+
+# Check spelling
+typos:
+    typos
+
+# Lint GitHub Actions workflows
+workflows:
+    zizmor --persona pedantic .github/workflows
+    actionlint
+
+# Scan the git history for leaked secrets
+secrets:
+    gitleaks git --redact --no-banner
+
+# Build release binaries
+build:
+    cargo build --workspace --release --locked
