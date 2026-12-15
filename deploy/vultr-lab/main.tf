@@ -31,6 +31,10 @@ resource "vultr_firewall_rule" "serafd" {
 }
 
 resource "vultr_instance" "lab" {
+  # Create the rules first: rules added while the instance was being created were
+  # not applied to it until a later rule change (seen on Vultr, 2026-12-16).
+  depends_on = [vultr_firewall_rule.ssh, vultr_firewall_rule.serafd]
+
   label             = var.label
   hostname          = var.label
   region            = var.region
