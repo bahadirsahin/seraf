@@ -1,6 +1,6 @@
 # 5. Envelope encryption; sealed on start, unsealed from the container
 
-- Status: Accepted
+- Status: Accepted; key hierarchy amended by [ADR 0015](0015-encrypted-store-key-hierarchy-and-database-layout.md)
 - Date: 2026-12-15
 
 ## Context

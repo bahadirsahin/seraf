@@ -8,7 +8,7 @@ Each file records one decision: the context, what was decided and what follows f
 | [0002](0002-rust-for-the-server-and-the-cli.md) | Rust for the server and the CLI | Accepted |
 | [0003](0003-grpc-over-mutual-tls-for-the-runner-api.md) | gRPC over mutual TLS for the runner API | Accepted |
 | [0004](0004-single-container-with-embedded-sqlite.md) | Single container with embedded SQLite | Accepted |
-| [0005](0005-envelope-encryption-sealed-on-start-unsealed-from-the-container.md) | Envelope encryption; sealed on start, unsealed from the container | Accepted |
+| [0005](0005-envelope-encryption-sealed-on-start-unsealed-from-the-container.md) | Envelope encryption; sealed on start, unsealed from the container | Accepted (amended by 0015) |
 | [0006](0006-admin-users-are-created-only-from-inside-the-container.md) | Admin users are created only from inside the container | Accepted |
 | [0007](0007-admin-ui-with-askama-and-htmx-reachable-only-through-an-ssh-tunnel.md) | Admin UI with askama and htmx, reachable only through an SSH tunnel | Accepted |
 | [0008](0008-bitbucket-style-variables-and-scopes.md) | Bitbucket-style variables and scopes | Accepted |
@@ -18,3 +18,4 @@ Each file records one decision: the context, what was decided and what follows f
 | [0012](0012-repository-practices.md) | Repository practices | Accepted |
 | [0013](0013-release-tags-are-created-locally-and-signed.md) | Release tags are created locally and signed | Accepted |
 | [0014](0014-container-image-build.md) | Container image build: native per-architecture builds on Alpine | Accepted |
+| [0015](0015-encrypted-store-key-hierarchy-and-database-layout.md) | Encrypted store: key hierarchy, sealing and database layout | Accepted |
