@@ -11,7 +11,7 @@ setup:
     prek install --install-hooks
 
 # Run everything CI runs
-check: fmt-check clippy test msrv deny machete typos workflows secrets infra-lint
+check: fmt-check clippy test msrv deny machete typos workflows secrets infra-lint image-lint image-check
 
 # Format all code
 fmt:
@@ -70,6 +70,26 @@ build:
 infra-lint:
     tofu fmt -check -recursive deploy
     tofu -chdir=deploy/vultr-lab init -backend=false -input=false >/dev/null && tofu -chdir=deploy/vultr-lab validate
+
+# Lint docker/Dockerfile exactly as CI does
+image-lint:
+    hadolint --config .hadolint.yaml docker/Dockerfile
+
+# Build the serafd image for this machine's architecture (runs the Dockerfile "verify" stage first)
+image:
+    scripts/image.sh build
+
+# Smoke-test the built image: config, hardening flags, no shell
+image-smoke:
+    scripts/image.sh smoke
+
+# Scan the built image with trivy (HIGH/CRITICAL vulnerabilities with a fix fail)
+image-scan:
+    scripts/image.sh scan
+
+# Build, smoke-test and scan the image, exactly as CI does
+image-check:
+    scripts/image.sh check
 
 # Vultr test lab (deploy/vultr-lab). The API key is read from the macOS keychain service named
 # by SERAF_VULTR_KEYCHAIN_SERVICE (required, no default) and exported only for the tofu

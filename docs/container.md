@@ -1,0 +1,124 @@
+# The serafd container image
+
+This page describes the `serafd` image: what is in it, how to run it, how to build it, and what CI checks. The design is in [ADR 0004](adr/0004-single-container-with-embedded-sqlite.md) and [ADR 0014](adr/0014-container-image-build.md).
+
+> No image is published yet. The first release (M3) adds the signed image and the `run.sh` script that verifies it with cosign.
+
+## 1. What is in the image
+
+| Path | Owner | Mode | Purpose |
+|---|---|---|---|
+| `/serafd` | root:root | 0555 | The server binary (static, musl) |
+| `/data` | 65532:65532 | 0700 | The database; mount a volume here |
+| `/usr/share/doc/serafd/LICENSE` | root:root | 0444 | The Apache-2.0 license |
+
+The base is `gcr.io/distroless/static-debian13:nonroot`. It provides CA certificates, time zone data, and `/etc/passwd` with the `nonroot` user (UID 65532). There is no shell and no package manager.
+
+## 2. Image configuration
+
+- `USER 65532:65532`.
+- `ENTRYPOINT ["/serafd"]` and `CMD ["serve"]`.
+- `EXPOSE 8443` only. Port 9443 (admin UI) is not exposed, so `docker run -P` can never publish it.
+  Publishing it on the host's loopback (`-p 127.0.0.1:9443:9443`) is **not** enough on its own: inside the container serafd would have to listen on `0.0.0.0`, so other containers on the same Docker network could reach the UI without the SSH tunnel that ADR 0007 requires. How the UI is reached (for example a Unix socket forwarded with `ssh -L`, or a dedicated network with inter-container traffic disabled) is decided before the UI lands.
+- No `VOLUME` instruction. If you forget `-v`, `/data` is read-only and the server fails to start. Without this, Docker would create an anonymous volume that is lost at the next upgrade.
+- Health check: `["/serafd", "health"]`, in exec form because there is no shell. Interval 30 s, timeout 5 s, start period 30 s, 3 retries. Today serafd only implements `--version`, so the container reports unhealthy until the `health` subcommand lands in M1.
+- OCI labels: title, description, source, licenses, version, revision and created.
+
+## 3. Running it
+
+```bash
+docker run -d \
+  --name serafd \
+  --restart unless-stopped \
+  --read-only \
+  --user 65532:65532 \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --tmpfs /run:rw,noexec,nosuid,size=1m,mode=0700,uid=65532,gid=65532 \
+  --tmpfs /tmp:rw,noexec,nosuid,size=8m,mode=0700,uid=65532,gid=65532 \
+  --pids-limit 256 \
+  --memory 256m --memory-swap 256m \
+  --ulimit core=0 \
+  -p 8443:8443 \
+  -v serafd-data:/data \
+  "$IMAGE"
+```
+
+| Flag | Why |
+|---|---|
+| `--restart unless-stopped` | Comes back after a reboot or crash (sealed) |
+| `--read-only` | The root filesystem cannot be changed |
+| `--tmpfs /run`, `--tmpfs /tmp` | The only writable places besides `/data`; `noexec,nosuid` |
+| `--user 65532:65532` | Runs as non-root |
+| `--cap-drop ALL` | No Linux capabilities |
+| `--security-opt no-new-privileges:true` | No privilege escalation |
+| `--pids-limit 256` | Stops fork bombs |
+| `--memory` equal to `--memory-swap` | Memory limit and no swap, so secrets never reach disk |
+| `--ulimit core=0` | Defense in depth against core dumps with secrets. Not a guarantee: when the host pipes core dumps to a helper (apport, systemd-coredump) the kernel ignores this limit, so serafd also marks itself non-dumpable (`PR_SET_DUMPABLE`) once it holds keys |
+| `-p 8443:8443` | The runner API |
+| `-v serafd-data:/data` | Named volume for the database, kept when the container is re-created |
+
+If you use a bind mount instead of a named volume, the directory must be owned by `65532:65532` with mode `0700`.
+
+Never use `--privileged`, never mount the Docker socket, and never use `--user 0`.
+
+Unseal the server and manage admin users from inside the container (ADR 0005, ADR 0006). This works without a shell:
+
+```bash
+docker exec -it serafd /serafd unseal
+```
+
+## 4. Building locally
+
+Requirements: Docker running, and `brew install hadolint trivy`.
+
+```bash
+just image-lint    # hadolint on docker/Dockerfile
+just image         # build for the host architecture
+just image-check   # build, smoke test and scan (what CI runs)
+```
+
+To build the other architecture, set `SERAF_IMAGE_PLATFORM`:
+
+```bash
+SERAF_IMAGE_PLATFORM=linux/amd64 just image-check
+```
+
+This works but is emulated and slow.
+
+Build with `scripts/image.sh`, not a bare `docker build`. The script pins BuildKit, sets `SOURCE_DATE_EPOCH` and the labels, and runs the `verify` stage.
+
+| Variable | Meaning |
+|---|---|
+| `SERAF_IMAGE` | Image name and tag to build |
+| `SERAF_IMAGE_PLATFORM` | Target platform, for example `linux/amd64` |
+| `SOURCE_DATE_EPOCH` | Timestamp for the build; defaults to the commit time |
+
+The image is also written as a tarball to `target/image/`.
+
+## 5. How it is built and what CI checks
+
+- **Offline compile.** Dependencies are fetched once with `cargo fetch --locked`. Compilation runs with no network.
+- **cargo-auditable.** The binary carries its crate list, so scanners can read it.
+- **`verify` stage.** A Dockerfile stage checks the final image: owners and modes, no shell, no setuid or setgid files, a static binary, the auditable data, and that `serafd --version` starts with `serafd `.
+- **Smoke test.** Checks the image configuration, then runs the image with the hardening flags above and no network, and confirms there is no shell.
+- **trivy.** Scans the image tarball (see section 6).
+- **Pinned BuildKit.** One BuildKit version, set in `scripts/image.sh`, for every build.
+- **Reproducibility.** The inputs are fixed (pinned bases, `SOURCE_DATE_EPOCH`, `rewrite-timestamp`; CI and release builders start with no cache). Locally the cargo cache mounts persist inside the `serafd-buildkit-*` builder and `--no-cache` does not clear them; a reproduction check must use a fresh builder. Bit-for-bit reproduction is not verified yet.
+
+CI jobs: "Dockerfile lint (hadolint)", "Container image (ubuntu-24.04)" and "Container image (ubuntu-24.04-arm)". All are part of CI OK.
+
+## 6. Vulnerability policy
+
+- trivy fails the build on HIGH and CRITICAL findings that have a fix (`--ignore-unfixed`).
+- `cargo deny` covers crate advisories, including unfixed ones.
+- Exceptions go only in `.trivyignore.yaml`, each with a `statement` and an `expired_at` date, and only after a security review.
+
+## 7. Updating pins
+
+- **Base images:** Dependabot (docker ecosystem, `/docker`).
+- **Rust builder:** change it together with `rust-toolchain.toml`, in the same pull request. The build fails if they differ.
+- **BuildKit:** pinned in `scripts/image.sh`.
+- **hadolint and trivy:** pinned in `.github/workflows/ci.yml` with a SHA-256. Take the checksum from the release's checksums file. For trivy, also run `cosign verify-blob` on the checksums file with its Sigstore bundle.
+- **cargo-auditable:** an `ARG` in the Dockerfile.
+- **Docker Hub 429 errors:** use a mirror with the same digest, for example `public.ecr.aws/docker/library/rust`.

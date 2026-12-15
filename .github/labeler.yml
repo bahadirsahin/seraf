@@ -23,3 +23,6 @@ dependencies:
 infra:
   - changed-files:
       - any-glob-to-any-file: deploy/**
+container:
+  - changed-files:
+      - any-glob-to-any-file: [docker/**, .dockerignore, .hadolint.yaml, scripts/image.sh]
