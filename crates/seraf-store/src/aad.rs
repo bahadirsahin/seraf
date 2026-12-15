@@ -1,4 +1,4 @@
-//! Associated data (AAD) for every encryption, exactly as ADR 0014 specifies.
+//! Associated data (AAD) for every encryption, exactly as ADR 0015 specifies.
 //!
 //! Integers are big-endian. `lp8(x)` is one length byte followed by the bytes
 //! of `x`. Every variable-length field is length-prefixed, so the encodings

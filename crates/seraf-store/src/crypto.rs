@@ -1,4 +1,4 @@
-//! Key wrapping and value encryption, byte-for-byte as ADR 0014 specifies.
+//! Key wrapping and value encryption, byte-for-byte as ADR 0015 specifies.
 //!
 //! Wrapped master key, version 1 (61 bytes):
 //! `0x01 | nonce (12) | ciphertext (32) | tag (16)`.

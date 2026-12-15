@@ -1,6 +1,6 @@
 //! Seraf's encrypted store: key hierarchy, sealing and the SQLite database layer.
 //!
-//! See ADR 0014 for the design and the normative byte formats. This crate is
+//! See ADR 0015 for the design and the normative byte formats. This crate is
 //! used only by the server (`serafd`); the runner CLI never links it.
 
 #[allow(

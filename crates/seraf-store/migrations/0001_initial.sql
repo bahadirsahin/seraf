@@ -1,4 +1,4 @@
--- Seraf database schema, version 1. See ADR 0014. Timestamps are Unix seconds, UTC.
+-- Seraf database schema, version 1. See ADR 0015. Timestamps are Unix seconds, UTC.
 
 CREATE TABLE keystore (
     id                 INTEGER PRIMARY KEY CHECK (id = 1),
