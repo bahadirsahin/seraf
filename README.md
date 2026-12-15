@@ -36,15 +36,18 @@ seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh
 | `crates/seraf` | Runner CLI |
 | `crates/seraf-core` | Shared types (variable names, scopes) |
 | `crates/seraf-proto` | gRPC API (`proto/seraf/v1`) |
+| `docker` | Container image (`Dockerfile`), see [docs/container.md](docs/container.md) |
+| `scripts` | Helper scripts (image build, commit check) |
 | `docs/adr` | Architecture decision records |
 
 ## Development
 
-Requires [rustup](https://rustup.rs) (the toolchain is pinned in `rust-toolchain.toml`) and [just](https://just.systems).
+Requires [rustup](https://rustup.rs) (the toolchain is pinned in `rust-toolchain.toml`), [just](https://just.systems) and Docker. The container image is described in [docs/container.md](docs/container.md).
 
 ```bash
 just setup   # install git hooks (prek)
-just check   # everything CI runs: fmt, clippy, tests, deny, machete, typos, workflow lint
+just check   # everything CI runs: fmt, clippy, tests, deny, machete, typos, workflow lint,
+             # image lint, build, smoke test and scan (needs Docker)
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for branching, commit and pull request conventions.

@@ -17,3 +17,4 @@ Each file records one decision: the context, what was decided and what follows f
 | [0011](0011-distribution-and-signing.md) | Distribution and signing | Accepted |
 | [0012](0012-repository-practices.md) | Repository practices | Accepted |
 | [0013](0013-release-tags-are-created-locally-and-signed.md) | Release tags are created locally and signed | Accepted |
+| [0014](0014-container-image-build.md) | Container image build: native per-architecture builds on Alpine | Accepted |

@@ -1,0 +1,5 @@
+# Dockerfile lint config (CI job "dockerfile" and `just image-lint`).
+failure-threshold: style
+trustedRegistries:
+  - docker.io
+  - gcr.io

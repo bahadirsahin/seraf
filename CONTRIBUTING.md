@@ -5,8 +5,8 @@ Thanks for your interest! Seraf is in early development, so please **open an iss
 ## Setup
 
 1. Install [rustup](https://rustup.rs). The toolchain version is pinned in `rust-toolchain.toml` and installed automatically.
-2. Install the tools: `just`, `prek`, `typos`, `cargo-deny`, `cargo-nextest`, `cargo-machete`, `gitleaks`, `actionlint`, `zizmor`
-   (on macOS: `brew install just prek typos-cli cargo-deny cargo-nextest gitleaks actionlint zizmor` and `cargo install --locked cargo-machete`).
+2. Install the tools: `just`, `prek`, `typos`, `cargo-deny`, `cargo-nextest`, `cargo-machete`, `gitleaks`, `actionlint`, `zizmor`, `hadolint`, `trivy`, and Docker (running)
+   (on macOS: `brew install just prek typos-cli cargo-deny cargo-nextest gitleaks actionlint zizmor hadolint trivy` and `cargo install --locked cargo-machete`).
 3. Run `just setup` to install the git hooks.
 4. Run `just check` before pushing. It runs the same checks as CI.
 
@@ -21,7 +21,7 @@ Thanks for your interest! Seraf is in early development, so please **open an iss
 - The **pull request title becomes the commit message on `main`**, so it must follow [Conventional Commits](https://www.conventionalcommits.org):
   `type(scope): summary`, for example `feat(cli): add run --only flag` or `fix(ui): reject reused TOTP codes`.
   - Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `security`, `revert`.
-  - Scopes (optional): `server`, `cli`, `core`, `proto`, `ui`, `deps`, `ci`, `release`.
+  - Scopes (optional): `server`, `cli`, `core`, `proto`, `ui`, `deps`, `ci`, `container`, `release`.
   - Mark breaking changes with `!`: `feat(proto)!: rename scope field`.
 - Versions and the changelog are generated from these titles, so choose the type carefully: `feat` bumps the minor version, `fix` the patch version.
 - Commits must be **signed** (SSH or GPG) so GitHub shows them as *Verified*.

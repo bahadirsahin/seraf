@@ -186,6 +186,69 @@ jobs:
       - run: tofu fmt -check -recursive deploy
       - run: tofu -chdir=deploy/vultr-lab init -backend=false -input=false >/dev/null && tofu -chdir=deploy/vultr-lab validate
 
+  dockerfile:
+    name: Dockerfile lint (hadolint)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Official release binary, verified against a pinned SHA-256 (from the release's checksums.sha256).
+      # Update both values together when upgrading hadolint.
+      - name: Install hadolint
+        env:
+          HADOLINT_VERSION: 2.16.1
+          HADOLINT_SHA256: a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/hadolint" "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-x86_64"
+          echo "${HADOLINT_SHA256}  $RUNNER_TEMP/hadolint" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/hadolint"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: hadolint --config .hadolint.yaml docker/Dockerfile
+
+  image:
+    name: Container image (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Official release tarball, verified against a pinned SHA-256 (from trivy_<v>_checksums.txt).
+      # Update the version and both SHA-256 values together when upgrading Trivy. Do not use
+      # aquasecurity/trivy-action, setup-trivy or the trivy image: their tags were hijacked in March 2026.
+      - name: Install Trivy
+        env:
+          TRIVY_VERSION: 0.77.0
+          TRIVY_SHA256_64BIT: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+          TRIVY_SHA256_ARM64: fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+        run: |
+          case "$(uname -m)" in
+            x86_64) asset="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"; sha="$TRIVY_SHA256_64BIT" ;;
+            aarch64) asset="trivy_${TRIVY_VERSION}_Linux-ARM64.tar.gz"; sha="$TRIVY_SHA256_ARM64" ;;
+            *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fsSLo "$RUNNER_TEMP/$asset" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${asset}"
+          echo "${sha}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/trivy"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/trivy" trivy
+          echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"
+      - run: scripts/image.sh check
+
   secrets:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-24.04
@@ -239,7 +302,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [fmt, clippy, test, msrv, deny, machete, typos, workflows, infra, secrets]
+    needs: [fmt, clippy, test, msrv, deny, machete, typos, workflows, infra, dockerfile, image, secrets]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
