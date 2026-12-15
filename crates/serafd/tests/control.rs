@@ -1,0 +1,283 @@
+//! In-process server and client over real Unix sockets.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+
+use seraf_store::{KdfParams, SealState, Store};
+use serafd::control::{
+    ClientError, ControlServer, Request, Response, ServeError, Status, WireState, call,
+    protocol::{read_response, write_response},
+};
+use serafd::serve::shutdown;
+use tempfile::TempDir;
+use zeroize::Zeroizing;
+
+const PW: &[u8] = b"a long enough test passphrase";
+
+/// A short directory: `sun_path` is limited to 104 bytes on macOS.
+fn short_dir() -> TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    // The server insists on a private socket directory.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn secret(b: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(b.to_vec())
+}
+
+fn new_store() -> Arc<Store> {
+    Arc::new(Store::open_in_memory().unwrap())
+}
+
+fn bind(socket: &Path, store: &Arc<Store>) -> Result<ControlServer, ServeError> {
+    ControlServer::bind(socket, Arc::clone(store), KdfParams::insecure_for_tests())
+}
+
+/// Serves `n` connections on a thread.
+fn serve_n(server: ControlServer, n: usize) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        for _ in 0..n {
+            server.serve_one().unwrap();
+        }
+    })
+}
+
+#[test]
+fn full_lifecycle_over_the_socket() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let server = bind(&socket, &store).unwrap();
+    assert_eq!(
+        fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let handle = serve_n(server, 9);
+
+    let state = |req| {
+        let r = call(&socket, &req).unwrap();
+        (r.status, r.state)
+    };
+    assert_eq!(
+        state(Request::Status),
+        (Status::Ok, WireState::Uninitialized)
+    );
+    // Too short.
+    assert_eq!(
+        state(Request::Init(secret(b"short"))),
+        (Status::PassphraseRejected, WireState::Uninitialized)
+    );
+    assert_eq!(
+        state(Request::Init(secret(PW))),
+        (Status::Ok, WireState::Unsealed)
+    );
+    // Init twice.
+    assert_eq!(
+        state(Request::Init(secret(PW))),
+        (Status::InvalidState, WireState::Unsealed)
+    );
+    assert_eq!(state(Request::Seal), (Status::Ok, WireState::Sealed));
+    assert_eq!(store.state(), SealState::Sealed);
+    assert_eq!(
+        state(Request::Unseal(secret(b"the wrong passphrase!"))),
+        (Status::WrongPassphrase, WireState::Sealed)
+    );
+    assert_eq!(
+        state(Request::Unseal(secret(PW))),
+        (Status::Ok, WireState::Unsealed)
+    );
+    assert_eq!(
+        state(Request::Unseal(secret(PW))),
+        (Status::Ok, WireState::Unsealed)
+    );
+    assert_eq!(state(Request::Status), (Status::Ok, WireState::Unsealed));
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_bad_frame_gets_bad_request_and_the_server_carries_on() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 2);
+
+    let mut raw = UnixStream::connect(&socket).unwrap();
+    raw.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    let resp = read_response(&mut raw).unwrap();
+    assert_eq!(resp.status, Status::BadRequest);
+    assert_eq!(resp.state, WireState::Unknown);
+    drop(raw);
+
+    assert_eq!(call(&socket, &Request::Status).unwrap().status, Status::Ok);
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_connection_that_hangs_up_does_not_stop_the_server() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 2);
+
+    drop(UnixStream::connect(&socket).unwrap());
+    assert_eq!(call(&socket, &Request::Status).unwrap().status, Status::Ok);
+    handle.join().unwrap();
+}
+
+#[test]
+fn the_client_refuses_a_malformed_server() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let handle = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 10];
+        s.read_exact(&mut buf).unwrap();
+        s.write_all(b"not a response at all").unwrap();
+    });
+    let err = call(&socket, &Request::Status).unwrap_err();
+    assert!(matches!(err, ClientError::Protocol(_)), "{err}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_missing_socket_means_not_running() {
+    let dir = short_dir();
+    let err = call(&dir.path().join("none.sock"), &Request::Status).unwrap_err();
+    assert!(matches!(err, ClientError::NotRunning(_)), "{err}");
+}
+
+#[test]
+fn a_dead_socket_file_means_not_running() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let err = call(&socket, &Request::Status).unwrap_err();
+    assert!(matches!(err, ClientError::NotRunning(_)), "{err}");
+}
+
+#[test]
+fn a_socket_directory_open_to_others_is_refused() {
+    let dir = short_dir();
+    let sub = dir.path().join("open");
+    fs::create_dir(&sub).unwrap();
+    for mode in [0o755, 0o770, 0o707] {
+        fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
+        let err = bind(&sub.join("c.sock"), &new_store()).err().unwrap();
+        assert!(
+            matches!(err, ServeError::InsecureSocketDir(_)),
+            "{mode:o}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_symlinked_socket_directory_is_refused() {
+    let dir = short_dir();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = dir.path().join("link");
+    symlink(&real, &link).unwrap();
+    let err = bind(&link.join("c.sock"), &new_store()).err().unwrap();
+    assert!(matches!(err, ServeError::InsecureSocketDir(_)), "{err}");
+}
+
+#[test]
+fn a_missing_socket_directory_is_created_with_mode_0700() {
+    let dir = short_dir();
+    let sub = dir.path().join("run");
+    let _server = bind(&sub.join("c.sock"), &new_store()).unwrap();
+    assert_eq!(
+        fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[test]
+fn a_stale_socket_is_replaced() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists());
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 1);
+    assert_eq!(call(&socket, &Request::Status).unwrap().status, Status::Ok);
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_regular_file_at_the_socket_path_is_refused_and_kept() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    fs::write(&socket, b"precious").unwrap();
+    let err = bind(&socket, &new_store()).err().unwrap();
+    assert!(matches!(err, ServeError::SocketPathOccupied(_)), "{err}");
+    assert_eq!(fs::read(&socket).unwrap(), b"precious");
+}
+
+#[test]
+fn a_live_socket_is_refused_and_left_alone() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let first = bind(&socket, &new_store()).unwrap();
+    let err = bind(&socket, &new_store()).err().unwrap();
+    assert!(matches!(err, ServeError::SocketInUse(_)), "{err}");
+    // The first server still owns the path.
+    let handle = thread::spawn(move || {
+        // One probe connection from the second bind, then the real call.
+        first.serve_one().unwrap();
+        first.serve_one().unwrap();
+    });
+    assert_eq!(call(&socket, &Request::Status).unwrap().status, Status::Ok);
+    handle.join().unwrap();
+}
+
+#[test]
+fn shutdown_seals_the_store_and_removes_the_socket() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let _server = bind(&socket, &store).unwrap();
+    store
+        .initialize(
+            &seraf_store::Passphrase::from_bytes(PW).unwrap(),
+            KdfParams::insecure_for_tests(),
+        )
+        .unwrap();
+    assert_eq!(store.state(), SealState::Unsealed);
+
+    shutdown(&store, &socket);
+    assert_eq!(store.state(), SealState::Sealed);
+    assert!(!socket.exists());
+    // Doing it again is harmless.
+    shutdown(&store, &socket);
+}
+
+#[test]
+fn shutdown_does_not_touch_other_files() {
+    let dir = short_dir();
+    let socket = dir.path().join("gone.sock");
+    let other: PathBuf = dir.path().join("keep");
+    fs::write(&other, b"x").unwrap();
+    shutdown(&new_store(), &socket);
+    assert!(other.exists());
+}
+
+#[test]
+fn response_frames_from_the_server_roundtrip_through_the_public_api() {
+    let mut wire = Vec::new();
+    let resp = Response::new(Status::Ok, WireState::Sealed, "hi");
+    write_response(&mut wire, &resp).unwrap();
+    assert_eq!(read_response(&mut &wire[..]).unwrap(), resp);
+}
