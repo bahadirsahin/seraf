@@ -54,6 +54,9 @@ pub enum StoreError {
         /// Number of migrations this build knows.
         supported: usize,
     },
+    /// The database schema differs from what this version's migrations create.
+    #[error("database schema does not match this version of serafd")]
+    SchemaMismatch,
     /// The file is not a Seraf database.
     #[error("the file is not a Seraf database")]
     NotASerafDatabase,

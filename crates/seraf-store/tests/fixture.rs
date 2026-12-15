@@ -62,8 +62,8 @@ fn generate_fixture() {
             .initialize(&passphrase, KdfParams::insecure_for_tests())
             .unwrap();
         let web = store.ensure_repository(&slug("web-app")).unwrap();
-        let production = store.ensure_environment(web, &env("production")).unwrap();
-        let set = |target, n: &str, v: &str, secured| {
+        let production = store.ensure_environment(&web, &env("production")).unwrap();
+        let set = |target: &Target, n: &str, v: &str, secured| {
             store
                 .set_variable(
                     target,
@@ -73,11 +73,11 @@ fn generate_fixture() {
                 )
                 .unwrap();
         };
-        set(Target::Workspace, "LOG_LEVEL", "info", false);
-        set(Target::Repository(web), "DB_USER", "app", false);
-        let dep = Target::Deployment(production);
-        set(dep, "DB_PASSWORD", "old-secret", true);
-        set(dep, "DB_PASSWORD", "s3cr3t-ş", true);
+        set(&Target::Workspace, "LOG_LEVEL", "info", false);
+        set(&Target::Repository(web.clone()), "DB_USER", "app", false);
+        let dep = Target::Deployment(production.clone());
+        set(&dep, "DB_PASSWORD", "old-secret", true);
+        set(&dep, "DB_PASSWORD", "s3cr3t-ş", true);
     }
     let conn = Connection::open(&path).unwrap();
     let mut out = String::new();
@@ -130,12 +130,12 @@ fn the_v1_fixture_opens_unseals_and_decrypts() {
 
     let web = store.find_repository(&slug("web-app")).unwrap().unwrap();
     let production = store
-        .find_environment(web, &env("production"))
+        .find_environment(&web, &env("production"))
         .unwrap()
         .unwrap();
 
     let level = store
-        .get_variable(Target::Workspace, &name("LOG_LEVEL"), None)
+        .get_variable(&Target::Workspace, &name("LOG_LEVEL"), None)
         .unwrap()
         .unwrap();
     assert_eq!(level.value.expose_secret(), "info");
@@ -145,16 +145,16 @@ fn the_v1_fixture_opens_unseals_and_decrypts() {
     );
 
     let user = store
-        .get_variable(Target::Repository(web), &name("DB_USER"), None)
+        .get_variable(&Target::Repository(web.clone()), &name("DB_USER"), None)
         .unwrap()
         .unwrap();
     assert_eq!(user.value.expose_secret(), "app");
     assert_eq!(user.scope, Scope::Repository);
 
-    let dep = Target::Deployment(production);
+    let dep = Target::Deployment(production.clone());
     for (version, expected) in [(1, "old-secret"), (2, "s3cr3t-ş")] {
         let got = store
-            .get_variable(dep, &name("DB_PASSWORD"), Some(version))
+            .get_variable(&dep, &name("DB_PASSWORD"), Some(version))
             .unwrap()
             .unwrap();
         assert_eq!(got.value.expose_secret(), expected);
@@ -164,7 +164,7 @@ fn the_v1_fixture_opens_unseals_and_decrypts() {
         );
     }
     let current = store
-        .get_variable(dep, &name("DB_PASSWORD"), None)
+        .get_variable(&dep, &name("DB_PASSWORD"), None)
         .unwrap()
         .unwrap();
     assert_eq!(current.version, 2);
@@ -194,7 +194,7 @@ fn the_v1_fixture_opens_unseals_and_decrypts() {
     // The fixture is writable: a new version continues the history.
     let v3 = store
         .set_variable(
-            dep,
+            &dep,
             &name("DB_PASSWORD"),
             &seraf_core::SecretValue::new("next".to_owned()).unwrap(),
             true,

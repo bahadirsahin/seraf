@@ -16,8 +16,11 @@ fn expose(v: &seraf_store::Variable) -> &str {
 /// Repository `web`, environment `prod`, and their targets.
 fn targets(store: &Store) -> (Target, Target) {
     let repo = store.ensure_repository(&slug("web")).unwrap();
-    let dep = store.ensure_environment(repo, &env("prod")).unwrap();
-    (Target::Repository(repo), Target::Deployment(dep))
+    let dep = store.ensure_environment(&repo, &env("prod")).unwrap();
+    (
+        Target::Repository(repo.clone()),
+        Target::Deployment(dep.clone()),
+    )
 }
 
 #[test]
@@ -31,12 +34,12 @@ fn roundtrip_in_all_three_scopes() {
     ] {
         assert_eq!(
             store
-                .set_variable(target, &name("KEY"), &val(text), false)
+                .set_variable(&target, &name("KEY"), &val(text), false)
                 .unwrap(),
             1
         );
         let got = store
-            .get_variable(target, &name("KEY"), None)
+            .get_variable(&target, &name("KEY"), None)
             .unwrap()
             .unwrap();
         assert_eq!(expose(&got), text);
@@ -49,7 +52,7 @@ fn roundtrip_in_all_three_scopes() {
     assert_eq!(
         expose(
             &store
-                .get_variable(Target::Workspace, &name("KEY"), None)
+                .get_variable(&Target::Workspace, &name("KEY"), None)
                 .unwrap()
                 .unwrap()
         ),
@@ -70,10 +73,10 @@ fn empty_unicode_and_maximum_values_roundtrip() {
     {
         let n = name(&format!("V{i}"));
         store
-            .set_variable(Target::Workspace, &n, &val(text), true)
+            .set_variable(&Target::Workspace, &n, &val(text), true)
             .unwrap();
         let got = store
-            .get_variable(Target::Workspace, &n, None)
+            .get_variable(&Target::Workspace, &n, None)
             .unwrap()
             .unwrap();
         assert_eq!(expose(&got), text);
@@ -85,22 +88,22 @@ fn unknown_variables_and_versions_are_none() {
     let store = unsealed();
     assert!(
         store
-            .get_variable(Target::Workspace, &name("NOPE"), None)
+            .get_variable(&Target::Workspace, &name("NOPE"), None)
             .unwrap()
             .is_none()
     );
     store
-        .set_variable(Target::Workspace, &name("A"), &val("1"), false)
+        .set_variable(&Target::Workspace, &name("A"), &val("1"), false)
         .unwrap();
     assert!(
         store
-            .get_variable(Target::Workspace, &name("A"), Some(2))
+            .get_variable(&Target::Workspace, &name("A"), Some(2))
             .unwrap()
             .is_none()
     );
     assert!(
         store
-            .get_variable(Target::Workspace, &name("A"), Some(0))
+            .get_variable(&Target::Workspace, &name("A"), Some(0))
             .unwrap()
             .is_none()
     );
@@ -112,14 +115,17 @@ fn versions_increment_and_old_versions_stay_readable() {
     let t = Target::Workspace;
     for (i, text) in ["one", "two", "three"].into_iter().enumerate() {
         let v = store
-            .set_variable(t, &name("A"), &val(text), false)
+            .set_variable(&t, &name("A"), &val(text), false)
             .unwrap();
         assert_eq!(v, u32::try_from(i + 1).unwrap());
     }
-    let current = store.get_variable(t, &name("A"), None).unwrap().unwrap();
+    let current = store.get_variable(&t, &name("A"), None).unwrap().unwrap();
     assert_eq!((expose(&current), current.version), ("three", 3));
     for (v, text) in [(1, "one"), (2, "two"), (3, "three")] {
-        let got = store.get_variable(t, &name("A"), Some(v)).unwrap().unwrap();
+        let got = store
+            .get_variable(&t, &name("A"), Some(v))
+            .unwrap()
+            .unwrap();
         assert_eq!((expose(&got), got.version), (text, v));
     }
 }
@@ -134,21 +140,25 @@ fn every_operation_on_a_sealed_store_fails() {
     assert!(sealed(store.ensure_repository(&slug("web")).unwrap_err()));
     assert!(sealed(store.find_repository(&slug("web")).unwrap_err()));
     assert!(sealed(
-        store.ensure_environment(repo_id, &env("prod")).unwrap_err()
-    ));
-    assert!(sealed(
-        store.find_environment(repo_id, &env("prod")).unwrap_err()
-    ));
-    assert!(sealed(
         store
-            .set_variable(repo, &name("A"), &val("x"), false)
+            .ensure_environment(&repo_id, &env("prod"))
             .unwrap_err()
     ));
     assert!(sealed(
-        store.get_variable(repo, &name("A"), None).unwrap_err()
+        store.find_environment(&repo_id, &env("prod")).unwrap_err()
     ));
-    assert!(sealed(store.delete_variable(repo, &name("A")).unwrap_err()));
-    assert!(sealed(store.list_variables(repo).unwrap_err()));
+    assert!(sealed(
+        store
+            .set_variable(&repo, &name("A"), &val("x"), false)
+            .unwrap_err()
+    ));
+    assert!(sealed(
+        store.get_variable(&repo, &name("A"), None).unwrap_err()
+    ));
+    assert!(sealed(
+        store.delete_variable(&repo, &name("A")).unwrap_err()
+    ));
+    assert!(sealed(store.list_variables(&repo).unwrap_err()));
     assert!(sealed(
         store.resolve(&slug("web"), None, &name("A")).unwrap_err()
     ));
@@ -165,7 +175,7 @@ fn an_uninitialized_store_reports_not_initialized() {
         Err(StoreError::NotInitialized)
     ));
     assert!(matches!(
-        store.list_variables(Target::Workspace),
+        store.list_variables(&Target::Workspace),
         Err(StoreError::NotInitialized)
     ));
 }
@@ -177,21 +187,24 @@ fn securing_a_variable_reencrypts_its_whole_history() {
         let store = reopen_new(&path);
         let t = Target::Workspace;
         store
-            .set_variable(t, &name("A"), &val("one"), false)
+            .set_variable(&t, &name("A"), &val("one"), false)
             .unwrap();
         store
-            .set_variable(t, &name("A"), &val("two"), false)
+            .set_variable(&t, &name("A"), &val("two"), false)
             .unwrap();
         let v3 = store
-            .set_variable(t, &name("A"), &val("three"), true)
+            .set_variable(&t, &name("A"), &val("three"), true)
             .unwrap();
         assert_eq!(v3, 3);
         for (v, text) in [(1, "one"), (2, "two"), (3, "three")] {
-            let got = store.get_variable(t, &name("A"), Some(v)).unwrap().unwrap();
+            let got = store
+                .get_variable(&t, &name("A"), Some(v))
+                .unwrap()
+                .unwrap();
             assert_eq!(expose(&got), text);
             assert!(got.secured);
         }
-        let info = store.list_variables(t).unwrap();
+        let info = store.list_variables(&t).unwrap();
         assert!(info[0].secured);
         assert_eq!(info[0].current_version, 3);
     }
@@ -199,7 +212,7 @@ fn securing_a_variable_reencrypts_its_whole_history() {
     {
         let store = reopen(&path);
         let got = store
-            .get_variable(Target::Workspace, &name("A"), Some(1))
+            .get_variable(&Target::Workspace, &name("A"), Some(1))
             .unwrap()
             .unwrap();
         assert_eq!(expose(&got), "one");
@@ -221,19 +234,19 @@ fn a_secured_variable_cannot_be_unsecured() {
     let store = unsealed();
     let t = Target::Workspace;
     store
-        .set_variable(t, &name("A"), &val("one"), true)
+        .set_variable(&t, &name("A"), &val("one"), true)
         .unwrap();
     assert!(matches!(
-        store.set_variable(t, &name("A"), &val("two"), false),
+        store.set_variable(&t, &name("A"), &val("two"), false),
         Err(StoreError::CannotUnsecure)
     ));
     // Nothing changed.
-    let got = store.get_variable(t, &name("A"), None).unwrap().unwrap();
+    let got = store.get_variable(&t, &name("A"), None).unwrap().unwrap();
     assert_eq!((expose(&got), got.version, got.secured), ("one", 1, true));
     // Writing it again as secured is fine.
     assert_eq!(
         store
-            .set_variable(t, &name("A"), &val("two"), true)
+            .set_variable(&t, &name("A"), &val("two"), true)
             .unwrap(),
         2
     );
@@ -245,20 +258,20 @@ fn delete_removes_the_variable_and_all_its_versions() {
     let store = reopen_new(&path);
     let t = Target::Workspace;
     store
-        .set_variable(t, &name("A"), &val("one"), false)
+        .set_variable(&t, &name("A"), &val("one"), false)
         .unwrap();
     store
-        .set_variable(t, &name("A"), &val("two"), false)
+        .set_variable(&t, &name("A"), &val("two"), false)
         .unwrap();
     store
-        .set_variable(t, &name("B"), &val("keep"), false)
+        .set_variable(&t, &name("B"), &val("keep"), false)
         .unwrap();
-    assert!(store.delete_variable(t, &name("A")).unwrap());
-    assert!(!store.delete_variable(t, &name("A")).unwrap());
-    assert!(store.get_variable(t, &name("A"), None).unwrap().is_none());
+    assert!(store.delete_variable(&t, &name("A")).unwrap());
+    assert!(!store.delete_variable(&t, &name("A")).unwrap());
+    assert!(store.get_variable(&t, &name("A"), None).unwrap().is_none());
     assert!(
         store
-            .get_variable(t, &name("A"), Some(1))
+            .get_variable(&t, &name("A"), Some(1))
             .unwrap()
             .is_none()
     );
@@ -271,7 +284,7 @@ fn delete_removes_the_variable_and_all_its_versions() {
     let store = reopen(&path);
     assert_eq!(
         store
-            .set_variable(t, &name("A"), &val("new"), false)
+            .set_variable(&t, &name("A"), &val("new"), false)
             .unwrap(),
         1
     );
@@ -282,22 +295,22 @@ fn list_variables_shows_metadata_for_one_target_only() {
     let store = unsealed();
     let (repo, dep) = targets(&store);
     store
-        .set_variable(Target::Workspace, &name("W"), &val("w"), false)
+        .set_variable(&Target::Workspace, &name("W"), &val("w"), false)
         .unwrap();
     store
-        .set_variable(repo, &name("B"), &val("b"), true)
+        .set_variable(&repo, &name("B"), &val("b"), true)
         .unwrap();
     store
-        .set_variable(repo, &name("A"), &val("a"), false)
+        .set_variable(&repo, &name("A"), &val("a"), false)
         .unwrap();
     store
-        .set_variable(repo, &name("A"), &val("a2"), false)
+        .set_variable(&repo, &name("A"), &val("a2"), false)
         .unwrap();
     store
-        .set_variable(dep, &name("D"), &val("d"), false)
+        .set_variable(&dep, &name("D"), &val("d"), false)
         .unwrap();
 
-    let listed = store.list_variables(repo).unwrap();
+    let listed = store.list_variables(&repo).unwrap();
     let summary: Vec<_> = listed
         .iter()
         .map(|i| (i.name.as_str(), i.secured, i.scope, i.current_version))
@@ -310,8 +323,8 @@ fn list_variables_shows_metadata_for_one_target_only() {
         ]
     );
     assert!(listed.iter().all(|i| i.updated_at > 1_700_000_000));
-    assert_eq!(store.list_variables(dep).unwrap().len(), 1);
-    assert_eq!(store.list_variables(Target::Workspace).unwrap().len(), 1);
+    assert_eq!(store.list_variables(&dep).unwrap().len(), 1);
+    assert_eq!(store.list_variables(&Target::Workspace).unwrap().len(), 1);
 }
 
 #[test]
@@ -321,21 +334,29 @@ fn ensure_is_idempotent_and_environments_are_per_repository() {
     let b = store.ensure_repository(&slug("b")).unwrap();
     assert_eq!(a, store.ensure_repository(&slug("a")).unwrap());
     assert_ne!(a, b);
-    let ea = store.ensure_environment(a, &env("prod")).unwrap();
-    assert_eq!(ea, store.ensure_environment(a, &env("prod")).unwrap());
-    let eb = store.ensure_environment(b, &env("prod")).unwrap();
+    let ea = store.ensure_environment(&a, &env("prod")).unwrap();
+    assert_eq!(ea, store.ensure_environment(&a, &env("prod")).unwrap());
+    let eb = store.ensure_environment(&b, &env("prod")).unwrap();
     assert_ne!(ea, eb);
-    assert_eq!(ea.repository(), a);
-    assert_eq!(store.find_environment(a, &env("prod")).unwrap(), Some(ea));
-    assert_eq!(store.find_environment(a, &env("stage")).unwrap(), None);
+    assert_eq!(ea.repository(), &a);
+    assert_eq!(
+        store.find_environment(&a, &env("prod")).unwrap(),
+        Some(ea.clone())
+    );
+    assert_eq!(store.find_environment(&a, &env("stage")).unwrap(), None);
     assert_eq!(store.find_repository(&slug("nope")).unwrap(), None);
     // The same name in two environments is two variables.
     store
-        .set_variable(Target::Deployment(ea), &name("K"), &val("a"), false)
+        .set_variable(
+            &Target::Deployment(ea.clone()),
+            &name("K"),
+            &val("a"),
+            false,
+        )
         .unwrap();
     assert!(
         store
-            .get_variable(Target::Deployment(eb), &name("K"), None)
+            .get_variable(&Target::Deployment(eb.clone()), &name("K"), None)
             .unwrap()
             .is_none()
     );
@@ -348,7 +369,12 @@ fn a_target_of_a_missing_repository_is_a_database_error() {
     other.initialize(&pass(), common::params()).unwrap();
     // Ids are only meaningful in their own store; id 1 does not exist here.
     let foreign = other.ensure_repository(&slug("x")).unwrap();
-    let r = store.set_variable(Target::Repository(foreign), &name("A"), &val("x"), false);
+    let r = store.set_variable(
+        &Target::Repository(foreign.clone()),
+        &name("A"),
+        &val("x"),
+        false,
+    );
     assert!(matches!(r, Err(StoreError::Database(_))));
 }
 
@@ -365,17 +391,23 @@ fn precedence_is_deployment_then_repository_then_workspace() {
             .map(|v| (expose(&v).to_owned(), v.scope))
     };
 
-    store.set_variable(w, &name("K"), &val("w"), false).unwrap();
+    store
+        .set_variable(&w, &name("K"), &val("w"), false)
+        .unwrap();
     assert_eq!(
         resolve("K", Some("prod")),
         Some(("w".into(), Scope::Workspace))
     );
-    store.set_variable(r, &name("K"), &val("r"), false).unwrap();
+    store
+        .set_variable(&r, &name("K"), &val("r"), false)
+        .unwrap();
     assert_eq!(
         resolve("K", Some("prod")),
         Some(("r".into(), Scope::Repository))
     );
-    store.set_variable(d, &name("K"), &val("d"), false).unwrap();
+    store
+        .set_variable(&d, &name("K"), &val("d"), false)
+        .unwrap();
     assert_eq!(
         resolve("K", Some("prod")),
         Some(("d".into(), Scope::Deployment))
@@ -395,13 +427,13 @@ fn an_unknown_repository_sees_only_workspace_variables() {
     let store = unsealed();
     let (repo, dep) = targets(&store);
     store
-        .set_variable(Target::Workspace, &name("W"), &val("w"), false)
+        .set_variable(&Target::Workspace, &name("W"), &val("w"), false)
         .unwrap();
     store
-        .set_variable(repo, &name("R"), &val("r"), false)
+        .set_variable(&repo, &name("R"), &val("r"), false)
         .unwrap();
     store
-        .set_variable(dep, &name("D"), &val("d"), false)
+        .set_variable(&dep, &name("D"), &val("d"), false)
         .unwrap();
 
     let ghost = slug("ghost");
@@ -432,19 +464,19 @@ fn resolve_all_picks_the_winner_per_name_in_name_order() {
     let store = unsealed();
     let (repo, dep) = targets(&store);
     store
-        .set_variable(Target::Workspace, &name("A"), &val("a-w"), false)
+        .set_variable(&Target::Workspace, &name("A"), &val("a-w"), false)
         .unwrap();
     store
-        .set_variable(Target::Workspace, &name("B"), &val("b-w"), false)
+        .set_variable(&Target::Workspace, &name("B"), &val("b-w"), false)
         .unwrap();
     store
-        .set_variable(repo, &name("B"), &val("b-r"), false)
+        .set_variable(&repo, &name("B"), &val("b-r"), false)
         .unwrap();
     store
-        .set_variable(dep, &name("B"), &val("b-d"), false)
+        .set_variable(&dep, &name("B"), &val("b-d"), false)
         .unwrap();
     store
-        .set_variable(repo, &name("C"), &val("c-r"), false)
+        .set_variable(&repo, &name("C"), &val("c-r"), false)
         .unwrap();
 
     let prod = env("prod");
@@ -465,16 +497,16 @@ fn resolve_all_never_falls_back_when_the_winner_is_secured_and_hidden() {
     let store = unsealed();
     let (repo, dep) = targets(&store);
     store
-        .set_variable(Target::Workspace, &name("K"), &val("plain-w"), false)
+        .set_variable(&Target::Workspace, &name("K"), &val("plain-w"), false)
         .unwrap();
     store
-        .set_variable(repo, &name("K"), &val("plain-r"), false)
+        .set_variable(&repo, &name("K"), &val("plain-r"), false)
         .unwrap();
     store
-        .set_variable(dep, &name("K"), &val("secret-d"), true)
+        .set_variable(&dep, &name("K"), &val("secret-d"), true)
         .unwrap();
     store
-        .set_variable(Target::Workspace, &name("OTHER"), &val("o"), false)
+        .set_variable(&Target::Workspace, &name("OTHER"), &val("o"), false)
         .unwrap();
 
     let prod = env("prod");
@@ -502,14 +534,14 @@ fn variable_debug_output_does_not_contain_the_value() {
     let store = unsealed();
     store
         .set_variable(
-            Target::Workspace,
+            &Target::Workspace,
             &name("A"),
             &val("hunter2-very-secret"),
             true,
         )
         .unwrap();
     let got = store
-        .get_variable(Target::Workspace, &name("A"), None)
+        .get_variable(&Target::Workspace, &name("A"), None)
         .unwrap()
         .unwrap();
     let shown = format!("{got:?}");
@@ -526,7 +558,12 @@ fn concurrent_writers_get_distinct_versions() {
                 let store = &store;
                 s.spawn(move || {
                     store
-                        .set_variable(Target::Workspace, &name("A"), &val(&format!("v{i}")), false)
+                        .set_variable(
+                            &Target::Workspace,
+                            &name("A"),
+                            &val(&format!("v{i}")),
+                            false,
+                        )
                         .unwrap()
                 })
             })
@@ -553,7 +590,7 @@ fn proptest_values_roundtrip_through_the_store() {
                 "[A-Za-z_][A-Za-z0-9_]{0,20}",
             ),
             |(text, which, secured, n)| {
-                let target = all[which];
+                let target = &all[which];
                 let n = name(&n);
                 let v = store
                     .set_variable(target, &n, &val(&text), secured)

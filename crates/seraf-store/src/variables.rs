@@ -17,27 +17,50 @@ use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
 use crate::store::Store;
 
-/// The internal id of a repository, as returned by [`Store::ensure_repository`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RepositoryId(i64);
+/// A repository, as returned by [`Store::ensure_repository`]: its internal id
+/// together with the validated slug it was found or created by. The slug is
+/// what gets bound into the encryption context, never one read back from the
+/// database.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RepositoryId {
+    slug: RepositorySlug,
+    id: i64,
+}
 
-/// The internal id of an environment, as returned by [`Store::ensure_environment`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+impl RepositoryId {
+    /// The slug this repository was looked up by.
+    #[must_use]
+    pub const fn slug(&self) -> &RepositorySlug {
+        &self.slug
+    }
+}
+
+/// An environment, as returned by [`Store::ensure_environment`]: its internal
+/// id together with its repository and the validated name it was found or
+/// created by.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EnvironmentId {
     repository: RepositoryId,
+    name: EnvironmentName,
     id: i64,
 }
 
 impl EnvironmentId {
     /// The repository this environment belongs to.
     #[must_use]
-    pub const fn repository(&self) -> RepositoryId {
-        self.repository
+    pub const fn repository(&self) -> &RepositoryId {
+        &self.repository
+    }
+
+    /// The name this environment was looked up by.
+    #[must_use]
+    pub const fn name(&self) -> &EnvironmentName {
+        &self.name
     }
 }
 
 /// Where a variable lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// Visible to every repository and environment.
     Workspace,
@@ -48,7 +71,7 @@ pub enum Target {
 }
 
 impl Target {
-    fn scope(self) -> Scope {
+    fn scope(&self) -> Scope {
         match self {
             Self::Workspace => Scope::Workspace,
             Self::Repository(_) => Scope::Repository,
@@ -56,15 +79,30 @@ impl Target {
         }
     }
 
-    fn repository_id(self) -> Option<i64> {
+    fn repository_id(&self) -> Option<i64> {
         match self {
             Self::Workspace => None,
-            Self::Repository(r) => Some(r.0),
-            Self::Deployment(e) => Some(e.repository.0),
+            Self::Repository(r) => Some(r.id),
+            Self::Deployment(e) => Some(e.repository.id),
         }
     }
 
-    fn environment_id(self) -> Option<i64> {
+    /// The names the caller addressed this target by; bound into the context.
+    fn names(&self) -> Names {
+        match self {
+            Self::Workspace => Names::none(),
+            Self::Repository(r) => Names {
+                repository: r.slug.as_str().to_owned(),
+                environment: String::new(),
+            },
+            Self::Deployment(e) => Names {
+                repository: e.repository.slug.as_str().to_owned(),
+                environment: e.name.as_str().to_owned(),
+            },
+        }
+    }
+
+    fn environment_id(&self) -> Option<i64> {
         match self {
             Self::Deployment(e) => Some(e.id),
             _ => None,
@@ -169,6 +207,7 @@ fn context(
 
 /// The repository slug and environment name bound into a value's context;
 /// empty where the scope has none.
+#[derive(PartialEq, Eq)]
 struct Names {
     repository: String,
     environment: String,
@@ -198,41 +237,51 @@ impl Names {
     }
 }
 
-/// Reads the slug and environment name stored for `target`'s ids.
+/// Cross-checks the names of `target` against the rows its ids point to.
 ///
-/// `None` if the repository or environment row does not exist.
-fn names_of(conn: &Connection, target: Target) -> Result<Option<Names>, StoreError> {
-    let slug = |repo: RepositoryId| -> Result<Option<String>, StoreError> {
+/// Returns the target's own names (the ones that go into the context) if the
+/// database agrees, `None` if the repository or environment row is missing,
+/// and [`StoreError::Integrity`] if the database holds different names for
+/// the ids: it was edited, and the caller's names must not be trusted to
+/// address those ids.
+fn verified_names(conn: &Connection, target: &Target) -> Result<Option<Names>, StoreError> {
+    let slug = |repo: &RepositoryId| -> Result<Option<String>, StoreError> {
         Ok(conn
             .query_row(
                 "SELECT slug FROM repositories WHERE id = ?1",
-                [repo.0],
+                [repo.id],
                 |r| r.get(0),
             )
             .optional()?)
     };
-    match target {
-        Target::Workspace => Ok(Some(Names::none())),
-        Target::Repository(r) => Ok(slug(r)?.map(|repository| Names {
+    let stored = match target {
+        Target::Workspace => Some(Names::none()),
+        Target::Repository(r) => slug(r)?.map(|repository| Names {
             repository,
             environment: String::new(),
-        })),
+        }),
         Target::Deployment(e) => {
             let environment: Option<String> = conn
                 .query_row(
                     "SELECT name FROM environments WHERE id = ?1 AND repository_id = ?2",
-                    params![e.id, e.repository.0],
+                    params![e.id, e.repository.id],
                     |r| r.get(0),
                 )
                 .optional()?;
-            let repository = slug(e.repository)?;
-            Ok(repository
+            let repository = slug(&e.repository)?;
+            repository
                 .zip(environment)
                 .map(|(repository, environment)| Names {
                     repository,
                     environment,
-                }))
+                })
         }
+    };
+    let own = target.names();
+    match stored {
+        None => Ok(None),
+        Some(stored) if stored == own => Ok(Some(own)),
+        Some(_) => Err(StoreError::Integrity),
     }
 }
 
@@ -333,7 +382,10 @@ impl Store {
                 params![slug.as_str(), now()?],
             )?;
             find_repository_id(conn, slug)?
-                .map(RepositoryId)
+                .map(|id| RepositoryId {
+                    slug: slug.clone(),
+                    id,
+                })
                 .ok_or(StoreError::Integrity)
         })
     }
@@ -347,7 +399,12 @@ impl Store {
         &self,
         slug: &RepositorySlug,
     ) -> Result<Option<RepositoryId>, StoreError> {
-        self.with_unsealed(|_, conn| Ok(find_repository_id(conn, slug)?.map(RepositoryId)))
+        self.with_unsealed(|_, conn| {
+            Ok(find_repository_id(conn, slug)?.map(|id| RepositoryId {
+                slug: slug.clone(),
+                id,
+            }))
+        })
     }
 
     /// Returns the id of environment `name` of `repo`, creating it if needed.
@@ -358,18 +415,19 @@ impl Store {
     /// a database error if `repo` does not exist.
     pub fn ensure_environment(
         &self,
-        repo: RepositoryId,
+        repo: &RepositoryId,
         name: &EnvironmentName,
     ) -> Result<EnvironmentId, StoreError> {
         self.with_unsealed(|_, conn| {
             conn.execute(
                 "INSERT OR IGNORE INTO environments (repository_id, name, created_at) \
                  VALUES (?1, ?2, ?3)",
-                params![repo.0, name.as_str(), now()?],
+                params![repo.id, name.as_str(), now()?],
             )?;
-            find_environment_id(conn, repo.0, name)?
+            find_environment_id(conn, repo.id, name)?
                 .map(|id| EnvironmentId {
-                    repository: repo,
+                    repository: repo.clone(),
+                    name: name.clone(),
                     id,
                 })
                 .ok_or(StoreError::Integrity)
@@ -383,13 +441,14 @@ impl Store {
     /// [`StoreError::Sealed`] or [`StoreError::NotInitialized`] unless unsealed.
     pub fn find_environment(
         &self,
-        repo: RepositoryId,
+        repo: &RepositoryId,
         name: &EnvironmentName,
     ) -> Result<Option<EnvironmentId>, StoreError> {
         self.with_unsealed(|_, conn| {
             Ok(
-                find_environment_id(conn, repo.0, name)?.map(|id| EnvironmentId {
-                    repository: repo,
+                find_environment_id(conn, repo.id, name)?.map(|id| EnvironmentId {
+                    repository: repo.clone(),
+                    name: name.clone(),
                     id,
                 }),
             )
@@ -411,7 +470,7 @@ impl Store {
     /// target whose repository or environment does not exist).
     pub fn set_variable(
         &self,
-        target: Target,
+        target: &Target,
         name: &VariableName,
         value: &SecretValue,
         secured: bool,
@@ -422,7 +481,7 @@ impl Store {
             let ts = now()?;
 
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let names = names_of(&tx, target)?
+            let names = verified_names(&tx, target)?
                 .ok_or(StoreError::Database(rusqlite::Error::QueryReturnedNoRows))?;
             let ctx =
                 |secured, version| context(scope, repo, env, &names, name, secured, version);
@@ -495,7 +554,7 @@ impl Store {
     /// authenticate for this variable.
     pub fn get_variable(
         &self,
-        target: Target,
+        target: &Target,
         name: &VariableName,
         version: Option<u32>,
     ) -> Result<Option<Variable>, StoreError> {
@@ -517,8 +576,8 @@ impl Store {
             let Some((id, secured)) = row else {
                 return Ok(None);
             };
-            // The names come from the rows the variable is joined to.
-            let names = names_of(conn, target)?.ok_or(StoreError::Integrity)?;
+            // The caller's names, cross-checked against the rows the ids point to.
+            let names = verified_names(conn, target)?.ok_or(StoreError::Integrity)?;
             let current: i64 = conn.query_row(
                 "SELECT current_version FROM variables WHERE id = ?1",
                 [id],
@@ -557,7 +616,11 @@ impl Store {
     /// # Errors
     ///
     /// [`StoreError::Sealed`] or [`StoreError::NotInitialized`] unless unsealed.
-    pub fn delete_variable(&self, target: Target, name: &VariableName) -> Result<bool, StoreError> {
+    pub fn delete_variable(
+        &self,
+        target: &Target,
+        name: &VariableName,
+    ) -> Result<bool, StoreError> {
         self.with_unsealed(|_, conn| {
             let deleted = conn.execute(
                 &format!("DELETE FROM variables WHERE {IDENTITY}"),
@@ -578,7 +641,7 @@ impl Store {
     ///
     /// [`StoreError::Sealed`] / [`StoreError::NotInitialized`] unless
     /// unsealed, and [`StoreError::Integrity`] for a malformed stored row.
-    pub fn list_variables(&self, target: Target) -> Result<Vec<VariableInfo>, StoreError> {
+    pub fn list_variables(&self, target: &Target) -> Result<Vec<VariableInfo>, StoreError> {
         self.with_unsealed(|_, conn| {
             let mut stmt = conn.prepare(
                 "SELECT name, secured, scope, current_version, updated_at FROM variables \
