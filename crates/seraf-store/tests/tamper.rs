@@ -295,7 +295,7 @@ fn flipping_any_byte_of_a_stored_blob_is_detected() {
     }
 }
 
-/// Documents a limit of the design (ADR 0014): rolling a row back to older
+/// Documents a limit of the design (ADR 0015): rolling a row back to older
 /// authentic data is not detected, because older versions stay valid.
 #[test]
 fn rolling_current_version_back_returns_the_old_value() {

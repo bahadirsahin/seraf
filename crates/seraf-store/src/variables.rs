@@ -1,7 +1,8 @@
 //! Encrypted variables: scopes, versions, the secured upgrade and resolution.
 //!
 //! Every value is encrypted under a context that binds its scope, repository
-//! and environment ids, name, version and `secured` flag (ADR 0014). Names,
+//! and environment ids, repository slug, environment name, name, version and
+//! `secured` flag (ADR 0015). Names,
 //! scopes and flags read back from the database are validated; anything that
 //! fails validation or authentication is [`StoreError::Integrity`].
 
@@ -149,6 +150,7 @@ fn context(
     scope: Scope,
     repository_id: Option<i64>,
     environment_id: Option<i64>,
+    names: &Names,
     name: &VariableName,
     secured: bool,
     version: u32,
@@ -157,10 +159,81 @@ fn context(
         scope,
         repository_id: id_for_context(repository_id)?,
         environment_id: id_for_context(environment_id)?,
+        repository_slug: &names.repository,
+        environment_name: &names.environment,
         secured,
         version,
         name,
     })
+}
+
+/// The repository slug and environment name bound into a value's context;
+/// empty where the scope has none.
+struct Names {
+    repository: String,
+    environment: String,
+}
+
+impl Names {
+    fn none() -> Self {
+        Self {
+            repository: String::new(),
+            environment: String::new(),
+        }
+    }
+
+    /// The names the caller looked a winner of `scope` up by.
+    fn for_lookup(scope: Scope, repo: &RepositorySlug, env: Option<&EnvironmentName>) -> Self {
+        match scope {
+            Scope::Workspace => Self::none(),
+            Scope::Repository => Self {
+                repository: repo.as_str().to_owned(),
+                environment: String::new(),
+            },
+            Scope::Deployment => Self {
+                repository: repo.as_str().to_owned(),
+                environment: env.map_or_else(String::new, |e| e.as_str().to_owned()),
+            },
+        }
+    }
+}
+
+/// Reads the slug and environment name stored for `target`'s ids.
+///
+/// `None` if the repository or environment row does not exist.
+fn names_of(conn: &Connection, target: Target) -> Result<Option<Names>, StoreError> {
+    let slug = |repo: RepositoryId| -> Result<Option<String>, StoreError> {
+        Ok(conn
+            .query_row(
+                "SELECT slug FROM repositories WHERE id = ?1",
+                [repo.0],
+                |r| r.get(0),
+            )
+            .optional()?)
+    };
+    match target {
+        Target::Workspace => Ok(Some(Names::none())),
+        Target::Repository(r) => Ok(slug(r)?.map(|repository| Names {
+            repository,
+            environment: String::new(),
+        })),
+        Target::Deployment(e) => {
+            let environment: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM environments WHERE id = ?1 AND repository_id = ?2",
+                    params![e.id, e.repository.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let repository = slug(e.repository)?;
+            Ok(repository
+                .zip(environment)
+                .map(|(repository, environment)| Names {
+                    repository,
+                    environment,
+                }))
+        }
+    }
 }
 
 /// A variable row joined with its current version, as stored.
@@ -170,7 +243,7 @@ struct RawRow {
     environment_id: Option<i64>,
     secured: i64,
     version: i64,
-    blob: Vec<u8>,
+    blob: Option<Vec<u8>>,
 }
 
 impl RawRow {
@@ -182,11 +255,21 @@ impl RawRow {
             environment_id: row.get(2)?,
             secured: row.get(3)?,
             version: row.get(4)?,
-            blob: row.get_ref(5)?.as_blob()?.to_vec(),
+            blob: match row.get_ref(5)? {
+                rusqlite::types::ValueRef::Null => None,
+                other => Some(other.as_blob()?.to_vec()),
+            },
         })
     }
 
-    fn decrypt(self, mk: &MasterKey, name: VariableName) -> Result<Variable, StoreError> {
+    fn decrypt(
+        self,
+        mk: &MasterKey,
+        names: &Names,
+        name: VariableName,
+    ) -> Result<Variable, StoreError> {
+        // A missing current-version row is tampering: fail closed, no fallback.
+        let blob = self.blob.ok_or(StoreError::Integrity)?;
         let scope = scope_from_tag(self.scope)?;
         let secured = flag(self.secured)?;
         let version = version_from(self.version)?;
@@ -194,11 +277,12 @@ impl RawRow {
             scope,
             self.repository_id,
             self.environment_id,
+            names,
             &name,
             secured,
             version,
         )?;
-        let plain = open_value(mk, &ctx, &self.blob)?;
+        let plain = open_value(mk, &ctx, &blob)?;
         Ok(Variable {
             name,
             value: secret_from(&plain)?,
@@ -335,10 +419,13 @@ impl Store {
         self.with_unsealed(|mk, conn| {
             let scope = target.scope();
             let (repo, env) = (target.repository_id(), target.environment_id());
-            let ctx = |secured, version| context(scope, repo, env, name, secured, version);
             let ts = now()?;
 
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let names = names_of(&tx, target)?
+                .ok_or(StoreError::Database(rusqlite::Error::QueryReturnedNoRows))?;
+            let ctx =
+                |secured, version| context(scope, repo, env, &names, name, secured, version);
             let existing: Option<(i64, i64, i64)> = tx
                 .query_row(
                     &format!(
@@ -430,6 +517,8 @@ impl Store {
             let Some((id, secured)) = row else {
                 return Ok(None);
             };
+            // The names come from the rows the variable is joined to.
+            let names = names_of(conn, target)?.ok_or(StoreError::Integrity)?;
             let current: i64 = conn.query_row(
                 "SELECT current_version FROM variables WHERE id = ?1",
                 [id],
@@ -456,9 +545,9 @@ impl Store {
                 environment_id: env,
                 secured,
                 version: i64::from(wanted),
-                blob,
+                blob: Some(blob),
             }
-            .decrypt(mk, name.clone())
+            .decrypt(mk, &names, name.clone())
             .map(Some)
         })
     }
@@ -539,7 +628,7 @@ impl Store {
                 .query_row(
                     "SELECT v.scope, v.repository_id, v.environment_id, v.secured, \
                             v.current_version, vv.value_blob \
-                     FROM variables v JOIN variable_versions vv \
+                     FROM variables v LEFT JOIN variable_versions vv \
                        ON vv.variable_id = v.id AND vv.version = v.current_version \
                      WHERE v.name = ?1 AND (v.scope = 1 \
                         OR (v.scope = 2 AND v.repository_id = ?2) \
@@ -549,7 +638,12 @@ impl Store {
                     |r| Ok(RawRow::read(r)),
                 )
                 .optional()?;
-            raw.map(|r| r?.decrypt(mk, name.clone())).transpose()
+            raw.map(|r| {
+                let r = r?;
+                let names = Names::for_lookup(scope_from_tag(r.scope)?, repo, env);
+                r.decrypt(mk, &names, name.clone())
+            })
+            .transpose()
         })
     }
 
@@ -575,7 +669,7 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT v.scope, v.repository_id, v.environment_id, v.secured, \
                         v.current_version, vv.value_blob, v.name \
-                 FROM variables v JOIN variable_versions vv \
+                 FROM variables v LEFT JOIN variable_versions vv \
                    ON vv.variable_id = v.id AND vv.version = v.current_version \
                  WHERE v.scope = 1 \
                     OR (v.scope = 2 AND v.repository_id = ?1) \
@@ -595,7 +689,9 @@ impl Store {
                 if !include_secured && flag(row.get(3)?)? {
                     continue; // hidden winner: no fallback
                 }
-                out.push(RawRow::read(row)?.decrypt(mk, name)?);
+                let raw = RawRow::read(row)?;
+                let names = Names::for_lookup(scope_from_tag(raw.scope)?, repo, env);
+                out.push(raw.decrypt(mk, &names, name)?);
             }
             Ok(out)
         })

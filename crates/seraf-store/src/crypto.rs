@@ -320,6 +320,8 @@ mod tests {
             scope: Scope::Deployment,
             repository_id: 5,
             environment_id: 9,
+            repository_slug: "web",
+            environment_name: "prod",
             secured,
             version,
             name: &n,
@@ -366,7 +368,7 @@ mod tests {
         assert_eq!(&blob[65..77], &[0x44; 12]);
         assert_eq!(
             hex(&blob),
-            "0100000007333333333333333333333333a6a17064e8b0570e909ac94f8509c10a24ea2d16a8fba78eda682ba781aca80807c5ea24afd54c86a8f52252797d726a444444444444444444444444e13cc611d1576d80bb7f811e4ed57deb85ca2e664dbb"
+            "0100000007333333333333333333333333a6a17064e8b0570e909ac94f8509c10a24ea2d16a8fba78eda682ba781aca808a1e7cfc3526161b31c88a1551a1052e5444444444444444444444444e13cc611d157878b41fdb9e8deb47ec196870881fed1"
         );
         assert_eq!(&*open_value(&mk, &ctx, &blob).unwrap(), b"s3cr3t");
     }
@@ -512,6 +514,8 @@ mod tests {
             scope: Scope::Deployment,
             repository_id: 5,
             environment_id: 9,
+            repository_slug: "web",
+            environment_name: "prod",
             secured: true,
             version: 3,
             name: &name,
@@ -537,6 +541,14 @@ mod tests {
         }));
         assert!(!opens(&VariableContext {
             environment_id: 10,
+            ..base
+        }));
+        assert!(!opens(&VariableContext {
+            repository_slug: "other",
+            ..base
+        }));
+        assert!(!opens(&VariableContext {
+            environment_name: "staging",
             ..base
         }));
         assert!(!opens(&VariableContext {
@@ -613,7 +625,7 @@ mod tests {
             let scope = match scope { 0 => Scope::Workspace, 1 => Scope::Repository, _ => Scope::Deployment };
             let name = VariableName::new(name).unwrap();
             let ctx = variable_context(&VariableContext {
-                scope, repository_id: repo, environment_id: env, secured, version, name: &name,
+                scope, repository_id: repo, environment_id: env, repository_slug: "web", environment_name: "prod", secured, version, name: &name,
             }).unwrap();
             let mk = MasterKey::generate(1).unwrap();
             let blob = seal_value(&mk, &ctx, &plain).unwrap();

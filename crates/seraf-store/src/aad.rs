@@ -42,6 +42,10 @@ pub(crate) struct VariableContext<'a> {
     pub repository_id: u64,
     /// Internal environment id; 0 if none.
     pub environment_id: u64,
+    /// Repository slug as stored; empty if none.
+    pub repository_slug: &'a str,
+    /// Environment name as stored; empty if none.
+    pub environment_name: &'a str,
     pub secured: bool,
     pub version: u32,
     pub name: &'a VariableName,
@@ -50,13 +54,19 @@ pub(crate) struct VariableContext<'a> {
 /// Context bytes of a variable value.
 ///
 /// `lp8("variable") | scope (u8) | repository_id (u64) | environment_id (u64)
-/// | secured (u8) | version (u32) | lp8(name)`
+/// | lp8(repository_slug) | lp8(environment_name) | secured (u8) | version (u32)
+/// | lp8(name)`
+///
+/// The slug and environment name are bound because lookups go by those
+/// unauthenticated columns: swapping them in the database must not authenticate.
 pub(crate) fn variable_context(ctx: &VariableContext<'_>) -> Result<Vec<u8>, StoreError> {
     let mut out = Vec::with_capacity(32 + ctx.name.as_str().len());
     put_lp8(&mut out, VARIABLE_LABEL)?;
     out.push(scope_tag(ctx.scope));
     out.extend_from_slice(&ctx.repository_id.to_be_bytes());
     out.extend_from_slice(&ctx.environment_id.to_be_bytes());
+    put_lp8(&mut out, ctx.repository_slug.as_bytes())?;
+    put_lp8(&mut out, ctx.environment_name.as_bytes())?;
     out.push(u8::from(ctx.secured));
     out.extend_from_slice(&ctx.version.to_be_bytes());
     put_lp8(&mut out, ctx.name.as_str().as_bytes())?;
@@ -119,6 +129,8 @@ mod tests {
             scope: Scope::Deployment,
             repository_id: 0x0102_0304_0506_0708,
             environment_id: 0x1112_1314_1516_1718,
+            repository_slug: "acme/api",
+            environment_name: "production",
             secured: true,
             version: 0x2122_2324,
             name: &n,
@@ -129,10 +141,39 @@ mod tests {
         expected.push(3);
         expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         expected.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
+        expected.push(8);
+        expected.extend_from_slice(b"acme/api");
+        expected.push(10);
+        expected.extend_from_slice(b"production");
         expected.push(1);
         expected.extend_from_slice(&[0x21, 0x22, 0x23, 0x24]);
         expected.push(11);
         expected.extend_from_slice(b"DB_PASSWORD");
+        assert_eq!(ctx, expected);
+    }
+
+    #[test]
+    fn empty_slug_and_environment_are_a_zero_length_byte() {
+        let n = name("A");
+        let ctx = variable_context(&VariableContext {
+            scope: Scope::Workspace,
+            repository_id: 0,
+            environment_id: 0,
+            repository_slug: "",
+            environment_name: "",
+            secured: false,
+            version: 1,
+            name: &n,
+        })
+        .unwrap();
+        let mut expected = vec![8];
+        expected.extend_from_slice(b"variable");
+        expected.push(1); // scope
+        expected.extend_from_slice(&[0; 16]); // repository_id, environment_id
+        expected.extend_from_slice(&[0, 0]); // empty slug, empty environment
+        expected.push(0); // secured
+        expected.extend_from_slice(&1_u32.to_be_bytes());
+        expected.extend_from_slice(&[1, b'A']);
         assert_eq!(ctx, expected);
     }
 
