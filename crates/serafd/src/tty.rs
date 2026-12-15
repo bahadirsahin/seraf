@@ -21,6 +21,9 @@ pub enum TtyError {
     /// The line is longer than the limit.
     #[error("the passphrase is too long")]
     TooLong,
+    /// The user pressed Ctrl-C or Ctrl-\ at the prompt.
+    #[error("cancelled")]
+    Cancelled,
     /// Reading or writing the terminal failed.
     #[error("terminal error: {0}")]
     Io(#[from] io::Error),
@@ -61,14 +64,18 @@ pub fn prompt_passphrase(prompt: &str) -> Result<Zeroizing<Vec<u8>>, TtyError> {
         other => TtyError::Io(other.into()),
     })?;
     let mut silent = original.clone();
-    silent.local_flags.remove(LocalFlags::ECHO);
-    silent.local_flags.insert(LocalFlags::ECHONL);
-    termios::tcsetattr(&tty, SetArg::TCSAFLUSH, &silent).map_err(io::Error::from)?;
-    // The guard owns a duplicate descriptor so that `tty` stays usable for reading.
+    // The guard exists before echo is turned off, so every exit restores the
+    // terminal. It owns a duplicate descriptor so that `tty` stays usable.
     let _guard = EchoGuard {
         tty: tty.try_clone()?,
         original,
     };
+    silent.local_flags.remove(LocalFlags::ECHO);
+    silent.local_flags.insert(LocalFlags::ECHONL);
+    // Without ISIG, Ctrl-C and Ctrl-\ arrive as bytes instead of killing the
+    // process with echo still off; `read_line_limited` turns them into a cancel.
+    silent.local_flags.remove(LocalFlags::ISIG);
+    termios::tcsetattr(&tty, SetArg::TCSAFLUSH, &silent).map_err(io::Error::from)?;
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;
     read_line_limited(&mut tty, MAX_PASSPHRASE_BYTES)
@@ -93,8 +100,10 @@ pub(crate) fn read_line_limited(
         match r.read(&mut *byte) {
             Ok(0) => break,
             Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
+                match byte[0] {
+                    b'\n' => break,
+                    0x03 | 0x1c => return Err(TtyError::Cancelled),
+                    _ => {}
                 }
                 // One byte of slack for a CR that is stripped below.
                 if line.len() > max {
@@ -161,6 +170,15 @@ mod tests {
         // Only one CR is stripped, so a second one makes the line too long.
         let line = read_line_limited(&b"abcd\r\r\n"[..], 4).unwrap_err();
         assert!(matches!(line, TtyError::TooLong));
+    }
+
+    #[test]
+    fn ctrl_c_and_ctrl_backslash_cancel() {
+        for input in [&b"abc\x03def\n"[..], b"\x03", b"ab\x1c", b"\x1c\n"] {
+            let err = read_line_limited(input, 16).unwrap_err();
+            assert!(matches!(err, TtyError::Cancelled), "{input:?}");
+            assert_eq!(err.to_string(), "cancelled");
+        }
     }
 
     #[test]

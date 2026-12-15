@@ -1,13 +1,13 @@
 //! The daemon side of the control socket.
 
 use std::fs::{self, DirBuilder, Permissions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use seraf_store::{KdfParams, Passphrase, SealState, Store, StoreError};
 use tracing::{debug, error, info, warn};
@@ -15,6 +15,7 @@ use tracing::{debug, error, info, warn};
 use super::peer::{PeerCred, is_authorized, own_euid, peer_cred};
 use super::protocol::{Request, Response, Status, WireState, read_request, write_response};
 
+/// The whole time a connection has to deliver its request, counted from accept.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
@@ -45,6 +46,59 @@ pub struct ControlServer {
     kdf: KdfParams,
     own_euid: u32,
     socket: PathBuf,
+    io_timeout: Duration,
+}
+
+/// A socket whose reads and writes all share one deadline.
+///
+/// A per-call socket timeout only limits each `read`, so a peer sending one
+/// byte every few seconds could hold the single server thread for hours.
+struct DeadlineStream<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl<'a> DeadlineStream<'a> {
+    fn new(stream: &'a UnixStream, timeout: Duration) -> Self {
+        Self {
+            stream,
+            deadline: Instant::now() + timeout,
+        }
+    }
+
+    /// The time left, or a `TimedOut` error once the deadline has passed.
+    fn remaining(&self) -> io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(left)
+        }
+    }
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        match (&*self.stream).read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
+            other => other,
+        }
+    }
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        match (&*self.stream).write(buf) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
+            other => other,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.stream).flush()
+    }
 }
 
 impl ControlServer {
@@ -68,6 +122,7 @@ impl ControlServer {
             kdf,
             own_euid: euid,
             socket: socket.to_owned(),
+            io_timeout: IO_TIMEOUT,
         })
     }
 
@@ -85,7 +140,7 @@ impl ControlServer {
     pub fn serve(&self) -> Result<(), ServeError> {
         loop {
             match self.listener.accept() {
-                Ok((stream, _)) => self.handle(stream),
+                Ok((stream, _)) => self.handle(&stream),
                 Err(e) => {
                     error!("accept failed: {e}");
                     thread::sleep(ACCEPT_RETRY_DELAY);
@@ -101,25 +156,20 @@ impl ControlServer {
     /// Fails if accepting fails. A failed connection is only logged.
     pub fn serve_one(&self) -> Result<(), ServeError> {
         let (stream, _) = self.listener.accept()?;
-        self.handle(stream);
+        self.handle(&stream);
         Ok(())
     }
 
-    fn handle(&self, mut stream: UnixStream) {
-        if let Err(e) = stream
-            .set_read_timeout(Some(IO_TIMEOUT))
-            .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)))
-        {
-            warn!("cannot set socket timeouts: {e}");
-            return;
-        }
-        let peer = match peer_cred(&stream) {
+    fn handle(&self, stream: &UnixStream) {
+        let peer = match peer_cred(stream) {
             Ok(p) => p,
             Err(e) => {
                 warn!("cannot read peer credentials: {e}");
                 return;
             }
         };
+        // One deadline for the whole request, however slowly the peer sends.
+        let mut io = DeadlineStream::new(stream, self.io_timeout);
         if !is_authorized(&peer, self.own_euid) {
             warn!(
                 uid = peer.uid,
@@ -127,10 +177,10 @@ impl ControlServer {
                 "refused a connection from another user"
             );
             let refusal = Response::new(Status::Forbidden, WireState::Unknown, "forbidden");
-            let _ = write_response(&mut stream, &refusal);
+            let _ = write_response(&mut io, &refusal);
             return;
         }
-        let response = match read_request(&mut stream) {
+        let response = match read_request(&mut io) {
             Ok(req) => {
                 let response = dispatch(&self.store, self.kdf, req);
                 log_outcome(&response, peer);
@@ -145,7 +195,10 @@ impl ControlServer {
                 return;
             }
         };
-        if let Err(e) = write_response(&mut stream, &response) {
+        // The request may have taken seconds to process (the KDF), so the
+        // response gets its own deadline.
+        let mut io = DeadlineStream::new(stream, self.io_timeout);
+        if let Err(e) = write_response(&mut io, &response) {
             debug!("cannot send the response: {e}");
         }
     }
@@ -244,11 +297,18 @@ fn clear_stale_socket(socket: &Path) -> Result<(), ServeError> {
     if !meta.file_type().is_socket() {
         return Err(ServeError::SocketPathOccupied(socket.to_owned()));
     }
-    if UnixStream::connect(socket).is_ok() {
-        return Err(ServeError::SocketInUse(socket.to_owned()));
+    match UnixStream::connect(socket) {
+        Ok(_) => return Err(ServeError::SocketInUse(socket.to_owned())),
+        // Nobody listens: a leftover from a crashed daemon.
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+        // Anything else (permissions, a full backlog, ...) proves nothing.
+        Err(e) => return Err(e.into()),
     }
-    fs::remove_file(socket)?;
-    Ok(())
+    match fs::remove_file(socket) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +316,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
+    use crate::control::client::call;
 
     const PW: &[u8] = b"a long enough test passphrase";
 
@@ -340,5 +401,46 @@ mod tests {
         let s = store();
         let r = dispatch(&s, KdfParams::insecure_for_tests(), Request::Seal);
         assert_eq!((r.status, r.state), (Status::Ok, WireState::Uninitialized));
+    }
+
+    #[test]
+    fn a_trickling_client_is_cut_off_at_the_deadline() {
+        // Unix socket paths are short; keep the directory under /tmp.
+        let dir = tempfile::Builder::new()
+            .prefix("sd")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("c.sock");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut server =
+            ControlServer::bind(&socket, store, KdfParams::insecure_for_tests()).unwrap();
+        server.io_timeout = Duration::from_millis(300);
+        let handle = thread::spawn(move || {
+            let started = Instant::now();
+            server.serve_one().unwrap();
+            let first = started.elapsed();
+            server.serve_one().unwrap();
+            first
+        });
+        // One byte every 100 ms: a full header would take a second.
+        let slow_socket = socket.clone();
+        let slow = thread::spawn(move || {
+            let mut s = UnixStream::connect(slow_socket).unwrap();
+            for b in b"SRFC\x01\x01\x00\x00\x00\x00" {
+                if s.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        thread::sleep(Duration::from_millis(50));
+        // Queued behind the slow client until the deadline cuts it off.
+        let resp = call(&socket, &Request::Status).unwrap();
+        assert_eq!(resp.status, Status::Ok);
+        let first = handle.join().unwrap();
+        assert!(first >= Duration::from_millis(250), "{first:?}");
+        assert!(first < Duration::from_millis(900), "{first:?}");
+        slow.join().unwrap();
     }
 }

@@ -42,6 +42,9 @@ pub enum ClientError {
     /// The answer was malformed.
     #[error("bad answer from serafd: {0}")]
     Protocol(#[from] ProtocolError),
+    /// The daemon accepted the connection but did not answer in time.
+    #[error("serafd did not answer in time (busy?)")]
+    TimedOut,
     /// Any other I/O failure.
     #[error("i/o error: {0}")]
     Io(io::Error),
@@ -80,6 +83,41 @@ pub fn call_with(
         .set_write_timeout(Some(timeouts.write))
         .and_then(|()| stream.set_read_timeout(Some(timeouts.read)))
         .map_err(ClientError::Io)?;
-    write_request(&mut stream, req)?;
-    Ok(read_response(&mut stream)?)
+    write_request(&mut stream, req).map_err(map_timeout)?;
+    read_response(&mut stream).map_err(map_timeout)
+}
+
+/// A read or write that hit the socket timeout means a busy daemon, not a bad frame.
+fn map_timeout(err: ProtocolError) -> ClientError {
+    match err {
+        ProtocolError::Io(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            ClientError::TimedOut
+        }
+        other => ClientError::Protocol(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_become_a_clear_error() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            let err = map_timeout(ProtocolError::Io(kind.into()));
+            assert!(matches!(err, ClientError::TimedOut));
+            assert_eq!(err.to_string(), "serafd did not answer in time (busy?)");
+        }
+        let err = map_timeout(ProtocolError::Io(io::ErrorKind::BrokenPipe.into()));
+        assert!(matches!(err, ClientError::Protocol(_)));
+        assert!(matches!(
+            map_timeout(ProtocolError::Truncated),
+            ClientError::Protocol(_)
+        ));
+    }
 }

@@ -169,7 +169,8 @@ fn unseal(socket: &Path) -> u8 {
     match probe(socket) {
         Ok(WireState::Sealed) => {}
         Ok(WireState::Unsealed) => {
-            println!("already unsealed");
+            // A closed stdout must not panic.
+            let _ = writeln!(io::stdout(), "already unsealed");
             return EXIT_OK;
         }
         Ok(_) => {
