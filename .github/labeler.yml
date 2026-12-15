@@ -1,0 +1,22 @@
+# Path-based PR labels, applied by .github/workflows/labeler.yml
+"area/server":
+  - changed-files:
+      - any-glob-to-any-file: crates/serafd/**
+"area/cli":
+  - changed-files:
+      - any-glob-to-any-file: crates/seraf/**
+"area/core":
+  - changed-files:
+      - any-glob-to-any-file: crates/seraf-core/**
+"area/proto":
+  - changed-files:
+      - any-glob-to-any-file: [proto/**, crates/seraf-proto/**]
+ci:
+  - changed-files:
+      - any-glob-to-any-file: [.github/**, justfile, .pre-commit-config.yaml, scripts/**]
+docs:
+  - changed-files:
+      - any-glob-to-any-file: ["**/*.md", docs/**]
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file: [Cargo.lock, "**/Cargo.toml", deny.toml]
