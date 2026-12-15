@@ -312,7 +312,8 @@ mod tests {
 
     fn kek() -> Kek {
         let pass = Passphrase::from_bytes(b"password").unwrap();
-        derive_kek(&pass, b"seraf-test-salt!", KdfParams::insecure_for_tests()).unwrap()
+        let salt: [u8; 16] = random().unwrap();
+        derive_kek(&pass, &salt, KdfParams::insecure_for_tests()).unwrap()
     }
 
     fn ctx_bytes(secured: bool, version: u32, name: &str) -> Vec<u8> {
@@ -376,8 +377,12 @@ mod tests {
     fn wrapped_master_key_layout_known_answer() {
         let mk = fixed_mk(1, 0x55);
         let salt = b"seraf-test-salt!";
+        // Known-answer test: the KEK must be fixed too, so it is derived from
+        // this fixed test salt rather than from the random-salt `kek()` helper.
+        let pass = Passphrase::from_bytes(b"password").unwrap();
+        let fixed_kek = derive_kek(&pass, salt, KdfParams::insecure_for_tests()).unwrap();
         let blob = wrap_master_key_with(
-            &kek(),
+            &fixed_kek,
             &mk,
             KdfParams::insecure_for_tests(),
             salt,
@@ -397,7 +402,7 @@ mod tests {
     fn master_key_roundtrip_and_tamper() {
         let mk = MasterKey::generate(3).unwrap();
         let params = KdfParams::insecure_for_tests();
-        let salt = [7_u8; 16];
+        let salt: [u8; 16] = random().unwrap();
         let kek = kek();
         let blob = wrap_master_key(&kek, &mk, params, &salt).unwrap();
         assert_eq!(blob.len(), WRAPPED_MASTER_KEY_LEN);
@@ -434,8 +439,12 @@ mod tests {
         assert!(unwrap_master_key(&kek, 3, other, &salt, &blob).is_err());
         let other = KdfParams::from_stored(1, 64, 1, 2).unwrap();
         assert!(unwrap_master_key(&kek, 3, other, &salt, &blob).is_err());
-        assert!(unwrap_master_key(&kek, 3, params, &[8_u8; 16], &blob).is_err());
-        assert!(unwrap_master_key(&kek, 3, params, &[7_u8; 17], &blob).is_err());
+        let mut other_salt = salt;
+        other_salt[0] ^= 1;
+        assert!(unwrap_master_key(&kek, 3, params, &other_salt, &blob).is_err());
+        let mut longer_salt = salt.to_vec();
+        longer_salt.push(salt[0]);
+        assert!(unwrap_master_key(&kek, 3, params, &longer_salt, &blob).is_err());
     }
 
     #[test]

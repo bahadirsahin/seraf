@@ -174,7 +174,8 @@ mod tests {
 
     #[test]
     fn oversized_fields_are_refused_not_truncated() {
-        assert!(master_key_aad(1, KdfParams::RECOMMENDED, &[0; 256]).is_err());
-        assert!(master_key_aad(1, KdfParams::RECOMMENDED, &[0; 255]).is_ok());
+        let salt: [u8; 256] = crate::crypto::random().unwrap();
+        assert!(master_key_aad(1, KdfParams::RECOMMENDED, &salt).is_err());
+        assert!(master_key_aad(1, KdfParams::RECOMMENDED, &salt[..255]).is_ok());
     }
 }

@@ -190,8 +190,11 @@ mod tests {
     #[test]
     fn different_salt_gives_different_keys() {
         let pass = Passphrase::from_bytes(b"password").unwrap();
-        let a = derive_kek(&pass, b"seraf-test-salt!", KdfParams::insecure_for_tests()).unwrap();
-        let b = derive_kek(&pass, b"seraf-test-salt?", KdfParams::insecure_for_tests()).unwrap();
+        let salt: [u8; 16] = crate::crypto::random().unwrap();
+        let mut other_salt = salt;
+        other_salt[15] ^= 1;
+        let a = derive_kek(&pass, &salt, KdfParams::insecure_for_tests()).unwrap();
+        let b = derive_kek(&pass, &other_salt, KdfParams::insecure_for_tests()).unwrap();
         assert_ne!(a.key(), b.key());
         assert!(!a.matches(&b.check_value()));
         assert!(a.matches(&a.check_value()));
@@ -235,7 +238,8 @@ mod tests {
     fn kdf_timing_recommended() {
         let pass = Passphrase::from_bytes(b"password").unwrap();
         let start = std::time::Instant::now();
-        derive_kek(&pass, b"seraf-test-salt!", KdfParams::RECOMMENDED).unwrap();
+        let salt: [u8; 16] = crate::crypto::random().unwrap();
+        derive_kek(&pass, &salt, KdfParams::RECOMMENDED).unwrap();
         let took = start.elapsed();
         println!("recommended Argon2id parameters took {took:?}");
         assert!(took.as_secs() < 10);
