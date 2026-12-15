@@ -11,7 +11,7 @@ setup:
     prek install --install-hooks
 
 # Run everything CI runs
-check: fmt-check clippy test msrv deny machete typos workflows secrets
+check: fmt-check clippy test msrv deny machete typos workflows secrets infra-lint
 
 # Format all code
 fmt:
@@ -65,3 +65,40 @@ coverage:
 # Build release binaries
 build:
     cargo build --workspace --release --locked
+
+# Lint the OpenTofu code in deploy/ exactly as CI does (formatting and validation; no credentials needed)
+infra-lint:
+    tofu fmt -check -recursive deploy
+    tofu -chdir=deploy/vultr-lab init -backend=false -input=false >/dev/null && tofu -chdir=deploy/vultr-lab validate
+
+# Vultr test lab (deploy/vultr-lab). The API key is read from the macOS keychain service named
+# by SERAF_VULTR_KEYCHAIN_SERVICE (required, no default) and exported only for the tofu
+# command; it is never echoed. SERAF_LAB_SSH_KEY is the private key for SSH (default ~/.ssh/id_ed25519).
+
+# Initialise the lab (download the provider)
+lab-init:
+    tofu -chdir=deploy/vultr-lab init
+
+# Plan the lab; the firewall admits only this machine's public IP
+lab-plan:
+    svc="${SERAF_VULTR_KEYCHAIN_SERVICE:?set SERAF_VULTR_KEYCHAIN_SERVICE to the keychain service holding the Vultr API key}"; \
+    VULTR_API_KEY="$(security find-generic-password -s "$svc" -w)" \
+    TF_VAR_admin_cidr="$(curl -fsS https://api.ipify.org)/32" \
+    tofu -chdir=deploy/vultr-lab plan -out=lab.tfplan
+
+# Apply the reviewed plan file only (run lab-plan first)
+lab-apply:
+    svc="${SERAF_VULTR_KEYCHAIN_SERVICE:?set SERAF_VULTR_KEYCHAIN_SERVICE to the keychain service holding the Vultr API key}"; \
+    VULTR_API_KEY="$(security find-generic-password -s "$svc" -w)" \
+    tofu -chdir=deploy/vultr-lab apply lab.tfplan
+
+# Destroy the lab (asks for confirmation)
+lab-down:
+    svc="${SERAF_VULTR_KEYCHAIN_SERVICE:?set SERAF_VULTR_KEYCHAIN_SERVICE to the keychain service holding the Vultr API key}"; \
+    VULTR_API_KEY="$(security find-generic-password -s "$svc" -w)" \
+    TF_VAR_admin_cidr="$(curl -fsS https://api.ipify.org)/32" \
+    tofu -chdir=deploy/vultr-lab destroy
+
+# SSH into the lab VM
+lab-ssh:
+    ssh -i "${SERAF_LAB_SSH_KEY:-$HOME/.ssh/id_ed25519}" seraf@$(tofu -chdir=deploy/vultr-lab output -raw ipv4)

@@ -20,3 +20,6 @@ docs:
 dependencies:
   - changed-files:
       - any-glob-to-any-file: [Cargo.lock, "**/Cargo.toml", deny.toml]
+infra:
+  - changed-files:
+      - any-glob-to-any-file: deploy/**
