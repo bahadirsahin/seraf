@@ -17,6 +17,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initia
 /// Opens (creating if needed) the database file and migrates it.
 pub(crate) fn open(path: &Path) -> Result<Connection, StoreError> {
     create_private_file(path)?;
+    // Before SQLite creates the WAL, which copies the main file's mode.
+    set_private_mode(path)?;
+    harden_siblings(path)?;
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -116,6 +119,27 @@ fn set_private_mode(path: &Path) -> Result<(), StoreError> {
 
 #[cfg(not(unix))]
 fn set_private_mode(_path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+/// Tightens any existing `-wal`, `-journal` and `-shm` sibling of the database to 0600.
+#[cfg(unix)]
+fn harden_siblings(path: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["-wal", "-journal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::set_permissions(Path::new(&name), std::fs::Permissions::from_mode(0o600)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn harden_siblings(_path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 

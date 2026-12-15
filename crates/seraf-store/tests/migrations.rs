@@ -123,6 +123,23 @@ fn database_and_wal_are_private() {
     drop(store);
 }
 
+#[cfg(unix)]
+#[test]
+fn reopening_a_world_readable_database_keeps_database_and_wal_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    drop(Store::open(&path).unwrap());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let store = Store::open(&path).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    let wal = dir.path().join("seraf.db-wal");
+    assert!(wal.exists());
+    assert_eq!(mode(&wal), 0o600);
+    drop(store);
+}
+
 #[test]
 fn schema_enforces_scope_shape_and_foreign_keys() {
     let dir = tempfile::tempdir().unwrap();

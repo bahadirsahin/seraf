@@ -192,6 +192,11 @@ impl Store {
     /// Stored values are untouched. The seal state does not change. Copies of
     /// the database taken earlier still open with the old passphrase.
     ///
+    /// This re-wraps the same master key, so it does not recover from a
+    /// passphrase leak once an attacker also has any copy of the database. After
+    /// a leak the master key must be rotated (not implemented in M1) or the
+    /// store re-initialized.
+    ///
     /// # Errors
     ///
     /// [`StoreError::NotInitialized`], [`StoreError::WrongPassphrase`] if
