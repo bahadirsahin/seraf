@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package seraf.v1;
+
+// Read-only API used by CI runners. Every call is authenticated with the
+// runner's mTLS client certificate; what a runner may read is decided by its
+// grants on the server, not by the repository/environment it asks for.
+service VariableService {
+  // Returns one variable, after applying scope precedence
+  // (deployment > repository > workspace).
+  rpc GetVariable(GetVariableRequest) returns (GetVariableResponse);
+
+  // Returns every variable visible for a repository and environment,
+  // after applying scope precedence.
+  rpc ListVariables(ListVariablesRequest) returns (ListVariablesResponse);
+}
+
+// Where a variable is defined.
+enum Scope {
+  SCOPE_UNSPECIFIED = 0;
+  SCOPE_WORKSPACE = 1;
+  SCOPE_REPOSITORY = 2;
+  SCOPE_DEPLOYMENT = 3;
+}
+
+message Variable {
+  // Name such as "CRED_1". Letters, digits and '_', not starting with a digit.
+  string name = 1;
+  // The value. For secured variables this is sensitive: clients must never log it.
+  string value = 2;
+  // True for credentials, false for plain configuration.
+  bool secured = 3;
+  // The scope the value was taken from.
+  Scope scope = 4;
+  // Version of the value (each update creates a new version).
+  uint32 version = 5;
+}
+
+message GetVariableRequest {
+  string repository = 1;
+  // Deployment environment, e.g. "Production". Empty means no environment:
+  // only repository and workspace variables are visible.
+  string environment = 2;
+  string name = 3;
+  // Specific version to read; unset means the current version.
+  optional uint32 version = 4;
+}
+
+message GetVariableResponse {
+  Variable variable = 1;
+}
+
+message ListVariablesRequest {
+  string repository = 1;
+  string environment = 2;
+  // Secured variables are only included when explicitly requested.
+  bool include_secured = 3;
+}
+
+message ListVariablesResponse {
+  repeated Variable variables = 1;
+}

@@ -1,0 +1,3 @@
+# Panicking on a failed `unwrap()`/`expect()` is the desired behavior in tests.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

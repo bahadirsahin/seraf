@@ -1,0 +1,48 @@
+name: Bug report
+description: Something doesn't work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerability?** Don't file it here: use [private reporting](https://github.com/bahadirsahin/seraf/security/advisories/new).
+        **Never paste secret values, tokens, certificates or private keys** into an issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options: ["serafd (server)", "seraf (CLI)", "Admin UI", "Container image", "Docs", "Other"]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `seraf --version` and/or `serafd --version`, or the image tag/digest.
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Include the exact command and error output (with secrets removed).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and architecture of the runner and server host, Docker version, CI system.

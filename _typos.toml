@@ -1,0 +1,8 @@
+# typos: https://github.com/crate-ci/typos
+[files]
+extend-exclude = ["LICENSE", "Cargo.lock"]
+
+[default.extend-words]
+# Project name (short Turkish-style form of "seraph"), not a typo.
+seraf = "seraf"
+serafd = "serafd"
