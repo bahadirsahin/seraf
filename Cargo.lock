@@ -442,6 +442,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -730,6 +739,23 @@ name = "seraf"
 version = "0.0.0"
 
 [[package]]
+name = "seraf-auth"
+version = "0.0.0"
+dependencies = [
+ "argon2",
+ "base64ct",
+ "blake2",
+ "getrandom",
+ "hmac",
+ "sha1",
+ "subtle",
+ "thiserror",
+ "tracing",
+ "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
 name = "seraf-core"
 version = "0.0.0"
 dependencies = [
@@ -805,6 +831,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
