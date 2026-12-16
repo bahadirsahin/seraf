@@ -17,7 +17,7 @@ use seraf_auth::{
     AuthError, Authed, Issued, LoginForm, RecoveryLoginForm, Role, SessionEnd, Stage,
 };
 use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
 
 use crate::assets;
@@ -38,6 +38,8 @@ use crate::views::{
 pub struct ErrCtx {
     pub htmx: bool,
     pub authed: Option<Authed>,
+    /// Whether the page that htmx swaps into has the sidebar. `None`: decided by the session.
+    pub in_shell: Option<bool>,
 }
 
 impl ErrCtx {
@@ -45,6 +47,27 @@ impl ErrCtx {
         Self {
             htmx,
             authed: authed.cloned(),
+            in_shell: None,
+        }
+    }
+
+    /// For errors raised before the session is loaded: `HX-Current-URL` tells which page the
+    /// request came from. The sign-in and setup pages have no sidebar; the rest do.
+    pub fn from_headers(h: &HeaderMap) -> Self {
+        let htmx = crate::guard::is_htmx(h);
+        let in_shell = htmx
+            .then(|| {
+                h.get("hx-current-url")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|u| u.split_once("://"))
+                    .map(|(_, rest)| rest.find('/').map_or("/", |i| &rest[i..]))
+                    .map(|path| !(path.starts_with("/login") || path.starts_with("/setup")))
+            })
+            .flatten();
+        Self {
+            htmx,
+            authed: None,
+            in_shell,
         }
     }
 }
@@ -119,8 +142,9 @@ fn error_response(
         .authed
         .as_ref()
         .filter(|a| a.session.stage == Stage::Full);
+    let in_shell = cx.in_shell.unwrap_or(full.is_some());
     let ep = ErrorPage {
-        centered: full.is_none(),
+        centered: !in_shell,
         heading,
         notice: Some(notice),
         link,
@@ -135,10 +159,15 @@ fn error_response(
     page(status, chrome, &ep)
 }
 
-pub fn plain_error(status: StatusCode, htmx: bool, heading: &'static str, msg: &str) -> Response {
+pub fn plain_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    heading: &'static str,
+    msg: &str,
+) -> Response {
     error_response(
         status,
-        &ErrCtx::new(htmx, None),
+        &ErrCtx::from_headers(headers),
         heading,
         Notice::text(msg),
         Some(Link {
@@ -201,6 +230,19 @@ pub fn forbidden(cx: &ErrCtx, perm: Permission, role: Role) -> Response {
 }
 
 pub fn sealed_page(s: StoreStatus) -> Response {
+    sealed_full(s)
+}
+
+/// An htmx request is sent to `/`, which shows the sealed page in full.
+pub fn sealed_for(s: StoreStatus, htmx: bool) -> Response {
+    if htmx {
+        redirect(true, "/")
+    } else {
+        sealed_full(s)
+    }
+}
+
+fn sealed_full(s: StoreStatus) -> Response {
     let sealed = if s == StoreStatus::Uninitialized {
         Sealed {
             heading: "Seraf is not set up.",
@@ -297,6 +339,7 @@ fn auth_failure(e: &AuthError, cx: &ErrCtx) -> Response {
             internal(&ErrCtx {
                 htmx: cx.htmx,
                 authed: cx.authed.clone(),
+                in_shell: cx.in_shell,
             })
         }
     }
@@ -334,6 +377,11 @@ fn password_message(e: PasswordPolicyError) -> String {
         }
         _ => "That password was not accepted.".to_owned(),
     }
+}
+
+/// Deserializes a secret form field straight into a zeroizing string.
+fn zs<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(d).map(Zeroizing::new)
 }
 
 // ---- routes ------------------------------------------------------------------
@@ -396,10 +444,10 @@ pub const PATHS: &[&str] = &[
     "/runners",
 ];
 
-pub async fn not_found(Ex(info): Ex<ReqInfo>) -> Response {
+pub async fn not_found(Ex(info): Ex<ReqInfo>, Ex(sess): Ex<Sess>) -> Response {
     error_response(
         StatusCode::NOT_FOUND,
-        &ErrCtx::new(info.htmx, None),
+        &ErrCtx::new(info.htmx, sess.authed.as_ref()),
         "Page not found",
         Notice::text("There is no such page. Go back to the start."),
         Some(Link {
@@ -462,8 +510,8 @@ async fn login_get(
 struct LoginBody {
     #[serde(default)]
     username: String,
-    #[serde(default)]
-    password: String,
+    #[serde(default, deserialize_with = "zs")]
+    password: Zeroizing<String>,
     #[serde(default)]
     totp: String,
 }
@@ -501,6 +549,7 @@ fn login_refusal(e: &AuthError) -> Option<(Notice, bool)> {
             ),
             false,
         ),
+        AuthError::SessionInvalid(_) => (Notice::text("Your session ended. Sign in again."), false),
         _ => return None,
     })
 }
@@ -515,7 +564,7 @@ async fn login_post(
     let ctx = info.ctx.clone();
     let form = LoginForm {
         username: f.username,
-        password: Zeroizing::new(f.password),
+        password: f.password,
         code: f.totp,
     };
     let r = blocking(move || auth.login(&ctx, &form)).await?;
@@ -555,10 +604,10 @@ async fn recovery_get(Ex(sess): Ex<Sess>, Ex(info): Ex<ReqInfo>) -> Response {
 struct RecoveryBody {
     #[serde(default)]
     username: String,
-    #[serde(default)]
-    password: String,
-    #[serde(default)]
-    recovery_code: String,
+    #[serde(default, deserialize_with = "zs")]
+    password: Zeroizing<String>,
+    #[serde(default, deserialize_with = "zs")]
+    recovery_code: Zeroizing<String>,
 }
 
 async fn recovery_post(
@@ -571,8 +620,8 @@ async fn recovery_post(
     let ctx = info.ctx.clone();
     let form = RecoveryLoginForm {
         username: f.username,
-        password: Zeroizing::new(f.password),
-        recovery_code: Zeroizing::new(f.recovery_code),
+        password: f.password,
+        recovery_code: f.recovery_code,
     };
     let r = blocking(move || auth.login_recovery(&ctx, &form)).await?;
     match r {
@@ -626,10 +675,10 @@ async fn setup_password_get(
 
 #[derive(Deserialize)]
 struct NewPasswordBody {
-    #[serde(default)]
-    new_password: String,
-    #[serde(default)]
-    confirm_password: String,
+    #[serde(default, deserialize_with = "zs")]
+    new_password: Zeroizing<String>,
+    #[serde(default, deserialize_with = "zs")]
+    confirm_password: Zeroizing<String>,
 }
 
 async fn setup_password_post(
@@ -641,10 +690,7 @@ async fn setup_password_post(
     let a = need(&sess, &info)?;
     let auth = st.auth.clone();
     let ctx = info.ctx.clone();
-    let (new, confirm) = (
-        Zeroizing::new(f.new_password),
-        Zeroizing::new(f.confirm_password),
-    );
+    let (new, confirm) = (f.new_password, f.confirm_password);
     let r = blocking(move || auth.setup_password(&ctx, &a, &new, &confirm)).await?;
     match r {
         Ok(issued) => Ok(issued_redirect(&issued, None)),
@@ -671,8 +717,8 @@ async fn totp_page(
         .map_err(|e| auth_failure(&e, &ErrCtx::new(as_fragment, Some(a))))?;
     let view = SetupTotp {
         notice,
-        key: e.key_grouped.clone(),
-        uri: e.uri.clone(),
+        key: e.key_grouped.to_string(),
+        uri: e.uri.to_string(),
         can_cancel: a.session.stage == (Stage::ReenrollTotp { forced: false }),
         forced_or_setup: a.session.stage == Stage::SetupTotp,
     };
@@ -913,6 +959,7 @@ fn store_error(e: VarStoreError, cx: &ErrCtx) -> Response {
         _ => internal(&ErrCtx {
             htmx: cx.htmx,
             authed: cx.authed.clone(),
+            in_shell: cx.in_shell,
         }),
     }
 }
@@ -1164,8 +1211,8 @@ async fn variable_edit_get(
 struct SetBody {
     #[serde(default)]
     key: String,
-    #[serde(default)]
-    value: String,
+    #[serde(default, deserialize_with = "zs")]
+    value: Zeroizing<String>,
     secured: Option<String>,
     #[serde(default)]
     scope: String,
@@ -1196,6 +1243,7 @@ async fn variable_set(
         let cx = ErrCtx {
             htmx: cx.htmx,
             authed: cx.authed.clone(),
+            in_shell: cx.in_shell,
         };
         let notice = notice.to_owned();
         async move {
@@ -1224,7 +1272,7 @@ async fn variable_set(
     let value = if f.value.is_empty() {
         None
     } else {
-        match SecretValue::new(f.value.clone()) {
+        match SecretValue::new(f.value.to_string()) {
             Ok(v) => Some(v),
             Err(e) => return again(&format!("That value is not valid. {e}.")).await,
         }
@@ -1403,14 +1451,14 @@ fn stepup_refusal(e: &AuthError) -> Option<Notice> {
 
 #[derive(Deserialize)]
 struct ChangePasswordBody {
-    #[serde(default)]
-    current_password: String,
+    #[serde(default, deserialize_with = "zs")]
+    current_password: Zeroizing<String>,
     #[serde(default)]
     totp: String,
-    #[serde(default)]
-    new_password: String,
-    #[serde(default)]
-    confirm_password: String,
+    #[serde(default, deserialize_with = "zs")]
+    new_password: Zeroizing<String>,
+    #[serde(default, deserialize_with = "zs")]
+    confirm_password: Zeroizing<String>,
 }
 
 async fn account_password(
@@ -1423,11 +1471,7 @@ async fn account_password(
     let auth = st.auth.clone();
     let ctx = info.ctx.clone();
     let a2 = a.clone();
-    let (cur, new, conf) = (
-        Zeroizing::new(f.current_password),
-        Zeroizing::new(f.new_password),
-        Zeroizing::new(f.confirm_password),
-    );
+    let (cur, new, conf) = (f.current_password, f.new_password, f.confirm_password);
     let r = blocking(move || auth.change_password(&ctx, &a2, &cur, &f.totp, &new, &conf)).await?;
     match r {
         Ok(issued) => Ok(issued_redirect(&issued, Some("/account"))),
@@ -1440,8 +1484,8 @@ async fn account_password(
 
 #[derive(Deserialize)]
 struct StepUpBody {
-    #[serde(default)]
-    password: String,
+    #[serde(default, deserialize_with = "zs")]
+    password: Zeroizing<String>,
     #[serde(default)]
     totp: String,
 }
@@ -1456,7 +1500,7 @@ async fn account_codes(
     let auth = st.auth.clone();
     let ctx = info.ctx.clone();
     let a2 = a.clone();
-    let pw = Zeroizing::new(f.password);
+    let pw = f.password;
     let r = blocking(move || auth.regenerate_codes(&ctx, &a2, &pw, &f.totp)).await?;
     match r {
         Ok(codes) => Ok(fragment(
@@ -1482,7 +1526,7 @@ async fn account_totp(
     let auth = st.auth.clone();
     let ctx = info.ctx.clone();
     let a2 = a.clone();
-    let pw = Zeroizing::new(f.password);
+    let pw = f.password;
     let r = blocking(move || auth.start_reenrollment(&ctx, &a2, &pw, &f.totp)).await?;
     match r {
         Ok(issued) => Ok(issued_redirect(&issued, None)),

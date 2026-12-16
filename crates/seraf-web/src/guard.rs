@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::Next;
 use axum::response::Response;
 use seraf_auth::audit::{Actor, AuditOutcome, AuditRecord, Detail, action};
+use seraf_auth::service::Freshness;
 use seraf_auth::{Authed, Permission, RequestContext, SessionEnd, Stage};
 
 use crate::cookie;
@@ -188,13 +189,13 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
 
 /// 503 after [`REQUEST_TIMEOUT`].
 pub async fn timeout(req: Request, next: Next) -> Response {
-    let htmx = is_htmx(req.headers());
+    let headers = req.headers().clone();
     if let Ok(r) = tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
         r
     } else {
         pages::plain_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            htmx,
+            &headers,
             "Took too long",
             "The request took too long. Try again.",
         )
@@ -251,7 +252,6 @@ fn effective_host(req: &Request) -> Option<String> {
 
 /// DNS-rebinding defense: 400 unless the Host is a local name.
 pub async fn host_guard(req: Request, next: Next) -> Response {
-    let htmx = is_htmx(req.headers());
     let ok = effective_host(&req).is_some_and(|h| host_ok(&h))
         && req.uri().authority().is_none_or(|a| host_ok(a.as_str()));
     if ok {
@@ -259,7 +259,7 @@ pub async fn host_guard(req: Request, next: Next) -> Response {
     } else {
         pages::plain_error(
             StatusCode::BAD_REQUEST,
-            htmx,
+            req.headers(),
             "Address not allowed",
             "This address is not allowed. Open the UI with `seraf ui`, at http://seraf.localhost or http://127.0.0.1 and the tunnel's port.",
         )
@@ -271,10 +271,9 @@ pub async fn method_guard(req: Request, next: Next) -> Response {
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::POST) {
         next.run(req).await
     } else {
-        let htmx = is_htmx(req.headers());
         let mut r = pages::plain_error(
             StatusCode::METHOD_NOT_ALLOWED,
-            htmx,
+            req.headers(),
             "Method not allowed",
             "This page accepts only GET and POST. Go back and use the page's own buttons.",
         );
@@ -285,6 +284,7 @@ pub async fn method_guard(req: Request, next: Next) -> Response {
 
 /// While the store is not open: the sealed page, and every session ends.
 pub async fn sealed_guard(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let htmx = is_htmx(req.headers());
     if req.uri().path().starts_with("/static/") {
         return next.run(req).await;
     }
@@ -295,7 +295,7 @@ pub async fn sealed_guard(State(st): State<AppState>, req: Request, next: Next) 
         Ok(s) => {
             let auth = st.auth.clone();
             let _ = pages::blocking(move || auth.on_sealed()).await;
-            pages::sealed_page(s)
+            pages::sealed_for(s, htmx)
         }
         Err(r) => r,
     }
@@ -314,11 +314,23 @@ pub async fn session_loader(State(st): State<AppState>, mut req: Request, next: 
         .extensions()
         .get::<axum::extract::ConnectInfo<PeerInfo>>()
         .and_then(|c| c.0.uid);
-    let tokens = cookie::presented(req.headers());
+    let tokens: Vec<zeroize::Zeroizing<String>> = cookie::presented(req.headers())
+        .into_iter()
+        .map(zeroize::Zeroizing::new)
+        .collect();
     let ctx = RequestContext {
         peer_uid: uid,
         user_agent: user_agent(req.headers()),
         presented_tokens: tokens.clone(),
+    };
+    let freshness = if req
+        .headers()
+        .get("sec-fetch-site")
+        .is_some_and(|v| matches!(v.as_bytes(), b"same-site" | b"cross-site"))
+    {
+        Freshness::NoRefresh
+    } else {
+        Freshness::Refresh
     };
     let is_static = req.uri().path().starts_with("/static/");
     let mut sess = Sess {
@@ -329,8 +341,8 @@ pub async fn session_loader(State(st): State<AppState>, mut req: Request, next: 
         let auth = st.auth.clone();
         let c = ctx.clone();
         let r = pages::blocking(move || {
-            let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-            auth.authenticate(&c, &refs)
+            let refs: Vec<&str> = tokens.iter().map(|t| t.as_str()).collect();
+            auth.authenticate(&c, &refs, freshness)
         })
         .await;
         match r {

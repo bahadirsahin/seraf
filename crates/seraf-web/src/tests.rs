@@ -1507,3 +1507,92 @@ async fn serves_over_a_unix_socket_and_records_the_peer_uid() {
     let _ = tx.send(());
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn recovery_codes_page_has_the_hint_and_the_required_checkbox() {
+    let env = Env::new();
+    let mut c = start_setup(&env, "hint", Role::Viewer).await;
+    c.post(
+        &env,
+        "/setup/password",
+        &[("new_password", PASSWORD), ("confirm_password", PASSWORD)],
+    )
+    .await;
+    let page = c.get(&env, "/setup/totp").await;
+    let code = totp::current_code(&secret_from_page(&page.body), env.clock.now_secs());
+    let r = c.post(&env, "/setup/totp", &[("totp", &code)]).await;
+    assert_eq!(r.body.matches("<li>").count(), 10);
+    assert!(
+        r.body
+            .contains("Copy these codes or write them down and keep them somewhere safe.")
+    );
+    assert!(r.body.contains("I have saved these codes"));
+    assert!(r.body.contains("name=\"saved\" type=\"checkbox\" required"));
+    // Without the box the server refuses too.
+    let r = c.post(&env, "/setup/recovery-codes/confirm", &[]).await;
+    assert!(r.body.contains("Tick the box"));
+}
+
+#[tokio::test]
+async fn cross_site_requests_do_not_extend_the_idle_timer() {
+    let env = Env::new();
+    let mut c = onboard(&env, "idle", Role::Viewer).await;
+    env.clock.advance(1000);
+    let mut req = get("/variables", c.cookie.as_deref());
+    req.headers_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
+    assert_eq!(env.send(req).await.status, StatusCode::OK);
+    env.clock.advance(1000);
+    let r = c.get(&env, "/variables").await;
+    assert_eq!(
+        r.target(),
+        Some("/login?ended=idle"),
+        "2000 s since the last refresh"
+    );
+
+    // The same request from the same origin does extend it.
+    let mut c = onboard(&env, "idle2", Role::Viewer).await;
+    env.clock.advance(1000);
+    let mut req = get("/variables", c.cookie.as_deref());
+    req.headers_mut()
+        .insert("sec-fetch-site", "same-origin".parse().unwrap());
+    assert_eq!(env.send(req).await.status, StatusCode::OK);
+    env.clock.advance(1000);
+    assert_eq!(c.get(&env, "/variables").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn error_fragments_use_the_layout_of_the_page_they_land_in() {
+    let env = Env::new();
+    let mut c = onboard(&env, "shell", Role::Viewer).await;
+    let put = |from: &str| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/variables")
+            .header(header::HOST, HOST)
+            .header("hx-request", "true")
+            .header("hx-current-url", format!("http://{HOST}{from}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = env.send(put("/variables")).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(r.body.contains("class=\"content\"") && !r.body.contains("class=\"center\""));
+    assert!(!r.body.contains("<html"), "a fragment, not a page");
+    let r = env.send(put("/login")).await;
+    assert!(r.body.contains("class=\"center\""));
+    // A refused POST from inside the app is a content-area fragment too.
+    let r = env
+        .send(post(
+            "/variables/set",
+            c.cookie.as_deref(),
+            Some("bad"),
+            String::new(),
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.body.contains("class=\"content\"") && !r.body.contains("<html"));
+    // Not-found for a signed-in user keeps the shell.
+    let r = c.get(&env, "/nope").await;
+    assert!(r.body.contains("class=\"sidebar\""));
+}
