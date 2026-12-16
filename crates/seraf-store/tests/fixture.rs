@@ -427,7 +427,7 @@ fn the_v2_fixture_migrates_to_the_current_schema_with_empty_access_data() {
     let (_dir, path) = open_v2();
     let store = Store::open(&path).unwrap();
     drop(store);
-    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 3);
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 4);
     for table in [
         "identities",
         "access_rules",

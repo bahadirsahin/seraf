@@ -2,13 +2,13 @@
 
 use std::fmt;
 
-use blake2::Blake2b;
-use blake2::digest::Digest;
+use blake2::Blake2bMac;
 use blake2::digest::typenum::U32;
+use blake2::digest::{FixedOutput, KeyInit, Update};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::consts::{LABEL_RECOVERY, RECOVERY_CODE_CHARS, RECOVERY_CODE_COUNT};
+use crate::consts::{RECOVERY_CODE_CHARS, RECOVERY_CODE_COUNT};
 use crate::crockford;
 use crate::rand::{self, RandomError};
 use crate::types::UserId;
@@ -27,6 +27,11 @@ impl RecoveryCodes {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The canonical 16-character forms, for the store to hash when it saves them.
+    pub fn canonical(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|c| c.as_str())
     }
 
     /// The codes in display form `XXXX-XXXX-XXXX-XXXX`.
@@ -50,7 +55,9 @@ impl fmt::Display for RecoveryCode<'_> {
     }
 }
 
-/// `BLAKE2b-256(lp8(label) | 0x01 | user id (u64) | the 16 characters)`.
+/// A stored recovery-code hash: keyed `BLAKE2b-256(key, 0x01 | user id (8 bytes, big-endian) | the 16
+/// characters)`. The store derives the key from its master key, so a hash made without
+/// that key does not match.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryCodeHash(pub [u8; 32]);
 
@@ -68,25 +75,22 @@ impl fmt::Debug for RecoveryCodeHash {
     }
 }
 
-/// Hashes a canonical code for a user.
+/// Keyed hash of a canonical code for a user. Stores call this with their subkey
+/// (info `consts::LABEL_RECOVERY`); the layout lives here only.
 #[must_use]
-pub fn hash(user: UserId, canonical: &str) -> RecoveryCodeHash {
-    let mut h = Blake2b::<U32>::new();
-    // The label is a short constant, so its length fits in a byte.
-    h.update([u8::try_from(LABEL_RECOVERY.len()).unwrap_or(0)]);
-    h.update(LABEL_RECOVERY);
-    h.update([0x01]);
-    h.update(u64::try_from(user.0).unwrap_or(0).to_be_bytes());
-    h.update(canonical.as_bytes());
-    RecoveryCodeHash(h.finalize().into())
+pub fn keyed_hash(key: &[u8; 32], user: UserId, canonical: &str) -> RecoveryCodeHash {
+    // A 32-byte key is always a valid BLAKE2b key.
+    let mut mac = Blake2bMac::<U32>::new_from_slice(key)
+        .unwrap_or_else(|_| unreachable!("a 32-byte key is valid"));
+    mac.update(&[0x01]);
+    mac.update(&user.0.to_be_bytes());
+    mac.update(canonical.as_bytes());
+    RecoveryCodeHash(mac.finalize_fixed().into())
 }
 
-/// Generates ten distinct codes and their hashes for `user`.
-pub fn generate(
-    user: UserId,
-) -> Result<(RecoveryCodes, [RecoveryCodeHash; RECOVERY_CODE_COUNT]), RandomError> {
+/// Generates ten distinct codes. The store hashes them when it saves them.
+pub fn generate() -> Result<RecoveryCodes, RandomError> {
     let mut codes: Vec<Zeroizing<String>> = Vec::with_capacity(RECOVERY_CODE_COUNT);
-    let mut hashes = [RecoveryCodeHash([0; 32]); RECOVERY_CODE_COUNT];
     while codes.len() < RECOVERY_CODE_COUNT {
         let raw = rand::bytes::<10>()?;
         let code = Zeroizing::new(crockford::encode(&*raw));
@@ -94,10 +98,9 @@ pub fn generate(
         if codes.iter().any(|c| **c == *code) {
             continue;
         }
-        hashes[codes.len()] = hash(user, &code);
         codes.push(code);
     }
-    Ok((RecoveryCodes(codes), hashes))
+    Ok(RecoveryCodes(codes))
 }
 
 /// Parses typed input into the canonical 16 characters.

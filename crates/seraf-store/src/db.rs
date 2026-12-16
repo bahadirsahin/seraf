@@ -16,6 +16,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_recovery_key_and_audit_log.sql"),
     include_str!("../migrations/0003_identities_and_access.sql"),
+    include_str!("../migrations/0004_operator_accounts.sql"),
 ];
 
 /// Opens (creating if needed) the database file and migrates it.
@@ -265,7 +266,7 @@ mod tests {
     #[test]
     fn real_migrations_create_the_schema() {
         let conn = open_in_memory().unwrap();
-        assert_eq!(user_version(&conn), 3);
+        assert_eq!(user_version(&conn), 4);
         for table in [
             "keystore",
             "recovery_key",
@@ -281,6 +282,8 @@ mod tests {
             "certificates",
             "enrollment_tokens",
             "access_integrity",
+            "operator_users",
+            "operator_recovery_codes",
         ] {
             let n: i64 = conn
                 .query_row(

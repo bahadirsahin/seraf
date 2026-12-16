@@ -26,6 +26,18 @@ impl TotpSecret {
         Self(Zeroizing::new(bytes))
     }
 
+    /// Copies a key from a slice straight into the zeroized buffer.
+    /// Returns `None` unless the slice is exactly the key length.
+    #[must_use]
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != TOTP_SECRET_LEN {
+            return None;
+        }
+        let mut buf = Zeroizing::new([0u8; TOTP_SECRET_LEN]);
+        buf.copy_from_slice(bytes);
+        Some(Self(buf))
+    }
+
     /// The key bytes, for storage and display.
     #[must_use]
     pub fn expose(&self) -> &[u8; TOTP_SECRET_LEN] {

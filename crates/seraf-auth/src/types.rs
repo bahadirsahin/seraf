@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::password::PasswordHash;
-use crate::recovery::RecoveryCodeHash;
+use crate::recovery::RecoveryCodes;
 use crate::totp::TotpSecret;
 
 /// Numeric id of a user.
@@ -191,7 +191,7 @@ pub struct CredentialUpdate<'a> {
     /// The step of the code that confirmed it.
     pub totp_step: u64,
     /// The first recovery codes.
-    pub recovery_codes: &'a [RecoveryCodeHash; 10],
+    pub recovery_codes: &'a RecoveryCodes,
 }
 
 /// A new TOTP key with a new set of recovery codes.
@@ -201,5 +201,5 @@ pub struct TotpUpdate<'a> {
     /// The step of the code that confirmed it.
     pub totp_step: u64,
     /// The new recovery codes.
-    pub recovery_codes: &'a [RecoveryCodeHash; 10],
+    pub recovery_codes: &'a RecoveryCodes,
 }

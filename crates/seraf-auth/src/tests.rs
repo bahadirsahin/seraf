@@ -62,6 +62,15 @@ fn hotp_matches_rfc4226_appendix_d() {
 }
 
 #[test]
+fn totp_secret_from_slice_requires_exact_length() {
+    assert!(TotpSecret::from_slice(&[7u8; 19]).is_none());
+    assert!(TotpSecret::from_slice(&[7u8; 21]).is_none());
+    assert!(TotpSecret::from_slice(&[]).is_none());
+    let s = TotpSecret::from_slice(&[7u8; 20]).unwrap();
+    assert_eq!(s.expose(), &[7u8; 20]);
+}
+
+#[test]
 fn totp_matches_rfc6238_sha1_vectors() {
     let cases = [
         (59_i64, 94_287_082_u32),
@@ -131,6 +140,16 @@ fn base32_rfc4648_vectors() {
         assert_eq!(totp::base32_rfc4648(&b"foobar"[..n]), want);
     }
     assert_eq!(totp::base32_rfc4648(&[7_u8; 20]).len(), 32);
+}
+
+fn probe_audit() -> AuditRecord {
+    AuditRecord {
+        at: 0,
+        actor: crate::audit::Actor::Anonymous,
+        action: action::LOGIN,
+        outcome: AuditOutcome::Success,
+        detail: "probe".to_owned(),
+    }
 }
 
 #[test]
@@ -272,6 +291,141 @@ fn stored_weaker_parameters_are_rehashed_after_sign_in() {
     assert_eq!(
         stored.params().unwrap(),
         PasswordParams::custom_for_tests(16, 1, 1)
+    );
+}
+
+/// Sessions whose `insert` always finds the generation changed.
+struct RevokedOnInsert(MemorySessionStore);
+
+impl SessionStore for RevokedOnInsert {
+    fn generation(&self, user: UserId) -> Result<crate::session::Generation, StorageError> {
+        self.0.generation(user)
+    }
+    fn generation_ok(
+        &self,
+        user: UserId,
+        expected: &crate::session::Generation,
+    ) -> Result<bool, StorageError> {
+        self.0.generation_ok(user, expected)
+    }
+    fn insert(
+        &self,
+        _s: crate::session::Session,
+        _expected: &crate::session::Generation,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Conflict)
+    }
+    fn replace(&self, old: &SessionId, new: crate::session::Session) -> Result<(), StorageError> {
+        self.0.replace(old, new)
+    }
+    fn replace_user(
+        &self,
+        old: &SessionId,
+        new: crate::session::Session,
+    ) -> Result<(), StorageError> {
+        self.0.replace_user(old, new)
+    }
+    fn get(&self, id: &SessionId) -> Result<Option<crate::session::Session>, StorageError> {
+        self.0.get(id)
+    }
+    fn modify(
+        &self,
+        id: &SessionId,
+        f: &mut dyn FnMut(&mut crate::session::Session),
+    ) -> Result<bool, StorageError> {
+        self.0.modify(id, f)
+    }
+    fn remove(&self, id: &SessionId) -> Result<Option<crate::session::Session>, StorageError> {
+        self.0.remove(id)
+    }
+    fn remove_user(&self, user: UserId, keep: Option<&SessionId>) -> Result<usize, StorageError> {
+        self.0.remove_user(user, keep)
+    }
+    fn remove_all(&self) -> Result<usize, StorageError> {
+        self.0.remove_all()
+    }
+    fn list_user(&self, user: UserId) -> Result<Vec<crate::session::Session>, StorageError> {
+        self.0.list_user(user)
+    }
+    fn remove_expired(&self, now: i64) -> Result<usize, StorageError> {
+        self.0.remove_expired(now)
+    }
+}
+
+#[test]
+fn a_session_revoked_during_sign_in_is_recorded_after_the_spent_credential() {
+    let e = Env::new();
+    let acct = e.onboard("sam", Role::Viewer);
+    let (_, temp) = e
+        .auth
+        .add_user(&uname("tom"), Role::Viewer, TEMP_DEFAULT)
+        .unwrap();
+    let racing = Authenticator::new(
+        AuthConfig {
+            password_params: PasswordParams::insecure_for_tests(),
+            issuer: "Seraf".to_owned(),
+        },
+        e.users.clone(),
+        Arc::new(RevokedOnInsert(MemorySessionStore::new())),
+        e.audit.clone(),
+        e.clock.clone(),
+    )
+    .unwrap();
+    let errors = || {
+        e.audit
+            .records()
+            .into_iter()
+            .filter(|r| r.action == action::LOGIN && r.outcome == AuditOutcome::Error)
+            .collect::<Vec<_>>()
+    };
+    let before = e.audit.records().len();
+    let err = racing
+        .login(&ctx(), &form("tom", &temp.to_string(), ""))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AuthError::SessionInvalid(SessionEnd::Revoked)
+    ));
+    // The success entry came with the spent credential; the failure follows it.
+    let recs = e.audit.records();
+    assert_eq!(recs.len(), before + 2);
+    assert_eq!(recs[before].outcome, AuditOutcome::Success);
+    let session_of = |d: &str| {
+        d.split(' ')
+            .find(|f| f.starts_with("session="))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        session_of(&recs[before].detail),
+        session_of(&recs[before + 1].detail)
+    );
+    assert!(
+        recs[before + 1]
+            .detail
+            .contains("reason=session_revoked_during_login")
+    );
+
+    let code = acct.codes[0].clone();
+    let err = racing
+        .login_recovery(
+            &ctx(),
+            &RecoveryLoginForm {
+                username: "sam".to_owned(),
+                password: Zeroizing::new(acct.password.clone()),
+                recovery_code: Zeroizing::new(code),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AuthError::SessionInvalid(SessionEnd::Revoked)
+    ));
+    assert_eq!(errors().len(), 2);
+    assert!(
+        errors()[1]
+            .detail
+            .contains("reason=session_revoked_during_login")
     );
 }
 
@@ -608,6 +762,76 @@ fn temp_password_works_once_and_reuse_is_reported_after_factors() {
 }
 
 #[test]
+fn spending_a_credential_writes_its_login_entry_once_and_refusals_write_none() {
+    let e = Env::new();
+    let logins = || {
+        e.audit
+            .records()
+            .iter()
+            .filter(|r| r.action == action::LOGIN && r.outcome == AuditOutcome::Success)
+            .count()
+    };
+    // Temporary password: one success entry with the session id, none for the reuse.
+    let (_, temp) = e
+        .auth
+        .add_user(&uname("tess"), Role::Viewer, TEMP_DEFAULT)
+        .unwrap();
+    let first = e
+        .auth
+        .login(&ctx(), &form("tess", &temp.to_string(), ""))
+        .unwrap();
+    assert_eq!(logins(), 1);
+    let rec = e
+        .audit
+        .records()
+        .into_iter()
+        .find(|r| r.action == action::LOGIN && r.outcome == AuditOutcome::Success)
+        .unwrap();
+    assert!(
+        rec.detail.contains("method=temporary_password"),
+        "{}",
+        rec.detail
+    );
+    assert!(
+        rec.detail
+            .contains(&format!("session={}", first.session.id.short()))
+    );
+    e.auth
+        .login(&ctx(), &form("tess", &temp.to_string(), ""))
+        .unwrap_err();
+    assert_eq!(logins(), 1);
+    // Recovery code: the entry exists after use; a refused use writes nothing.
+    let acct = e.onboard("rex", Role::Viewer);
+    let id = e.user("rex").id;
+    let before = e.audit.records().len();
+    let wrong = crockford::canonicalize("0000000000000000", 16).unwrap();
+    assert!(
+        e.users
+            .consume_recovery_code(id, &wrong, &probe_audit())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(e.audit.records().len(), before);
+    let right = crockford::canonicalize(&acct.codes[0], 16).unwrap();
+    assert_eq!(
+        e.users
+            .consume_recovery_code(id, &right, &probe_audit())
+            .unwrap(),
+        Some(9)
+    );
+    assert_eq!(e.audit.records().len(), before + 1);
+    assert_eq!(e.audit.records().last().unwrap().detail, "probe");
+    // A spent temporary password writes nothing when refused.
+    let n = e.audit.records().len();
+    assert!(
+        !e.users
+            .consume_temp_password(e.user("tess").id, e.clock.now(), &probe_audit())
+            .unwrap()
+    );
+    assert_eq!(e.audit.records().len(), n);
+}
+
+#[test]
 fn temp_password_use_survives_a_restart() {
     let e = Env::new();
     let (_, temp) = e
@@ -860,16 +1084,18 @@ fn recovery_codes_pending_user_signs_in_to_the_codes_stage() {
     assert_eq!(second.len(), 10);
     // The first set is gone, the second works.
     let id = e.user("rosa").id;
-    let h = |c: &str| recovery::hash(id, &crockford::canonicalize(c, 16).unwrap());
+    let h = |c: &str| crockford::canonicalize(c, 16).unwrap();
     assert!(
         e.users
-            .consume_recovery_code(id, &h(&first[0]))
+            .consume_recovery_code(id, &h(&first[0]), &probe_audit())
             .unwrap()
             .is_none()
     );
     let any = second.iter().next().unwrap().to_string();
     assert_eq!(
-        e.users.consume_recovery_code(id, &h(&any)).unwrap(),
+        e.users
+            .consume_recovery_code(id, &h(&any), &probe_audit())
+            .unwrap(),
         Some(9)
     );
     let full = e.auth.confirm_codes_saved(&ctx(), &a).unwrap();
@@ -1368,29 +1594,40 @@ fn user_ids_are_never_reused() {
 
 #[test]
 fn recovery_codes_format_and_hashing() {
-    let (codes, hashes) = recovery::generate(UserId(7)).unwrap();
+    let codes = recovery::generate().unwrap();
     let shown: Vec<String> = codes.iter().map(|c| c.to_string()).collect();
     assert_eq!(shown.len(), 10);
     let mut uniq = shown.clone();
     uniq.sort();
     uniq.dedup();
     assert_eq!(uniq.len(), 10);
+    let key = [5_u8; 32];
+    let hashes: Vec<_> = codes
+        .canonical()
+        .map(|c| recovery::keyed_hash(&key, UserId(7), c))
+        .collect();
     for c in &shown {
         let g: Vec<&str> = c.split('-').collect();
         assert_eq!(g.len(), 4);
         assert!(g.iter().all(|x| x.len() == 4));
         assert!(crockford::in_alphabet(&c.replace('-', "")));
         let canon = recovery::canonicalize(&c.to_lowercase()).unwrap();
-        assert!(
-            hashes
-                .iter()
-                .any(|h| h.ct_matches(&recovery::hash(UserId(7), &canon)))
-        );
-        assert!(
-            !hashes
-                .iter()
-                .any(|h| h.ct_matches(&recovery::hash(UserId(8), &canon)))
-        );
+        assert!(hashes.iter().any(|h| h.ct_matches(&recovery::keyed_hash(
+            &key,
+            UserId(7),
+            &canon
+        ))));
+        // Another user, or another key, gives another hash.
+        assert!(!hashes.iter().any(|h| h.ct_matches(&recovery::keyed_hash(
+            &key,
+            UserId(8),
+            &canon
+        ))));
+        assert!(!hashes.iter().any(|h| h.ct_matches(&recovery::keyed_hash(
+            &[6_u8; 32],
+            UserId(7),
+            &canon
+        ))));
     }
     assert_eq!(format!("{codes:?}"), "RecoveryCodes(..)");
 }
@@ -1462,10 +1699,10 @@ fn recovery_sign_in_counts_as_the_step_up_for_one_reenrollment() {
             .is_err()
     );
     assert_eq!(e.users.recovery_codes_left(u.id).unwrap(), 10);
-    let leftover = recovery::hash(u.id, &crockford::canonicalize(&acct.codes[1], 16).unwrap());
+    let leftover = crockford::canonicalize(&acct.codes[1], 16).unwrap();
     assert!(
         e.users
-            .consume_recovery_code(u.id, &leftover)
+            .consume_recovery_code(u.id, &leftover, &probe_audit())
             .unwrap()
             .is_none()
     );
@@ -1628,8 +1865,13 @@ fn regenerate_codes_replaces_the_set_and_needs_step_up() {
         .unwrap();
     assert_eq!(codes.len(), 10);
     let id = a.user.id;
-    let old = recovery::hash(id, &crockford::canonicalize(&acct.codes[0], 16).unwrap());
-    assert!(e.users.consume_recovery_code(id, &old).unwrap().is_none());
+    let old = crockford::canonicalize(&acct.codes[0], 16).unwrap();
+    assert!(
+        e.users
+            .consume_recovery_code(id, &old, &probe_audit())
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(e.auth.codes_left(&a).unwrap(), 10);
 }
 

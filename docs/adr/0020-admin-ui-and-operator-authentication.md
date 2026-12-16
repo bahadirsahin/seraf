@@ -52,7 +52,9 @@ The `seraf` CLI gets a `ui` subcommand, behind its own `ui` cargo feature, so th
 
 The store encrypts password hashes (temporary ones included) and TOTP secrets with ADR 0015's value format. A new context kind binds the user id, username, role and field. Someone with the volume learns neither. Someone who can write the volume cannot move them between users or raise a role by editing a column: decryption fails, and so does sign-in. Deleting users and rolling rows back stay possible, as ADR 0015 accepts.
 
-Recovery codes are stored as hashes. Sessions live only in memory.
+Recovery codes are stored as keyed hashes (see Recovery codes). Sessions live only in memory.
+
+The `disabled` flag is not covered by the credential encryption: someone who can write the volume can clear it. A compromised account therefore needs `serafd user reset` or `serafd user remove`, not only `disable`.
 
 TOTP secrets need the master key, so nobody can sign in while the store is sealed (ADR 0005). The UI then serves only a "sealed" page. Sealing or restarting ends every session.
 
@@ -131,7 +133,7 @@ It is built on the RustCrypto `hmac` and `sha1` crates and tested against the ve
 ### Recovery codes
 
 - **Format:** ten codes of 16 Crockford base32 characters (80 bits), shown as `XXXX-XXXX-XXXX-XXXX` and read with ADR 0016's rules.
-- **Storage:** `BLAKE2b-256(lp8("seraf/ui-recovery-code") | 0x01 | user id (u64) | the 16 characters)`. 80 random bits cannot be guessed offline, so a slow hash would add nothing (the reasoning of ADR 0016). A sign-in also costs one hash instead of ten Argon2 runs.
+- **Storage:** keyed `BLAKE2b-256` with a subkey of the master key (info `seraf/ui-recovery-code`, derived with the store's existing PRF; see the amendment below) over `0x01 | user id (8 bytes, big-endian) | the 16 characters`. The store computes the hash; `seraf-auth` only generates and formats codes. 80 random bits cannot be guessed offline, so a slow hash would add nothing (the reasoning of ADR 0016). A sign-in also costs one hash instead of ten Argon2 runs. The subkey is derived from the master key for each operation and is not kept, so a recovery-code sign-in needs an unsealed store like every other sign-in.
 - **Use:** using a code deletes it. A new set replaces all old codes. New sets are made at setup, after a recovery-code sign-in, or from the account page with step-up.
 - The account page shows how many codes are left and warns at three.
 
@@ -293,3 +295,12 @@ Every POST, successful or denied, and every sign-in attempt is audited. Page loa
   - `seraf-store` needs migrations for users and recovery codes, the credential context (amending ADR 0015) and an actor in audit entries.
   - `serafd` needs the `ui` feature and the user commands.
 - The new crates are built and tested in CI from now on, but not shipped until the `ui` feature is enabled.
+
+## Amendments
+
+### Amendment 2026-12-16: keyed recovery-code hashes
+
+- **Why:** the first design stored unkeyed hashes. Someone who can write the volume could compute the hash of a code they chose and insert it, and then sign in with it after learning the password.
+- **What:** the hash is keyed `BLAKE2b-256`. The key is a subkey of the master key, derived with the store's PRF for sub-keys (`MasterKey::derive_key`, ADR 0016), with the info string `seraf/ui-recovery-code`. The input is `0x01 | user id (8 bytes, big-endian) | the 16 canonical characters`. The hash is still a 32-byte `BLOB`, so migration 0004 does not change. Comparison stays constant-time. The store derives the key for each operation and does not keep it; a sealed store returns `Sealed`.
+- **Effect:** a row planted without the master key, whether with the old unkeyed hash or a hash under another key, never matches and is refused at sign-in. Hashes cannot be re-keyed, so a master-key rotation must regenerate recovery codes (see ADR 0015, amendment 2026-12-16).
+- **Audit:** the sign-in that uses up a recovery code or a temporary password writes its audit entry in the same transaction that spends the credential.

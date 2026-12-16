@@ -388,21 +388,6 @@ impl Authenticator {
         }
     }
 
-    /// A session that did not exist before: refused if sessions were revoked since
-    /// `generation` was read at the start of the request.
-    fn mint(
-        &self,
-        ctx: &RequestContext,
-        m: Mint,
-        generation: &Generation,
-    ) -> Result<Issued, AuthError> {
-        let issued = self.build(ctx, m)?;
-        self.sessions
-            .insert(issued.session.clone(), generation)
-            .map_err(epoch_err)?;
-        Ok(issued)
-    }
-
     /// Replaces `old` atomically; `SessionInvalid(Revoked)` if it is already gone.
     fn rotate(&self, ctx: &RequestContext, old: &Session, m: Mint) -> Result<Issued, AuthError> {
         let issued = self.build(ctx, m)?;
@@ -511,9 +496,6 @@ impl Authenticator {
                 return deny("account_disabled", AuthError::AccountDisabled);
             }
             self.check_generation(user.id, &generation)?;
-            if !self.users.consume_temp_password(user.id, now)? {
-                return deny("temporary_password_used", AuthError::TemporaryPasswordUsed);
-            }
             stage = Stage::SetupPassword;
             expires_at = (now + SETUP_MAX).min(temp_end);
         } else {
@@ -550,11 +532,10 @@ impl Authenticator {
             );
         }
 
-        self.limiter().success(&key);
-        if let Err(e) = self.users.record_login(user.id, now) {
-            tracing::warn!(error = %e, "could not record the sign-in time");
-        }
-        let issued = self.mint(
+        // The session is built first so the audit entry can carry its id. For a
+        // temporary password the entry is written in the same transaction that spends
+        // the credential; otherwise it is written after the session is stored.
+        let issued = self.build(
             ctx,
             Mint {
                 user: user.id,
@@ -566,18 +547,37 @@ impl Authenticator {
                 pending_password: None,
                 pending_totp: None,
             },
-            &generation,
         )?;
         let d = Self::session_detail(ctx, &issued.session)
             .kv("method", method)
             .ua(ctx.user_agent.as_deref())
             .build();
-        self.emit(
-            Actor::User(user.username),
+        let record = self.record(
+            Actor::User(user.username.clone()),
             action::LOGIN,
             AuditOutcome::Success,
             d,
         );
+        if pending && !self.users.consume_temp_password(user.id, now, &record)? {
+            return Err(self.deny_login(
+                ctx,
+                &key,
+                now,
+                Some(&user),
+                method,
+                "temporary_password_used",
+                false,
+                AuthError::TemporaryPasswordUsed,
+            ));
+        }
+        self.limiter().success(&key);
+        if let Err(e) = self.users.record_login(user.id, now) {
+            tracing::warn!(error = %e, "could not record the sign-in time");
+        }
+        self.insert_after_spend(ctx, &issued, &generation, &user.username, method)?;
+        if !pending {
+            self.audit.record(&record);
+        }
         Ok(issued)
     }
 
@@ -638,21 +638,15 @@ impl Authenticator {
         let lookup_id = usable.map_or(UserId(0), |(u, _)| u.id);
         let canonical = recovery::canonicalize(&form.recovery_code);
         let code_ok = canonical.is_some();
-        let dummy = Zeroizing::new("0".repeat(RECOVERY_CODE_CHARS));
-        let hash = recovery::hash(lookup_id, canonical.as_deref().unwrap_or(&dummy));
-        let exists = self.users.has_recovery_code(lookup_id, &hash)?;
+        let code = canonical.unwrap_or_else(|| Zeroizing::new("0".repeat(RECOVERY_CODE_CHARS)));
+        let exists = self.users.has_recovery_code(lookup_id, &code)?;
         let (true, true, true, Some((user, _))) = (pw_ok, code_ok, exists, usable) else {
             return Err(fail());
         };
         self.check_generation(user.id, &generation)?;
-        if self.users.consume_recovery_code(user.id, &hash)?.is_none() {
-            return Err(fail());
-        }
-        self.limiter().success(&key);
-        if let Err(e) = self.users.record_login(user.id, now) {
-            tracing::warn!(error = %e, "could not record the sign-in time");
-        }
-        let issued = self.mint(
+        // The session is built first so the audit entry can carry its id; the entry is
+        // written in the same transaction that spends the code.
+        let issued = self.build(
             ctx,
             Mint {
                 user: user.id,
@@ -664,19 +658,59 @@ impl Authenticator {
                 pending_password: None,
                 pending_totp: Some(Arc::new(TotpSecret::generate()?)),
             },
-            &generation,
         )?;
         let d = Self::session_detail(ctx, &issued.session)
             .kv("method", method)
             .ua(ctx.user_agent.as_deref())
             .build();
-        self.emit(
+        let record = self.record(
             Actor::User(user.username.clone()),
             action::LOGIN,
             AuditOutcome::Success,
             d,
         );
+        if self
+            .users
+            .consume_recovery_code(user.id, &code, &record)?
+            .is_none()
+        {
+            return Err(fail());
+        }
+        self.limiter().success(&key);
+        if let Err(e) = self.users.record_login(user.id, now) {
+            tracing::warn!(error = %e, "could not record the sign-in time");
+        }
+        self.insert_after_spend(ctx, &issued, &generation, &user.username, "recovery_code")?;
         Ok(issued)
+    }
+
+    /// Stores the new session after a one-time credential was spent and its success entry
+    /// written. If sessions were revoked in between, the failure is recorded (best effort)
+    /// next to that entry, with the same session id.
+    fn insert_after_spend(
+        &self,
+        ctx: &RequestContext,
+        issued: &Issued,
+        generation: &Generation,
+        username: &Username,
+        method: &str,
+    ) -> Result<(), AuthError> {
+        self.sessions
+            .insert(issued.session.clone(), generation)
+            .map_err(|e| {
+                let d = Self::session_detail(ctx, &issued.session)
+                    .kv("method", method)
+                    .kv("reason", "session_revoked_during_login")
+                    .ua(ctx.user_agent.as_deref())
+                    .build();
+                self.emit(
+                    Actor::User(username.clone()),
+                    action::LOGIN,
+                    AuditOutcome::Error,
+                    d,
+                );
+                epoch_err(e)
+            })
     }
 
     // ---- requests ---------------------------------------------------------
@@ -904,7 +938,7 @@ impl Authenticator {
         if self.sessions.get(&a.session.id)?.is_none() {
             return Err(AuthError::SessionInvalid(SessionEnd::Revoked));
         }
-        let (codes, hashes) = recovery::generate(a.user.id)?;
+        let codes = recovery::generate()?;
         let d = Self::session_detail(ctx, &a.session).build();
         let new_epoch = if stage == Stage::SetupTotp {
             let hash = a
@@ -925,7 +959,7 @@ impl Authenticator {
                     password_hash: hash,
                     totp_secret: (*secret).clone(),
                     totp_step: step,
-                    recovery_codes: &hashes,
+                    recovery_codes: &codes,
                 },
                 &audit,
             )
@@ -942,7 +976,7 @@ impl Authenticator {
                 &TotpUpdate {
                     totp_secret: (*secret).clone(),
                     totp_step: step,
-                    recovery_codes: &hashes,
+                    recovery_codes: &codes,
                 },
                 &audit,
             )
@@ -976,7 +1010,7 @@ impl Authenticator {
         ctx: &RequestContext,
         a: &Authed,
     ) -> Result<RecoveryCodes, AuthError> {
-        let (codes, hashes) = recovery::generate(a.user.id)?;
+        let codes = recovery::generate()?;
         let audit = self.record(
             Actor::User(a.user.username.clone()),
             action::RECOVERY_ISSUE,
@@ -984,7 +1018,7 @@ impl Authenticator {
             Self::session_detail(ctx, &a.session).build(),
         );
         self.users
-            .replace_recovery_codes(a.user.id, a.session.auth_epoch, &hashes, &audit)
+            .replace_recovery_codes(a.user.id, a.session.auth_epoch, &codes, &audit)
             .map_err(epoch_err)?;
         Ok(codes)
     }
