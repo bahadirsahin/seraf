@@ -57,7 +57,7 @@ You need a Linux host with Docker, [cosign](https://github.com/sigstore/cosign/r
 **1. Download and verify the release.** Pick the version, then fetch three files from its [release page](https://github.com/bahadirsahin/seraf/releases):
 
 ```bash
-VERSION=0.1.0   # RECHECK: first published version
+VERSION=0.1.0   # the version you want to install
 BASE=https://github.com/bahadirsahin/seraf/releases/download/v$VERSION
 curl -fLO "$BASE/SHA256SUMS"
 curl -fLO "$BASE/SHA256SUMS.sigstore.json"
@@ -114,8 +114,10 @@ docker exec serafd /serafd token create runner-01
 bash run.sh install-cli --dest /usr/local/bin
 sudo seraf enroll --server ci.example.org:8443 --ca-pin sha256:<pin> --owner <ci-user>
 seraf status
-seraf get DB_PASSWORD
+seraf ls
 ```
+
+Secured values are not printed to a terminal. In a job, use `seraf run -- <command>` or pipe `seraf get NAME` into the tool that needs it.
 
 `--owner` is the account your jobs run as; it owns the credential files. As root, `enroll` requires it, and every parent directory of the config directory must belong to root and be closed to group and others (the default `/etc/seraf` is fine). `--ca-pin` (alias `--pin`) makes `seraf` talk only to a server whose CA matches the pin. Nothing is sent to a server that does not.
 
@@ -372,13 +374,12 @@ seraf is pre-1.0.
 | Milestone | Delivers | State |
 |---|---|---|
 | M1 | Encrypted store, `init` / `unseal` / `seal` / `status`, recovery key, `var` commands | done |
-| M2 | Internal CA, identities, rules and enrollment tokens, mTLS server, the `seraf` CLI | in progress |
+| M2 | Internal CA, identities, rules and enrollment tokens, mTLS server, the `seraf` CLI | done |
 | M3 · **v0.1.0** | First signed release, backup and restore, command-line management of variables | in progress |
 | M4 · v0.2.0 | Admin UI | planned |
 | M5 · v0.3.0 | Hardening, fuzzing, reproducible builds | planned |
 | M6 · **v1.0.0** | Stable API and storage format, generic OIDC job tokens for Bitbucket Pipelines and GitHub Actions, outside security review | planned |
 
-<!-- RECHECK: update the State column on the day v0.1.0 is tagged. -->
 
 -----
 
