@@ -35,7 +35,7 @@ The workflow starts with `permissions: {}`. No job uses a cache.
 
 | Job | Permissions | Also holds |
 |---|---|---|
-| `meta`, `deny`, `image` (amd64, arm64), `cli-macos`, `assemble` | `contents: read` (`meta` also `checks: read`) | nothing |
+| `meta`, `deny`, `image` (amd64, arm64), `cli-macos`, `assemble` | `contents: read` (`meta` also `checks: read` and `actions: read`, to tie "CI OK" to the `ci.yml` push run) | nothing |
 | `publish` | `contents: read`, `packages: write`, `id-token: write`, `attestations: write` | `DOCKERHUB_TOKEN`, as an environment variable in the login step only; `docker logout` at the end of the job |
 | `github-release` | `contents: write` | nothing |
 | `verify` | `contents: read`, `attestations: read` | nothing |
