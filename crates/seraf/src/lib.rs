@@ -1,12 +1,15 @@
 //! `seraf`: the Seraf CLI used on CI runners (ADRs 0010, 0017 and 0019).
 //!
-//! It reads variables from `serafd` over mutual TLS. This build has the read commands:
-//! `get`, `ls` and `status`, and `ui` (the tunnel to the admin UI).
+//! It reads variables from `serafd` over mutual TLS. This build has `enroll`, `renew`,
+//! `unenroll`, the read commands `get`, `ls` and `status`, and `ui` (the tunnel to the
+//! admin UI).
 //!
 //! * [`cli`] and [`commands`]: the command line and what each command does. A new command
 //!   is one variant of [`cli::Command`] and one arm of [`commands::dispatch`].
 //! * [`config`], [`credentials`] and [`context`]: `client.toml`, the key and certificate
 //!   of this machine, and finding the repository and environment.
+//! * [`input`], [`answer`] and [`files`]: reading the token, checking the server's answer
+//!   to `Enroll` and `Renew`, and writing the files atomically under a lock.
 //! * [`tls`], [`client`] and [`session`]: the connection to the server.
 //! * [`messages`] and [`exit`]: what is printed on failure and the exit code that goes
 //!   with it. [`output`]: where values go.
@@ -20,6 +23,7 @@
 // they compare with `assert!(a == b)` and fixed texts.
 #![cfg_attr(test, allow(clippy::manual_assert_eq, clippy::assert_is_empty))]
 
+pub mod answer;
 pub mod cli;
 pub mod client;
 pub mod commands;
@@ -28,7 +32,9 @@ pub mod context;
 pub mod credentials;
 pub mod env;
 pub mod exit;
+pub mod files;
 pub mod harden;
+pub mod input;
 pub mod messages;
 pub mod output;
 pub mod session;
@@ -47,10 +53,12 @@ use rustls_pki_types::UnixTime;
 pub use client::RetryPolicy;
 pub use env::Env;
 pub use harden::harden_process;
+pub use input::Input;
 pub use output::{Memory, Output, Stdout};
 
 use cli::Cli;
 use commands::Ctx;
+use messages::TOKEN_PREFIX;
 
 /// How a run is set up. The defaults are the real thing; tests change them.
 #[derive(Clone, Debug)]
@@ -61,6 +69,11 @@ pub struct Options {
     pub now: Option<UnixTime>,
     /// Whether CI platform presets are used to find the context.
     pub detect: bool,
+    /// Where `seraf enroll` reads the token from.
+    pub input: Input,
+    /// Makes the step with this number fail while files are written, as if the machine
+    /// had crashed there. For tests of crash safety.
+    pub fail_write_at: Option<usize>,
 }
 
 impl Default for Options {
@@ -69,6 +82,8 @@ impl Default for Options {
             retry: RetryPolicy::default(),
             now: None,
             detect: true,
+            input: Input::Process,
+            fail_write_at: None,
         }
     }
 }
@@ -79,6 +94,39 @@ impl Options {
     pub fn now(&self) -> UnixTime {
         self.now.unwrap_or_else(UnixTime::now)
     }
+}
+
+/// Hides every enrollment token in `text`.
+fn redact_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(TOKEN_PREFIX) {
+        out.push_str(&rest[..at]);
+        out.push_str("[token removed]");
+        let tail = &rest[at..];
+        let end = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The text of a usage error. A usage error repeats the argument it did not understand,
+/// and a token must never be repeated: it would reach a terminal scrollback or a CI log.
+/// So an argument that `enroll` does not know is not shown at all, and a token anywhere
+/// else is cut out.
+fn usage_text(error: &clap::Error, enrolling: bool) -> String {
+    if enrolling
+        && matches!(
+            error.kind(),
+            ErrorKind::UnknownArgument | ErrorKind::TooManyValues | ErrorKind::InvalidSubcommand
+        )
+    {
+        return "error: an argument of `seraf enroll` was not understood, and it is not shown in case it is a token: a token on the command line is visible to other users and stays in shell history, so type it when asked, or pipe it in with --token-stdin\n\nFor more information, try '--help'.\n".to_owned();
+    }
+    redact_tokens(&error.render().to_string())
 }
 
 /// Runs `seraf` with `args` (the first is the program name) and returns the exit code.
@@ -95,10 +143,11 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = match Cli::try_parse_from(args) {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(e) => {
-            let text = e.render().to_string();
+            let text = usage_text(&e, args.iter().any(|a| a == "enroll"));
             return if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
                 match out.write_all(text.as_bytes()) {
                     Ok(()) => exit::OK,

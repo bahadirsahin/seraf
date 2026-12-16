@@ -18,11 +18,13 @@ use std::time::Duration;
 use hyper_util::rt::TokioIo;
 use rustls::{AlertDescription, CertificateError, ClientConfig};
 use seraf_core::Context;
+use seraf_proto::v1::enrollment_service_client::EnrollmentServiceClient;
 use seraf_proto::v1::identity_service_client::IdentityServiceClient;
 use seraf_proto::v1::variable_service_client::VariableServiceClient;
 use seraf_proto::v1::{
-    Context as WireContext, GetStatusRequest, GetStatusResponse, GetVariableRequest,
-    ListVariableNamesRequest, Variable, VariableInfo,
+    Context as WireContext, EnrollRequest, EnrollResponse, GetStatusRequest, GetStatusResponse,
+    GetVariableRequest, ListVariableNamesRequest, RenewRequest, RenewResponse, UnenrollRequest,
+    Variable, VariableInfo,
 };
 use seraf_proto::{
     API_REVISION, HEADER_API_REVISION, HEADER_CLIENT_VERSION, HEADER_SERVER_VERSION,
@@ -463,6 +465,56 @@ impl Session {
     fn identities(&self) -> IdentityServiceClient<Intercepted> {
         IdentityServiceClient::with_interceptor(self.channel.clone(), Headers)
             .max_decoding_message_size(MAX_RESPONSE_BYTES)
+    }
+
+    fn enrollment(&self) -> EnrollmentServiceClient<Intercepted> {
+        EnrollmentServiceClient::with_interceptor(self.channel.clone(), Headers)
+            .max_decoding_message_size(MAX_RESPONSE_BYTES)
+    }
+
+    /// `Enroll`: the token and the request for a certificate. The request is consumed,
+    /// and its token is wiped when it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// The failure to show, with its exit code.
+    pub async fn enroll(&self, request: EnrollRequest) -> Result<EnrollResponse, Failure> {
+        let response = self
+            .enrollment()
+            .enroll(request)
+            .await
+            .map_err(|s| self.fail(&s, &self.call))?;
+        check_server_revision(response.metadata())?;
+        Ok(response.into_inner())
+    }
+
+    /// `Renew`: a request for a certificate for a new key.
+    ///
+    /// # Errors
+    ///
+    /// The failure to show, with its exit code.
+    pub async fn renew(&self, csr: Vec<u8>) -> Result<RenewResponse, Failure> {
+        let response = self
+            .identities()
+            .renew(RenewRequest { csr })
+            .await
+            .map_err(|s| self.fail(&s, &self.call))?;
+        check_server_revision(response.metadata())?;
+        Ok(response.into_inner())
+    }
+
+    /// `Unenroll`: the server revokes this machine's certificates.
+    ///
+    /// # Errors
+    ///
+    /// The failure to show, with its exit code.
+    pub async fn unenroll(&self) -> Result<(), Failure> {
+        let response = self
+            .identities()
+            .unenroll(UnenrollRequest {})
+            .await
+            .map_err(|s| self.fail(&s, &self.call))?;
+        check_server_revision(response.metadata())
     }
 
     /// The failure for a gRPC error, with what the response headers say about the server.

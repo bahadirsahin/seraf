@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::context::Flags;
 
@@ -56,10 +56,19 @@ impl Cli {
     }
 }
 
-/// The commands. More arrive with later pull requests (ADR 0019): `enroll`, `renew`,
-/// `unenroll`, `run` and `export`.
+/// The commands. `run` and `export` arrive with the next pull request (ADR 0019).
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Enroll this machine: generate a key, send the token and a certificate request, and
+    /// write the credentials.
+    ///
+    /// The token is read from the terminal, or from standard input with --token-stdin. It
+    /// is never accepted as an argument or from the environment.
+    Enroll(EnrollArgs),
+    /// Replace this machine's certificate when its renewal is due.
+    Renew(RenewArgs),
+    /// Revoke this machine's certificates on the server and delete the local files.
+    Unenroll,
     /// Write one value to standard output, exactly as stored.
     Get(GetArgs),
     /// List the names, scopes and versions of the variables this machine can read.
@@ -73,6 +82,56 @@ pub enum Command {
     /// The local port is reachable by other users of this machine, like any `ssh -L`; the
     /// UI's own sign-in and session checks still apply (ADR 0020).
     Ui(UiArgs),
+}
+
+/// The key types `seraf enroll` can generate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum KeyType {
+    /// ECDSA P-384 (the default).
+    P384,
+    /// ECDSA P-256, for keys that live in hardware that cannot do P-384.
+    P256,
+}
+
+/// Arguments of `seraf enroll`.
+#[derive(Debug, Args)]
+pub struct EnrollArgs {
+    /// The server: `HOST` or `HOST:PORT` (port 8443 if left out).
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub server: String,
+
+    /// The pin of the server's CA, `sha256:` and 64 hex digits, as `serafd token create`
+    /// prints it. Nothing is sent to a server that does not match.
+    #[arg(long, alias = "pin", value_name = "sha256:HEX")]
+    pub ca_pin: String,
+
+    /// Read the token from standard input instead of the terminal.
+    #[arg(long)]
+    pub token_stdin: bool,
+
+    /// The account that jobs run as; it owns the files. Required as root.
+    #[arg(long, value_name = "USER")]
+    pub owner: Option<String>,
+
+    /// The repository to write to `client.toml` as the default.
+    #[arg(long, value_name = "REPOSITORY")]
+    pub default_repo: Option<String>,
+
+    /// The environment to write to `client.toml` as the default.
+    #[arg(long, value_name = "ENVIRONMENT")]
+    pub default_env: Option<String>,
+
+    /// The key type to generate.
+    #[arg(long, value_enum, default_value = "p384", value_name = "TYPE")]
+    pub key_type: KeyType,
+}
+
+/// Arguments of `seraf renew`.
+#[derive(Debug, Args)]
+pub struct RenewArgs {
+    /// Renew even though renewal is not due yet.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Arguments of `seraf get`.
