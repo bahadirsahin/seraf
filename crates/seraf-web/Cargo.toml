@@ -52,5 +52,10 @@ tower = { workspace = true, features = ["util"] }
 sha2.workspace = true
 tempfile.workspace = true
 
+# The server that tests/ui drives. Test tooling: never built without test-util.
+[[example]]
+name = "ui_fixture"
+required-features = ["test-util"]
+
 [lints]
 workspace = true

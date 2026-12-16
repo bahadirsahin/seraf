@@ -1,24 +1,24 @@
 <main id="main" class="content">
-<div class="head"><div><h1>Account</h1><p class="muted">{{ username }}, role {{ role }}</p></div></div>{% include "notice.html" %}
+<div class="head"><div><h1>Account</h1><p class="muted">{{ username }}, role {{ role }}</p></div></div>{% include "notice.html" %}{% include "confirmation.html" %}
 {% if low_codes %}<div class="notice warn" role="note">Only {{ codes_left }} recovery codes are left. Make a new set below.</div>{% endif %}
 <h2>Change password</h2>
-<form class="form-narrow gap" method="post" action="/account/password" hx-post="/account/password" hx-target="main" hx-swap="outerHTML">
-<div class="field"><label for="cp">Current password</label><input id="cp" name="current_password" type="password" autocomplete="current-password" required></div>
-<div class="field"><label for="cc">6-digit code</label><input id="cc" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></div>
-<div class="field"><label for="np">New password</label><input id="np" name="new_password" type="password" autocomplete="new-password" minlength="12" required><div class="hint">At least 12 characters. You are signed out everywhere else.</div></div>
-<div class="field"><label for="nc">Confirm new password</label><input id="nc" name="confirm_password" type="password" autocomplete="new-password" minlength="12" required></div>
+<form class="form-narrow gap" method="post" action="/account/password" hx-post="/account/password" hx-target="main" hx-swap="outerHTML">{% let errors = pw_errors %}{% include "error_summary.html" %}
+<div class="field"><label for="cp">Current password</label>{% if let Some(m) = pw_errors.message("cp") %}<p class="error-message" id="cp-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}<input id="cp" name="current_password" type="password" autocomplete="current-password" required{{ pw_errors.attrs("cp", "") }}></div>
+<div class="field"><label for="cc">6-digit code</label>{% if let Some(m) = pw_errors.message("cc") %}<p class="error-message" id="cc-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}<input id="cc" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required{{ pw_errors.attrs("cc", "") }}></div>
+<div class="field"><label for="np">New password</label>{% if let Some(m) = pw_errors.message("np") %}<p class="error-message" id="np-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}<input id="np" name="new_password" type="password" autocomplete="new-password" minlength="12" required{{ pw_errors.attrs("np", "nph") }}><div class="hint" id="nph">At least 12 characters. You are signed out everywhere else.</div></div>
+<div class="field"><label for="nc">Confirm new password</label>{% if let Some(m) = pw_errors.message("nc") %}<p class="error-message" id="nc-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}<input id="nc" name="confirm_password" type="password" autocomplete="new-password" minlength="12" required{{ pw_errors.attrs("nc", "") }}></div>
 <button class="btn primary" type="submit">Change password</button></form>
 <h2 class="gap">Recovery codes</h2>
 <p class="muted">{{ codes_left }} of 10 codes left. Making a new set replaces all old codes. Asks for your password and a fresh code.</p>
-<form class="form-narrow" method="post" action="/account/recovery-codes" hx-post="/account/recovery-codes" hx-target="main" hx-swap="outerHTML">
-<div class="field"><label for="rp">Password</label><input id="rp" name="password" type="password" autocomplete="current-password" required></div>
-<div class="field"><label for="rc">6-digit code</label><input id="rc" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></div>
+<form class="form-narrow" method="post" action="/account/recovery-codes" hx-post="/account/recovery-codes" hx-target="main" hx-swap="outerHTML">{% let errors = codes_errors %}{% include "error_summary.html" %}
+<div class="field"><label for="rp">Password</label>{% if let Some(m) = codes_errors.message("rp") %}<p class="error-message" id="rp-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}<input id="rp" name="password" type="password" autocomplete="current-password" required{{ codes_errors.attrs("rp", "") }}></div>
+<div class="field"><label for="rc">6-digit code</label>{% if let Some(m) = codes_errors.message("rc") %}<p class="error-message" id="rc-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}<input id="rc" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required{{ codes_errors.attrs("rc", "") }}></div>
 <button class="btn outline" type="submit">Make new recovery codes</button></form>
 <h2 class="gap">Authenticator</h2>
 <p class="muted">Set up a new two-factor key, for example for a new phone. Asks for your password and a fresh code.</p>
-<form class="form-narrow" method="post" action="/account/totp" hx-post="/account/totp" hx-target="main" hx-swap="outerHTML">
-<div class="field"><label for="tp">Password</label><input id="tp" name="password" type="password" autocomplete="current-password" required></div>
-<div class="field"><label for="tc">6-digit code</label><input id="tc" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></div>
+<form class="form-narrow" method="post" action="/account/totp" hx-post="/account/totp" hx-target="main" hx-swap="outerHTML">{% let errors = totp_errors %}{% include "error_summary.html" %}
+<div class="field"><label for="tp">Password</label>{% if let Some(m) = totp_errors.message("tp") %}<p class="error-message" id="tp-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}<input id="tp" name="password" type="password" autocomplete="current-password" required{{ totp_errors.attrs("tp", "") }}></div>
+<div class="field"><label for="tc">6-digit code</label>{% if let Some(m) = totp_errors.message("tc") %}<p class="error-message" id="tc-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}<input id="tc" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required{{ totp_errors.attrs("tc", "") }}></div>
 <button class="btn outline" type="submit">Set up a new key</button></form>
 <h2 class="gap">Sessions</h2>
 <form method="post" action="/account/sessions/revoke-others" hx-post="/account/sessions/revoke-others" hx-target="main" hx-swap="outerHTML"><button class="btn outline" type="submit">Sign out my other sessions</button></form>

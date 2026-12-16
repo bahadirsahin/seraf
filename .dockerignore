@@ -7,3 +7,6 @@
 !crates
 !proto
 **/target
+**/node_modules
+**/test-results
+**/report

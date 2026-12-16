@@ -1,5 +1,5 @@
 <main id="main" class="content">
-<div class="head"><div><h1>Variables</h1></div>{% if can_write %}<a class="btn primary" href="{{ add_href }}">Add variable</a>{% endif %}</div>{% include "notice.html" %}<div class="tabs" role="tablist" aria-label="Scope">
+<div class="head"><div><h1>Variables</h1></div>{% if can_write %}<a class="btn primary" href="{{ add_href }}">Add variable</a>{% endif %}</div>{% include "notice.html" %}{% include "confirmation.html" %}<div class="tabs" role="tablist" aria-label="Scope">
 {% for t in tabs %}<a role="tab" aria-selected="{{ t.selected }}" href="{{ t.href }}">{{ t.label }}</a>
 {% endfor %}</div>
 <form class="filters" method="get" action="/variables" role="search"><input type="hidden" name="scope" value="{{ scope }}">

@@ -1,0 +1,206 @@
+//! The server that the browser checks in `tests/ui` drive. Test tooling only: it needs the
+//! `test-util` feature, so no release build contains it.
+//!
+//! It serves the real UI router over TCP on 127.0.0.1, on top of in-memory stores and a manual
+//! clock, with a few seeded repositories and variables. Users are made through a control port
+//! (also 127.0.0.1), because the UI itself has no user management (ADR 0020). Passwords and
+//! TOTP keys are random per run and never leave this process except in the control reply.
+//!
+//! Usage: `ui_fixture <app-port> <control-port>`
+//!
+//! Control (POST unless noted):
+//! - `GET /clock` returns the manual clock, Unix seconds.
+//! - `/advance?secs=N` moves it forward.
+//! - `/user?name=ada&role=admin` makes a user with a temporary password and returns it.
+//! - `/store?status=sealed|uninitialized|unsealed` changes what the store reports.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Extension, Router};
+use seraf_auth::audit::Actor;
+use seraf_auth::clock::{Clock, ManualClock};
+use seraf_auth::memory::{MemoryAudit, MemoryUserStore};
+use seraf_auth::password::PasswordParams;
+use seraf_auth::session::MemorySessionStore;
+use seraf_auth::{AuthConfig, Authenticator, Role, Username};
+use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
+use seraf_web::{
+    AppState, MemoryVariables, PeerInfo, RepositoryEntry, SecuredChoice, StoreStatus, TargetRef,
+    VariableStore, router,
+};
+
+/// Fixed start, so that every date on a screen is the same in every run.
+const T0: i64 = 1_700_000_010;
+
+#[derive(Clone)]
+struct Control {
+    auth: Arc<Authenticator>,
+    clock: Arc<ManualClock>,
+    vars: Arc<MemoryVariables>,
+}
+
+fn seed(vars: &MemoryVariables) {
+    let slug = |s: &str| RepositorySlug::new(s).unwrap();
+    let env = |s: &str| EnvironmentName::new(s).unwrap();
+    for (repo, envs) in [
+        ("payments", vec!["staging", "prod"]),
+        ("website", vec!["prod"]),
+    ] {
+        vars.add_repository(RepositoryEntry {
+            slug: slug(repo),
+            environments: envs.into_iter().map(env).collect(),
+        });
+    }
+    let rows: [(TargetRef, &str, &str, bool); 6] = [
+        (TargetRef::Global, "REGION", "eu-central-1", false),
+        (TargetRef::Global, "LOG_LEVEL", "info", false),
+        (
+            TargetRef::Global,
+            "REGISTRY_TOKEN",
+            "fixture-secret-1",
+            true,
+        ),
+        (
+            TargetRef::Repository(slug("payments")),
+            "DB_HOST",
+            "db.internal",
+            false,
+        ),
+        (
+            TargetRef::Repository(slug("payments")),
+            "DB_PASSWORD",
+            "fixture-secret-2",
+            true,
+        ),
+        (
+            TargetRef::Environment(slug("payments"), env("prod")),
+            "API_KEY",
+            "fixture-secret-3",
+            true,
+        ),
+    ];
+    for (target, name, value, secured) in rows {
+        vars.set(
+            &Actor::Container,
+            &target,
+            &VariableName::new(name).unwrap(),
+            Some(&SecretValue::new(value.to_owned()).unwrap()),
+            if secured {
+                SecuredChoice::Secured
+            } else {
+                SecuredChoice::Plain
+            },
+        )
+        .unwrap();
+    }
+}
+
+async fn now(State(c): State<Control>) -> String {
+    c.clock.now().to_string()
+}
+
+async fn advance(State(c): State<Control>, Query(q): Query<HashMap<String, String>>) -> StatusCode {
+    match q.get("secs").and_then(|s| s.parse::<i64>().ok()) {
+        Some(n) if (0..=86_400).contains(&n) => {
+            c.clock.advance(n);
+            StatusCode::NO_CONTENT
+        }
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+async fn user(
+    State(c): State<Control>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<String, StatusCode> {
+    let name = q
+        .get("name")
+        .and_then(|n| Username::parse(n).ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let role = q
+        .get("role")
+        .and_then(|r| r.parse::<Role>().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let (_, temp) = c
+        .auth
+        .add_user(&name, role, 86_400)
+        .map_err(|_| StatusCode::CONFLICT)?;
+    Ok(temp.to_string())
+}
+
+async fn store(State(c): State<Control>, Query(q): Query<HashMap<String, String>>) -> StatusCode {
+    let status = match q.get("status").map(String::as_str) {
+        Some("sealed") => StoreStatus::Sealed,
+        Some("uninitialized") => StoreStatus::Uninitialized,
+        Some("unsealed") => StoreStatus::Unsealed,
+        _ => return StatusCode::BAD_REQUEST,
+    };
+    c.vars.set_status(status);
+    StatusCode::NO_CONTENT
+}
+
+fn port_arg(n: usize) -> u16 {
+    std::env::args()
+        .nth(n)
+        .and_then(|s| s.parse().ok())
+        .expect("usage: ui_fixture <app-port> <control-port>")
+}
+
+#[tokio::main]
+async fn main() {
+    let (app_port, control_port) = (port_arg(1), port_arg(2));
+    let audit = Arc::new(MemoryAudit::new());
+    let users = Arc::new(MemoryUserStore::new(audit.clone()));
+    let sessions = Arc::new(MemorySessionStore::new());
+    let clock = Arc::new(ManualClock::new(T0));
+    let auth = Arc::new(
+        Authenticator::new(
+            AuthConfig {
+                password_params: PasswordParams::insecure_for_tests(),
+                issuer: "Seraf".to_owned(),
+            },
+            users,
+            sessions,
+            audit.clone(),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let vars = Arc::new(MemoryVariables::new());
+    vars.set_now(T0);
+    seed(&vars);
+    let state = AppState {
+        auth: auth.clone(),
+        vars: vars.clone(),
+        audit: audit.clone(),
+        audit_reader: audit,
+        clock: clock.clone(),
+    };
+    let app = router(state).layer(Extension(ConnectInfo(PeerInfo { uid: Some(1000) })));
+    let ctl = Router::new()
+        .route("/clock", get(now))
+        .route("/advance", post(advance))
+        .route("/user", post(user))
+        .route("/store", post(store))
+        .with_state(Control { auth, clock, vars });
+    let local = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
+    let app_l = tokio::net::TcpListener::bind(local(app_port))
+        .await
+        .unwrap();
+    let ctl_l = tokio::net::TcpListener::bind(local(control_port))
+        .await
+        .unwrap();
+    println!("ui_fixture ready on 127.0.0.1:{app_port} (control {control_port})");
+    let a = axum::serve(app_l, app.into_make_service());
+    let c = axum::serve(ctl_l, ctl.into_make_service());
+    let (ra, rc) = tokio::join!(a, c);
+    ra.unwrap();
+    rc.unwrap();
+}

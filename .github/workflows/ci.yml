@@ -192,7 +192,7 @@ jobs:
           echo "${HADOLINT_SHA256}  $RUNNER_TEMP/hadolint" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/hadolint"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-      - run: hadolint --config .hadolint.yaml docker/Dockerfile
+      - run: hadolint --config .hadolint.yaml docker/Dockerfile crates/seraf-web/tests/ui/Dockerfile
 
   image:
     name: Container image (${{ matrix.os }})
@@ -231,6 +231,32 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/trivy" trivy
           echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"
       - run: scripts/image.sh check
+
+  ui:
+    name: UI checks (axe, keyboard, screenshots)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Builds the ui_fixture binary and the pinned Playwright image (digest in the Dockerfile);
+      # npm ci installs exactly package-lock.json, with no install scripts. The only network steps.
+      - run: scripts/ui.sh build
+      # No network but loopback, the repository mounted read-only. Same script as `just ui`.
+      - run: scripts/ui.sh run
+      - name: Keep the report and the screenshot diffs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-checks
+          path: target/ui-out
+          retention-days: 7
 
   secrets:
     name: Secret scan (gitleaks)
@@ -285,7 +311,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [fmt, clippy, test, msrv, deny, machete, typos, workflows, dockerfile, image, secrets]
+    needs: [fmt, clippy, test, msrv, deny, machete, typos, workflows, dockerfile, image, ui, secrets]
     runs-on: ubuntu-26.04
     permissions: {}
     steps:

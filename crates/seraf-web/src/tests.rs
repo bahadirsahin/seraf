@@ -313,6 +313,11 @@ async fn start_setup(env: &Env, name: &str, role: Role) -> Client {
 
 /// The whole first sign-in. Returns a client with a full session.
 async fn onboard(env: &Env, name: &str, role: Role) -> Client {
+    onboard_with_key(env, name, role).await.0
+}
+
+/// As [`onboard`], and the user's authenticator key.
+async fn onboard_with_key(env: &Env, name: &str, role: Role) -> (Client, TotpSecret) {
     let mut c = start_setup(env, name, role).await;
     let r = c
         .post(
@@ -336,7 +341,7 @@ async fn onboard(env: &Env, name: &str, role: Role) -> Client {
     env.clock.advance(30);
     let r = c.get(env, "/variables").await;
     assert_eq!(r.status, StatusCode::OK);
-    c
+    (c, secret)
 }
 
 trait NowSecs {
@@ -944,7 +949,7 @@ async fn security_headers_are_on_every_response() {
 #[tokio::test]
 async fn static_files_are_served_with_etag_and_nosniff() {
     let env = Env::new();
-    for f in ["htmx.min.js", "seraf.css", "favicon.svg"] {
+    for f in ["htmx.min.js", "tokens.css", "seraf.css", "favicon.svg"] {
         let r = env.send(get(&format!("/static/{f}"), None)).await;
         assert_eq!(r.status, StatusCode::OK, "{f}");
         assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
@@ -1309,7 +1314,7 @@ async fn setting_and_scoping_variables() {
         .await;
     assert_eq!(
         r.target(),
-        Some("/variables?scope=repository&repo=payments")
+        Some("/variables?scope=repository&repo=payments&done=saved&name=DB_URL")
     );
     let r = c
         .get(&env, "/variables?scope=repository&repo=payments")
@@ -1368,7 +1373,10 @@ async fn delete_needs_the_typed_key() {
             ],
         )
         .await;
-    assert_eq!(r.target(), Some("/variables?scope=global"));
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=global&done=deleted&name=OLD_KEY")
+    );
     assert!(env.vars.list(&TargetRef::Global).unwrap().is_empty());
     assert_eq!(
         env.vars.log().last(),
@@ -1824,4 +1832,567 @@ async fn a_slow_request_head_is_closed() {
     assert!(!String::from_utf8_lossy(&out).contains("200 OK"));
     let _ = tx.send(());
     server.await.unwrap().unwrap();
+}
+
+// ---- design tokens ----------------------------------------------------------------
+
+const TOKENS_CSS: &str = include_str!("../assets/tokens.css");
+const SERAF_CSS: &str = include_str!("../assets/seraf.css");
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::new();
+    let mut rest = css;
+    while let Some(i) = rest.find("/*") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 2..];
+        rest = rest.find("*/").map_or("", |j| &rest[j + 2..]);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The names in `var(--name` uses.
+fn css_uses(css: &str) -> std::collections::BTreeSet<String> {
+    css.match_indices("var(--")
+        .map(|(i, _)| {
+            css[i + 6..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect()
+        })
+        .collect()
+}
+
+/// The names in `--name:` definitions.
+fn css_defs(css: &str) -> std::collections::BTreeSet<String> {
+    css.match_indices("--")
+        .filter(|(i, _)| !css[..*i].ends_with("var("))
+        .filter_map(|(i, _)| {
+            let name: String = css[i + 2..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            css[i + 2 + name.len()..].starts_with(':').then_some(name)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn tokens_css_is_served_and_linked_before_seraf_css() {
+    let env = Env::new();
+    let r = env.send(get("/static/tokens.css", None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("content-type"), Some("text/css; charset=utf-8"));
+    assert_eq!(r.body, TOKENS_CSS);
+    let r = env.send(get("/login", None)).await;
+    let t = r
+        .body
+        .find("/static/tokens.css")
+        .expect("tokens.css linked");
+    let s = r.body.find("/static/seraf.css").expect("seraf.css linked");
+    assert!(t < s, "tokens first");
+}
+
+#[test]
+fn every_token_seraf_css_uses_is_defined_in_tokens_css() {
+    let seraf = strip_css_comments(SERAF_CSS);
+    let tokens = strip_css_comments(TOKENS_CSS);
+    let defined = css_defs(&tokens);
+    let used = css_uses(&seraf);
+    assert!(used.len() > 40, "parsed the uses: {}", used.len());
+    let missing: Vec<_> = used.difference(&defined).collect();
+    assert!(missing.is_empty(), "undefined tokens: {missing:?}");
+    let own: Vec<_> = css_uses(&tokens).difference(&defined).cloned().collect();
+    assert!(own.is_empty(), "tokens.css uses undefined tokens: {own:?}");
+    assert!(
+        css_defs(&seraf).is_empty(),
+        "seraf.css defines no custom properties"
+    );
+    // Both colour schemes define the same colour tokens.
+    let light = TOKENS_CSS.split("/* Colours, light. */").nth(1).unwrap();
+    let light = light.split("/* Colours, dark").next().unwrap();
+    let dark = TOKENS_CSS
+        .split("/* Colours, dark: by the system")
+        .nth(1)
+        .unwrap();
+    let light_names = css_defs(light);
+    let dark_names = css_defs(dark);
+    let missing_in_dark: Vec<_> = dark_names.difference(&light_names).collect();
+    assert!(missing_in_dark.is_empty(), "{missing_in_dark:?}");
+    for c in [
+        "bg",
+        "surface",
+        "text",
+        "muted",
+        "border",
+        "primary-bg",
+        "danger",
+        "focus",
+    ] {
+        assert!(dark_names.contains(c), "dark colour {c}");
+    }
+}
+
+#[test]
+fn seraf_css_has_no_raw_colours_or_sizes() {
+    let css = strip_css_comments(SERAF_CSS);
+    assert!(!css.contains('#') || !css.contains("#["), "sanity");
+    let bytes = css.as_bytes();
+    for (i, _) in css.match_indices('#') {
+        let hex = bytes[i + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_hexdigit())
+            .count();
+        assert!(
+            !(3..=8).contains(&hex),
+            "hex colour near {:?}",
+            &css[i..i + 8]
+        );
+    }
+    for f in ["rgb(", "rgba(", "hsl(", "hsla("] {
+        assert!(!css.contains(f), "{f}");
+    }
+    // A number followed by a length unit: only tokens.css may have those.
+    for unit in ["px", "em", "rem", "pt", "ch", "vw"] {
+        for (i, _) in css.match_indices(unit) {
+            let before = css[..i].chars().last();
+            let after = css[i + unit.len()..].chars().next();
+            let numeric = before.is_some_and(|c| c.is_ascii_digit() || c == '.');
+            let word_end = !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-');
+            assert!(
+                !(numeric && word_end),
+                "raw size near {:?}",
+                &css[i.saturating_sub(6)..i + 4]
+            );
+        }
+    }
+}
+
+// ---- error summaries and inline errors ----------------------------------------------
+
+/// The opening tag of the element with this id.
+fn tag_of<'a>(body: &'a str, id: &str) -> &'a str {
+    let i = body
+        .find(&format!(" id=\"{id}\""))
+        .unwrap_or_else(|| panic!("no element with id {id} in {body}"));
+    let start = body[..i].rfind('<').unwrap();
+    &body[start..i + body[i..].find('>').unwrap()]
+}
+
+/// Every id that an `aria-describedby` names exists in the page.
+fn assert_described_by_targets_exist(body: &str) {
+    for (i, _) in body.match_indices("aria-describedby=\"") {
+        let rest = &body[i + 18..];
+        for id in rest[..rest.find('"').unwrap()].split(' ') {
+            assert!(body.contains(&format!(" id=\"{id}\"")), "describedby {id}");
+        }
+    }
+}
+
+/// The page has an error summary linking to exactly these fields, and each field is marked.
+fn assert_error_summary(body: &str, fields: &[&str]) {
+    assert_eq!(body.matches("There is a problem").count(), 1, "{body}");
+    assert!(
+        body.contains("class=\"error-summary\" role=\"alert\""),
+        "{body}"
+    );
+    let summary = &body[body.find("class=\"error-summary\"").unwrap()..];
+    let summary = &summary[..summary.find("</ul>").unwrap()];
+    let links: Vec<&str> = summary
+        .match_indices("href=\"#")
+        .map(|(i, _)| &summary[i + 7..i + 7 + summary[i + 7..].find('"').unwrap()])
+        .collect();
+    assert_eq!(links, fields, "summary links");
+    for f in fields {
+        let tag = tag_of(body, f);
+        assert!(tag.contains("aria-invalid=\"true\""), "{f}: {tag}");
+        let d = tag
+            .split("aria-describedby=\"")
+            .nth(1)
+            .expect("describedby");
+        assert!(
+            d[..d.find('"').unwrap()]
+                .split(' ')
+                .any(|x| x == format!("{f}-error"))
+        );
+        let msg = tag_of(body, &format!("{f}-error"));
+        assert!(msg.contains("error-message"), "{msg}");
+    }
+    assert_eq!(
+        body.matches("aria-invalid").count(),
+        fields.len(),
+        "only the failing fields are marked"
+    );
+    assert_described_by_targets_exist(body);
+}
+
+#[tokio::test]
+async fn failed_sign_in_summary_is_generic_and_links_to_the_username_only() {
+    let env = Env::new();
+    onboard(&env, "gen", Role::Viewer).await;
+    for (path, extra) in [
+        ("/login", ("totp", "123456")),
+        ("/login/recovery", ("recovery_code", "AAAA-BBBB")),
+    ] {
+        let mut bodies = Vec::new();
+        for (u, p) in [("gen", "wrong password here"), ("nobody", PASSWORD)] {
+            let mut c = Client::anon();
+            let r = c
+                .post(
+                    &env,
+                    path,
+                    &[("username", u), ("password", p), (extra.0, extra.1)],
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{path}");
+            assert_error_summary(&r.body, &["u"]);
+            assert_eq!(
+                r.body.matches(GENERIC_LOGIN).count(),
+                2,
+                "summary and field"
+            );
+            // Neither password nor code is singled out.
+            for other in ["p", "c", "r"] {
+                if r.body.contains(&format!(" id=\"{other}\"")) {
+                    assert!(!tag_of(&r.body, other).contains("aria-invalid"));
+                }
+            }
+            bodies.push(r.body);
+        }
+        assert_eq!(
+            bodies[0], bodies[1],
+            "{path}: known and unknown names alike"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_is_a_notice_not_a_field_error() {
+    let env = Env::new();
+    let mut c = Client::anon();
+    let mut last = None;
+    for _ in 0..6 {
+        last = Some(
+            c.post(
+                &env,
+                "/login",
+                &[("username", "x"), ("password", "y"), ("totp", "")],
+            )
+            .await,
+        );
+    }
+    let r = last.unwrap();
+    assert!(r.body.contains("Too many attempts"), "{}", r.body);
+    assert!(!r.body.contains("There is a problem"));
+    // The disabled button has its reason on the page.
+    assert!(r.body.contains(" disabled>"));
+}
+
+#[tokio::test]
+async fn setup_forms_show_error_summaries() {
+    let env = Env::new();
+    let mut c = start_setup(&env, "sum", Role::Viewer).await;
+    let r = c
+        .post(
+            &env,
+            "/setup/password",
+            &[("new_password", "short"), ("confirm_password", "short")],
+        )
+        .await;
+    assert_error_summary(&r.body, &["b"]);
+    assert!(tag_of(&r.body, "b").contains("aria-describedby=\"bh b-error\""));
+    let r = c
+        .post(
+            &env,
+            "/setup/password",
+            &[("new_password", PASSWORD), ("confirm_password", "other")],
+        )
+        .await;
+    assert_error_summary(&r.body, &["c"]);
+    c.post(
+        &env,
+        "/setup/password",
+        &[("new_password", PASSWORD), ("confirm_password", PASSWORD)],
+    )
+    .await;
+    let page = c.get(&env, "/setup/totp").await;
+    assert_described_by_targets_exist(&page.body);
+    assert!(!page.body.contains("There is a problem"));
+    let r = c.post(&env, "/setup/totp", &[("totp", "000000")]).await;
+    assert_error_summary(&r.body, &["c"]);
+    assert!(r.body.contains("That code was not correct"));
+    // The key is shown again, not a new one.
+    let now = env.clock.now_secs();
+    assert_eq!(
+        totp::current_code(&secret_from_page(&page.body), now),
+        totp::current_code(&secret_from_page(&r.body), now)
+    );
+    let code = totp::current_code(&secret_from_page(&page.body), env.clock.now_secs());
+    let r = c.post(&env, "/setup/totp", &[("totp", &code)]).await;
+    // The new key is confirmed, with the next step.
+    assert!(r.body.contains("Two-factor key saved"), "{}", r.body);
+    assert!(r.body.contains("role=\"status\""));
+    let r = c.post(&env, "/setup/recovery-codes/confirm", &[]).await;
+    assert_error_summary(&r.body, &["s"]);
+    assert!(!r.body.contains("Two-factor key saved"));
+}
+
+#[tokio::test]
+async fn variable_edit_errors_name_the_failing_field() {
+    let env = Env::new();
+    put(&env, "SEALED_ONE", "v", true);
+    let mut c = onboard(&env, "vedit", Role::Editor).await;
+    let page = c.get(&env, "/variables/edit?scope=global").await;
+    assert_described_by_targets_exist(&page.body);
+    assert!(!page.body.contains("There is a problem"));
+    let cases: [(&[(&str, &str)], &str); 5] = [
+        (&[("key", "1BAD"), ("value", "x")], "k"),
+        (
+            &[
+                ("key", "NEW_ONE"),
+                ("scope", "repository"),
+                ("repo", "!!"),
+                ("value", "x"),
+            ],
+            "r",
+        ),
+        (
+            &[
+                ("key", "NEW_ONE"),
+                ("scope", "environment"),
+                ("repo", "ok"),
+                ("env", "!!"),
+                ("value", "x"),
+            ],
+            "e",
+        ),
+        (
+            &[("key", "NEW_ONE"), ("scope", "nowhere"), ("value", "x")],
+            "sc",
+        ),
+        // A new variable needs a value.
+        (&[("key", "NEW_ONE"), ("scope", "global")], "v"),
+    ];
+    for (fields, id) in cases {
+        let r = c.post(&env, "/variables/set", fields).await;
+        assert_error_summary(&r.body, &[id]);
+    }
+    // A secured variable cannot be made plain again.
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &[("key", "SEALED_ONE"), ("value", "x"), ("scope", "global")],
+        )
+        .await;
+    assert_error_summary(&r.body, &["s"]);
+}
+
+#[tokio::test]
+async fn delete_confirm_mismatch_has_an_error_summary() {
+    let env = Env::new();
+    put(&env, "KEEP_ME", "v", false);
+    let mut c = onboard(&env, "delerr", Role::Editor).await;
+    let page = c
+        .get(&env, "/variables/delete?scope=global&name=KEEP_ME")
+        .await;
+    assert_described_by_targets_exist(&page.body);
+    let r = c
+        .post(
+            &env,
+            "/variables/delete",
+            &[("scope", "global"), ("key", "KEEP_ME"), ("confirm", "nope")],
+        )
+        .await;
+    assert_error_summary(&r.body, &["d"]);
+}
+
+#[tokio::test]
+async fn account_form_errors_go_to_the_form_that_failed() {
+    let env = Env::new();
+    let mut c = onboard(&env, "accerr", Role::Editor).await;
+    let page = c.get(&env, "/account").await;
+    assert_described_by_targets_exist(&page.body);
+    assert!(!page.body.contains("There is a problem"));
+    let code = ("totp", "000000");
+    let r = c
+        .post(
+            &env,
+            "/account/password",
+            &[
+                ("current_password", "wrong password!"),
+                code,
+                ("new_password", PASSWORD),
+                ("confirm_password", PASSWORD),
+            ],
+        )
+        .await;
+    assert_error_summary(&r.body, &["cp"]);
+    let r = c
+        .post(
+            &env,
+            "/account/password",
+            &[
+                ("current_password", PASSWORD),
+                code,
+                ("new_password", "short"),
+                ("confirm_password", "short"),
+            ],
+        )
+        .await;
+    assert_error_summary(&r.body, &["np"]);
+    assert!(tag_of(&r.body, "np").contains("aria-describedby=\"nph np-error\""));
+    let r = c
+        .post(
+            &env,
+            "/account/password",
+            &[
+                ("current_password", PASSWORD),
+                code,
+                ("new_password", PASSWORD),
+                ("confirm_password", "different one"),
+            ],
+        )
+        .await;
+    assert_error_summary(&r.body, &["nc"]);
+    for (path, id) in [("/account/recovery-codes", "rp"), ("/account/totp", "tp")] {
+        let r = c
+            .post(&env, path, &[("password", "wrong password!"), code])
+            .await;
+        assert_error_summary(&r.body, &[id]);
+        assert!(r.body.contains("The password or the code was wrong"));
+    }
+}
+
+// ---- confirmation pages -------------------------------------------------------------
+
+#[tokio::test]
+async fn saving_and_deleting_a_variable_is_confirmed_with_the_next_step() {
+    let env = Env::new();
+    let mut c = onboard(&env, "conf", Role::Editor).await;
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &[
+                ("key", "DB_PASSWORD"),
+                ("value", "hunter2-marker"),
+                ("secured", "on"),
+                ("scope", "global"),
+            ],
+        )
+        .await;
+    let to = r.target().unwrap().to_owned();
+    assert_eq!(to, "/variables?scope=global&done=saved&name=DB_PASSWORD");
+    let page = c.get(&env, &to).await;
+    assert!(
+        page.body.contains("<h2>Variable DB_PASSWORD saved</h2>"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("role=\"status\""));
+    assert!(page.body.contains("Add another variable"));
+    assert!(!page.body.contains("hunter2-marker"));
+    let r = c
+        .post(
+            &env,
+            "/variables/delete",
+            &[
+                ("scope", "global"),
+                ("key", "DB_PASSWORD"),
+                ("confirm", "DB_PASSWORD"),
+            ],
+        )
+        .await;
+    let page = c.get(&env, r.target().unwrap()).await;
+    assert!(page.body.contains("<h2>Variable DB_PASSWORD deleted</h2>"));
+    assert!(page.body.contains("Add a variable"));
+    // The panel is only for names that are valid keys and known words; nothing else is echoed.
+    for q in [
+        "done=saved&name=%3Cb%3Ex",
+        "done=other&name=DB_PASSWORD",
+        "done=saved",
+        "name=DB_PASSWORD",
+    ] {
+        let page = c.get(&env, &format!("/variables?scope=global&{q}")).await;
+        assert!(!page.body.contains("role=\"status\""), "{q}");
+        assert!(!page.body.contains("<b>x"), "{q}");
+    }
+}
+
+#[tokio::test]
+async fn changing_the_password_is_confirmed() {
+    let env = Env::new();
+    let (mut c, key) = onboard_with_key(&env, "chpw", Role::Editor).await;
+    env.clock.advance(30);
+    let code = totp::current_code(&key, env.clock.now_secs());
+    let new = "another long passphrase 42";
+    let r = c
+        .post(
+            &env,
+            "/account/password",
+            &[
+                ("current_password", PASSWORD),
+                ("totp", &code),
+                ("new_password", new),
+                ("confirm_password", new),
+            ],
+        )
+        .await;
+    assert_eq!(r.target(), Some("/account?done=password"), "{}", r.body);
+    let page = c.get(&env, "/account?done=password").await;
+    assert!(
+        page.body.contains("<h2>Password changed</h2>"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("role=\"status\""));
+    let page = c.get(&env, "/account?done=nonsense").await;
+    assert!(!page.body.contains("role=\"status\""));
+}
+
+#[tokio::test]
+async fn new_recovery_codes_are_confirmed() {
+    let env = Env::new();
+    let (mut c, key) = onboard_with_key(&env, "newcodes", Role::Editor).await;
+    env.clock.advance(30);
+    let code = totp::current_code(&key, env.clock.now_secs());
+    let r = c
+        .post(
+            &env,
+            "/account/recovery-codes",
+            &[("password", PASSWORD), ("totp", &code)],
+        )
+        .await;
+    assert_eq!(r.body.matches("<li>").count(), 10, "{}", r.body);
+    assert!(r.body.contains("<h2>New recovery codes created</h2>"));
+    assert!(r.body.contains("role=\"status\""));
+    assert!(r.body.contains("class=\"btn primary\" href=\"/account\""));
+}
+
+#[tokio::test]
+async fn a_new_two_factor_key_is_confirmed() {
+    let env = Env::new();
+    let (mut c, key) = onboard_with_key(&env, "newkey", Role::Editor).await;
+    env.clock.advance(30);
+    let code = totp::current_code(&key, env.clock.now_secs());
+    let r = c
+        .post(
+            &env,
+            "/account/totp",
+            &[("password", PASSWORD), ("totp", &code)],
+        )
+        .await;
+    assert_eq!(r.target(), Some("/setup/totp"), "{}", r.body);
+    let page = c.get(&env, "/setup/totp").await;
+    assert!(!page.body.contains("Two-factor key saved"));
+    env.clock.advance(30);
+    let code = totp::current_code(&secret_from_page(&page.body), env.clock.now_secs());
+    let r = c.post(&env, "/setup/totp", &[("totp", &code)]).await;
+    assert!(
+        r.body.contains("<h2>Two-factor key saved</h2>"),
+        "{}",
+        r.body
+    );
+    assert_eq!(r.body.matches("<li>").count(), 10);
 }

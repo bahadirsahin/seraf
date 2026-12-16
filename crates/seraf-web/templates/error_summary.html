@@ -1,0 +1,2 @@
+{% if !errors.is_empty() %}<div class="error-summary" role="alert" tabindex="-1" aria-labelledby="error-summary-title"><h2 id="error-summary-title">There is a problem</h2><ul>{% for e in errors.list %}<li><a href="#{{ e.field }}">{{ e.message }}</a></li>{% endfor %}</ul></div>
+{% endif %}
