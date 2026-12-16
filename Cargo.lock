@@ -767,6 +767,7 @@ dependencies = [
  "clap",
  "nix",
  "proptest",
+ "rusqlite",
  "seraf-store",
  "tempfile",
  "thiserror",
