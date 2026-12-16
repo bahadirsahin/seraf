@@ -384,6 +384,8 @@ pub struct PrincipalStatus {
     pub kind: IdentityKind,
     /// Its status.
     pub status: IdentityStatus,
+    /// When it enrolled, if it did.
+    pub enrolled_at: Option<i64>,
     /// When it expires, if it does.
     pub expires_at: Option<i64>,
     /// The serial of the certificate presented.

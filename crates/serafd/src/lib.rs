@@ -6,6 +6,7 @@
 //! (see ADRs 0015 and 0016).
 
 pub mod admin;
+pub mod api;
 pub mod ca;
 pub mod cli;
 pub mod commands;

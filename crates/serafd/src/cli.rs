@@ -579,6 +579,22 @@ pub struct ServeArgs {
     /// How much to log (to stderr).
     #[arg(long, value_enum, default_value_t = LogLevel::Info)]
     pub log_level: LogLevel,
+    /// The address of the runner API (gRPC over mTLS); it listens only while unsealed.
+    #[arg(long, value_name = "ADDR", default_value = crate::api::DEFAULT_LISTEN)]
+    pub listen: std::net::SocketAddr,
+    /// A DNS name or IP address runners use to reach the server; repeatable. The first
+    /// one is shown by `token create`.
+    #[arg(long = "server-name", value_name = "NAME", value_parser = parse_server_name)]
+    pub server_name: Vec<String>,
+}
+
+/// Checks a `--server-name`: a DNS name or an IP address.
+fn parse_server_name(raw: &str) -> Result<String, String> {
+    rustls_pki_types::ServerName::try_from(raw)
+        .map(|_| raw.to_owned())
+        .map_err(|_| {
+            format!("`{raw}` is not a DNS name or an IP address: pass the name runners connect to, for example ci.example.org")
+        })
 }
 
 /// Options shared by the client commands.
@@ -658,6 +674,35 @@ mod tests {
         assert_eq!(args.db, PathBuf::from("/data/seraf.db"));
         assert_eq!(args.socket, PathBuf::from("/run/serafd/control.sock"));
         assert_eq!(args.log_level, LogLevel::Info);
+        assert_eq!(args.listen, "0.0.0.0:8443".parse().unwrap());
+        assert!(args.server_name.is_empty());
+    }
+
+    #[test]
+    fn serve_takes_a_listen_address_and_repeated_server_names() {
+        let cli = Cli::try_parse_from([
+            "serafd",
+            "serve",
+            "--listen",
+            "127.0.0.1:9000",
+            "--server-name",
+            "ci.example.org",
+            "--server-name",
+            "10.0.0.7",
+        ])
+        .unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("not serve")
+        };
+        assert_eq!(args.listen, "127.0.0.1:9000".parse().unwrap());
+        assert_eq!(args.server_name, ["ci.example.org", "10.0.0.7"]);
+        for bad in [
+            "--server-name=not a name",
+            "--server-name=",
+            "--listen=nope",
+        ] {
+            assert!(Cli::try_parse_from(["serafd", "serve", bad]).is_err());
+        }
     }
 
     #[test]
