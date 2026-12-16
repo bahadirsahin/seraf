@@ -18,7 +18,9 @@ use seraf_store::{Store, StoreError, Target};
 fn populated() -> (tempfile::TempDir, std::path::PathBuf) {
     let (dir, path) = new_db();
     let store = Store::open(&path).unwrap();
-    store.initialize(&pass(), common::params()).unwrap();
+    store
+        .initialize(&pass(), &common::recovery(), common::params())
+        .unwrap();
     store
         .set_variable(&Target::Workspace, &name("A"), &val("value-a"), false)
         .unwrap();
@@ -344,7 +346,9 @@ fn deleting_rows_is_not_detected_either() {
 fn two_of_each() -> (tempfile::TempDir, std::path::PathBuf) {
     let (dir, path) = new_db();
     let store = Store::open(&path).unwrap();
-    store.initialize(&pass(), common::params()).unwrap();
+    store
+        .initialize(&pass(), &common::recovery(), common::params())
+        .unwrap();
     let web = store.ensure_repository(&slug("web")).unwrap();
     let other = store.ensure_repository(&slug("other")).unwrap();
     for (repo, value) in [(&web, "r-web"), (&other, "r-other")] {
@@ -419,7 +423,9 @@ fn a_missing_current_version_of_a_secured_winner_fails_closed() {
     let (_dir, path) = new_db();
     {
         let store = Store::open(&path).unwrap();
-        store.initialize(&pass(), common::params()).unwrap();
+        store
+            .initialize(&pass(), &common::recovery(), common::params())
+            .unwrap();
         let web = store.ensure_repository(&slug("web")).unwrap();
         let prod = store.ensure_environment(&web, &env("prod")).unwrap();
         store

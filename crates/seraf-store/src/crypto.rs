@@ -14,7 +14,7 @@ use seraf_core::MAX_VALUE_LEN;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::aad::{FORMAT_V1, data_key_aad, master_key_aad, value_aad};
+use crate::aad::{FORMAT_V1, data_key_aad, master_key_aad, recovery_wrap_aad, value_aad};
 use crate::error::StoreError;
 use crate::kdf::{KdfParams, Kek};
 
@@ -120,13 +120,7 @@ fn wrap_master_key_with(
     nonce: &[u8; NONCE_LEN],
 ) -> Result<Vec<u8>, StoreError> {
     let aad = master_key_aad(mk.id, params, salt)?;
-    let mut buf = Zeroizing::new(Vec::with_capacity(WRAPPED_MASTER_KEY_LEN));
-    buf.push(FORMAT_V1);
-    buf.extend_from_slice(nonce);
-    buf.extend_from_slice(mk.key.expose_secret());
-    let tag = encrypt_in_place(kek.key(), nonce, &aad, &mut buf[1 + NONCE_LEN..])?;
-    buf.extend_from_slice(&tag);
-    Ok(std::mem::take(&mut *buf))
+    wrap_key_v1(kek.key(), mk, &aad, nonce)
 }
 
 /// Unwraps a master key. Any failure to authenticate is [`StoreError::Integrity`].
@@ -135,6 +129,60 @@ pub(crate) fn unwrap_master_key(
     master_key_id: u32,
     params: KdfParams,
     salt: &[u8],
+    blob: &[u8],
+) -> Result<MasterKey, StoreError> {
+    let aad = master_key_aad(master_key_id, params, salt)?;
+    unwrap_key_v1(kek.key(), master_key_id, &aad, blob)
+}
+
+/// Wraps the master key under the recovery KEK (ADR 0016): the same 61-byte
+/// layout as the passphrase wrap, with its own AAD label.
+pub(crate) fn wrap_master_key_for_recovery(
+    rkek: &Kek,
+    mk: &MasterKey,
+) -> Result<Vec<u8>, StoreError> {
+    wrap_master_key_for_recovery_with(rkek, mk, &random()?)
+}
+
+fn wrap_master_key_for_recovery_with(
+    rkek: &Kek,
+    mk: &MasterKey,
+    nonce: &[u8; NONCE_LEN],
+) -> Result<Vec<u8>, StoreError> {
+    let aad = recovery_wrap_aad(mk.id)?;
+    wrap_key_v1(rkek.key(), mk, &aad, nonce)
+}
+
+/// Unwraps the recovery wrap. Failures are as for [`unwrap_master_key`].
+pub(crate) fn unwrap_master_key_for_recovery(
+    rkek: &Kek,
+    master_key_id: u32,
+    blob: &[u8],
+) -> Result<MasterKey, StoreError> {
+    let aad = recovery_wrap_aad(master_key_id)?;
+    unwrap_key_v1(rkek.key(), master_key_id, &aad, blob)
+}
+
+/// `0x01 | nonce (12) | ciphertext (32) | tag (16)`.
+fn wrap_key_v1(
+    kek: &[u8; KEY_LEN],
+    mk: &MasterKey,
+    aad: &[u8],
+    nonce: &[u8; NONCE_LEN],
+) -> Result<Vec<u8>, StoreError> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(WRAPPED_MASTER_KEY_LEN));
+    buf.push(FORMAT_V1);
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(mk.key.expose_secret());
+    let tag = encrypt_in_place(kek, nonce, aad, &mut buf[1 + NONCE_LEN..])?;
+    buf.extend_from_slice(&tag);
+    Ok(std::mem::take(&mut *buf))
+}
+
+fn unwrap_key_v1(
+    kek: &[u8; KEY_LEN],
+    master_key_id: u32,
+    aad: &[u8],
     blob: &[u8],
 ) -> Result<MasterKey, StoreError> {
     let [version, rest @ ..] = blob else {
@@ -150,10 +198,9 @@ pub(crate) fn unwrap_master_key(
     let (ciphertext, tag) = rest.split_at(KEY_LEN);
     let nonce = to_array::<NONCE_LEN>(nonce)?;
     let tag = to_array::<TAG_LEN>(tag)?;
-    let aad = master_key_aad(master_key_id, params, salt)?;
     let mut key = SecretBox::new(Box::new([0_u8; KEY_LEN]));
     key.expose_secret_mut().copy_from_slice(ciphertext);
-    decrypt_in_place(kek.key(), &nonce, &aad, key.expose_secret_mut(), &tag)?;
+    decrypt_in_place(kek, &nonce, aad, key.expose_secret_mut(), &tag)?;
     Ok(MasterKey {
         id: master_key_id,
         key,
@@ -396,6 +443,83 @@ mod tests {
             hex(&blob),
             "016666666666666666666666660799286cec68a40327760db1afa073e7436b11cd09531721454d1c08ffb0dd2eae8403ce0b249700b6d8f063453beae6"
         );
+    }
+
+    /// The key is bytes 0x00..=0x1f, the one of the recovery known-answer tests.
+    fn kat_recovery_kek() -> Kek {
+        let mut key = [0_u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = u8::try_from(i).unwrap();
+        }
+        crate::kdf::derive_recovery_kek(&key).unwrap()
+    }
+
+    // The recovery wrap has the layout of the passphrase wrap but its own KEK and AAD. The
+    // KEK (7e2969a9...) and the AAD (1373657261662f...) are cross-checked against Python's
+    // hashlib.blake2b in the `recovery` and `aad` tests; AES-GCM against the published vector.
+    // The expected bytes were computed once with this implementation and are pinned here.
+    #[test]
+    fn recovery_wrap_layout_known_answer() {
+        let rkek = kat_recovery_kek();
+        let blob =
+            wrap_master_key_for_recovery_with(&rkek, &fixed_mk(1, 0x55), &[0x66; 12]).unwrap();
+        assert_eq!(blob.len(), 61);
+        assert_eq!(blob[0], 1);
+        assert_eq!(&blob[1..13], &[0x66; 12]);
+        assert_eq!(
+            hex(&blob),
+            "0166666666666666666666666697705eedd16581ffe6af7634cded63c000cb7a3e051f2bd4c8917b1aced98476039a52ac0de9aa0ef8008d7a406111fe"
+        );
+        let back = unwrap_master_key_for_recovery(&rkek, 1, &blob).unwrap();
+        assert!(back.same_key(&fixed_mk(1, 0x55)));
+    }
+
+    #[test]
+    fn recovery_wrap_roundtrip_and_tamper() {
+        let mk = MasterKey::generate(3).unwrap();
+        let rkek = crate::kdf::derive_recovery_kek(&random().unwrap()).unwrap();
+        let blob = wrap_master_key_for_recovery(&rkek, &mk).unwrap();
+        assert_eq!(blob.len(), WRAPPED_MASTER_KEY_LEN);
+        let back = unwrap_master_key_for_recovery(&rkek, 3, &blob).unwrap();
+        assert!(back.same_key(&mk));
+        assert_eq!(back.id(), 3);
+
+        for i in 0..blob.len() {
+            for bit in 0..8 {
+                let mut bad = blob.clone();
+                bad[i] ^= 1 << bit;
+                let err = unwrap_master_key_for_recovery(&rkek, 3, &bad).unwrap_err();
+                if i == 0 {
+                    assert!(matches!(err, StoreError::UnsupportedFormat(_)), "byte 0");
+                } else {
+                    assert!(matches!(err, StoreError::Integrity), "byte {i} bit {bit}");
+                }
+            }
+        }
+        for len in 0..blob.len() {
+            assert!(unwrap_master_key_for_recovery(&rkek, 3, &blob[..len]).is_err());
+        }
+        let mut long = blob.clone();
+        long.push(0);
+        assert!(unwrap_master_key_for_recovery(&rkek, 3, &long).is_err());
+        // The master key id is bound.
+        assert!(unwrap_master_key_for_recovery(&rkek, 4, &blob).is_err());
+        // Another recovery key does not open it.
+        let other = crate::kdf::derive_recovery_kek(&random().unwrap()).unwrap();
+        assert!(unwrap_master_key_for_recovery(&other, 3, &blob).is_err());
+    }
+
+    #[test]
+    fn passphrase_and_recovery_wraps_are_not_interchangeable() {
+        let mk = MasterKey::generate(1).unwrap();
+        let params = KdfParams::insecure_for_tests();
+        let salt: [u8; 16] = random().unwrap();
+        // The same KEK on both sides, so only the AAD tells the wraps apart.
+        let kek = kek();
+        let passphrase_wrap = wrap_master_key(&kek, &mk, params, &salt).unwrap();
+        assert!(unwrap_master_key_for_recovery(&kek, 1, &passphrase_wrap).is_err());
+        let recovery_wrap = wrap_master_key_for_recovery(&kek, &mk).unwrap();
+        assert!(unwrap_master_key(&kek, 1, params, &salt, &recovery_wrap).is_err());
     }
 
     #[test]

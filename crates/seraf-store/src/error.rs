@@ -6,6 +6,7 @@
 use rusqlite::ErrorCode;
 
 use crate::passphrase::PassphraseError;
+use crate::recovery::RecoveryKeyError;
 
 /// Everything that can go wrong in the store.
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +30,15 @@ pub enum StoreError {
     /// The passphrase is not acceptable.
     #[error("invalid passphrase: {0}")]
     Passphrase(#[from] PassphraseError),
+    /// The recovery key does not match the store's.
+    #[error("wrong recovery key")]
+    WrongRecoveryKey,
+    /// The store has no recovery key.
+    #[error("the store has no recovery key")]
+    NoRecoveryKey,
+    /// The recovery key text is not acceptable.
+    #[error("invalid recovery key: {0}")]
+    RecoveryKey(#[from] RecoveryKeyError),
     /// The keystore row is malformed or was tampered with.
     #[error("the keystore is corrupt or was tampered with")]
     KeystoreCorrupt,

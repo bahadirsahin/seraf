@@ -225,7 +225,9 @@ fn securing_a_variable_reencrypts_its_whole_history() {
 
 fn reopen_new(path: &std::path::Path) -> Store {
     let store = Store::open(path).unwrap();
-    store.initialize(&pass(), common::params()).unwrap();
+    store
+        .initialize(&pass(), &common::recovery(), common::params())
+        .unwrap();
     store
 }
 
@@ -366,7 +368,9 @@ fn ensure_is_idempotent_and_environments_are_per_repository() {
 fn a_target_of_a_missing_repository_is_a_database_error() {
     let store = unsealed();
     let other = Store::open_in_memory().unwrap();
-    other.initialize(&pass(), common::params()).unwrap();
+    other
+        .initialize(&pass(), &common::recovery(), common::params())
+        .unwrap();
     // Ids are only meaningful in their own store; id 1 does not exist here.
     let foreign = other.ensure_repository(&slug("x")).unwrap();
     let r = store.set_variable(

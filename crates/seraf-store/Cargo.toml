@@ -16,6 +16,7 @@ test-util = []
 seraf-core.workspace = true
 aes-gcm.workspace = true
 argon2.workspace = true
+blake2.workspace = true
 getrandom.workspace = true
 rusqlite.workspace = true
 secrecy.workspace = true

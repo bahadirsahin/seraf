@@ -252,6 +252,7 @@ fn shutdown_seals_the_store_and_removes_the_socket() {
     store
         .initialize(
             &seraf_store::Passphrase::from_bytes(PW).unwrap(),
+            &seraf_store::RecoveryKey::generate().unwrap(),
             KdfParams::insecure_for_tests(),
         )
         .unwrap();
