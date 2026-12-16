@@ -14,7 +14,7 @@ Each file records one decision: the context, what was decided and what follows f
 | [0008](0008-bitbucket-style-variables-and-scopes.md) | Bitbucket-style variables and scopes | Superseded by 0017 |
 | [0009](0009-runner-enrollment-with-one-time-tokens.md) | Runner enrollment with one-time tokens | Accepted (amended by 0018 and 0019) |
 | [0010](0010-a-cli-for-runners-secrets-stay-out-of-argv-and-files.md) | A CLI for runners; secrets stay out of argv and files | Accepted (amended by 0019) |
-| [0011](0011-distribution-and-signing.md) | Distribution and signing | Accepted |
+| [0011](0011-distribution-and-signing.md) | Distribution and signing | Accepted (amended by 0021) |
 | [0012](0012-repository-practices.md) | Repository practices | Accepted |
 | [0013](0013-release-tags-are-created-locally-and-signed.md) | Release tags are created locally and signed | Accepted |
 | [0014](0014-container-image-build.md) | Container image build: native per-architecture builds on Alpine | Accepted |
@@ -24,3 +24,4 @@ Each file records one decision: the context, what was decided and what follows f
 | [0018](0018-internal-ca-and-runner-enrollment.md) | Internal CA and runner enrollment | Accepted |
 | [0019](0019-runner-api-and-identities.md) | Runner API and identities | Accepted (amends 0003, 0009, 0010) |
 | [0020](0020-admin-ui-and-operator-authentication.md) | Admin UI and operator authentication | Accepted (amends 0007) |
+| [0021](0021-release-and-supply-chain.md) | Release and supply chain | Accepted (amends 0011) |
