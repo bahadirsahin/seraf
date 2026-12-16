@@ -42,6 +42,9 @@ docker exec -it serafd /serafd unseal
 | `docker exec -it serafd /serafd passphrase reset` | Like `unseal --recovery`, but also works while the store is unsealed |
 | `docker exec -it serafd /serafd recovery rotate` | Creates or replaces the recovery key; needs an unsealed store and the passphrase |
 | `docker exec serafd /serafd recovery status` | Prints the recovery key's ID, `none`, `uninitialized` or `damaged` |
+| `docker exec -it serafd /serafd var set (--global \| --repo SLUG [--env NAME]) NAME` | Sets a variable; asks for the value twice (section 11). `docker exec -i ... --stdin` reads it from standard input |
+| `docker exec serafd /serafd var ls [--global \| --repo SLUG [--env NAME]]` | Lists variables (names and metadata, never values); alias `var list` |
+| `docker exec -it serafd /serafd var rm (--global \| --repo SLUG [--env NAME]) NAME` | Deletes a variable with all its versions; asks first unless `--yes`; alias `var delete` |
 
 `status` also warns on stderr when the store has no recovery key (or its record is damaged); the word it prints on stdout is unchanged.
 
@@ -54,10 +57,10 @@ Always run these as the image's own user (the default for `docker exec`). Do not
 | Code | Meaning |
 |---|---|
 | 0 | Success, including "already unsealed". For `status`: unsealed. For `recovery status`: a key is present. For `health`: the daemon answered |
-| 1 | Error or invalid state (for example `init` on an initialized store, `recovery rotate` on a sealed store, a store without a recovery key, an uninitialized store), cancelled, no terminal, bad request, the socket belongs to another user. For `recovery status`: the record is damaged. For `health`: the daemon did not answer in time |
-| 2 | Usage error (unknown command or option) |
-| 3 | Wrong passphrase or recovery key, passphrase rejected, entries did not match, the recovery key was not confirmed, or the connection was refused for the caller's user |
-| 4 | The daemon is not running. For `status`: also sealed or uninitialized. For `recovery status`: no key, or uninitialized |
+| 1 | Error or invalid state (for example `init` on an initialized store, `recovery rotate` on a sealed store, a store without a recovery key, an uninitialized store), cancelled, no terminal, bad request, the socket belongs to another user. For `var`: also not found, a conflict, an invalid or empty value, a listing that is too large. For `recovery status`: the record is damaged. For `health`: the daemon did not answer in time |
+| 2 | Usage error (unknown command or option; for `var`: a missing or conflicting scope, an invalid name, or a value on the command line) |
+| 3 | Wrong passphrase or recovery key, passphrase rejected, entries did not match (for `var set`: the two value entries), the recovery key was not confirmed, or the connection was refused for the caller's user |
+| 4 | The daemon is not running. For `status` and `var`: also sealed or uninitialized (unlike `recovery rotate`, which exits 1 for those states). For `recovery status`: no key, or uninitialized |
 
 A sealed server is healthy: the container stays up so that you can unseal it.
 
@@ -104,4 +107,32 @@ Only one process can open the database. Until a backup command exists, stop the 
 
 ## 10. Audit
 
-`init`, `unseal --recovery`, `passphrase reset`, `passphrase change` and `recovery rotate` (and failed attempts at them) are recorded in the `audit_log` table of the database and in the container log. Entries hold times, actions, outcomes and key IDs, never passphrases or keys. There is no reader before the admin UI; if you need one, copy the database and use `sqlite3`.
+`init`, `unseal --recovery`, `passphrase reset`, `passphrase change` and `recovery rotate` (and failed attempts at them) are recorded in the `audit_log` table of the database and in the container log. Entries hold times, actions, outcomes and key IDs, never passphrases or keys.
+
+Variable changes are recorded too, in the same transaction as the change: `variable.set` and `variable.delete` (the detail names the scope, repository, environment and variable name, plus the version and whether it is secured), and `repository.create` and `environment.create` (written only when something was created). Values are never recorded, and neither are failed attempts, which only reach the container log. There is no reader before the admin UI; if you need one, copy the database and use `sqlite3`.
+
+## 11. Variables
+
+`var set`, `var ls` and `var rm` manage variables in the three scopes: global, one repository, or one environment of a repository. The store must be unsealed.
+
+```sh
+# Type the value (asked twice, never shown):
+docker exec -it serafd /serafd var set --repo myapp --env production --create DB_PASSWORD
+
+# Read the value from standard input (note -i, not -it):
+docker exec -i serafd /serafd var set --repo myapp --stdin TLS_KEY < key.pem
+pass show myapp/db | docker exec -i serafd /serafd var set --repo myapp --env production --stdin DB_PASSWORD
+
+docker exec serafd /serafd var ls --repo myapp
+docker exec -it serafd /serafd var rm --repo myapp --env production DB_PASSWORD
+```
+
+- **Write-only.** There is no `var get`: values go in, and `var ls` shows names, scope, secured flag, version and time only.
+- **Secured by default.** A new variable is secured unless you pass `--plain`. Updating a variable keeps its flag. `--secured` makes a plain variable secured for good. A secured variable cannot be made plain (`--plain` is refused); delete it with `var rm` and set it again.
+- **Versions.** Each `set` adds a version. Old versions are kept until `var rm`, which deletes the variable with all its versions.
+- **The value is never an argument.** Anything after the name is refused with exit 2, and nothing is set. If it was a real secret, it is in your shell history and the process list: rotate it.
+- **`--stdin` is stored byte for byte**, a trailing newline included (an SSH key needs its final newline). `echo` adds one. To leave it out without putting the value on the command line, use `tr -d '\n' < file | docker exec -i serafd /serafd var set ... --stdin NAME`, or for a password manager `pass show x | head -n1 | tr -d '\n' | docker exec -i ...`; `var set` warns when the only newline is the last byte. `--stdin` refuses a terminal. A multi-line value pasted at the prompt is refused too, not cut to its first line: use `--stdin` for those.
+- **Limits.** A value is UTF-8 text without NUL characters, at most 64 KiB. An empty value is refused unless you pass `--allow-empty`, which catches a `docker exec` that forgot `-i`.
+- **Names are case-sensitive**, and `var set` refuses a repository or environment that does not exist (`myapp` and `MyApp` are different) unless you pass `--create`. There is no command to delete a repository or an environment yet.
+- **Before the prompt,** `var set` and `var rm` ask the daemon about the target, so a stopped daemon, a sealed store or a typo is reported before you type anything, and it prints what it is about to do (new or replacing version N, secured or plain).
+- **Delete temporary files** that held a value (`key.pem` above) when you are done; `shred` is not reliable on modern file systems, so prefer a `tmpfs` or a pipe.

@@ -107,6 +107,7 @@ fn actions(store: &Store) -> Vec<(String, AuditOutcome)> {
 
 #[test]
 fn init_writes_the_recovery_row_and_one_audit_entry() {
+    // `setup` also sets one variable, which is audited as well.
     let key = recovery();
     let (_dir, path) = setup(&key);
     assert_eq!(
@@ -119,11 +120,12 @@ fn init_writes_the_recovery_row_and_one_audit_entry() {
         RecoveryStatus::Present(key.id())
     );
     let events = store.audit_events(10).unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].action, "keystore.init");
-    assert_eq!(events[0].outcome, AuditOutcome::Success);
-    assert_eq!(events[0].actor, "container");
-    assert_eq!(events[0].detail, format!("recovery key {}", key.id()));
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].action, "variable.set");
+    assert_eq!(events[1].action, "keystore.init");
+    assert_eq!(events[1].outcome, AuditOutcome::Success);
+    assert_eq!(events[1].actor, "container");
+    assert_eq!(events[1].detail, format!("recovery key {}", key.id()));
 }
 
 #[test]
@@ -577,6 +579,7 @@ fn audit_entries_never_contain_secrets() {
             "recovery.rotate",
             "recovery.unseal",
             "recovery.unseal",
+            "variable.set",
             "keystore.init"
         ]
     );

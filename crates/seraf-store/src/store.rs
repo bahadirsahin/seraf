@@ -590,7 +590,7 @@ fn wrap_recovery_record(
 
 /// Folds the write-ahead log into the database and truncates it, so a replaced
 /// wrap does not stay in the live files. Best effort; a no-op in memory.
-fn checkpoint(conn: &Connection) {
+pub(crate) fn checkpoint(conn: &Connection) {
     let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
 

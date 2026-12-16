@@ -19,6 +19,7 @@ use super::peer::{PeerCred, is_authorized, own_euid, peer_cred};
 use super::protocol::{
     Request, Response, Status, WireRecovery, WireState, read_request, write_response,
 };
+use super::vars;
 
 /// The whole time a connection has to deliver its request, counted from accept.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -237,9 +238,14 @@ fn log_outcome(response: &Response, peer: PeerCred) {
 ///
 /// The response always carries the store's recovery state after the request.
 pub(crate) fn dispatch(store: &Store, kdf: KdfParams, req: Request) -> Response {
-    let response = match apply(store, kdf, req) {
-        Ok(message) => Response::new(Status::Ok, store.state().into(), message),
-        Err(err) => error_response(&err, store.state()),
+    let response = match req {
+        Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
+            vars::handle(store, req)
+        }
+        req => match apply(store, kdf, req) {
+            Ok(message) => Response::new(Status::Ok, store.state().into(), message),
+            Err(err) => error_response(&err, store.state()),
+        },
     };
     let recovery = recovery_state(store);
     response.with_recovery(recovery)
@@ -311,6 +317,10 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, StoreErr
                 Some(old) => format!("recovery key {old} replaced by {}", rotation.current),
                 None => format!("recovery key {} created", rotation.current),
             })
+        }
+        // Routed to `vars::handle` by `dispatch`.
+        Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
+            Err(StoreError::Integrity)
         }
     }
 }

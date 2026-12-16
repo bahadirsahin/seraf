@@ -1,7 +1,7 @@
 //! The `serafd` daemon and its control commands.
 //!
 //! `serafd serve` runs the daemon. `init`, `unseal`, `seal`, `status`,
-//! `health`, `passphrase` and `recovery` are clients of its control socket
+//! `health`, `passphrase`, `recovery` and `var` are clients of its control socket
 //! (see ADRs 0015 and 0016).
 
 pub mod cli;
@@ -11,11 +11,46 @@ pub mod harden;
 pub mod interactive;
 pub mod serve;
 pub mod tty;
+pub mod var;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
-pub use cli::{Cli, Command, PassphraseCommand, RecoveryCommand};
+pub use cli::{Cli, Command, PassphraseCommand, RecoveryCommand, VarCommand};
 pub use harden::harden_process;
+
+/// What is printed when the arguments of a `var` command do not parse. Clap
+/// would quote the offending argument, and a mistyped value could be one.
+const VAR_USAGE_ERROR: &str = "serafd: an argument was not recognised (not shown, as it may be \
+a secret); see `serafd var <command> --help`. Values are never taken from the command line; \
+if that was a real secret, it is now in your shell history and the process list: rotate it.";
+
+/// Parses the command line. On failure or for `--help` and `--version` the
+/// output is printed and the exit code to use is returned.
+///
+/// A failure in a `var` command never prints clap's message, which can quote a
+/// secret that was typed as an argument.
+///
+/// # Errors
+/// The exit code, after printing, when the process should exit instead of running.
+pub fn parse_args<I, T>(args: I) -> Result<Cli, ExitCode>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let is_var = args.get(1).is_some_and(|a| a == "var");
+    cli::try_parse_from(args).map_err(|e| {
+        use clap::error::ErrorKind;
+        if is_var && !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+            eprintln!("{VAR_USAGE_ERROR}");
+            ExitCode::from(var::EXIT_USAGE)
+        } else {
+            let _ = e.print();
+            ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2))
+        }
+    })
+}
 
 /// Runs the command line and returns the process exit code.
 pub fn run(cli: &Cli) -> ExitCode {
@@ -59,6 +94,11 @@ pub fn run(cli: &Cli) -> ExitCode {
             RecoveryCommand::Status(a) => {
                 commands::run_client(commands::Kind::RecoveryStatus, &a.socket)
             }
+        },
+        Command::Var { command } => match command {
+            VarCommand::Set(a) => var::run_set(a),
+            VarCommand::Ls(a) => var::run_ls(a),
+            VarCommand::Rm(a) => var::run_rm(a),
         },
     };
     ExitCode::from(code)

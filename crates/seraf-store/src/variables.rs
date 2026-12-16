@@ -13,9 +13,10 @@ use seraf_core::{EnvironmentName, RepositorySlug, Scope, SecretValue, VariableNa
 use zeroize::Zeroizing;
 
 use crate::aad::{VariableContext, scope_tag, variable_context};
+use crate::audit::{self, AuditOutcome, action};
 use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
-use crate::store::Store;
+use crate::store::{Store, checkpoint};
 
 /// A repository, as returned by [`Store::ensure_repository`]: its internal id
 /// together with the validated slug it was found or created by. The slug is
@@ -108,6 +109,52 @@ impl Target {
             _ => None,
         }
     }
+
+    /// The target in words: `global`, `repository myapp` or
+    /// `environment myapp/production`. Used in messages and audit details.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Global => "global".to_owned(),
+            Self::Repository(r) => format!("repository {}", r.slug),
+            Self::Environment(e) => format!("environment {}/{}", e.repository.slug, e.name),
+        }
+    }
+}
+
+/// What a write does with the `secured` flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecuredChoice {
+    /// An existing variable keeps its flag; a new one is secured.
+    Keep,
+    /// The variable is secured (a plain one is upgraded for good).
+    Secured,
+    /// The variable is plain; refused for an existing secured variable.
+    Plain,
+}
+
+/// What [`Store::put_variable`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetOutcome {
+    /// The version just written (1 for a new variable).
+    pub version: u32,
+    /// Whether the variable is secured now.
+    pub secured: bool,
+    /// Whether the variable did not exist before.
+    pub created: bool,
+    /// Whether an existing plain variable was made secured by this write.
+    pub newly_secured: bool,
+}
+
+/// A variable's metadata with the repository and environment it lives in.
+#[derive(Debug, Clone)]
+pub struct ListedVariable {
+    /// The repository slug; `None` for a global variable.
+    pub repository: Option<RepositorySlug>,
+    /// The environment name; `None` for global and repository variables.
+    pub environment: Option<EnvironmentName>,
+    /// The variable itself, without its value.
+    pub info: VariableInfo,
 }
 
 /// A decrypted variable. `Debug` never shows the value.
@@ -377,16 +424,25 @@ impl Store {
     /// [`StoreError::Sealed`] or [`StoreError::NotInitialized`] unless unsealed.
     pub fn ensure_repository(&self, slug: &RepositorySlug) -> Result<RepositoryId, StoreError> {
         self.with_unsealed(|_, conn| {
-            conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO repositories (slug, created_at) VALUES (?1, ?2)",
                 params![slug.as_str(), now()?],
             )?;
-            find_repository_id(conn, slug)?
-                .map(|id| RepositoryId {
-                    slug: slug.clone(),
-                    id,
-                })
-                .ok_or(StoreError::Integrity)
+            let id = find_repository_id(&tx, slug)?.ok_or(StoreError::Integrity)?;
+            if inserted > 0 {
+                audit::record(
+                    &tx,
+                    action::REPOSITORY_CREATE,
+                    AuditOutcome::Success,
+                    &format!("repository {slug}"),
+                )?;
+            }
+            tx.commit()?;
+            Ok(RepositoryId {
+                slug: slug.clone(),
+                id,
+            })
         })
     }
 
@@ -419,18 +475,27 @@ impl Store {
         name: &EnvironmentName,
     ) -> Result<EnvironmentId, StoreError> {
         self.with_unsealed(|_, conn| {
-            conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO environments (repository_id, name, created_at) \
                  VALUES (?1, ?2, ?3)",
                 params![repo.id, name.as_str(), now()?],
             )?;
-            find_environment_id(conn, repo.id, name)?
-                .map(|id| EnvironmentId {
-                    repository: repo.clone(),
-                    name: name.clone(),
-                    id,
-                })
-                .ok_or(StoreError::Integrity)
+            let id = find_environment_id(&tx, repo.id, name)?.ok_or(StoreError::Integrity)?;
+            if inserted > 0 {
+                audit::record(
+                    &tx,
+                    action::ENVIRONMENT_CREATE,
+                    AuditOutcome::Success,
+                    &format!("environment {}/{name}", repo.slug),
+                )?;
+            }
+            tx.commit()?;
+            Ok(EnvironmentId {
+                repository: repo.clone(),
+                name: name.clone(),
+                id,
+            })
         })
     }
 
@@ -456,10 +521,34 @@ impl Store {
     }
 
     /// Writes a new version of a variable and returns its version number
-    /// (1 for a new variable).
+    /// (1 for a new variable). `secured` is [`SecuredChoice::Secured`] or
+    /// [`SecuredChoice::Plain`]; see [`Store::put_variable`].
     ///
-    /// Making a plain variable secured re-encrypts all its versions. A secured
-    /// variable cannot be made plain again. Everything happens in one
+    /// # Errors
+    ///
+    /// As [`Store::put_variable`].
+    pub fn set_variable(
+        &self,
+        target: &Target,
+        name: &VariableName,
+        value: &SecretValue,
+        secured: bool,
+    ) -> Result<u32, StoreError> {
+        let choice = if secured {
+            SecuredChoice::Secured
+        } else {
+            SecuredChoice::Plain
+        };
+        self.put_variable(target, name, value, choice)
+            .map(|outcome| outcome.version)
+    }
+
+    /// Writes a new version of a variable.
+    ///
+    /// `choice` decides the `secured` flag: see [`SecuredChoice`]. Making a
+    /// plain variable secured re-encrypts all its versions. A secured
+    /// variable cannot be made plain again. Everything, including the audit
+    /// entry (scope, names and version, never the value), happens in one
     /// transaction.
     ///
     /// # Errors
@@ -468,13 +557,13 @@ impl Store {
     /// unsealed, [`StoreError::CannotUnsecure`], [`StoreError::Integrity`] if
     /// stored data fails authentication, and database errors (including for a
     /// target whose repository or environment does not exist).
-    pub fn set_variable(
+    pub fn put_variable(
         &self,
         target: &Target,
         name: &VariableName,
         value: &SecretValue,
-        secured: bool,
-    ) -> Result<u32, StoreError> {
+        choice: SecuredChoice,
+    ) -> Result<SetOutcome, StoreError> {
         self.with_unsealed(|mk, conn| {
             let scope = target.scope();
             let (repo, env) = (target.repository_id(), target.environment_id());
@@ -500,33 +589,41 @@ impl Store {
                 )
                 .optional()?;
 
-            let (id, version) = if let Some((id, was_secured, current)) = existing {
-                let was_secured = flag(was_secured)?;
-                let current = version_from(current)?;
-                if was_secured && !secured {
-                    return Err(StoreError::CannotUnsecure);
-                }
-                if !was_secured && secured {
-                    reencrypt_all(&tx, mk, id, &ctx)?;
-                    tx.execute("UPDATE variables SET secured = 1 WHERE id = ?1", [id])?;
-                }
-                let version = current.checked_add(1).ok_or(StoreError::Integrity)?;
-                (id, version)
-            } else {
-                tx.execute(
-                    "INSERT INTO variables (scope, repository_id, environment_id, name, secured, \
-                     current_version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
-                    params![
-                        scope_tag(scope),
-                        repo,
-                        env,
-                        name.as_str(),
-                        i64::from(secured),
-                        ts
-                    ],
-                )?;
-                (tx.last_insert_rowid(), 1)
-            };
+            let (id, version, secured, created, newly_secured) =
+                if let Some((id, was_secured, current)) = existing {
+                    let was_secured = flag(was_secured)?;
+                    let current = version_from(current)?;
+                    let secured = match choice {
+                        SecuredChoice::Keep => was_secured,
+                        SecuredChoice::Secured => true,
+                        SecuredChoice::Plain => false,
+                    };
+                    if was_secured && !secured {
+                        return Err(StoreError::CannotUnsecure);
+                    }
+                    let newly_secured = !was_secured && secured;
+                    if newly_secured {
+                        reencrypt_all(&tx, mk, id, &ctx)?;
+                        tx.execute("UPDATE variables SET secured = 1 WHERE id = ?1", [id])?;
+                    }
+                    let version = current.checked_add(1).ok_or(StoreError::Integrity)?;
+                    (id, version, secured, false, newly_secured)
+                } else {
+                    let secured = choice != SecuredChoice::Plain;
+                    tx.execute(
+                        "INSERT INTO variables (scope, repository_id, environment_id, name, secured, \
+                         current_version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
+                        params![
+                            scope_tag(scope),
+                            repo,
+                            env,
+                            name.as_str(),
+                            i64::from(secured),
+                            ts
+                        ],
+                    )?;
+                    (tx.last_insert_rowid(), 1, secured, true, false)
+                };
 
             let blob = seal_value(mk, &ctx(secured, version)?, value.expose_secret().as_bytes())?;
             tx.execute(
@@ -538,8 +635,25 @@ impl Store {
                 "UPDATE variables SET current_version = ?1, updated_at = ?2 WHERE id = ?3",
                 params![version, ts, id],
             )?;
+            let detail = format!(
+                "{} {name} version {version} {}{}{}",
+                target.describe(),
+                if secured { "secured" } else { "plain" },
+                if created { "; created" } else { "" },
+                if newly_secured { "; now secured" } else { "" },
+            );
+            audit::record(&tx, action::VARIABLE_SET, AuditOutcome::Success, &detail)?;
             tx.commit()?;
-            Ok(version)
+            if newly_secured {
+                // The plain blobs it replaced must not stay in the write-ahead log.
+                checkpoint(conn);
+            }
+            Ok(SetOutcome {
+                version,
+                secured,
+                created,
+                newly_secured,
+            })
         })
     }
 
@@ -622,7 +736,8 @@ impl Store {
         name: &VariableName,
     ) -> Result<bool, StoreError> {
         self.with_unsealed(|_, conn| {
-            let deleted = conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted = tx.execute(
                 &format!("DELETE FROM variables WHERE {IDENTITY}"),
                 params![
                     scope_tag(target.scope()),
@@ -631,6 +746,19 @@ impl Store {
                     name.as_str()
                 ],
             )?;
+            if deleted > 0 {
+                audit::record(
+                    &tx,
+                    action::VARIABLE_DELETE,
+                    AuditOutcome::Success,
+                    &format!("{} {name}", target.describe()),
+                )?;
+            }
+            tx.commit()?;
+            if deleted > 0 {
+                // The deleted ciphertext must not stay in the write-ahead log.
+                checkpoint(conn);
+            }
             Ok(deleted > 0)
         })
     }
@@ -661,6 +789,70 @@ impl Store {
                     scope: scope_from_tag(row.get(2)?)?,
                     current_version: version_from(row.get(3)?)?,
                     updated_at: row.get(4)?,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lists every variable with the repository and environment it lives in,
+    /// without values: global first, then each repository (by slug) followed
+    /// by its environments (by name), names sorted within each group.
+    ///
+    /// The result is display metadata only. Anything that does not validate
+    /// is [`StoreError::Integrity`].
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sealed`] / [`StoreError::NotInitialized`] unless
+    /// unsealed, and [`StoreError::Integrity`] for a malformed stored row.
+    pub fn list_all_variables(&self) -> Result<Vec<ListedVariable>, StoreError> {
+        self.with_unsealed(|_, conn| {
+            let mut stmt = conn.prepare(
+                "SELECT v.scope, r.slug, e.name, v.name, v.secured, v.current_version, \
+                        v.updated_at, v.repository_id, v.environment_id \
+                 FROM variables v \
+                 LEFT JOIN repositories r ON r.id = v.repository_id \
+                 LEFT JOIN environments e \
+                   ON e.id = v.environment_id AND e.repository_id = v.repository_id \
+                 ORDER BY v.scope = 1 DESC, r.slug, v.scope, e.name, v.name",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let scope = scope_from_tag(row.get(0)?)?;
+                let slug: Option<String> = row.get(1)?;
+                let env: Option<String> = row.get(2)?;
+                let repo_id: Option<i64> = row.get(7)?;
+                let env_id: Option<i64> = row.get(8)?;
+                // The join must have found a row for every id the variable holds.
+                if slug.is_some() != repo_id.is_some() || env.is_some() != env_id.is_some() {
+                    return Err(StoreError::Integrity);
+                }
+                let repository = slug
+                    .map(|s| RepositorySlug::new(s).map_err(|_| StoreError::Integrity))
+                    .transpose()?;
+                let environment = env
+                    .map(|e| EnvironmentName::new(e).map_err(|_| StoreError::Integrity))
+                    .transpose()?;
+                let shape_ok = match scope {
+                    Scope::Global => repository.is_none() && environment.is_none(),
+                    Scope::Repository => repository.is_some() && environment.is_none(),
+                    Scope::Environment => repository.is_some() && environment.is_some(),
+                };
+                if !shape_ok {
+                    return Err(StoreError::Integrity);
+                }
+                out.push(ListedVariable {
+                    repository,
+                    environment,
+                    info: VariableInfo {
+                        name: parse_name(&row.get::<_, String>(3)?)?,
+                        secured: flag(row.get(4)?)?,
+                        scope,
+                        current_version: version_from(row.get(5)?)?,
+                        updated_at: row.get(6)?,
+                    },
                 });
             }
             Ok(out)
