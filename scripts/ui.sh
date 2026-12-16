@@ -24,7 +24,7 @@ build() {
     want="$(sed -n 's/.*"@playwright\/test": "\(.*\)".*/\1/p' "$dir/package.json")"
     have="$(sed -n 's#^FROM mcr.microsoft.com/playwright:v\([0-9.]*\)-noble@sha256:.*#\1#p' "$dir/Dockerfile")"
     [ -n "$want" ] && [ "$want" = "$have" ] || fail "package.json pins playwright '$want' but the Dockerfile image is '$have'"
-    # The fixture builder must stay on the same pinned image as docker/Dockerfile (which Dependabot updates).
+    # The fixture builder must stay on the same pinned image as docker/Dockerfile (both bumped by hand).
     local rust_ui rust_main
     rust_ui="$(sed -n 's#^FROM [^ ]*/\(library/rust:[^ ]*\) AS .*#\1#p' "$dir/Dockerfile")"
     rust_main="$(sed -n 's#^FROM [^ ]*/\(library/rust:[^ ]*\) AS .*#\1#p' docker/Dockerfile)"

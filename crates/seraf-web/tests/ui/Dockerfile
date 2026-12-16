@@ -5,9 +5,8 @@
 # Not part of the release image: nothing here is built by `just image`.
 
 # ---- fixture: the ui_fixture example, a static musl binary, built with the same pinned Rust
-# image as docker/Dockerfile (bump both together; Dependabot updates the pin there), pulled from
-# the mirror.gcr.io Docker Hub mirror (same digest).
-# hadolint ignore=DL3026
+# image as docker/Dockerfile, pulled from mirror.gcr.io. Bump both together, by hand
+# (docs/container.md); scripts/ui.sh checks that they match.
 FROM mirror.gcr.io/library/rust:1.100.1-alpine3.25@sha256:2f8c15e04967a212aa08ed42123f793030e0db65b3d5da840b54cc48ef4bd51b AS fixture
 SHELL ["/bin/ash", "-eu", "-o", "pipefail", "-c"]
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} \
