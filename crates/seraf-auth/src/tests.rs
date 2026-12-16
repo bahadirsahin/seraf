@@ -23,7 +23,8 @@ use crate::permission::{Permission, allows};
 use crate::ratelimit::LoginLimiter;
 use crate::recovery;
 use crate::service::{
-    AuthConfig, Authed, Authenticator, Issued, LoginForm, RecoveryLoginForm, RequestContext,
+    AuthConfig, Authed, Authenticator, Freshness, Issued, LoginForm, RecoveryLoginForm,
+    RequestContext,
 };
 use crate::session::{CsrfToken, MemorySessionStore, Session, SessionId, SessionToken, Stage};
 use crate::store::{SessionStore, StorageError, UserStore};
@@ -358,7 +359,7 @@ impl Env {
 
     fn authed(&self, issued: &Issued) -> Authed {
         self.auth
-            .authenticate(&ctx(), &[issued.token.as_str()])
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh)
             .unwrap()
     }
 
@@ -703,7 +704,8 @@ fn setup_password_rotates_token_and_stores_nothing() {
     assert!(!next.session.csrf.matches(&issued.session.csrf.encode()));
     // The old token no longer works.
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Unknown))
     ));
     assert_eq!(
@@ -882,19 +884,22 @@ fn setup_sessions_expire_and_cannot_outlive_the_temp_password() {
     e.clock.advance(SETUP_IDLE - 1);
     assert!(
         e.auth
-            .authenticate(&ctx(), &[issued.token.as_str()])
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh)
             .is_ok()
     );
     e.clock.advance(SETUP_IDLE);
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Idle))
     ));
     // Absolute: 20 minutes even with activity.
     let (_, issued) = e.start_setup("sue", Role::Viewer, TEMP_DEFAULT);
     for _ in 0..(SETUP_MAX / 300) {
         e.clock.advance(300);
-        let r = e.auth.authenticate(&ctx(), &[issued.token.as_str()]);
+        let r = e
+            .auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh);
         if e.clock.now() >= issued.session.expires_at {
             assert!(matches!(
                 r,
@@ -910,12 +915,13 @@ fn setup_sessions_expire_and_cannot_outlive_the_temp_password() {
     e.clock.advance(TEMP_MIN - 1);
     assert!(
         e.auth
-            .authenticate(&ctx(), &[issued.token.as_str()])
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh)
             .is_ok()
     );
     e.clock.advance(1);
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Expired))
     ));
 }
@@ -957,13 +963,14 @@ fn full_session_idle_and_absolute_expiry() {
         e.clock.advance(SESSION_IDLE - 60);
         assert!(
             e.auth
-                .authenticate(&ctx(), &[issued.token.as_str()])
+                .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh)
                 .is_ok()
         );
     }
     e.clock.advance(SESSION_IDLE);
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Idle))
     ));
     // Absolute limit regardless of activity.
@@ -974,13 +981,14 @@ fn full_session_idle_and_absolute_expiry() {
         e.clock.advance(SESSION_IDLE - 60);
         assert!(
             e.auth
-                .authenticate(&ctx(), &[issued.token.as_str()])
+                .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh)
                 .is_ok()
         );
     }
     e.clock.set(end);
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Expired))
     ));
 }
@@ -993,7 +1001,8 @@ fn logout_ends_the_session() {
     let a = e.authed(&issued);
     e.auth.logout(&ctx(), &a).unwrap();
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Unknown))
     ));
     assert!(e.actions().contains(&action::LOGOUT));
@@ -1007,7 +1016,8 @@ fn credential_and_role_changes_end_that_users_sessions_only() {
     let bs = e.signin(&bystander).unwrap();
     let ended = |token: &Issued| {
         matches!(
-            e.auth.authenticate(&ctx(), &[token.token.as_str()]),
+            e.auth
+                .authenticate(&ctx(), &[token.token.as_str()], Freshness::Refresh),
             Err(AuthError::SessionInvalid(_))
         )
     };
@@ -1039,7 +1049,8 @@ fn store_change_without_deleting_sessions_still_revokes_by_epoch() {
     };
     e.users.set_role(a.user.id, Role::Admin, &audit).unwrap();
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Revoked))
     ));
 }
@@ -1082,13 +1093,19 @@ fn change_password_needs_current_password_and_fresh_code() {
         .change_password(&c, &a, &acct.password, &code2, &new, &new)
         .unwrap();
     assert_eq!(next.session.stage, Stage::Full);
-    assert!(e.auth.authenticate(&c, &[next.token.as_str()]).is_ok());
+    assert!(
+        e.auth
+            .authenticate(&c, &[next.token.as_str()], Freshness::Refresh)
+            .is_ok()
+    );
     assert!(matches!(
-        e.auth.authenticate(&c, &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&c, &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(_))
     ));
     assert!(matches!(
-        e.auth.authenticate(&c, &[other.token.as_str()]),
+        e.auth
+            .authenticate(&c, &[other.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(_))
     ));
     // The new password works, the old one does not.
@@ -1111,7 +1128,8 @@ fn peer_uid_must_match() {
     let mut other = ctx();
     other.peer_uid = Some(1001);
     assert!(matches!(
-        e.auth.authenticate(&other, &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&other, &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Unknown))
     ));
     // None against None passes.
@@ -1124,7 +1142,7 @@ fn peer_uid_must_match() {
         .unwrap();
     assert!(
         e.auth
-            .authenticate(&none, &[none_session.token.as_str()])
+            .authenticate(&none, &[none_session.token.as_str()], Freshness::Refresh)
             .is_ok()
     );
 }
@@ -1139,24 +1157,25 @@ fn session_caps_evict_the_oldest() {
         e.clock.advance(1);
     }
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[tokens[0].token.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[tokens[0].token.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(_))
     ));
     assert!(
         e.auth
-            .authenticate(&ctx(), &[tokens[1].token.as_str()])
+            .authenticate(&ctx(), &[tokens[1].token.as_str()], Freshness::Refresh)
             .is_ok()
     );
     // Global cap.
     let store = MemorySessionStore::with_limits(usize::MAX, 10);
     for i in 0..11_i64 {
-        store.insert(dummy_session(i, i)).unwrap();
+        store.insert(dummy_session(i, i), 0).unwrap();
     }
     assert_eq!(store.len(), 10);
     assert!(store.get(&dummy_session(0, 0).id).unwrap().is_none());
     let real = MemorySessionStore::new();
     for i in 0..i64::try_from(MAX_SESSIONS + 1).unwrap() {
-        real.insert(dummy_session(i, i)).unwrap();
+        real.insert(dummy_session(i, i), 0).unwrap();
     }
     assert_eq!(real.len(), MAX_SESSIONS);
 }
@@ -1242,16 +1261,21 @@ fn unknown_tokens_are_never_adopted_and_malformed_ones_fail_cleanly() {
     let e = Env::new();
     let forged = SessionToken::generate().unwrap();
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[forged.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[forged.as_str()], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Unknown))
     ));
     assert_eq!(e.sessions.len(), 0);
     for bad in ["", "short", &"A".repeat(44), &"!".repeat(43)] {
         assert!(SessionToken::parse(bad).is_none(), "{bad}");
-        assert!(e.auth.authenticate(&ctx(), &[bad]).is_err());
+        assert!(
+            e.auth
+                .authenticate(&ctx(), &[bad], Freshness::Refresh)
+                .is_err()
+        );
     }
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[]),
+        e.auth.authenticate(&ctx(), &[], Freshness::Refresh),
         Err(AuthError::SessionInvalid(SessionEnd::Unknown))
     ));
 }
@@ -1274,12 +1298,17 @@ fn with_several_tokens_only_a_valid_one_for_this_peer_is_used() {
         .authenticate(
             &ctx(),
             &[forged.as_str(), foreign.token.as_str(), good.token.as_str()],
+            Freshness::Refresh,
         )
         .unwrap();
     assert_eq!(a.session.id, good.session.id);
     assert!(
         e.auth
-            .authenticate(&ctx(), &[forged.as_str(), foreign.token.as_str()])
+            .authenticate(
+                &ctx(),
+                &[forged.as_str(), foreign.token.as_str()],
+                Freshness::Refresh
+            )
             .is_err()
     );
 }
@@ -1290,14 +1319,25 @@ fn sign_in_deletes_sessions_the_request_presented() {
     let acct = e.onboard("fay", Role::Viewer);
     let old = e.signin(&acct).unwrap();
     let mut c = ctx();
-    c.presented_tokens = vec![old.token.as_str().to_owned(), "garbage".to_owned()];
+    c.presented_tokens = vec![
+        Zeroizing::new(old.token.as_str().to_owned()),
+        Zeroizing::new("garbage".to_owned()),
+    ];
     let code = e.fresh_code(&acct);
     let new = e
         .auth
         .login(&c, &form("fay", &acct.password, &code))
         .unwrap();
-    assert!(e.auth.authenticate(&ctx(), &[old.token.as_str()]).is_err());
-    assert!(e.auth.authenticate(&ctx(), &[new.token.as_str()]).is_ok());
+    assert!(
+        e.auth
+            .authenticate(&ctx(), &[old.token.as_str()], Freshness::Refresh)
+            .is_err()
+    );
+    assert!(
+        e.auth
+            .authenticate(&ctx(), &[new.token.as_str()], Freshness::Refresh)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -1561,7 +1601,7 @@ fn five_failed_step_ups_end_the_session() {
     }
     assert!(
         e.auth
-            .authenticate(&ctx(), &[issued.token.as_str()])
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh)
             .is_err()
     );
 }
@@ -1597,8 +1637,16 @@ fn revoke_other_sessions_keeps_only_this_one() {
     let a = e.authed(&one);
     // The onboarding session is the second "other" one.
     assert_eq!(e.auth.revoke_other_sessions(&ctx(), &a).unwrap(), 2);
-    assert!(e.auth.authenticate(&ctx(), &[two.token.as_str()]).is_err());
-    assert!(e.auth.authenticate(&ctx(), &[one.token.as_str()]).is_ok());
+    assert!(
+        e.auth
+            .authenticate(&ctx(), &[two.token.as_str()], Freshness::Refresh)
+            .is_err()
+    );
+    assert!(
+        e.auth
+            .authenticate(&ctx(), &[one.token.as_str()], Freshness::Refresh)
+            .is_ok()
+    );
 }
 
 // ---- rate limits ---------------------------------------------------------
@@ -1997,7 +2045,8 @@ fn sealed_store_stops_sign_in_and_on_sealed_empties_sessions() {
         Err(AuthError::Sealed)
     ));
     assert!(matches!(
-        e.auth.authenticate(&ctx(), &[issued.token.as_str()]),
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh),
         Err(AuthError::Sealed)
     ));
     assert!(e.auth.on_sealed().unwrap() >= 1);
@@ -2033,4 +2082,395 @@ fn session_constants_follow_the_decisions() {
     assert_eq!(SESSION_MAX, 28_800);
     assert_eq!(REAUTH_VALID, 300);
     assert_eq!(PasswordParams::RECOMMENDED.memory_kib(), 65_536);
+}
+
+// ---- review fixes --------------------------------------------------------
+
+#[test]
+fn request_context_debug_shows_only_uid_and_token_count() {
+    let tok = SessionToken::generate().unwrap();
+    let mut c = ctx();
+    c.presented_tokens = vec![Zeroizing::new(tok.as_str().to_owned())];
+    c.user_agent = Some("agent-text".to_owned());
+    let shown = format!("{c:?}");
+    assert!(!shown.contains(tok.as_str()));
+    assert!(!shown.contains("agent-text"));
+    assert!(shown.contains("peer_uid: Some(1000)"));
+    assert!(shown.contains("presented_tokens: 1"));
+}
+
+#[test]
+fn five_parallel_failed_step_ups_end_the_session() {
+    let e = Env::new();
+    let acct = e.onboard("par", Role::Editor);
+    let issued = e.signin(&acct).unwrap();
+    let a = e.authed(&issued);
+    std::thread::scope(|s| {
+        for _ in 0..REAUTH_MAX_WRONG {
+            s.spawn(|| {
+                let _ = e.auth.reauthenticate(&ctx(), &a, &rand_pw(), "000000");
+            });
+        }
+    });
+    assert!(e.sessions.get(&issued.session.id).unwrap().is_none());
+    assert!(
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh)
+            .is_err()
+    );
+}
+
+#[test]
+fn requests_in_between_do_not_reset_the_step_up_counter() {
+    let e = Env::new();
+    let acct = e.onboard("cnt", Role::Editor);
+    let issued = e.signin(&acct).unwrap();
+    let stale = e.authed(&issued);
+    for _ in 0..2 {
+        let _ = e.auth.reauthenticate(&ctx(), &stale, &rand_pw(), "000000");
+    }
+    // A request that refreshes the session writes only the idle timer.
+    e.clock.advance(1);
+    let again = e.authed(&issued);
+    assert_eq!(again.session.failed_reauth, 2);
+    assert_eq!(
+        e.sessions
+            .get(&issued.session.id)
+            .unwrap()
+            .unwrap()
+            .failed_reauth,
+        2
+    );
+}
+
+#[test]
+fn wrong_setup_code_reset_is_not_undone_by_other_requests() {
+    let e = Env::new();
+    let (_, issued) = e.start_setup("cnt2", Role::Viewer, TEMP_DEFAULT);
+    let pw = rand_pw();
+    let issued = e
+        .auth
+        .setup_password(&ctx(), &e.authed(&issued), &pw, &pw)
+        .unwrap();
+    let stale = e.authed(&issued);
+    let first = stale.session.pending_totp.clone().unwrap();
+    let right = totp::current_code(&first, e.clock.now());
+    let wrong = if right == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    for _ in 0..ENROLL_MAX_WRONG {
+        let _ = e.auth.confirm_totp(&ctx(), &stale, wrong);
+        let _ = e.authed(&issued);
+    }
+    let s = e.sessions.get(&issued.session.id).unwrap().unwrap();
+    assert_ne!(s.pending_totp.unwrap().expose(), first.expose());
+    assert_eq!(s.failed_confirm, 0);
+}
+
+#[test]
+fn freshness_controls_the_idle_timer() {
+    let e = Env::new();
+    let acct = e.onboard("frs", Role::Viewer);
+    let issued = e.signin(&acct).unwrap();
+    let t0 = e.clock.now();
+    e.clock.advance(100);
+    let a = e
+        .auth
+        .authenticate(&ctx(), &[issued.token.as_str()], Freshness::NoRefresh)
+        .unwrap();
+    assert_eq!(a.session.last_seen_at, t0);
+    assert_eq!(
+        e.sessions
+            .get(&issued.session.id)
+            .unwrap()
+            .unwrap()
+            .last_seen_at,
+        t0
+    );
+    let a = e
+        .auth
+        .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh)
+        .unwrap();
+    assert_eq!(a.session.last_seen_at, t0 + 100);
+    // Without refreshes the session idles out.
+    e.clock.advance(SESSION_IDLE - 1);
+    assert!(
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::NoRefresh)
+            .is_ok()
+    );
+    e.clock.advance(1);
+    assert!(matches!(
+        e.auth
+            .authenticate(&ctx(), &[issued.token.as_str()], Freshness::NoRefresh),
+        Err(AuthError::SessionInvalid(SessionEnd::Idle))
+    ));
+}
+
+#[test]
+fn revoked_sessions_do_not_come_back() {
+    // on_sealed during setup_password: no session survives.
+    let e = Env::new();
+    let (_, issued) = e.start_setup("rv1", Role::Viewer, TEMP_DEFAULT);
+    let a = e.authed(&issued);
+    e.auth.on_sealed().unwrap();
+    let pw = rand_pw();
+    assert!(matches!(
+        e.auth.setup_password(&ctx(), &a, &pw, &pw),
+        Err(AuthError::SessionInvalid(SessionEnd::Revoked))
+    ));
+    assert_eq!(e.sessions.len(), 0);
+
+    // revoke --all during setup_password.
+    let (_, issued) = e.start_setup("rv2", Role::Viewer, TEMP_DEFAULT);
+    let a = e.authed(&issued);
+    e.auth.revoke_sessions(None).unwrap();
+    assert!(e.auth.setup_password(&ctx(), &a, &pw, &pw).is_err());
+    assert_eq!(e.sessions.len(), 0);
+
+    // confirm_totp after a revoke does not change the account.
+    let (_, issued) = e.start_setup("rv3", Role::Viewer, TEMP_DEFAULT);
+    let issued = e
+        .auth
+        .setup_password(&ctx(), &e.authed(&issued), &pw, &pw)
+        .unwrap();
+    let a = e.authed(&issued);
+    let secret = (**a.session.pending_totp.as_ref().unwrap()).clone();
+    e.auth.revoke_sessions(Some(&uname("rv3"))).unwrap();
+    let code = totp::current_code(&secret, e.clock.now());
+    assert!(matches!(
+        e.auth.confirm_totp(&ctx(), &a, &code),
+        Err(AuthError::SessionInvalid(SessionEnd::Revoked))
+    ));
+    assert_eq!(e.user("rv3").state, UserState::PendingSetup);
+    assert_eq!(e.sessions.len(), 0);
+
+    // change_password after a revoke does not change the password.
+    let acct = e.onboard("rv4", Role::Editor);
+    let a = e.authed(&e.signin(&acct).unwrap());
+    let before = e
+        .users
+        .credentials(a.user.id)
+        .unwrap()
+        .unwrap()
+        .password_hash;
+    e.auth.revoke_sessions(None).unwrap();
+    let code = e.fresh_code(&acct);
+    let new = rand_pw();
+    assert!(
+        e.auth
+            .change_password(&ctx(), &a, &acct.password, &code, &new, &new)
+            .is_err()
+    );
+    assert_eq!(
+        e.users
+            .credentials(a.user.id)
+            .unwrap()
+            .unwrap()
+            .password_hash,
+        before
+    );
+    assert_eq!(e.sessions.len(), 0);
+}
+
+#[test]
+fn session_store_refuses_inserts_after_a_revocation_and_replacing_gone_sessions() {
+    let store = MemorySessionStore::new();
+    let g = store.generation().unwrap();
+    store.insert(dummy_session(1, 1), g).unwrap();
+    assert_eq!(store.generation().unwrap(), g);
+    store.remove_all().unwrap();
+    assert!(matches!(
+        store.insert(dummy_session(2, 1), g),
+        Err(StorageError::Conflict)
+    ));
+    let g = store.generation().unwrap();
+    store.insert(dummy_session(3, 1), g).unwrap();
+    store.remove_user(UserId(9), None).unwrap();
+    assert!(matches!(
+        store.insert(dummy_session(4, 1), g),
+        Err(StorageError::Conflict)
+    ));
+    // replace and replace_user need the old session.
+    let gone = dummy_session(50, 1).id;
+    assert!(matches!(
+        store.replace(&gone, dummy_session(5, 1)),
+        Err(StorageError::Conflict)
+    ));
+    assert!(matches!(
+        store.replace_user(&gone, dummy_session(5, 1)),
+        Err(StorageError::Conflict)
+    ));
+    assert_eq!(store.len(), 1);
+    let g = store.generation().unwrap();
+    store.insert(dummy_session(6, 1), g).unwrap();
+    store.insert(dummy_session(7, 2), g).unwrap();
+    store
+        .replace_user(&dummy_session(6, 1).id, dummy_session(8, 1))
+        .unwrap();
+    assert_eq!(store.list_user(UserId(1)).unwrap().len(), 1);
+    assert_eq!(store.list_user(UserId(2)).unwrap().len(), 1);
+}
+
+#[test]
+fn recovery_sign_in_always_does_the_same_lookup() {
+    let e = Env::new();
+    let acct = e.onboard("rcv", Role::Editor);
+    let rf = |name: &str, pw: &str, code: &str| RecoveryLoginForm {
+        username: name.to_owned(),
+        password: Zeroizing::new(pw.to_owned()),
+        recovery_code: Zeroizing::new(code.to_owned()),
+    };
+    let calls = || e.users.recovery_calls();
+    let (h0, c0) = calls();
+    let good = &acct.codes[0];
+    let attempts = [
+        rf("nobody", &acct.password, good),
+        rf("rcv", &rand_pw(), good),
+        rf("rcv", &acct.password, "not a code"),
+        rf("rcv", &acct.password, "AAAA-AAAA-AAAA-AAAA"),
+    ];
+    for (i, f) in attempts.iter().enumerate() {
+        assert!(e.auth.login_recovery(&ctx(), f).is_err());
+        let (h, c) = calls();
+        assert_eq!((h - h0, c - c0), (i + 1, 0), "attempt {i}");
+    }
+    e.auth.set_disabled(&acct.name, true).unwrap();
+    assert!(
+        e.auth
+            .login_recovery(&ctx(), &rf("rcv", &acct.password, good))
+            .is_err()
+    );
+    e.auth.set_disabled(&acct.name, false).unwrap();
+    let (h, c) = calls();
+    assert_eq!((h - h0, c - c0), (5, 0));
+    assert!(
+        e.auth
+            .login_recovery(&ctx(), &rf("rcv", &acct.password, good))
+            .is_ok()
+    );
+    let (h, c) = calls();
+    assert_eq!((h - h0, c - c0), (6, 1));
+}
+
+#[test]
+fn failed_sign_ins_name_existing_accounts_only() {
+    let e = Env::new();
+    let acct = e.onboard("nmx", Role::Viewer);
+    let _ = e.auth.login(&ctx(), &form("nmx", &rand_pw(), "123456"));
+    let _ = e
+        .auth
+        .login(&ctx(), &form("ghost", &acct.password, "123456"));
+    let recs = e.audit.records();
+    let denied: Vec<_> = recs
+        .iter()
+        .filter(|r| r.action == action::LOGIN && r.outcome == AuditOutcome::Denied)
+        .collect();
+    assert_eq!(denied.len(), 2);
+    assert!(denied[0].detail.contains("account=nmx"));
+    assert!(!denied[1].detail.contains("account="));
+    assert!(denied.iter().all(|r| r.actor.to_string() == "anonymous"));
+    // Wrong code with a right password names the account too.
+    let _ = e.auth.login(&ctx(), &form("nmx", &acct.password, "000000"));
+    assert!(
+        e.audit
+            .records()
+            .last()
+            .unwrap()
+            .detail
+            .contains("account=nmx")
+    );
+}
+
+#[test]
+fn account_pages_need_a_full_session() {
+    let e = Env::new();
+    let (_, issued) = e.start_setup("stg", Role::Viewer, TEMP_DEFAULT);
+    let a = e.authed(&issued);
+    assert!(matches!(
+        e.auth.revoke_other_sessions(&ctx(), &a),
+        Err(AuthError::WrongStage(_))
+    ));
+    assert!(matches!(
+        e.auth.codes_left(&a),
+        Err(AuthError::WrongStage(_))
+    ));
+    let acct = e.onboard("stg2", Role::Viewer);
+    let a = e.authed(&e.signin(&acct).unwrap());
+    assert_eq!(e.auth.codes_left(&a).unwrap(), 10);
+}
+
+#[test]
+fn setup_keeps_its_20_minute_lifetime_through_the_totp_step() {
+    let e = Env::new();
+    let (_, issued) = e.start_setup("lif", Role::Viewer, TEMP_DEFAULT);
+    let start = issued.session.created_at;
+    e.clock.advance(300);
+    let pw = rand_pw();
+    let issued = e
+        .auth
+        .setup_password(&ctx(), &e.authed(&issued), &pw, &pw)
+        .unwrap();
+    e.clock.advance(300);
+    let a = e.authed(&issued);
+    let secret = (**a.session.pending_totp.as_ref().unwrap()).clone();
+    let (issued, _) = e
+        .auth
+        .confirm_totp(&ctx(), &a, &totp::current_code(&secret, e.clock.now()))
+        .unwrap();
+    assert_eq!(issued.session.created_at, start);
+    assert_eq!(issued.session.expires_at, start + SETUP_MAX);
+}
+
+#[test]
+fn rate_limited_step_up_is_audited_under_the_user() {
+    let e = Env::new();
+    let acct = e.onboard("rls", Role::Editor);
+    let first = e.signin(&acct).unwrap();
+    let second = e.signin(&acct).unwrap();
+    for _ in 0..REAUTH_MAX_WRONG {
+        let a1 = e.authed(&first);
+        let _ = e.auth.reauthenticate(&ctx(), &a1, &rand_pw(), "000000");
+    }
+    let a2 = e.authed(&second);
+    assert!(matches!(
+        e.auth.reauthenticate(&ctx(), &a2, &rand_pw(), "000000"),
+        Err(AuthError::RetryAfter(_))
+    ));
+    let rec = e
+        .audit
+        .records()
+        .into_iter()
+        .find(|r| r.action == action::REAUTH && r.detail.contains("rate_limited"))
+        .unwrap();
+    assert_eq!(rec.actor.to_string(), "user:rls");
+}
+
+#[test]
+fn stored_hash_parameters_are_bounded_in_production() {
+    let h = Hasher::new(PasswordParams::RECOMMENDED).unwrap();
+    let hash = h.hash("a password of some length").unwrap();
+    assert!(PasswordHash::accepted_in_production(hash.as_str()));
+    let swap = |from: &str, to: &str| hash.as_str().replace(from, to);
+    for bad in [
+        swap("m=65536", "m=19455"),
+        swap("m=65536", "m=65537"),
+        swap("m=65536", "m=8"),
+        swap("t=3", "t=1"),
+        swap("t=3", "t=9"),
+    ] {
+        assert!(!PasswordHash::accepted_in_production(&bad), "{bad}");
+    }
+    for ok in [
+        swap("m=65536", "m=19456"),
+        swap("t=3", "t=2"),
+        swap("t=3", "t=8"),
+    ] {
+        assert!(PasswordHash::accepted_in_production(&ok), "{ok}");
+    }
+    // The weak test parameters are not acceptable in production.
+    let weak = test_hasher().hash("a password of some length").unwrap();
+    assert!(!PasswordHash::accepted_in_production(weak.as_str()));
 }

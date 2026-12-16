@@ -197,9 +197,15 @@ impl fmt::Debug for Session {
 /// Sessions in memory. This is also the production store.
 #[derive(Debug)]
 pub struct MemorySessionStore {
-    inner: Mutex<HashMap<SessionId, Session>>,
+    inner: Mutex<Inner>,
     per_user: usize,
     total: usize,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    map: HashMap<SessionId, Session>,
+    generation: u64,
 }
 
 impl Default for MemorySessionStore {
@@ -219,37 +225,29 @@ impl MemorySessionStore {
     #[must_use]
     pub fn with_limits(per_user: usize, total: usize) -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(Inner::default()),
             per_user,
             total,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, Session>> {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Number of sessions.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().map.len()
     }
 
     /// Whether there are no sessions.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().map.is_empty()
     }
-}
 
-fn oldest<'a>(it: impl Iterator<Item = &'a Session>) -> Option<SessionId> {
-    it.min_by_key(|s| (s.created_at, s.last_seen_at))
-        .map(|s| s.id)
-}
-
-impl SessionStore for MemorySessionStore {
-    fn insert(&self, s: Session) -> Result<(), StorageError> {
-        let mut map = self.lock();
+    fn add(&self, map: &mut HashMap<SessionId, Session>, s: Session) {
         while map.values().filter(|x| x.user == s.user).count() >= self.per_user {
             match oldest(map.values().filter(|x| x.user == s.user)) {
                 Some(id) => map.remove(&id),
@@ -263,18 +261,60 @@ impl SessionStore for MemorySessionStore {
             };
         }
         map.insert(s.id, s);
+    }
+}
+
+fn oldest<'a>(it: impl Iterator<Item = &'a Session>) -> Option<SessionId> {
+    it.min_by_key(|s| (s.created_at, s.last_seen_at))
+        .map(|s| s.id)
+}
+
+impl SessionStore for MemorySessionStore {
+    fn generation(&self) -> Result<u64, StorageError> {
+        Ok(self.lock().generation)
+    }
+
+    fn insert(&self, s: Session, expected_generation: u64) -> Result<(), StorageError> {
+        let mut g = self.lock();
+        if g.generation != expected_generation {
+            return Err(StorageError::Conflict);
+        }
+        self.add(&mut g.map, s);
+        Ok(())
+    }
+
+    fn replace(&self, old: &SessionId, new: Session) -> Result<(), StorageError> {
+        let mut g = self.lock();
+        if g.map.remove(old).is_none() {
+            return Err(StorageError::Conflict);
+        }
+        self.add(&mut g.map, new);
+        Ok(())
+    }
+
+    fn replace_user(&self, old: &SessionId, new: Session) -> Result<(), StorageError> {
+        let mut g = self.lock();
+        if !g.map.contains_key(old) {
+            return Err(StorageError::Conflict);
+        }
+        g.map.retain(|_, s| s.user != new.user);
+        self.add(&mut g.map, new);
         Ok(())
     }
 
     fn get(&self, id: &SessionId) -> Result<Option<Session>, StorageError> {
-        Ok(self.lock().get(id).cloned())
+        Ok(self.lock().map.get(id).cloned())
     }
 
-    fn update(&self, s: &Session) -> Result<bool, StorageError> {
-        let mut map = self.lock();
-        match map.get_mut(&s.id) {
-            Some(slot) => {
-                *slot = s.clone();
+    fn modify(
+        &self,
+        id: &SessionId,
+        f: &mut dyn FnMut(&mut Session),
+    ) -> Result<bool, StorageError> {
+        let mut g = self.lock();
+        match g.map.get_mut(id) {
+            Some(s) => {
+                f(s);
                 Ok(true)
             }
             None => Ok(false),
@@ -282,26 +322,29 @@ impl SessionStore for MemorySessionStore {
     }
 
     fn remove(&self, id: &SessionId) -> Result<Option<Session>, StorageError> {
-        Ok(self.lock().remove(id))
+        Ok(self.lock().map.remove(id))
     }
 
     fn remove_user(&self, user: UserId, keep: Option<&SessionId>) -> Result<usize, StorageError> {
-        let mut map = self.lock();
-        let before = map.len();
-        map.retain(|id, s| s.user != user || Some(id) == keep);
-        Ok(before - map.len())
+        let mut g = self.lock();
+        g.generation += 1;
+        let before = g.map.len();
+        g.map.retain(|id, s| s.user != user || Some(id) == keep);
+        Ok(before - g.map.len())
     }
 
     fn remove_all(&self) -> Result<usize, StorageError> {
-        let mut map = self.lock();
-        let n = map.len();
-        map.clear();
+        let mut g = self.lock();
+        g.generation += 1;
+        let n = g.map.len();
+        g.map.clear();
         Ok(n)
     }
 
     fn list_user(&self, user: UserId) -> Result<Vec<Session>, StorageError> {
         Ok(self
             .lock()
+            .map
             .values()
             .filter(|s| s.user == user)
             .cloned()
@@ -309,9 +352,10 @@ impl SessionStore for MemorySessionStore {
     }
 
     fn remove_expired(&self, now: i64) -> Result<usize, StorageError> {
-        let mut map = self.lock();
-        let before = map.len();
-        map.retain(|_, s| now < s.expires_at && now - s.last_seen_at < idle_secs(s.stage));
-        Ok(before - map.len())
+        let mut g = self.lock();
+        let before = g.map.len();
+        g.map
+            .retain(|_, s| now < s.expires_at && now - s.last_seen_at < idle_secs(s.stage));
+        Ok(before - g.map.len())
     }
 }

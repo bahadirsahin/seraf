@@ -31,8 +31,19 @@ pub enum StorageError {
 ///
 /// Methods that change state take the audit record and write it in the same transaction.
 /// `epoch` is the expected `auth_epoch`; a mismatch is `Conflict`.
+///
+/// # Credentials at rest (ADR 0015 and ADR 0020)
+///
+/// Implementations encrypt every password hash (temporary ones included) and every TOTP
+/// key under a context that binds the user id, the username, the role and the field.
+/// So a role change, and anything that moves a secret between rows, must fail to decrypt.
+/// `create`, `reset`, `complete_setup`, `replace_totp`, `set_password` and
+/// `rehash_password` encrypt the secrets they receive under that context.
 pub trait UserStore: Send + Sync {
     /// Creates a user. `Conflict` if the name is taken.
+    ///
+    /// The id is assigned before the temporary password hash is encrypted (the context
+    /// contains the id), and both happen in one transaction. Ids are never reused.
     fn create(&self, user: &NewUser, audit: &AuditRecord) -> Result<UserId, StorageError>;
     /// Loads a user by id.
     fn get(&self, id: UserId) -> Result<Option<User>, StorageError>;
@@ -89,6 +100,8 @@ pub trait UserStore: Send + Sync {
         codes: &[RecoveryCodeHash; 10],
         audit: &AuditRecord,
     ) -> Result<(), StorageError>;
+    /// Whether the code exists. Read-only; false for an unknown user.
+    fn has_recovery_code(&self, id: UserId, code: &RecoveryCodeHash) -> Result<bool, StorageError>;
     /// Deletes a matching code. `Some(codes left)` if it existed.
     fn consume_recovery_code(
         &self,
@@ -107,6 +120,10 @@ pub trait UserStore: Send + Sync {
         audit: &AuditRecord,
     ) -> Result<u32, StorageError>;
     /// Changes the role. Returns the new epoch.
+    ///
+    /// The context of the encrypted credentials contains the role, so the implementation
+    /// must re-encrypt the password hash and the TOTP key under the new context (user id,
+    /// username, role, field) in the same transaction. Otherwise the user could not sign in.
     fn set_role(&self, id: UserId, role: Role, audit: &AuditRecord) -> Result<u32, StorageError>;
     /// Disables or enables. Returns the new epoch.
     fn set_disabled(
@@ -120,13 +137,25 @@ pub trait UserStore: Send + Sync {
 }
 
 /// Sessions. Production keeps them in memory only.
+///
+/// Sessions are never written back as whole copies: changes go through [`Self::modify`],
+/// which runs under the store's lock, so concurrent requests cannot undo each other.
 pub trait SessionStore: Send + Sync {
-    /// Adds a session, enforcing the per-user and global caps.
-    fn insert(&self, s: Session) -> Result<(), StorageError>;
+    /// A counter that [`Self::remove_all`] and [`Self::remove_user`] raise.
+    fn generation(&self) -> Result<u64, StorageError>;
+    /// Adds a session, enforcing the per-user and global caps. `Conflict` if the
+    /// generation is no longer `expected`: sessions were revoked since the request began.
+    fn insert(&self, s: Session, expected_generation: u64) -> Result<(), StorageError>;
+    /// Atomically replaces `old` by `new`. `Conflict` if `old` is gone.
+    fn replace(&self, old: &SessionId, new: Session) -> Result<(), StorageError>;
+    /// Atomically deletes every session of `new.user` and adds `new`.
+    /// `Conflict` if `old` is gone.
+    fn replace_user(&self, old: &SessionId, new: Session) -> Result<(), StorageError>;
     /// Loads a session.
     fn get(&self, id: &SessionId) -> Result<Option<Session>, StorageError>;
-    /// Replaces a session. False if it is gone.
-    fn update(&self, s: &Session) -> Result<bool, StorageError>;
+    /// Runs `f` on the stored session under the lock. False if it is gone.
+    fn modify(&self, id: &SessionId, f: &mut dyn FnMut(&mut Session))
+    -> Result<bool, StorageError>;
     /// Deletes a session.
     fn remove(&self, id: &SessionId) -> Result<Option<Session>, StorageError>;
     /// Deletes a user's sessions except `keep`.

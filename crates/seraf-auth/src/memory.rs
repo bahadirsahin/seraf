@@ -76,6 +76,8 @@ struct Row {
 #[derive(Default)]
 struct State {
     next_id: i64,
+    has_calls: usize,
+    consume_calls: usize,
     rows: HashMap<UserId, Row>,
 }
 
@@ -93,11 +95,20 @@ impl MemoryUserStore {
         Self {
             state: Mutex::new(State {
                 next_id: 1,
+                has_calls: 0,
+                consume_calls: 0,
                 rows: HashMap::new(),
             }),
             audit,
             sealed: AtomicBool::new(false),
         }
+    }
+
+    /// How often `has_recovery_code` and `consume_recovery_code` were called.
+    #[must_use]
+    pub fn recovery_calls(&self) -> (usize, usize) {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (s.has_calls, s.consume_calls)
     }
 
     /// Makes every method fail with `Sealed` (or lets them work again).
@@ -322,12 +333,25 @@ impl UserStore for MemoryUserStore {
         Ok(())
     }
 
+    fn has_recovery_code(&self, id: UserId, code: &RecoveryCodeHash) -> Result<bool, StorageError> {
+        let mut s = self.lock()?;
+        s.has_calls += 1;
+        let mut found = false;
+        if let Some(r) = s.rows.get(&id) {
+            for c in &r.codes {
+                found |= c.ct_matches(code);
+            }
+        }
+        Ok(found)
+    }
+
     fn consume_recovery_code(
         &self,
         id: UserId,
         code: &RecoveryCodeHash,
     ) -> Result<Option<u8>, StorageError> {
         let mut s = self.lock()?;
+        s.consume_calls += 1;
         let r = row(&mut s, id)?;
         let mut found = None;
         for (i, c) in r.codes.iter().enumerate() {

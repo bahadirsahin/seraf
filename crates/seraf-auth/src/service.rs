@@ -8,8 +8,8 @@ use zeroize::Zeroizing;
 use crate::audit::{Actor, AuditOutcome, AuditRecord, Detail, action};
 use crate::clock::Clock;
 use crate::consts::{
-    ENROLL_MAX_WRONG, REAUTH_MAX_WRONG, REAUTH_VALID, SESSION_MAX, SETUP_MAX, TEMP_MAX, TEMP_MIN,
-    TEMP_PASSWORD_CHARS,
+    ENROLL_MAX_WRONG, REAUTH_MAX_WRONG, REAUTH_VALID, RECOVERY_CODE_CHARS, SESSION_MAX, SETUP_MAX,
+    TEMP_MAX, TEMP_MIN, TEMP_PASSWORD_CHARS,
 };
 use crate::crockford;
 use crate::error::{AuthError, SessionEnd};
@@ -47,14 +47,37 @@ impl Default for AuthConfig {
 }
 
 /// What the authenticator knows about one request.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct RequestContext {
     /// Uid of the peer on the UI socket.
     pub peer_uid: Option<u32>,
     /// The `User-Agent` header, if any (sanitized before it is audited).
     pub user_agent: Option<String>,
     /// Every session cookie value the request carried; sign-in deletes these sessions.
-    pub presented_tokens: Vec<String>,
+    /// They are zeroized on drop and never printed.
+    pub presented_tokens: Vec<Zeroizing<String>>,
+}
+
+impl fmt::Debug for RequestContext {
+    /// Prints the peer uid and the number of presented tokens, never their values.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestContext")
+            .field("peer_uid", &self.peer_uid)
+            .field("presented_tokens", &self.presented_tokens.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a request refreshes the idle timer of its session.
+///
+/// The web layer passes `NoRefresh` for requests with `Sec-Fetch-Site: same-site` or
+/// `cross-site`, so another site cannot keep a session alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// Update `last_seen_at`.
+    Refresh,
+    /// Leave it alone.
+    NoRefresh,
 }
 
 /// The sign-in form.
@@ -246,7 +269,7 @@ impl Authenticator {
 
     fn drop_presented(&self, ctx: &RequestContext) {
         for t in &ctx.presented_tokens {
-            if let Some(tok) = SessionToken::parse(t)
+            if let Some(tok) = SessionToken::parse(t.as_str())
                 && let Err(e) = self.sessions.remove(&tok.id())
             {
                 tracing::warn!(error = %e, "could not delete a presented session");
@@ -260,6 +283,7 @@ impl Authenticator {
         key: &str,
         now: i64,
         action: &'static str,
+        actor: Actor,
     ) -> Result<(), AuthError> {
         let r = self.limiter().check(key, ctx.peer_uid, now);
         match r {
@@ -272,7 +296,7 @@ impl Authenticator {
                         .num("failures", u64::from(note.failures))
                         .ua(ctx.user_agent.as_deref())
                         .build();
-                    self.emit(Actor::Anonymous, action, AuditOutcome::Denied, d);
+                    self.emit(actor, action, AuditOutcome::Denied, d);
                 }
                 Err(AuthError::RetryAfter(refused.retry.0))
             }
@@ -332,7 +356,7 @@ impl Authenticator {
         err
     }
 
-    fn mint(&self, ctx: &RequestContext, m: Mint) -> Result<Issued, AuthError> {
+    fn build(&self, ctx: &RequestContext, m: Mint) -> Result<Issued, AuthError> {
         let token = SessionToken::generate()?;
         let now = self.now();
         let session = Session {
@@ -351,13 +375,40 @@ impl Authenticator {
             pending_password: m.pending_password,
             pending_totp: m.pending_totp,
         };
-        self.sessions.insert(session.clone())?;
         Ok(Issued { token, session })
     }
 
+    /// A session that did not exist before: refused if sessions were revoked since
+    /// `generation` was read at the start of the request.
+    fn mint(&self, ctx: &RequestContext, m: Mint, generation: u64) -> Result<Issued, AuthError> {
+        let issued = self.build(ctx, m)?;
+        self.sessions
+            .insert(issued.session.clone(), generation)
+            .map_err(epoch_err)?;
+        Ok(issued)
+    }
+
+    /// Replaces `old` atomically; `SessionInvalid(Revoked)` if it is already gone.
     fn rotate(&self, ctx: &RequestContext, old: &Session, m: Mint) -> Result<Issued, AuthError> {
-        self.sessions.remove(&old.id)?;
-        self.mint(ctx, m)
+        let issued = self.build(ctx, m)?;
+        self.sessions
+            .replace(&old.id, issued.session.clone())
+            .map_err(epoch_err)?;
+        Ok(issued)
+    }
+
+    /// Like [`Self::rotate`], and ends every other session of the user in the same step.
+    fn rotate_user(
+        &self,
+        ctx: &RequestContext,
+        old: &Session,
+        m: Mint,
+    ) -> Result<Issued, AuthError> {
+        let issued = self.build(ctx, m)?;
+        self.sessions
+            .replace_user(&old.id, issued.session.clone())
+            .map_err(epoch_err)?;
+        Ok(issued)
     }
 
     fn session_detail(ctx: &RequestContext, s: &Session) -> Detail {
@@ -369,10 +420,11 @@ impl Authenticator {
     /// Signs in with username, password and TOTP code, or with a temporary password.
     #[allow(clippy::too_many_lines)]
     pub fn login(&self, ctx: &RequestContext, form: &LoginForm) -> Result<Issued, AuthError> {
+        let generation = self.sessions.generation()?;
         self.drop_presented(ctx);
         let now = self.now();
         let key = limiter_key(&form.username);
-        self.gate(ctx, &key, now, action::LOGIN)?;
+        self.gate(ctx, &key, now, action::LOGIN, Actor::Anonymous)?;
         let name = Username::parse(form.username.trim()).ok();
         let found = self.lookup(name.as_ref())?;
         let pending = found
@@ -420,7 +472,7 @@ impl Authenticator {
             return Err(fail(None));
         };
         if !pw_ok || (!pending && step.is_none()) {
-            return Err(fail(None));
+            return Err(fail(Some(&user)));
         }
 
         // Every supplied factor is verified; specific messages are allowed from here.
@@ -496,6 +548,7 @@ impl Authenticator {
                 pending_password: None,
                 pending_totp: None,
             },
+            generation,
         )?;
         let d = Self::session_detail(ctx, &issued.session)
             .kv("method", method)
@@ -531,10 +584,11 @@ impl Authenticator {
         ctx: &RequestContext,
         form: &RecoveryLoginForm,
     ) -> Result<Issued, AuthError> {
+        let generation = self.sessions.generation()?;
         self.drop_presented(ctx);
         let now = self.now();
         let key = limiter_key(&form.username);
-        self.gate(ctx, &key, now, action::LOGIN)?;
+        self.gate(ctx, &key, now, action::LOGIN, Actor::Anonymous)?;
         let name = Username::parse(form.username.trim()).ok();
         let found = self.lookup(name.as_ref())?;
         let candidate = normalize_password(&form.password).ok();
@@ -543,29 +597,36 @@ impl Authenticator {
             found.as_ref().map(|(_, c)| &c.password_hash),
         )?;
         let method = "recovery_code";
-        let fail = |user: Option<&User>| {
+        let existing = found.as_ref().map(|(u, _)| u);
+        let fail = || {
             self.deny_login(
                 ctx,
                 &key,
                 now,
-                user,
+                existing,
                 method,
                 "invalid_credentials",
                 true,
                 AuthError::InvalidCredentials,
             )
         };
-        // A disabled account gets the generic error here: the code is not checked first.
+        // The same read-only lookup runs whatever the password or the account was, so
+        // timing does not show that the password was right. A disabled or inactive
+        // account gets the generic error: the code is not checked first.
         let usable = found
             .as_ref()
-            .filter(|(u, _)| pw_ok && u.state == UserState::Active && !u.disabled);
-        let (Some((user, _)), Some(code)) = (usable, recovery::canonicalize(&form.recovery_code))
-        else {
-            return Err(fail(None));
+            .filter(|(u, _)| u.state == UserState::Active && !u.disabled);
+        let lookup_id = usable.map_or(UserId(0), |(u, _)| u.id);
+        let canonical = recovery::canonicalize(&form.recovery_code);
+        let code_ok = canonical.is_some();
+        let dummy = Zeroizing::new("0".repeat(RECOVERY_CODE_CHARS));
+        let hash = recovery::hash(lookup_id, canonical.as_deref().unwrap_or(&dummy));
+        let exists = self.users.has_recovery_code(lookup_id, &hash)?;
+        let (true, true, true, Some((user, _))) = (pw_ok, code_ok, exists, usable) else {
+            return Err(fail());
         };
-        let hash = recovery::hash(user.id, &code);
         if self.users.consume_recovery_code(user.id, &hash)?.is_none() {
-            return Err(fail(Some(user)));
+            return Err(fail());
         }
         self.limiter().success(&key);
         if let Err(e) = self.users.record_login(user.id, now) {
@@ -583,6 +644,7 @@ impl Authenticator {
                 pending_password: None,
                 pending_totp: Some(Arc::new(TotpSecret::generate()?)),
             },
+            generation,
         )?;
         let d = Self::session_detail(ctx, &issued.session)
             .kv("method", method)
@@ -601,10 +663,15 @@ impl Authenticator {
 
     /// Finds the valid session among the presented cookie values. Only a session
     /// bound to this peer is used; unknown tokens are never adopted.
-    pub fn authenticate(&self, ctx: &RequestContext, tokens: &[&str]) -> Result<Authed, AuthError> {
+    pub fn authenticate(
+        &self,
+        ctx: &RequestContext,
+        tokens: &[&str],
+        freshness: Freshness,
+    ) -> Result<Authed, AuthError> {
         let mut first = None;
         for t in tokens {
-            match self.authenticate_one(ctx, t) {
+            match self.authenticate_one(ctx, t, freshness) {
                 Ok(a) => return Ok(a),
                 Err(e @ AuthError::SessionInvalid(_)) => {
                     first.get_or_insert(e);
@@ -615,13 +682,18 @@ impl Authenticator {
         Err(first.unwrap_or(AuthError::SessionInvalid(SessionEnd::Unknown)))
     }
 
-    fn authenticate_one(&self, ctx: &RequestContext, token: &str) -> Result<Authed, AuthError> {
+    fn authenticate_one(
+        &self,
+        ctx: &RequestContext,
+        token: &str,
+        freshness: Freshness,
+    ) -> Result<Authed, AuthError> {
         let unknown = AuthError::SessionInvalid(SessionEnd::Unknown);
         let revoked = AuthError::SessionInvalid(SessionEnd::Revoked);
         let Some(tok) = SessionToken::parse(token) else {
             return Err(unknown);
         };
-        let Some(mut s) = self.sessions.get(&tok.id())? else {
+        let Some(s) = self.sessions.get(&tok.id())? else {
             return Err(unknown);
         };
         if s.peer_uid != ctx.peer_uid {
@@ -641,11 +713,19 @@ impl Authenticator {
             self.sessions.remove(&s.id)?;
             return Err(revoked);
         };
-        s.last_seen_at = now;
-        if !self.sessions.update(&s)? {
-            return Err(unknown);
+        // Only the idle timer changes, under the store's lock; the rest of the session is
+        // never written back from this copy.
+        let mut fresh = None;
+        let present = self.sessions.modify(&s.id, &mut |stored| {
+            if freshness == Freshness::Refresh {
+                stored.last_seen_at = now;
+            }
+            fresh = Some(stored.clone());
+        })?;
+        match (present, fresh) {
+            (true, Some(session)) => Ok(Authed { session, user }),
+            _ => Err(unknown),
         }
-        Ok(Authed { session: s, user })
     }
 
     /// Ends the session.
@@ -777,14 +857,19 @@ impl Authenticator {
         let now = self.now();
         let secret = a.session.pending_totp.clone().ok_or(AuthError::Internal)?;
         let Some(step) = totp::verify(&secret, code, now) else {
-            let mut s = a.session.clone();
-            s.failed_confirm = s.failed_confirm.saturating_add(1);
-            if s.failed_confirm >= ENROLL_MAX_WRONG {
-                s.failed_confirm = 0;
-                s.pending_totp = Some(Arc::new(TotpSecret::generate()?));
+            // Counted under the store's lock, so parallel requests cannot undo the reset.
+            let replacement = Arc::new(TotpSecret::generate()?);
+            let present = self.sessions.modify(&a.session.id, &mut |s| {
+                s.failed_confirm = s.failed_confirm.saturating_add(1);
+                if s.failed_confirm >= ENROLL_MAX_WRONG {
+                    s.failed_confirm = 0;
+                    s.pending_totp = Some(replacement.clone());
+                }
+            })?;
+            if !present {
+                return Err(AuthError::SessionInvalid(SessionEnd::Revoked));
             }
-            self.sessions.update(&s)?;
-            let d = Self::session_detail(ctx, &s)
+            let d = Self::session_detail(ctx, &a.session)
                 .kv("reason", "wrong_code")
                 .build();
             self.emit(
@@ -795,6 +880,10 @@ impl Authenticator {
             );
             return Err(AuthError::WrongCode);
         };
+        // Do not change the account if this session was already revoked.
+        if self.sessions.get(&a.session.id)?.is_none() {
+            return Err(AuthError::SessionInvalid(SessionEnd::Revoked));
+        }
         let (codes, hashes) = recovery::generate(a.user.id)?;
         let d = Self::session_detail(ctx, &a.session).build();
         let new_epoch = if stage == Stage::SetupTotp {
@@ -839,19 +928,14 @@ impl Authenticator {
             )
         }
         .map_err(epoch_err)?;
-        // The epoch rose: every session of the user ends, and the new one takes the new epoch.
-        self.sessions.remove_user(a.user.id, None)?;
-        let issued = self.mint(
+        // The epoch rose: every session of the user ends and the new one takes the new
+        // epoch, in one step. It keeps the old lifetime, so a setup lasts 20 minutes in total.
+        let issued = self.rotate_user(
             ctx,
+            &a.session,
             Mint {
-                user: a.user.id,
                 epoch: new_epoch,
-                stage: Stage::RecoveryCodes,
-                created_at: now,
-                expires_at: now + SETUP_MAX,
-                reauth_at: None,
-                pending_password: None,
-                pending_totp: None,
+                ..Mint::like(&a.session, Stage::RecoveryCodes)
             },
         )?;
         Ok((issued, codes))
@@ -939,7 +1023,13 @@ impl Authenticator {
         Self::need_stage(a, a.session.stage == Stage::Full)?;
         let now = self.now();
         let key = a.user.username.as_str().to_owned();
-        self.gate(ctx, &key, now, action::REAUTH)?;
+        self.gate(
+            ctx,
+            &key,
+            now,
+            action::REAUTH,
+            Actor::User(a.user.username.clone()),
+        )?;
         let creds = self
             .users
             .credentials(a.user.id)?
@@ -954,13 +1044,23 @@ impl Authenticator {
             && let Some(step) = step
             && self.users.accept_totp_step(a.user.id, step)?
         {
+            // A revoked session must not be used for account changes.
+            if !self.sessions.modify(&a.session.id, &mut |_| {})? {
+                return Err(AuthError::SessionInvalid(SessionEnd::Revoked));
+            }
             self.limiter().success(&key);
             return Ok(());
         }
         self.limiter().failure(&key, ctx.peer_uid, now);
-        let mut s = a.session.clone();
-        s.failed_reauth = s.failed_reauth.saturating_add(1);
-        let d = Self::session_detail(ctx, &s)
+        let mut failed = 0_u8;
+        let present = self.sessions.modify(&a.session.id, &mut |s| {
+            s.failed_reauth = s.failed_reauth.saturating_add(1);
+            failed = s.failed_reauth;
+        })?;
+        if !present {
+            return Err(AuthError::SessionInvalid(SessionEnd::Revoked));
+        }
+        let d = Self::session_detail(ctx, &a.session)
             .kv("reason", "invalid_credentials")
             .build();
         self.emit(
@@ -969,11 +1069,10 @@ impl Authenticator {
             AuditOutcome::Denied,
             d,
         );
-        if s.failed_reauth >= REAUTH_MAX_WRONG {
-            self.sessions.remove(&s.id)?;
+        if failed >= REAUTH_MAX_WRONG {
+            self.sessions.remove(&a.session.id)?;
             return Err(AuthError::SessionInvalid(SessionEnd::Revoked));
         }
-        self.sessions.update(&s)?;
         Err(AuthError::InvalidCredentials)
     }
 
@@ -986,11 +1085,15 @@ impl Authenticator {
         code: &str,
     ) -> Result<(), AuthError> {
         self.step_up(ctx, a, password, code)?;
-        let mut s = a.session.clone();
-        s.reauth_at = Some(self.now());
-        s.failed_reauth = 0;
-        self.sessions.update(&s)?;
-        let d = Self::session_detail(ctx, &s).build();
+        let now = self.now();
+        let present = self.sessions.modify(&a.session.id, &mut |s| {
+            s.reauth_at = Some(now);
+            s.failed_reauth = 0;
+        })?;
+        if !present {
+            return Err(AuthError::SessionInvalid(SessionEnd::Revoked));
+        }
+        let d = Self::session_detail(ctx, &a.session).build();
         self.emit(
             Actor::User(a.user.username.clone()),
             action::REAUTH,
@@ -1036,9 +1139,9 @@ impl Authenticator {
             .users
             .set_password(a.user.id, a.session.auth_epoch, &hash, &audit)
             .map_err(epoch_err)?;
-        self.sessions.remove_user(a.user.id, None)?;
-        self.mint(
+        self.rotate_user(
             ctx,
+            &a.session,
             Mint {
                 epoch,
                 ..Mint::like(&a.session, Stage::Full)
@@ -1083,6 +1186,7 @@ impl Authenticator {
         ctx: &RequestContext,
         a: &Authed,
     ) -> Result<usize, AuthError> {
+        Self::need_stage(a, a.session.stage == Stage::Full)?;
         let n = self.sessions.remove_user(a.user.id, Some(&a.session.id))?;
         let d = Self::session_detail(ctx, &a.session)
             .num("revoked", n as u64)
@@ -1098,6 +1202,7 @@ impl Authenticator {
 
     /// Unused recovery codes.
     pub fn codes_left(&self, a: &Authed) -> Result<u8, AuthError> {
+        Self::need_stage(a, a.session.stage == Stage::Full)?;
         Ok(self.users.recovery_codes_left(a.user.id)?)
     }
 

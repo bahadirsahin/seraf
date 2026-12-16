@@ -141,12 +141,12 @@ pub fn otpauth_uri(issuer: &str, username: &str, secret: &TotpSecret) -> String 
 }
 
 /// What the setup page shows.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct TotpEnrollment {
-    /// The key in base32, in groups of four.
-    pub key_grouped: String,
-    /// The `otpauth://` URI (for a QR code).
-    pub uri: String,
+    /// The key in base32, in groups of four. Zeroized on drop.
+    pub key_grouped: Zeroizing<String>,
+    /// The `otpauth://` URI (for a QR code). Zeroized on drop.
+    pub uri: Zeroizing<String>,
 }
 
 impl fmt::Debug for TotpEnrollment {
@@ -157,7 +157,7 @@ impl fmt::Debug for TotpEnrollment {
 
 impl TotpEnrollment {
     pub(crate) fn new(issuer: &str, username: &str, secret: &TotpSecret) -> Self {
-        let b32 = base32_rfc4648(secret.expose());
+        let b32 = Zeroizing::new(base32_rfc4648(secret.expose()));
         let key_grouped = b32
             .as_bytes()
             .chunks(4)
@@ -165,8 +165,8 @@ impl TotpEnrollment {
             .collect::<Vec<_>>()
             .join(" ");
         Self {
-            key_grouped,
-            uri: otpauth_uri(issuer, username, secret),
+            key_grouped: Zeroizing::new(key_grouped),
+            uri: Zeroizing::new(otpauth_uri(issuer, username, secret)),
         }
     }
 }

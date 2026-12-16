@@ -18,8 +18,12 @@ use crate::types::Username;
 const SALT_LEN: usize = 16;
 const HASH_LEN: usize = 32;
 const SALT_RANGE: std::ops::RangeInclusive<usize> = 16..=64;
-const M_RANGE: std::ops::RangeInclusive<u32> = 8..=262_144;
-const T_RANGE: std::ops::RangeInclusive<u32> = 1..=16;
+/// Bounds for stored hashes in production: m from 19 MiB to 64 MiB, t from 2 to 8.
+const M_RANGE: std::ops::RangeInclusive<u32> = 19_456..=65_536;
+const T_RANGE: std::ops::RangeInclusive<u32> = 2..=8;
+/// Wider bounds that the test parameters need (`test` and `test-util` builds only).
+const M_RANGE_TEST: std::ops::RangeInclusive<u32> = 8..=262_144;
+const T_RANGE_TEST: std::ops::RangeInclusive<u32> = 1..=16;
 const P_RANGE: std::ops::RangeInclusive<u32> = 1..=4;
 
 /// Argon2id cost parameters.
@@ -128,12 +132,22 @@ impl PasswordHash {
         &self.0
     }
 
+    /// Whether the production bounds accept this hash (used by tests of those bounds).
+    #[cfg(test)]
+    pub(crate) fn accepted_in_production(s: &str) -> bool {
+        Self::parsed_with(s, true).is_ok()
+    }
+
     /// The cost parameters stored in the hash.
     pub fn params(&self) -> Result<PasswordParams, HashError> {
         Ok(Self::parsed(&self.0)?.params)
     }
 
     fn parsed(s: &str) -> Result<Parsed, HashError> {
+        Self::parsed_with(s, !cfg!(any(test, feature = "test-util")))
+    }
+
+    fn parsed_with(s: &str, strict: bool) -> Result<Parsed, HashError> {
         let parts: Vec<&str> = s.split('$').collect();
         let [empty, alg, ver, params, salt, hash] = parts.as_slice() else {
             return Err(HashError::Invalid);
@@ -150,7 +164,12 @@ impl PasswordHash {
             parse_num(t, "t").ok_or(HashError::Invalid)?,
             parse_num(p, "p").ok_or(HashError::Invalid)?,
         );
-        if !M_RANGE.contains(&m) || !T_RANGE.contains(&t) || !P_RANGE.contains(&p) || m < 8 * p {
+        let (m_range, t_range) = if strict {
+            (&M_RANGE, &T_RANGE)
+        } else {
+            (&M_RANGE_TEST, &T_RANGE_TEST)
+        };
+        if !m_range.contains(&m) || !t_range.contains(&t) || !P_RANGE.contains(&p) || m < 8 * p {
             return Err(HashError::Invalid);
         }
         let salt = Base64Unpadded::decode_vec(salt).map_err(|_| HashError::Invalid)?;

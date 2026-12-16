@@ -36,7 +36,8 @@ mod tests;
 pub use error::{AuthError, SessionEnd};
 pub use permission::{Permission, allows};
 pub use service::{
-    AuthConfig, Authed, Authenticator, Issued, LoginForm, RecoveryLoginForm, RequestContext,
+    AuthConfig, Authed, Authenticator, Freshness, Issued, LoginForm, RecoveryLoginForm,
+    RequestContext,
 };
 pub use session::{CsrfToken, Session, SessionId, SessionToken, Stage};
 pub use types::{Role, User, UserId, UserState, Username};
