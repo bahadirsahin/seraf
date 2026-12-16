@@ -86,8 +86,10 @@ grep ' run.sh$' SHA256SUMS | sha256sum -c -     # macOS: shasum -a 256 -c -
 
 ```bash
 bash run.sh verify    # checks everything, changes nothing
-bash run.sh deploy
+bash run.sh deploy --server-name ci.example.org --server-name 10.0.0.7
 ```
+
+List every DNS name and IP address your runners use to reach the server. They go into the server certificate, and runners refuse a name that is not in it. `deploy` refuses to start without at least one. You can also set them with `SERAF_SERVER_NAMES=ci.example.org,10.0.0.7`.
 
 **3. Create the encrypted store.** It asks for a passphrase twice, then shows a **recovery key** once. Write the key down and keep it away from the server:
 
@@ -276,7 +278,7 @@ docker run -d \
   --ulimit core=0 \
   -p 8443:8443 \
   -v serafd-data:/data \
-  "$IMAGE"
+  "$IMAGE" serve --server-name ci.example.org --server-name 10.0.0.7
 ```
 
 Every flag is explained in [docs/container.md](docs/container.md).
