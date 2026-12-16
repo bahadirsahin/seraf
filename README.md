@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 **Self-hosted secrets and config server for CI runners.**
-Replace plaintext `pipeline.env` files on your Linux runners with values fetched on demand, over mutual TLS, from a single hardened container.
+Replace plaintext env files on your Linux runners with values fetched on demand, over mutual TLS, from a single hardened container.
 
 > [!WARNING]
 > **Pre-alpha: nothing works yet.** The design is settled and implementation has just started.
