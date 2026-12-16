@@ -4,7 +4,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-use seraf_core::{EnvironmentName, RepositorySlug};
+use seraf_core::{EnvironmentName, IdentityName, RepositorySlug};
+use seraf_store::{Pattern, Rule};
 
 use crate::control::Selector;
 
@@ -103,6 +104,297 @@ pub enum Command {
         #[command(subcommand)]
         command: VarCommand,
     },
+    /// Add, list, revoke or delete identities (runners and people); needs an unsealed store.
+    Identity {
+        /// What to do.
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
+    /// Add, list or remove access rules; needs an unsealed store.
+    Rule {
+        /// What to do.
+        #[command(subcommand)]
+        command: RuleCommand,
+    },
+    /// Create enrollment tokens; needs an unsealed store and a CA.
+    Token {
+        /// What to do.
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    /// Protect, unprotect or list environments; needs an unsealed store.
+    Env {
+        /// What to do.
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
+    /// Check the access data, or recover from a failed check; needs an unsealed store.
+    Access {
+        /// What to do.
+        #[command(subcommand)]
+        command: AccessCommand,
+    },
+}
+
+/// The `identity` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum IdentityCommand {
+    /// Create an identity: a runner, or with --personal a person's laptop.
+    Add(IdentityAddArgs),
+    /// List identities with kind, status, enrollment time, certificate expiry and last use.
+    #[command(visible_alias = "list")]
+    Ls(SocketArgs),
+    /// Revoke an identity: its certificates and unused token stop working; its rules stay.
+    Revoke(IdentityNameArgs),
+    /// Delete an identity with its rules, certificates and token.
+    #[command(visible_alias = "delete")]
+    Rm(IdentityNameArgs),
+}
+
+/// Options of `identity add`.
+#[derive(Debug, Args)]
+pub struct IdentityAddArgs {
+    /// A personal identity (a person's laptop, 30 days) instead of a runner.
+    #[arg(long)]
+    pub personal: bool,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The identity's name: 1 to 64 characters from a-z, A-Z, 0-9, '.', '_' and '-'.
+    #[arg(value_name = "NAME", value_parser = parse_identity_name)]
+    pub name: IdentityName,
+}
+
+/// An identity name and the socket.
+#[derive(Debug, Args)]
+pub struct IdentityNameArgs {
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The identity's name.
+    #[arg(value_name = "NAME", value_parser = parse_identity_name)]
+    pub name: IdentityName,
+}
+
+/// The `rule` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum RuleCommand {
+    /// Add a rule to an identity; adding it again is a no-op, and --allow-protected can be changed.
+    Add(RuleArgs),
+    /// List the rules of one identity, or of all.
+    #[command(visible_alias = "list")]
+    Ls(RuleLsArgs),
+    /// Remove a rule from an identity (--allow-protected is not part of a rule's identity).
+    Rm(RuleArgs),
+}
+
+/// Options of `rule ls`.
+#[derive(Debug, Args)]
+pub struct RuleLsArgs {
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// Only this identity's rules.
+    #[arg(value_name = "NAME", value_parser = parse_identity_name)]
+    pub name: Option<IdentityName>,
+}
+
+/// The identity and the rule of `rule add` and `rule rm`.
+#[derive(Debug, Args)]
+pub struct RuleArgs {
+    /// What the rule covers.
+    #[command(flatten)]
+    pub scope: RuleScopeArgs,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The identity the rule belongs to.
+    #[arg(value_name = "NAME", value_parser = parse_identity_name)]
+    pub name: IdentityName,
+}
+
+/// What a rule covers: exactly one of `--global`, `--repo` and `--any-repo`;
+/// `--env` or `--any-env` with a repository; `--allow-protected` with an environment.
+#[derive(Debug, Args)]
+#[command(group = ArgGroup::new("rule_scope").args(["global", "repo", "any_repo"]).required(true))]
+#[command(group = ArgGroup::new("rule_repository").args(["repo", "any_repo"]))]
+#[command(group = ArgGroup::new("rule_environment").args(["env", "any_env"]))]
+#[allow(clippy::struct_excessive_bools)] // one flag per way to scope a rule
+pub struct RuleScopeArgs {
+    /// The global variables.
+    #[arg(long)]
+    pub global: bool,
+    /// This repository (case-sensitive).
+    #[arg(long, value_name = "SLUG")]
+    pub repo: Option<RepositorySlug>,
+    /// Every repository.
+    #[arg(long)]
+    pub any_repo: bool,
+    /// This environment of the repository (case-sensitive).
+    #[arg(long, value_name = "NAME", requires = "rule_repository")]
+    pub env: Option<EnvironmentName>,
+    /// Every environment of the repository.
+    #[arg(long, requires = "rule_repository")]
+    pub any_env: bool,
+    /// Reach protected environments even with a wildcard; a personal identity needs it for any.
+    #[arg(long, requires = "rule_environment")]
+    pub allow_protected: bool,
+}
+
+impl RuleScopeArgs {
+    /// The rule these flags name. The clap groups guarantee that there is one.
+    #[must_use]
+    pub fn rule(&self) -> Rule {
+        let repository = || match &self.repo {
+            Some(r) => Pattern::Exact(r.clone()),
+            None => Pattern::Any,
+        };
+        if self.global {
+            Rule::Global
+        } else if let Some(env) = &self.env {
+            Rule::Environment {
+                repository: repository(),
+                environment: Pattern::Exact(env.clone()),
+                allow_protected: self.allow_protected,
+            }
+        } else if self.any_env {
+            Rule::Environment {
+                repository: repository(),
+                environment: Pattern::Any,
+                allow_protected: self.allow_protected,
+            }
+        } else {
+            Rule::Repository(repository())
+        }
+    }
+}
+
+/// The `token` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum TokenCommand {
+    /// Create a one-time enrollment token; it is shown once. A new token replaces an unused one.
+    Create(TokenCreateArgs),
+}
+
+/// Options of `token create`.
+#[derive(Debug, Args)]
+pub struct TokenCreateArgs {
+    /// How long the token works: Ns, Nm or Nh, from 1m to 24h.
+    #[arg(long, value_name = "DURATION", value_parser = parse_ttl, default_value = "15m")]
+    pub ttl: u32,
+    /// Print the token alone, for a script.
+    #[arg(long)]
+    pub quiet: bool,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The identity to enroll.
+    #[arg(value_name = "NAME", value_parser = parse_identity_name)]
+    pub name: IdentityName,
+}
+
+/// The `env` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum EnvCommand {
+    /// Protect an environment: wildcard rules and personal identities need --allow-protected.
+    Protect(EnvArgs),
+    /// Remove the protection from an environment.
+    Unprotect(EnvArgs),
+    /// List the protected environments.
+    #[command(visible_alias = "list")]
+    Ls(SocketArgs),
+}
+
+/// A repository and an environment, by name; neither needs to exist yet.
+#[derive(Debug, Args)]
+pub struct EnvArgs {
+    /// The repository (case-sensitive).
+    #[arg(long, value_name = "SLUG")]
+    pub repo: RepositorySlug,
+    /// The environment (case-sensitive).
+    #[arg(long, value_name = "NAME")]
+    pub env: EnvironmentName,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+}
+
+/// The `access` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum AccessCommand {
+    /// Check the access data now and show what failed; exits 1 if the check failed.
+    Verify(SocketArgs),
+    /// Accept the access data you reviewed, after a failed check.
+    Accept(AccessAcceptArgs),
+    /// Delete all identities, rules, protections, certificates and tokens; variables are kept.
+    Reset(AccessResetArgs),
+}
+
+/// Options of `access accept`.
+#[derive(Debug, Args)]
+pub struct AccessAcceptArgs {
+    /// The generation `access verify` showed.
+    #[arg(long, value_name = "N")]
+    pub generation: u64,
+    /// The fingerprint `access verify` showed (32 hex characters).
+    #[arg(long, value_name = "HEX", value_parser = parse_fingerprint)]
+    pub fingerprint: String,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+}
+
+/// Options of `access reset`.
+#[derive(Debug, Args)]
+pub struct AccessResetArgs {
+    /// Do not ask for confirmation.
+    #[arg(long)]
+    pub yes: bool,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+}
+
+fn parse_identity_name(text: &str) -> Result<IdentityName, String> {
+    IdentityName::new(text).map_err(|_| {
+        "not a valid identity name: use 1 to 64 characters from a-z, A-Z, 0-9, '.', '_' and '-', \
+         starting with a letter or digit"
+            .to_owned()
+    })
+}
+
+/// `Ns`, `Nm` or `Nh`, from 1 minute to 24 hours, as seconds.
+fn parse_ttl(text: &str) -> Result<u32, String> {
+    let bad = || "--ttl must be between 1m and 24h: for example --ttl 30m".to_owned();
+    let unit = text.chars().last().ok_or_else(bad)?;
+    let factor = match unit {
+        's' => 1_u64,
+        'm' => 60,
+        'h' => 3600,
+        _ => return Err(bad()),
+    };
+    let digits = &text[..text.len() - 1];
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let secs = digits.parse::<u64>().map_err(|_| bad())? * factor;
+    if !(60..=86_400).contains(&secs) {
+        return Err(bad());
+    }
+    u32::try_from(secs).map_err(|_| bad())
+}
+
+/// The fingerprint as `access verify` prints it: 32 hex characters.
+fn parse_fingerprint(text: &str) -> Result<String, String> {
+    if text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(text.to_ascii_lowercase())
+    } else {
+        Err(
+            "the fingerprint must be 32 hex characters as shown by `serafd access verify`: \
+             copy it from there"
+                .to_owned(),
+        )
+    }
 }
 
 /// The `ca` subcommands.
@@ -569,6 +861,228 @@ mod tests {
             let mut full = vec!["serafd"];
             full.extend_from_slice(args);
             let err = Cli::try_parse_from(full).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    // Test 35: the access commands and their flag groups.
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        let mut full = vec!["serafd"];
+        full.extend_from_slice(args);
+        Cli::try_parse_from(full)
+    }
+
+    fn rule_of(args: &[&str]) -> Rule {
+        let mut full = vec!["rule", "add", "ci-1"];
+        full.extend_from_slice(args);
+        match parse(&full).unwrap().command {
+            Command::Rule {
+                command: RuleCommand::Add(a),
+            } => a.scope.rule(),
+            other => panic!("not rule add: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn identity_commands_parse() {
+        let Command::Identity {
+            command: IdentityCommand::Add(a),
+        } = parse(&["identity", "add", "--personal", "ayse"])
+            .unwrap()
+            .command
+        else {
+            panic!("not identity add")
+        };
+        assert!(a.personal);
+        assert_eq!(a.name.as_str(), "ayse");
+        let Command::Identity {
+            command: IdentityCommand::Add(a),
+        } = parse(&["identity", "add", "ci-1", "--socket", "/x/s"])
+            .unwrap()
+            .command
+        else {
+            panic!("not identity add")
+        };
+        assert!(!a.personal);
+        assert_eq!(a.socket, PathBuf::from("/x/s"));
+        for sub in ["ls", "revoke", "rm"] {
+            let mut args = vec!["identity", sub];
+            if sub != "ls" {
+                args.push("ci-1");
+            }
+            assert!(parse(&args).is_ok(), "{sub}");
+        }
+    }
+
+    #[test]
+    fn rule_flags_build_the_rule_they_name() {
+        assert_eq!(rule_of(&["--global"]), Rule::Global);
+        assert_eq!(rule_of(&["--any-repo"]), Rule::Repository(Pattern::Any));
+        assert_eq!(
+            rule_of(&["--repo", "web"]),
+            Rule::Repository(Pattern::Exact(RepositorySlug::new("web").unwrap()))
+        );
+        assert_eq!(
+            rule_of(&["--repo", "web", "--env", "prod", "--allow-protected"]),
+            Rule::Environment {
+                repository: Pattern::Exact(RepositorySlug::new("web").unwrap()),
+                environment: Pattern::Exact(EnvironmentName::new("prod").unwrap()),
+                allow_protected: true,
+            }
+        );
+        assert_eq!(
+            rule_of(&["--any-repo", "--any-env"]),
+            Rule::Environment {
+                repository: Pattern::Any,
+                environment: Pattern::Any,
+                allow_protected: false,
+            }
+        );
+        assert_eq!(
+            rule_of(&["--repo", "web", "--any-env", "--allow-protected"]),
+            Rule::Environment {
+                repository: Pattern::Exact(RepositorySlug::new("web").unwrap()),
+                environment: Pattern::Any,
+                allow_protected: true,
+            }
+        );
+        // `rule rm` takes the same flags.
+        assert!(parse(&["rule", "rm", "ci-1", "--repo", "web"]).is_ok());
+        assert!(parse(&["rule", "ls"]).is_ok());
+        assert!(parse(&["rule", "ls", "ci-1"]).is_ok());
+    }
+
+    #[test]
+    fn token_ttl_accepts_seconds_minutes_and_hours_within_the_bounds() {
+        let ttl = |args: &[&str]| -> Result<(u32, bool), clap::Error> {
+            let mut full = vec!["token", "create", "ci-1"];
+            full.extend_from_slice(args);
+            match parse(&full)?.command {
+                Command::Token {
+                    command: TokenCommand::Create(a),
+                } => Ok((a.ttl, a.quiet)),
+                other => panic!("not token create: {other:?}"),
+            }
+        };
+        assert_eq!(ttl(&[]).unwrap(), (900, false));
+        assert_eq!(ttl(&["--ttl", "30m", "--quiet"]).unwrap(), (1800, true));
+        assert_eq!(ttl(&["--ttl", "60s"]).unwrap().0, 60);
+        assert_eq!(ttl(&["--ttl", "24h"]).unwrap().0, 86_400);
+        assert_eq!(ttl(&["--ttl", "1m"]).unwrap().0, 60);
+        for bad in [
+            "59s", "0", "0m", "25h", "1441m", "1d", "m", "", "-5m", "1.5h", "30",
+        ] {
+            let err = ttl(&["--ttl", bad]).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{bad}");
+        }
+    }
+
+    #[test]
+    fn env_and_access_commands_parse() {
+        for sub in ["protect", "unprotect"] {
+            assert!(parse(&["env", sub, "--repo", "web", "--env", "prod"]).is_ok());
+        }
+        assert!(parse(&["env", "ls"]).is_ok());
+        assert!(parse(&["access", "verify"]).is_ok());
+        let Command::Access {
+            command: AccessCommand::Accept(a),
+        } = parse(&[
+            "access",
+            "accept",
+            "--generation",
+            "7",
+            "--fingerprint",
+            "00112233445566778899AABBCCDDEEFF",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not access accept")
+        };
+        assert_eq!(a.generation, 7);
+        // The fingerprint is compared in lowercase.
+        assert_eq!(a.fingerprint, "00112233445566778899aabbccddeeff");
+        let Command::Access {
+            command: AccessCommand::Reset(a),
+        } = parse(&["access", "reset", "--yes"]).unwrap().command
+        else {
+            panic!("not access reset")
+        };
+        assert!(a.yes);
+        assert!(!matches!(
+            parse(&["access", "reset"]).unwrap().command,
+            Command::Access { command: AccessCommand::Reset(a) } if a.yes
+        ));
+    }
+
+    #[test]
+    fn access_usage_errors_exit_2() {
+        for args in [
+            // Identities.
+            &["identity"][..],
+            &["identity", "add"],
+            &["identity", "add", "bad name"],
+            &["identity", "add", "-x"],
+            &["identity", "revoke"],
+            &["identity", "rm"],
+            // A rule needs exactly one scope.
+            &["rule", "add", "ci-1"],
+            &["rule", "add", "ci-1", "--global", "--repo", "web"],
+            &["rule", "add", "ci-1", "--global", "--any-repo"],
+            &["rule", "add", "ci-1", "--repo", "web", "--any-repo"],
+            &["rule", "add", "ci-1", "--global", "--env", "prod"],
+            &["rule", "add", "ci-1", "--global", "--any-env"],
+            &["rule", "add", "ci-1", "--global", "--allow-protected"],
+            &["rule", "add", "ci-1", "--repo", "web", "--allow-protected"],
+            &[
+                "rule",
+                "add",
+                "ci-1",
+                "--repo",
+                "web",
+                "--env",
+                "prod",
+                "--any-env",
+            ],
+            &["rule", "add", "--global"],
+            &["rule", "rm", "ci-1"],
+            &["rule", "ls", "a", "b"],
+            // Tokens.
+            &["token", "create"],
+            &["token", "create", "ci-1", "--ttl"],
+            &["token", "create", "ci-1", "--value", "x"],
+            // Environments.
+            &["env", "protect"],
+            &["env", "protect", "--repo", "web"],
+            &["env", "protect", "--env", "prod"],
+            &["env", "protect", "--repo", "bad slug", "--env", "prod"],
+            // Access.
+            &["access"],
+            &["access", "accept"],
+            &["access", "accept", "--generation", "1"],
+            &["access", "accept", "--fingerprint", "ab"],
+            &[
+                "access",
+                "accept",
+                "--generation",
+                "x",
+                "--fingerprint",
+                "ab",
+            ],
+            &[
+                "access",
+                "accept",
+                "--generation",
+                "1",
+                "--fingerprint",
+                "xyz",
+            ],
+            &["access", "accept", "--generation", "1", "--fingerprint", ""],
+            &["access", "verify", "--yes"],
+            &["access", "reset", "--generation", "1"],
+        ] {
+            let err = parse(args).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{args:?}");
         }
     }

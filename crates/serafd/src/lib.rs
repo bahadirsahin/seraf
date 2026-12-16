@@ -1,9 +1,11 @@
 //! The `serafd` daemon and its control commands.
 //!
 //! `serafd serve` runs the daemon. `init`, `unseal`, `seal`, `status`,
-//! `health`, `passphrase`, `recovery`, `ca` and `var` are clients of its control socket
+//! `health`, `passphrase`, `recovery`, `ca`, `var`, `identity`, `rule`, `token`, `env`
+//! and `access` are clients of its control socket
 //! (see ADRs 0015 and 0016).
 
+pub mod admin;
 pub mod ca;
 pub mod cli;
 pub mod commands;
@@ -17,7 +19,10 @@ pub mod var;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-pub use cli::{CaCommand, Cli, Command, PassphraseCommand, RecoveryCommand, VarCommand};
+pub use cli::{
+    AccessCommand, CaCommand, Cli, Command, EnvCommand, IdentityCommand, PassphraseCommand,
+    RecoveryCommand, RuleCommand, TokenCommand, VarCommand,
+};
 pub use harden::harden_process;
 
 /// What is printed when the arguments of a `var` command do not parse. Clap
@@ -104,6 +109,30 @@ pub fn run(cli: &Cli) -> ExitCode {
             VarCommand::Set(a) => var::run_set(a),
             VarCommand::Ls(a) => var::run_ls(a),
             VarCommand::Rm(a) => var::run_rm(a),
+        },
+        Command::Identity { command } => match command {
+            IdentityCommand::Add(a) => admin::identity_add(a),
+            IdentityCommand::Ls(a) => admin::identity_ls(a),
+            IdentityCommand::Revoke(a) => admin::identity_revoke(a),
+            IdentityCommand::Rm(a) => admin::identity_rm(a),
+        },
+        Command::Rule { command } => match command {
+            RuleCommand::Add(a) => admin::rule_add(a),
+            RuleCommand::Ls(a) => admin::rule_ls(a),
+            RuleCommand::Rm(a) => admin::rule_rm(a),
+        },
+        Command::Token { command } => match command {
+            TokenCommand::Create(a) => admin::token_create(a),
+        },
+        Command::Env { command } => match command {
+            EnvCommand::Protect(a) => admin::env_protect(a, true),
+            EnvCommand::Unprotect(a) => admin::env_protect(a, false),
+            EnvCommand::Ls(a) => admin::env_ls(a),
+        },
+        Command::Access { command } => match command {
+            AccessCommand::Verify(a) => admin::access_verify(a),
+            AccessCommand::Accept(a) => admin::access_accept(a),
+            AccessCommand::Reset(a) => admin::access_reset(a),
         },
     };
     ExitCode::from(code)

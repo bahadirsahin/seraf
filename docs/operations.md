@@ -32,7 +32,7 @@ docker exec -it serafd /serafd unseal
 
 | Command | What it does |
 |---|---|
-| `docker exec serafd /serafd status` | Prints `uninitialized`, `sealed` or `unsealed`; once unsealed, a second line shows the CA pin and expiry, or says what is wrong with the CA |
+| `docker exec serafd /serafd status` | Prints `uninitialized`, `sealed` or `unsealed`; once unsealed, it also shows the access data (state and generation), the CA (pin and expiry, or what is wrong with it) and whether the runner API listens (section 12). Exits 1 if the access data failed its check |
 | `docker exec serafd /serafd health` | Exits 0 if the daemon answers, in any seal state. The image's health check runs this |
 | `docker exec serafd /serafd seal` | Forgets the master key; the server is sealed until the next `unseal` |
 | `docker exec -it serafd /serafd init` | First start only (see above) |
@@ -43,6 +43,7 @@ docker exec -it serafd /serafd unseal
 | `docker exec -it serafd /serafd recovery rotate` | Creates or replaces the recovery key; needs an unsealed store and the passphrase |
 | `docker exec serafd /serafd recovery status` | Prints the recovery key's ID, `none`, `uninitialized` or `damaged` |
 | `docker exec serafd /serafd ca init` | Creates the internal CA of a store made before M2 (`serafd init` creates it for new stores); does nothing if there is one. Needs an unsealed store |
+| `docker exec serafd /serafd identity`, `rule`, `token`, `env`, `access` | Identities, access rules, enrollment tokens, protected environments and the integrity check of the access data: section 12 |
 | `docker exec serafd /serafd ca show` | Prints the CA's pin (`sha256:` and 64 hex digits, the SHA-256 of its public key as `openssl` computes it) and its expiry |
 | `docker exec -it serafd /serafd var set (--global \| --repo SLUG [--env NAME]) NAME` | Sets a variable; asks for the value twice (section 11). `docker exec -i ... --stdin` reads it from standard input |
 | `docker exec serafd /serafd var ls [--global \| --repo SLUG [--env NAME]]` | Lists variables (names and metadata, never values); alias `var list` |
@@ -59,10 +60,10 @@ Always run these as the image's own user (the default for `docker exec`). Do not
 | Code | Meaning |
 |---|---|
 | 0 | Success, including "already unsealed". For `status`: unsealed. For `recovery status`: a key is present. For `health`: the daemon answered |
-| 1 | Error or invalid state (for example `init` on an initialized store, `recovery rotate` on a sealed store, a store without a recovery key, an uninitialized store), cancelled, no terminal, bad request, the socket belongs to another user. For `var`: also not found, a conflict, an invalid or empty value, a listing that is too large. For `recovery status`: the record is damaged. For `health`: the daemon did not answer in time |
-| 2 | Usage error (unknown command or option; for `var`: a missing or conflicting scope, an invalid name, or a value on the command line) |
+| 1 | Error or invalid state (for example `init` on an initialized store, `recovery rotate` on a sealed store, a store without a recovery key, an uninitialized store), cancelled, no terminal, bad request, the socket belongs to another user. For `var`: also not found, a conflict, an invalid or empty value, a listing that is too large. For `identity`, `rule`, `token`, `env` and `access`: not found, already exists, a stale generation or fingerprint, a failed integrity check (`status` and `access verify` too), no terminal to confirm on. For `recovery status`: the record is damaged. For `health`: the daemon did not answer in time |
+| 2 | Usage error (unknown command or option; for `var`: a missing or conflicting scope, an invalid name, or a value on the command line; for `rule`: not exactly one scope; for `token create`: a `--ttl` outside 1m to 24h) |
 | 3 | Wrong passphrase or recovery key, passphrase rejected, entries did not match (for `var set`: the two value entries), the recovery key was not confirmed, or the connection was refused for the caller's user |
-| 4 | The daemon is not running. For `status` and `var`: also sealed or uninitialized (unlike `recovery rotate`, which exits 1 for those states). For `recovery status`: no key, or uninitialized |
+| 4 | The daemon is not running. For `status`, `var`, `identity`, `rule`, `token`, `env` and `access`: also sealed or uninitialized (unlike `recovery rotate`, which exits 1 for those states). For `recovery status`: no key, or uninitialized |
 
 A sealed server is healthy: the container stays up so that you can unseal it.
 
@@ -111,7 +112,7 @@ Only one process can open the database. Until a backup command exists, stop the 
 
 `init`, `unseal --recovery`, `passphrase reset`, `passphrase change` and `recovery rotate` (and failed attempts at them) are recorded in the `audit_log` table of the database and in the container log. Entries hold times, actions, outcomes and key IDs, never passphrases or keys.
 
-Variable changes are recorded too, in the same transaction as the change: `variable.set` and `variable.delete` (the detail names the scope, repository, environment and variable name, plus the version and whether it is secured), and `repository.create` and `environment.create` (written only when something was created). Values are never recorded, and neither are failed attempts, which only reach the container log. There is no reader before the admin UI; if you need one, copy the database and use `sqlite3`.
+Variable changes are recorded too, in the same transaction as the change: `variable.set` and `variable.delete` (the detail names the scope, repository, environment and variable name, plus the version and whether it is secured), and `repository.create` and `environment.create` (written only when something was created). Values are never recorded, and neither are failed attempts, which only reach the container log. Changes to the access data are recorded as well (section 12). There is no reader before the admin UI; if you need one, copy the database and use `sqlite3`.
 
 ## 11. Variables
 
@@ -138,3 +139,91 @@ docker exec -it serafd /serafd var rm --repo myapp --env production DB_PASSWORD
 - **Names are case-sensitive**, and `var set` refuses a repository or environment that does not exist (`myapp` and `MyApp` are different) unless you pass `--create`. There is no command to delete a repository or an environment yet.
 - **Before the prompt,** `var set` and `var rm` ask the daemon about the target, so a stopped daemon, a sealed store or a typo is reported before you type anything, and it prints what it is about to do (new or replacing version N, secured or plain).
 - **Delete temporary files** that held a value (`key.pem` above) when you are done; `shred` is not reliable on modern file systems, so prefer a `tmpfs` or a pipe.
+
+## 12. Access: identities, rules, tokens and the integrity check
+
+Machines and people that read variables are **identities**. An identity gets **rules** that say what it may read, and enrolls once with a **token** that you create here. All of these commands need an unsealed store; they talk to the daemon over the control socket like `var`. The runner API itself is a later change: until then `status` reports it as not started.
+
+### Identities
+
+```sh
+docker exec serafd /serafd identity add ci-1               # a runner (a machine)
+docker exec serafd /serafd identity add --personal ayse    # a person's laptop
+docker exec serafd /serafd identity ls
+docker exec serafd /serafd identity revoke ci-1            # stops its certificates; rules are kept
+docker exec serafd /serafd identity rm ci-1                # deletes it, its rules and its tokens
+```
+
+Names are 1 to 64 characters: letters, digits, `.`, `_` and `-`, starting with a letter or a digit. A new identity has no rules, so it can read nothing. `identity ls` shows the name, kind, status (`pending`, `active` or `revoked`), when it enrolled and expires, and when its certificate ends and it was last seen. A row marked `(unverified)` failed the integrity check (below). When a list is empty, the hint (for example "no identities: create one with ...") goes to standard error and standard output stays empty, so scripts can read the output as is. A revoked identity comes back by enrolling again with a new token; its rules are kept.
+
+### Rules
+
+```sh
+docker exec serafd /serafd rule add ci-1 --global
+docker exec serafd /serafd rule add ci-1 --repo myapp
+docker exec serafd /serafd rule add ci-1 --repo myapp --env production
+docker exec serafd /serafd rule add ci-1 --any-repo --any-env
+docker exec serafd /serafd rule add ci-1 --repo myapp --any-env --allow-protected
+docker exec serafd /serafd rule ls [NAME]
+docker exec serafd /serafd rule rm ci-1 --repo myapp --env production
+```
+
+A rule has exactly one scope: `--global`, a repository (`--repo SLUG` or `--any-repo`), or an environment (`--env NAME` or `--any-env`, which need a repository). `--allow-protected` (only with an environment scope) lets the rule reach protected environments. `rule rm` takes the same flags as `rule add`. Rules may name repositories and environments that do not exist yet, and nothing here says whether one does.
+
+### Protected environments
+
+```sh
+docker exec serafd /serafd env protect --repo myapp --env production
+docker exec serafd /serafd env unprotect --repo myapp --env production
+docker exec serafd /serafd env ls
+```
+
+A rule with a wildcard reaches a protected environment only with `--allow-protected`. A **personal** identity needs `--allow-protected` for any protected environment, even with an exact rule. `rule add` prints a warning on standard error (the exit code stays 0) when it adds an exact rule for a personal identity to a protected environment without `--allow-protected`: the rule is stored and the identity is denied until you add one with the flag.
+
+### Enrollment tokens
+
+```sh
+docker exec serafd /serafd token create ci-1                  # valid 15 minutes
+docker exec serafd /serafd token create ci-1 --ttl 30m
+TOKEN=$(docker exec serafd /serafd token create ci-1 --quiet)
+```
+
+- The lifetime is `Ns`, `Nm` or `Nh`, from 1 minute to 24 hours.
+- **The token is printed once.** The server keeps only its public id and a MAC (the verifier), not the token, so it cannot show it again. If it is lost, create another: a new token replaces the identity's unused one.
+- The output also has the expiry, the CA pin and the `seraf enroll --server HOST:8443 --ca-pin PIN` line to run on the machine. Replace `<server>` with the address the machine uses to reach this server (the daemon does not know its own name yet). `--quiet` prints the token alone.
+- A token is a secret until it is used or expires: do not paste it into a ticket or a chat, and do not put `--quiet` output in a shell history or a CI log. The token never reaches the daemon's log or the audit log; both show its id only.
+- A CA must exist: run `serafd ca init` first on a store made before M2.
+
+### Checking, accepting and resetting the access data
+
+Identities, rules, protected environments, certificates and tokens are protected by MACs, and every change raises a **generation** number. The daemon checks them when it unseals and refuses to use them if a row or the set does not match (a hand edit of the database, a restore of part of it, or corruption). `status` then shows `access: failed` and exits 1, the runner API stays closed, and the admin commands that change data refuse with a pointer to `serafd access verify`.
+
+```sh
+docker exec serafd /serafd access verify
+```
+
+`verify` prints the generation in the database, the number of rows per table, the rows that failed and, on failure, a `fingerprint` of what it found, then exits 1. Read the rows. If they are what you expect, for example after you restored a backup:
+
+```sh
+docker exec serafd /serafd access accept --generation N --fingerprint FINGERPRINT
+```
+
+`accept` takes the numbers from `verify`, so it only accepts what you reviewed: if the data changed since, it refuses (exit 1) and you run `verify` again. If you cannot trust the data:
+
+```sh
+docker exec -it serafd /serafd access reset
+```
+
+`reset` deletes all identities, rules, protected environments, certificates and tokens, keeps the variables and the CA, and starts a new generation; every machine must enroll again. It asks first (`--yes` skips the question; without a terminal and without `--yes` it does nothing). The reset is sent for the generation that `status` showed, so a reset that races with another change is refused: run it again. A restore of a whole older database passes the check: revoke again whatever was revoked since the backup.
+
+### Status
+
+`serafd status` prints the seal state and, when unsealed:
+
+- `access: empty (nothing stored yet)`, `access: verified, generation N`, or `access: failed its integrity check ...: run serafd access verify`;
+- `ca: sha256:... (expires ...)`, or what is wrong with the CA;
+- `runner API: closed: <reason>` (the runner API is a later change; the reason says whether the store is sealed, there is no CA, the CA is damaged or the access data failed its check).
+
+### Audit
+
+Every change to the access data (for example `identity.create`, `token.create`, `environment.protect`, `access.accept`, `access.reset`) is recorded in the `audit_log` table in the same transaction as the change, and the detail ends with `generation N`. Tokens and keys are never recorded; a token is recorded by its id.

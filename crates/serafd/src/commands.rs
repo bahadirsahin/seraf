@@ -6,6 +6,7 @@ use std::path::Path;
 use seraf_store::{RecoveryKey, RecoveryKeyId};
 use zeroize::Zeroizing;
 
+use crate::control::records::StatusInfo;
 use crate::control::{
     ClientError, Request, Response, Secret, Status, Timeouts, WireRecovery, WireState, call,
     call_with,
@@ -58,6 +59,8 @@ pub enum Kind {
     VarList,
     /// `var rm`
     VarDelete,
+    /// `identity`, `rule`, `token`, `env` and `access`
+    Access,
 }
 
 /// The word `recovery status` prints, and its exit code.
@@ -84,6 +87,8 @@ pub fn exit_code_for_response(kind: Kind, resp: &Response) -> u8 {
             }
         }
         Kind::Status => match resp.status {
+            // A failed integrity check of the access data is an error, however the seal.
+            Status::Ok if status_info(resp).is_some_and(|i| i.access_failed()) => EXIT_ERROR,
             Status::Ok if resp.state == WireState::Unsealed => EXIT_OK,
             Status::Ok => EXIT_DOWN,
             other => denied_or_error(other),
@@ -94,17 +99,20 @@ pub fn exit_code_for_response(kind: Kind, resp: &Response) -> u8 {
         },
         // Like `status`, a sealed or uninitialized store is 4; not found and
         // conflict are 1.
-        Kind::VarSet | Kind::VarList | Kind::VarDelete | Kind::CaInit | Kind::CaShow => {
-            match resp.status {
-                Status::Ok => EXIT_OK,
-                Status::InvalidState
-                    if matches!(resp.state, WireState::Sealed | WireState::Uninitialized) =>
-                {
-                    EXIT_DOWN
-                }
-                other => denied_or_error(other),
+        Kind::VarSet
+        | Kind::VarList
+        | Kind::VarDelete
+        | Kind::CaInit
+        | Kind::CaShow
+        | Kind::Access => match resp.status {
+            Status::Ok => EXIT_OK,
+            Status::InvalidState
+                if matches!(resp.state, WireState::Sealed | WireState::Uninitialized) =>
+            {
+                EXIT_DOWN
             }
-        }
+            other => denied_or_error(other),
+        },
         Kind::Init
         | Kind::Unseal
         | Kind::UnsealRecovery
@@ -157,8 +165,13 @@ pub fn run_client(kind: Kind, socket: &Path) -> u8 {
         Kind::PassphraseChange => change(socket).unwrap_or_else(|code| code),
         Kind::RecoveryRotate => rotate(socket).unwrap_or_else(|code| code),
         // The `var` commands carry their own arguments: see `crate::var`.
-        Kind::VarSet | Kind::VarList | Kind::VarDelete => EXIT_ERROR,
+        Kind::VarSet | Kind::VarList | Kind::VarDelete | Kind::Access => EXIT_ERROR,
     }
+}
+
+/// The status record in a `status` answer; `None` for an answer without one.
+fn status_info(resp: &Response) -> Option<StatusInfo> {
+    StatusInfo::decode(&resp.body).ok()
 }
 
 fn simple(kind: Kind, socket: &Path, req: &Request, timeouts: Timeouts) -> u8 {
@@ -188,9 +201,17 @@ fn report(kind: Kind, resp: &Response) {
     let mut err = io::stderr();
     // A closed stdout must not turn into a panic or a different exit code.
     let _ = match (kind, resp.status) {
-        // The state, then the CA line the daemon adds once the store is unsealed.
-        (Kind::Status, Status::Ok) if resp.message != "ok" => {
-            writeln!(io::stdout(), "{}\n{}", resp.state.as_str(), resp.message)
+        // The state, then the access data, the CA and the runner API once unsealed.
+        (Kind::Status, Status::Ok) if resp.state == WireState::Unsealed => {
+            let lines = status_info(resp)
+                .map(|info| info.lines(crate::ca::now_secs()))
+                .unwrap_or_default();
+            let mut text = resp.state.as_str().to_owned();
+            for line in lines {
+                text.push('\n');
+                text.push_str(&line);
+            }
+            writeln!(io::stdout(), "{text}")
         }
         (Kind::Status | Kind::Health, Status::Ok) => {
             writeln!(io::stdout(), "{}", resp.state.as_str())
@@ -677,5 +698,42 @@ mod tests {
         assert_eq!(exit_code_for_error(Kind::Health, &down), 1);
         assert_eq!(exit_code_for_error(Kind::Status, &other), 1);
         assert_eq!(exit_code_for_error(Kind::Seal, &other), 1);
+    }
+
+    // Test 39: `status` exits 1 when the access data failed its check.
+    #[test]
+    fn status_exits_1_only_for_a_failed_access_check() {
+        use crate::control::records::{AccessWire, CaWire, Listener, ListenerReason, StatusInfo};
+        let status = |access| {
+            let info = StatusInfo {
+                access,
+                ca: CaWire::Unknown,
+                listener: Listener::Closed(ListenerReason::NotStarted),
+            };
+            Response::new(Status::Ok, WireState::Unsealed, "ok").with_body(info.encode())
+        };
+        for access in [
+            AccessWire::Empty,
+            AccessWire::Verified(4),
+            AccessWire::Sealed,
+        ] {
+            assert_eq!(
+                exit_code_for_response(Kind::Status, &status(access)),
+                EXIT_OK
+            );
+        }
+        assert_eq!(
+            exit_code_for_response(Kind::Status, &status(AccessWire::Failed(4))),
+            EXIT_ERROR
+        );
+        // A daemon that answers without a record, or with a sealed store, keeps the old codes.
+        assert_eq!(
+            exit_code_for_response(Kind::Status, &resp(Status::Ok, WireState::Unsealed)),
+            EXIT_OK
+        );
+        assert_eq!(
+            exit_code_for_response(Kind::Status, &resp(Status::Ok, WireState::Sealed)),
+            EXIT_DOWN
+        );
     }
 }

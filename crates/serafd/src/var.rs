@@ -211,7 +211,7 @@ pub(crate) fn render_table(entries: &[VarEntry]) -> String {
 }
 
 /// Whether an answer to a yes/no question is a yes. Anything else is a no.
-fn is_yes(answer: &str) -> bool {
+pub(crate) fn is_yes(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
