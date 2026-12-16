@@ -21,8 +21,6 @@ Secrets and config for CI runners, fetched on demand over mutual TLS from one ha
 > [!WARNING]
 > **Pre-1.0 software.** The storage format and the API can still change between 0.x releases, and the code has not had an outside security review yet. Read the [security model](#security-model) and the [status](#status-and-roadmap) before you trust it with real secrets.
 
-<!-- RECHECK: the release commands were re-checked against docs/release.md and scripts/run.sh.in on main at 9d89a7f (2026-12-17) and match. `seraf get`, `ls` and `status` exist; `enroll`, `run`, `export` and `renew` do not yet. Everything marked RECHECK(M2) must be verified against the real CLI before this PR leaves draft. -->
-
 -----
 
 ## What is seraf?
@@ -110,15 +108,18 @@ docker exec serafd /serafd token create runner-01
 
 `token create` prints a one-time enrollment token **once**, the server's CA pin, and the `seraf enroll` line to run on the runner.
 
-**5. Install the CLI and enroll the runner** (on the runner):
+**5. Install the CLI and enroll the runner** (on the runner). Copy the `seraf enroll` line that `token create` printed. The token is asked for at a prompt (or read with `--token-stdin`), never passed as an argument:
 
 ```bash
 bash run.sh install-cli --dest /usr/local/bin
-sudo seraf enroll --server <server>:8443 --ca-pin <pin>      # RECHECK(M2): flags and prompts
-seraf get DB_PASSWORD                                        # RECHECK(M2)
+sudo seraf enroll --server ci.example.org:8443 --ca-pin sha256:<pin> --owner <ci-user>
+seraf status
+seraf get DB_PASSWORD
 ```
 
-<!-- RECHECK(M2): `seraf enroll` is not on main yet. Replace this step with the real commands and real output once it ships. -->
+`--owner` is the account your jobs run as; it owns the credential files. As root, `enroll` requires it, and every parent directory of the config directory must belong to root and be closed to group and others (the default `/etc/seraf` is fine). `--ca-pin` (alias `--pin`) makes `seraf` talk only to a server whose CA matches the pin. Nothing is sent to a server that does not.
+
+Renewal is not automatic: run `seraf renew` once a day, for example from a systemd timer or cron. It does nothing until less than a third of the certificate's lifetime is left (`--force` renews anyway). The server's answer replaces the CA bundle only if it still holds a CA this machine already trusts, so a server that changed to an entirely new CA needs a new enrollment. `seraf unenroll` revokes the runner's certificates on the server and deletes the local files.
 
 -----
 
@@ -152,9 +153,13 @@ Passphrases, recovery keys and values are read from the terminal or stdin only, 
 | pipe a secret into another tool | `seraf get REGISTRY_TOKEN \| docker login -u ci --password-stdin registry.example.com` |
 | list the names, scopes and versions this runner can read (never the values) | `seraf ls` (`--json` for scripts) |
 | show the server, this runner's identity and certificate, and the context | `seraf status` |
-| run a command with the variables as env vars | `seraf run -- ./deploy.sh` <!-- RECHECK(M2): not merged yet --> |
-| run with only some variables | `seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh` <!-- RECHECK(M2) --> |
-| renew the runner certificate | `sudo seraf renew` <!-- RECHECK(M2): not merged yet --> |
+| run a command with the variables as env vars | `seraf run -- ./deploy.sh` |
+| run with only some variables | `seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh` |
+| prefix every name | `seraf run --prefix APP_ -- ./app` |
+| export plain variables as shell `export` lines, or as JSON | `seraf export` · `seraf export --format json` |
+| include secured variables in the export (never to a terminal) | `seraf export --include-secured --only DB_PASSWORD` |
+| renew the runner certificate when it is due | `seraf renew` |
+| take this runner out of service | `sudo seraf unenroll` |
 
 Every command accepts `--repo`, `--env` and `--no-env` to set the context, and `--config-dir` for the directory with `client.toml`, `ca.pem` and the credentials.
 
@@ -170,15 +175,13 @@ Exit codes, for scripts:
 | 5 | Incompatible `seraf` and `serafd` versions |
 | 64 | Usage error |
 
-<!-- RECHECK(M2): add real output for get, ls and status from a run against a real server, and the rows for enroll, run, export once they merge. -->
+`seraf run` replaces itself with your command, so the exit code is the command's. 126 means it could not be executed and 127 that it was not found. `seraf run` and `seraf export` refuse variable names that change how programs start, such as `PATH`, `LD_*`, `NODE_OPTIONS` or `GIT_SSH_COMMAND`. That list cannot be complete, so give write access to variables only to people you trust with the jobs that read them.
 
 The repository and environment of a job are detected from the CI platform when possible. Otherwise they come from flags, `SERAF_*` variables or `client.toml`. Detected values only select among the variables the runner is already allowed to read. They never grant access.
 
 -----
 
 ## CI snippets
-
-<!-- RECHECK(M2): run both snippets on a real runner of each platform. -->
 
 seraf supports two platforms equally: **Bitbucket Pipelines** and **GitHub Actions**. Both use self-hosted Linux runners with `seraf` installed and enrolled.
 
