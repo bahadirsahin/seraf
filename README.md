@@ -21,7 +21,7 @@ Secrets and config for CI runners, fetched on demand over mutual TLS from one ha
 > [!WARNING]
 > **Pre-1.0 software.** The storage format and the API can still change between 0.x releases, and the code has not had an outside security review yet. Read the [security model](#security-model) and the [status](#status-and-roadmap) before you trust it with real secrets.
 
-<!-- RECHECK: written against main at 28ecdc1 plus ADR 0021 / docs/release.md (PR #33, #34, not merged when this was drafted). Re-check every command in "Quick start" and "Install" against the merged docs/release.md and scripts/run.sh.in. The `seraf` CLI is not implemented on main yet: everything marked RECHECK(M2) must be verified against the real CLI. -->
+<!-- RECHECK: the release commands were re-checked against docs/release.md and scripts/run.sh.in on main at 9d89a7f (2026-12-17) and match. `seraf get`, `ls` and `status` exist; `enroll`, `run`, `export` and `renew` do not yet. Everything marked RECHECK(M2) must be verified against the real CLI before this PR leaves draft. -->
 
 -----
 
@@ -116,7 +116,7 @@ sudo seraf enroll --server <server>:8443 --ca-pin <pin>      # RECHECK(M2): flag
 seraf get DB_PASSWORD                                        # RECHECK(M2)
 ```
 
-<!-- RECHECK(M2): `seraf` is only a version stub on main. Replace this step with real commands and real output once the CLI ships. -->
+<!-- RECHECK(M2): `seraf enroll` is not on main yet. Replace this step with the real commands and real output once it ships. -->
 
 -----
 
@@ -143,17 +143,32 @@ Passphrases, recovery keys and values are read from the terminal or stdin only, 
 
 ### On a runner
 
-<!-- RECHECK(M2): the whole table. The CLI is planned; do not show output until it exists. -->
-
 | I want to… | Command |
 |---|---|
-| read one value | `seraf get DB_PASSWORD` |
+| read one value (plain values print as stored; a secured value is refused on a terminal unless `--reveal`) | `seraf get DB_PASSWORD` |
+| read an older version | `seraf get DB_PASSWORD --version 2` |
 | pipe a secret into another tool | `seraf get REGISTRY_TOKEN \| docker login -u ci --password-stdin registry.example.com` |
-| run a command with the variables as env vars | `seraf run -- ./deploy.sh` |
-| run with only some variables | `seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh` |
-| list the names this job can read (never the values) | `seraf ls` |
-| check the connection and the certificate | `seraf status` |
-| renew the runner certificate | `sudo seraf renew` |
+| list the names, scopes and versions this runner can read (never the values) | `seraf ls` (`--json` for scripts) |
+| show the server, this runner's identity and certificate, and the context | `seraf status` |
+| run a command with the variables as env vars | `seraf run -- ./deploy.sh` <!-- RECHECK(M2): not merged yet --> |
+| run with only some variables | `seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh` <!-- RECHECK(M2) --> |
+| renew the runner certificate | `sudo seraf renew` <!-- RECHECK(M2): not merged yet --> |
+
+Every command accepts `--repo`, `--env` and `--no-env` to set the context, and `--config-dir` for the directory with `client.toml`, `ca.pem` and the credentials.
+
+Exit codes, for scripts:
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Any other error |
+| 2 | Not found |
+| 3 | Denied, not enrolled, or the certificate is no longer valid |
+| 4 | Server sealed, unreachable or rate-limiting |
+| 5 | Incompatible `seraf` and `serafd` versions |
+| 64 | Usage error |
+
+<!-- RECHECK(M2): add real output for get, ls and status from a run against a real server, and the rows for enroll, run, export once they merge. -->
 
 The repository and environment of a job are detected from the CI platform when possible. Otherwise they come from flags, `SERAF_*` variables or `client.toml`. Detected values only select among the variables the runner is already allowed to read. They never grant access.
 
