@@ -62,14 +62,14 @@ On macOS, use `shasum -a 256 -c -` instead of `sha256sum -c -`.
 
 ```bash
 bash run.sh verify
-bash run.sh deploy
+bash run.sh deploy --server-name ci.example.org
 bash run.sh install-cli --dest /usr/local/bin
 ```
 
 | Command | What it does |
 |---|---|
 | `verify` | Checks the image signature (cosign), pulls the image by digest, checks its labels, downloads all four `seraf` archives and checks their hashes. Changes nothing on the host except the pulled image. |
-| `deploy` | Does the checks of `verify` for the image, then replaces the container with the flags from [container](container.md). The old container keeps running if a check fails. Then run `docker exec -it serafd /serafd unseal`. |
+| `deploy [--server-name NAME]...` | Does the checks of `verify` for the image, then replaces the container with the flags from [container](container.md). The old container keeps running if a check fails. Needs at least one server name (see below). Then run `docker exec -it serafd /serafd unseal`. |
 | `install-cli [--dest DIR]` | Downloads the `seraf` archive for this host, checks its SHA-256 against the baked value, installs `seraf` and checks `seraf --version`. |
 | `version` | Prints the version, commit and image digest of this script. |
 
@@ -84,9 +84,12 @@ Settings are optional environment variables. They cannot change the image digest
 | `SERAF_VOLUME` | `serafd-data` | Volume for `/data` |
 | `SERAF_PORT` | `8443` | Host port |
 | `SERAF_BIND` | all addresses | IPv4 address to publish on, for example `127.0.0.1` |
+| `SERAF_SERVER_NAMES` | none | Comma-separated server names for `deploy`; merged with `--server-name NAME` (repeatable, also `--server-name=NAME`), duplicates dropped |
 | `SERAF_DEST` | `/usr/local/bin` | Install directory for `install-cli` (same as `--dest`) |
 
-Example: `SERAF_REGISTRY=ghcr.io SERAF_BIND=127.0.0.1 bash run.sh deploy`.
+Example: `SERAF_REGISTRY=ghcr.io SERAF_BIND=127.0.0.1 SERAF_SERVER_NAMES=ci.example.org,10.0.0.7 bash run.sh deploy`.
+
+`deploy` refuses to start without a server name. Runners check the server certificate against the name they connect to, so list every DNS name and IP address your runners use. Each name must be a DNS name (letters, digits and `-`, labels of at most 63 characters, no wildcard, no trailing dot) or an IPv4/IPv6 address (no brackets, no zone id); anything else is refused before anything changes. They are passed to `serafd serve --server-name NAME`.
 
 ## 5. Verify the image yourself
 
