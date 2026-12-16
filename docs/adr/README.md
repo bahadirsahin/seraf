@@ -6,14 +6,14 @@ Each file records one decision: the context, what was decided and what follows f
 |---|---|---|
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
 | [0002](0002-rust-for-the-server-and-the-cli.md) | Rust for the server and the CLI | Accepted |
-| [0003](0003-grpc-over-mutual-tls-for-the-runner-api.md) | gRPC over mutual TLS for the runner API | Accepted (amended by 0018) |
+| [0003](0003-grpc-over-mutual-tls-for-the-runner-api.md) | gRPC over mutual TLS for the runner API | Accepted (amended by 0018 and 0019) |
 | [0004](0004-single-container-with-embedded-sqlite.md) | Single container with embedded SQLite | Accepted |
 | [0005](0005-envelope-encryption-sealed-on-start-unsealed-from-the-container.md) | Envelope encryption; sealed on start, unsealed from the container | Accepted (amended by 0015) |
 | [0006](0006-admin-users-are-created-only-from-inside-the-container.md) | Admin users are created only from inside the container | Accepted |
 | [0007](0007-admin-ui-with-askama-and-htmx-reachable-only-through-an-ssh-tunnel.md) | Admin UI with askama and htmx, reachable only through an SSH tunnel | Accepted (amended by 0020) |
 | [0008](0008-bitbucket-style-variables-and-scopes.md) | Bitbucket-style variables and scopes | Superseded by 0017 |
-| [0009](0009-runner-enrollment-with-one-time-tokens.md) | Runner enrollment with one-time tokens | Accepted (amended by 0018) |
-| [0010](0010-a-cli-for-runners-secrets-stay-out-of-argv-and-files.md) | A CLI for runners; secrets stay out of argv and files | Accepted |
+| [0009](0009-runner-enrollment-with-one-time-tokens.md) | Runner enrollment with one-time tokens | Accepted (amended by 0018 and 0019) |
+| [0010](0010-a-cli-for-runners-secrets-stay-out-of-argv-and-files.md) | A CLI for runners; secrets stay out of argv and files | Accepted (amended by 0019) |
 | [0011](0011-distribution-and-signing.md) | Distribution and signing | Accepted |
 | [0012](0012-repository-practices.md) | Repository practices | Accepted |
 | [0013](0013-release-tags-are-created-locally-and-signed.md) | Release tags are created locally and signed | Accepted |
@@ -22,4 +22,5 @@ Each file records one decision: the context, what was decided and what follows f
 | [0016](0016-recovery-key-for-the-encrypted-store.md) | Recovery key for the encrypted store | Accepted |
 | [0017](0017-ci-neutral-variables-scopes-and-platform-presets.md) | CI-neutral variables, scopes and platform presets | Accepted |
 | [0018](0018-internal-ca-and-runner-enrollment.md) | Internal CA and runner enrollment | Accepted |
+| [0019](0019-runner-api-and-identities.md) | Runner API and identities | Accepted (amends 0003, 0009, 0010) |
 | [0020](0020-admin-ui-and-operator-authentication.md) | Admin UI and operator authentication | Accepted (amends 0007) |

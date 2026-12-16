@@ -1,6 +1,6 @@
 # 3. gRPC over mutual TLS for the runner API
 
-- Status: Accepted (amended by [ADR 0018](0018-internal-ca-and-runner-enrollment.md))
+- Status: Accepted (amended by [ADR 0018](0018-internal-ca-and-runner-enrollment.md) and [ADR 0019](0019-runner-api-and-identities.md))
 - Date: 2026-12-15
 
 ## Context
