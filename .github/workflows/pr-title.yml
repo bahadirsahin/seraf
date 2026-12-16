@@ -15,7 +15,7 @@ concurrency:
 jobs:
   conventional:
     name: Conventional Commits title
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       pull-requests: read # read the PR title
     steps:

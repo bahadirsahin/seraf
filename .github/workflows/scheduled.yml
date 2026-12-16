@@ -20,7 +20,7 @@ env:
 jobs:
   deny:
     name: Dependencies (cargo deny)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
@@ -37,7 +37,7 @@ jobs:
 
   zizmor:
     name: Workflow audit (zizmor, online)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
@@ -54,7 +54,7 @@ jobs:
 
   beta:
     name: Test on Rust beta
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
