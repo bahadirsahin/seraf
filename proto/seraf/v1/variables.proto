@@ -2,17 +2,20 @@ syntax = "proto3";
 
 package seraf.v1;
 
-// Read-only API used by CI runners. Every call is authenticated with the
-// runner's mTLS client certificate; what a runner may read is decided by its
-// grants on the server, not by the repository/environment it asks for.
+// Read access to variables (ADR 0019). Every call needs a client certificate
+// issued by this server's CA. Rules on the server decide what a caller may
+// read; the context only chooses among the contexts those rules allow.
 service VariableService {
   // Returns one variable, after applying scope precedence
   // (environment > repository > global).
   rpc GetVariable(GetVariableRequest) returns (GetVariableResponse);
 
-  // Returns every variable visible for a repository and environment,
-  // after applying scope precedence.
+  // Returns the variables visible in a context, after applying scope
+  // precedence.
   rpc ListVariables(ListVariablesRequest) returns (ListVariablesResponse);
+
+  // Names and metadata only; never values.
+  rpc ListVariableNames(ListVariableNamesRequest) returns (ListVariableNamesResponse);
 }
 
 // Where a variable is defined.
@@ -23,10 +26,18 @@ enum Scope {
   SCOPE_ENVIRONMENT = 3;
 }
 
+// A claim by the caller. The repository is required; an empty environment
+// means none.
+message Context {
+  string repository = 1;
+  string environment = 2;
+}
+
 message Variable {
   // Name such as "CRED_1". Letters, digits and '_', not starting with a digit.
   string name = 1;
-  // The value. For secured variables this is sensitive: clients must never log it.
+  // The value. Sensitive for secured variables: zeroized on drop and redacted
+  // in Debug. Clients must never log it.
   string value = 2;
   // True for credentials, false for plain configuration.
   bool secured = 3;
@@ -36,14 +47,20 @@ message Variable {
   uint32 version = 5;
 }
 
+message VariableInfo {
+  string name = 1;
+  bool secured = 2;
+  Scope scope = 3;
+  uint32 version = 4;
+  // Unix time in seconds.
+  int64 updated_at = 5;
+}
+
 message GetVariableRequest {
-  string repository = 1;
-  // Environment, e.g. "Production". Empty means no environment:
-  // only repository and global variables are visible.
-  string environment = 2;
-  string name = 3;
-  // Specific version to read; unset means the current version.
-  optional uint32 version = 4;
+  Context context = 1;
+  string name = 2;
+  // Specific version of the winning definition; unset means the current one.
+  optional uint32 version = 3;
 }
 
 message GetVariableResponse {
@@ -51,12 +68,24 @@ message GetVariableResponse {
 }
 
 message ListVariablesRequest {
-  string repository = 1;
-  string environment = 2;
-  // Secured variables are only included when explicitly requested.
-  bool include_secured = 3;
+  Context context = 1;
+  // False leaves out names whose winning definition is secured (no fallback
+  // to a less specific one).
+  bool include_secured = 2;
+  // At most 256 names; empty means every visible name.
+  repeated string names = 3;
 }
 
 message ListVariablesResponse {
+  // Sorted by name.
   repeated Variable variables = 1;
+}
+
+message ListVariableNamesRequest {
+  Context context = 1;
+}
+
+message ListVariableNamesResponse {
+  // Sorted by name; secured variables are included.
+  repeated VariableInfo variables = 1;
 }
