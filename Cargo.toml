@@ -47,6 +47,12 @@ askama = { version = "0.16.1", default-features = false, features = ["derive", "
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = { version = "0.11.3", default-features = false }
+prost = "0.14.6"
+prost-build = "0.14.6"
+protox = "0.10.0"
+tonic = { version = "0.14.11", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14.11"
+tonic-prost-build = "0.14.11"
 proptest = "1.12.0"
 tempfile = "3.27.0"
 
