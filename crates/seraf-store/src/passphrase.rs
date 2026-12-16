@@ -12,19 +12,21 @@ pub struct Passphrase(Zeroizing<String>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PassphraseError {
     /// The passphrase is empty.
-    #[error("the passphrase is empty")]
+    #[error("the passphrase is empty: type a passphrase and try again")]
     Empty,
     /// The passphrase is not valid UTF-8.
-    #[error("the passphrase is not valid UTF-8")]
+    #[error("the passphrase is not valid UTF-8: type it again on a terminal set to UTF-8")]
     InvalidUtf8,
     /// The passphrase contains a control character.
-    #[error("the passphrase contains a control character")]
+    #[error(
+        "the passphrase contains a control character: leave out tabs and escape keys and try again"
+    )]
     ControlCharacter,
     /// The passphrase is longer than [`Passphrase::MAX_BYTES`].
-    #[error("the passphrase is too long")]
+    #[error("the passphrase is too long: use at most 1024 bytes and try again")]
     TooLong,
     /// A new passphrase is shorter than the minimum.
-    #[error("the passphrase must be at least {min} characters")]
+    #[error("the passphrase must be at least {min} characters: choose a longer one and try again")]
     TooShort {
         /// Minimum number of characters.
         min: usize,

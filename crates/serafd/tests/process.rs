@@ -579,7 +579,10 @@ fn the_var_commands_against_a_running_daemon_never_leak_a_value() {
     assert_eq!(code, Some(1));
     assert!(stderr.contains("does not exist"));
     let (code, _, stderr) = var(&["ls", "--repo", "myapp", "--env", "production"], None);
-    assert_eq!((code, stderr.as_str()), (Some(0), "no variables"));
+    assert_eq!(
+        (code, stderr.as_str()),
+        (Some(0), "no variables: add one with `serafd var set`")
+    );
 
     // Sealed: every var command says 4.
     assert_eq!(call(&socket, &Request::Seal).unwrap().status, Status::Ok);

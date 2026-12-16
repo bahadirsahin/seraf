@@ -140,7 +140,9 @@ Press Enter when you have saved it.\n",
 
 pub(crate) fn tty_exit(err: &TtyError) -> u8 {
     if matches!(err, TtyError::Cancelled) {
-        eprintln!("serafd: cancelled; nothing was changed");
+        eprintln!(
+            "serafd: cancelled; nothing was changed: run the command again when you are ready"
+        );
     } else {
         eprintln!("serafd: {err}");
     }
@@ -162,11 +164,17 @@ fn prompt_or_none(prompt: &str, max: usize) -> Result<Option<Zeroizing<Vec<u8>>>
 /// Why a new passphrase pair was not accepted.
 fn check_new_pair(first: &[u8], second: &[u8]) -> Result<(), String> {
     if first != second {
-        return Err("the passphrases do not match".into());
+        return Err("the passphrases do not match: type the same passphrase twice".into());
     }
     Passphrase::from_bytes(first)
         .and_then(|p| p.check_new())
         .map_err(|e| e.to_string())
+}
+
+/// Reports that the attempts are used up and returns the exit code for it.
+pub(crate) fn give_up() -> u8 {
+    eprintln!("serafd: too many failed attempts; nothing was changed: run the command again");
+    EXIT_DENIED
 }
 
 /// Asks for a new passphrase twice, up to [`MAX_ATTEMPTS`] rounds.
@@ -189,7 +197,7 @@ pub fn new_passphrase() -> Result<Zeroizing<Vec<u8>>, u8> {
             }
         }
         if !attempts.fail() {
-            return Err(EXIT_DENIED);
+            return Err(give_up());
         }
     }
 }
@@ -210,7 +218,7 @@ fn check_entered_key(typed: &[u8], expected: RecoveryKeyId) -> Result<RecoveryKe
         Ok(key)
     } else {
         Err(format!(
-            "this is recovery key {}; the store's current recovery key is {expected} (an older key?)",
+            "this is recovery key {}; the store's current recovery key is {expected} (an older key?): type the current key, or see `serafd recovery status`",
             key.id()
         ))
     }
@@ -231,7 +239,7 @@ pub fn enter_recovery_key(expected: RecoveryKeyId) -> Result<RecoveryKey, u8> {
             }
         }
         if !attempts.fail() {
-            return Err(EXIT_DENIED);
+            return Err(give_up());
         }
     }
 }
@@ -271,7 +279,9 @@ pub fn confirm_new_recovery_key(key: &RecoveryKey, heading: &str) -> Result<(), 
         match &outcome {
             Confirmation::Typo(e) => eprintln!("serafd: {e}"),
             Confirmation::Different => {
-                eprintln!("serafd: that is a valid recovery key, but not the one shown");
+                eprintln!(
+                    "serafd: that is a valid recovery key, but not the one shown: type the key shown above"
+                );
             }
             Confirmation::Match | Confirmation::ShowAgain => {}
         }
@@ -280,7 +290,9 @@ pub fn confirm_new_recovery_key(key: &RecoveryKey, heading: &str) -> Result<(), 
             Step::ShowSheet => show = true,
             Step::Retry => show = false,
             Step::GiveUp => {
-                eprintln!("serafd: the recovery key was not confirmed; nothing was changed");
+                eprintln!(
+                    "serafd: the recovery key was not confirmed; nothing was changed: run the command again"
+                );
                 return Err(EXIT_DENIED);
             }
         }
@@ -391,7 +403,7 @@ mod tests {
         assert_eq!(check_new_pair(good, good), Ok(()));
         assert_eq!(
             check_new_pair(good, b"a long enough passphrasf"),
-            Err("the passphrases do not match".into())
+            Err("the passphrases do not match: type the same passphrase twice".into())
         );
         let short = check_new_pair(b"short", b"short").unwrap_err();
         assert!(short.contains("short") || short.contains("16"), "{short}");

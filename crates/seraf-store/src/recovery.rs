@@ -40,28 +40,36 @@ pub struct RecoveryKeyId([u8; 4]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RecoveryKeyError {
     /// Nothing was typed.
-    #[error("the recovery key is empty")]
+    #[error("the recovery key is empty: type the key from the sheet you saved")]
     Empty,
     /// The input is longer than [`RecoveryKey::MAX_INPUT`].
-    #[error("the recovery key is too long")]
+    #[error("the recovery key is too long: type only the 14 groups of 4 characters from the sheet")]
     TooLong,
     /// A character that is not part of the alphabet.
-    #[error("the recovery key has an invalid character in group {group}")]
+    #[error(
+        "the recovery key has an invalid character in group {group}: check that group against the sheet and try again"
+    )]
     InvalidCharacter {
         /// 1-based group number.
         group: usize,
     },
     /// Not exactly 56 symbols.
-    #[error("the recovery key has {found} characters; it needs 56 (14 groups of 4)")]
+    #[error(
+        "the recovery key has {found} characters; it needs 56 (14 groups of 4): check the sheet and try again"
+    )]
     WrongLength {
         /// Number of symbols found.
         found: usize,
     },
     /// The checksum does not match: a typo.
-    #[error("the recovery key has a typo (its checksum does not match)")]
+    #[error(
+        "the recovery key has a typo (its checksum does not match): check it against the sheet and try again"
+    )]
     Checksum,
     /// The key could not be processed (cannot happen in practice).
-    #[error("the recovery key could not be processed")]
+    #[error(
+        "the recovery key could not be processed: try again; if it keeps failing, restart serafd and check the host"
+    )]
     Internal,
 }
 

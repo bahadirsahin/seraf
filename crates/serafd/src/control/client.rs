@@ -35,19 +35,27 @@ impl Timeouts {
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// Nothing listens on the socket.
-    #[error("serafd is not running (no answer on {0})")]
+    #[error(
+        "serafd is not running (no answer on {0}): start it with `serafd serve`, or pass the right `--socket`"
+    )]
     NotRunning(String),
     /// The socket's owner is not our user, so nothing is sent to it.
-    #[error("the control socket is served by another user; refusing to talk to it")]
+    #[error(
+        "the control socket is served by another user; refusing to talk to it: run the command as the user that runs serafd, or pass the right `--socket`"
+    )]
     ServerUidMismatch,
     /// The answer was malformed.
-    #[error("bad answer from serafd: {0}")]
+    #[error(
+        "bad answer from serafd: {0}: use the `serafd` command of the same version as the daemon, then try again"
+    )]
     Protocol(#[from] ProtocolError),
     /// The daemon accepted the connection but did not answer in time.
-    #[error("serafd did not answer in time (busy?)")]
+    #[error(
+        "serafd did not answer in time (busy?): wait a moment and try again; see the serafd log if it keeps happening"
+    )]
     TimedOut,
     /// Any other I/O failure.
-    #[error("i/o error: {0}")]
+    #[error("i/o error: {0}: check the `--socket` path and its permissions, then try again")]
     Io(io::Error),
 }
 
@@ -112,7 +120,10 @@ mod tests {
         for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
             let err = map_timeout(ProtocolError::Io(kind.into()));
             assert!(matches!(err, ClientError::TimedOut));
-            assert_eq!(err.to_string(), "serafd did not answer in time (busy?)");
+            assert!(
+                err.to_string()
+                    .starts_with("serafd did not answer in time (busy?): ")
+            );
         }
         let err = map_timeout(ProtocolError::Io(io::ErrorKind::BrokenPipe.into()));
         assert!(matches!(err, ClientError::Protocol(_)));

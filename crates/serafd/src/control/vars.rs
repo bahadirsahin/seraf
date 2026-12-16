@@ -3,7 +3,9 @@
 //! Values arrive only inside `VarSet` and are never echoed: no message and no
 //! body contains one, and nothing here logs a request.
 
-use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
+use seraf_core::{
+    EnvironmentName, MAX_VALUE_LEN, RepositorySlug, SecretValue, ValueError, VariableName,
+};
 use seraf_store::{
     ListedVariable, SealState, SecuredChoice, SetOutcome, Store, StoreError, Target,
 };
@@ -29,7 +31,7 @@ pub(crate) fn handle(store: &Store, req: Request) -> Response {
         _ => Err(Response::new(
             Status::BadRequest,
             state,
-            "not a variable request",
+            "not a variable request: use the `serafd` command of the same version as the daemon",
         )),
     };
     outcome.unwrap_or_else(|refusal| refusal)
@@ -64,7 +66,9 @@ fn missing_repository(state: WireState, slug: &RepositorySlug) -> Response {
     fail(
         Status::NotFound,
         state,
-        format!("repository '{slug}' does not exist"),
+        format!(
+            "repository '{slug}' does not exist: check the spelling (names are case-sensitive), or create it with `serafd var set --create`"
+        ),
     )
 }
 
@@ -72,7 +76,9 @@ fn missing_environment(state: WireState, slug: &RepositorySlug, env: &Environmen
     fail(
         Status::NotFound,
         state,
-        format!("environment '{env}' does not exist in repository '{slug}'"),
+        format!(
+            "environment '{env}' does not exist in repository '{slug}': check the spelling (names are case-sensitive), or create it with `serafd var set --create`"
+        ),
     )
 }
 
@@ -119,7 +125,7 @@ fn resolve(
         Selector::All => Err(fail(
             Status::BadRequest,
             state,
-            "a target is needed, not all variables",
+            "a target is needed, not all variables: name one with --global, --repo or --env",
         )),
     }
 }
@@ -163,13 +169,18 @@ fn list(store: &Store, state: WireState, selector: &Selector) -> Reply {
 
 /// The listing as a response. A body over `max_body` is an error, never a cut-off list.
 fn list_response(entries: &[VarEntry], state: WireState, max_body: usize) -> Reply {
-    let body = encode_list(entries)
-        .map_err(|_| fail(Status::Error, state, "cannot encode the listing"))?;
+    let body = encode_list(entries).map_err(|_| {
+        fail(
+            Status::Error,
+            state,
+            "cannot encode the listing: see the serafd log, then try again",
+        )
+    })?;
     if body.len() > max_body {
         return Err(fail(
             Status::Error,
             state,
-            "too many variables to list; narrow it with --repo/--env",
+            "too many variables to list: narrow it with --repo or --env",
         ));
     }
     let count = entries.len();
@@ -214,6 +225,18 @@ fn set(
     }
 }
 
+/// What is wrong with a value, in words that never repeat it.
+fn value_problem(err: &ValueError) -> String {
+    match err {
+        ValueError::TooLong { .. } => format!(
+            "the value is too long: the maximum is {MAX_VALUE_LEN} bytes; shorten it and try again"
+        ),
+        ValueError::ContainsNul => {
+            "the value contains a NUL character: remove it and try again".into()
+        }
+    }
+}
+
 /// Moves the bytes into a validated value. The bytes are zeroized on every path.
 fn value_from_bytes(
     bytes: &mut Zeroizing<Vec<u8>>,
@@ -221,7 +244,7 @@ fn value_from_bytes(
 ) -> Result<SecretValue, Response> {
     match String::from_utf8(std::mem::take(&mut **bytes)) {
         Ok(text) => {
-            SecretValue::new(text).map_err(|e| fail(Status::BadRequest, state, e.to_string()))
+            SecretValue::new(text).map_err(|e| fail(Status::BadRequest, state, value_problem(&e)))
         }
         Err(e) => {
             // Zeroized when dropped.
@@ -229,7 +252,7 @@ fn value_from_bytes(
             Err(fail(
                 Status::BadRequest,
                 state,
-                "the value is not valid UTF-8",
+                "the value is not valid UTF-8: use a UTF-8 text value and try again",
             ))
         }
     }
@@ -262,7 +285,10 @@ fn delete(store: &Store, state: WireState, selector: &Selector, name: &VariableN
         Ok(false) => Err(fail(
             Status::NotFound,
             state,
-            format!("{name} does not exist in {}", target.describe()),
+            format!(
+                "{name} does not exist in {}: see `serafd var ls`",
+                target.describe()
+            ),
         )),
         Err(e) => Err(store_failure(&e, state)),
     }
@@ -408,12 +434,10 @@ mod tests {
             b"v",
         );
         assert_eq!(r.status, Status::NotFound);
-        assert_eq!(r.message, "repository 'myapp' does not exist");
+        assert!(r.message.starts_with("repository 'myapp' does not exist: "));
         let r = set(&s, env_target(), "K", SecuredChoice::Keep, false, b"v");
-        assert_eq!(
-            (r.status, r.message.as_str()),
-            (Status::NotFound, "repository 'myapp' does not exist")
-        );
+        assert_eq!(r.status, Status::NotFound);
+        assert!(r.message.starts_with("repository 'myapp' does not exist: "));
         // Case matters.
         let r = set(&s, env_target(), "K", SecuredChoice::Keep, true, b"v");
         assert!(r.status == Status::Ok, "expected an ok response");
@@ -430,9 +454,9 @@ mod tests {
             b"v",
         );
         assert_eq!(r.status, Status::NotFound);
-        assert_eq!(
-            r.message,
-            "environment 'Production' does not exist in repository 'myapp'"
+        assert!(
+            r.message
+                .starts_with("environment 'Production' does not exist in repository 'myapp': ")
         );
         let r = set(
             &s,
@@ -598,7 +622,7 @@ mod tests {
             (r.status, r.message.as_str()),
             (
                 Status::NotFound,
-                "K does not exist in environment myapp/production"
+                "K does not exist in environment myapp/production: see `serafd var ls`"
             )
         );
         assert!(listing(&s, Selector::All).is_empty());
@@ -624,7 +648,7 @@ mod tests {
             false,
             &[0xff],
         );
-        assert_eq!(r.message, "the value is not valid UTF-8");
+        assert!(r.message.starts_with("the value is not valid UTF-8: "));
         assert!(listing(&s, Selector::All).is_empty());
         // Empty is a valid value.
         let r = set(&s, Selector::Global, "E", SecuredChoice::Keep, false, b"");
