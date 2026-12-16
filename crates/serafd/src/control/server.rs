@@ -9,11 +9,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use seraf_store::{KdfParams, Passphrase, RecoveryKey, SealState, Store, StoreError};
+use seraf_store::{
+    KdfParams, Passphrase, RecoveryKey, RecoveryOutcome, RecoveryStatus, SealState, Store,
+    StoreError,
+};
 use tracing::{debug, error, info, warn};
 
 use super::peer::{PeerCred, is_authorized, own_euid, peer_cred};
-use super::protocol::{Request, Response, Status, WireState, read_request, write_response};
+use super::protocol::{
+    Request, Response, Status, WireRecovery, WireState, read_request, write_response,
+};
 
 /// The whole time a connection has to deliver its request, counted from accept.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -212,6 +217,11 @@ fn log_outcome(response: &Response, peer: PeerCred) {
             status = ?response.status,
             "passphrase attempt failed"
         ),
+        Status::WrongRecoveryKey => warn!(
+            uid = peer.uid,
+            pid = ?peer.pid,
+            "recovery key attempt failed"
+        ),
         Status::Ok => info!(state = response.state.as_str(), "{}", response.message),
         _ => warn!(
             uid = peer.uid,
@@ -224,33 +234,83 @@ fn log_outcome(response: &Response, peer: PeerCred) {
 }
 
 /// Applies a request to the store. Needs no socket, so tests call it directly.
+///
+/// The response always carries the store's recovery state after the request.
 pub(crate) fn dispatch(store: &Store, kdf: KdfParams, req: Request) -> Response {
-    let respond = |result: Result<&str, StoreError>| match result {
+    let response = match apply(store, kdf, req) {
         Ok(message) => Response::new(Status::Ok, store.state().into(), message),
         Err(err) => error_response(&err, store.state()),
     };
+    let recovery = recovery_state(store);
+    response.with_recovery(recovery)
+}
+
+fn recovery_state(store: &Store) -> WireRecovery {
+    if store.state() == SealState::Uninitialized {
+        return WireRecovery::NotReported;
+    }
+    match store.recovery_status() {
+        Ok(RecoveryStatus::Missing) => WireRecovery::Missing,
+        Ok(RecoveryStatus::Present(id)) => WireRecovery::Present(id.to_bytes()),
+        Err(_) => WireRecovery::Damaged,
+    }
+}
+
+/// Passphrases are validated before recovery keys.
+fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, StoreError> {
     match req {
-        Request::Status => Response::new(Status::Ok, store.state().into(), "ok"),
-        Request::Init(raw) => respond(
-            Passphrase::from_bytes(&raw)
-                .map_err(StoreError::from)
-                .and_then(|p| {
-                    // TODO(ADR 0016 PR3): the client generates the recovery key, shows it
-                    // and sends it in the `init` request. Until then it is discarded.
-                    let recovery = RecoveryKey::generate()?;
-                    store.initialize(&p, &recovery, kdf)
-                })
-                .map(|()| "initialized and unsealed"),
-        ),
-        Request::Unseal(raw) => respond(
-            Passphrase::from_bytes(&raw)
-                .map_err(StoreError::from)
-                .and_then(|p| store.unseal(&p))
-                .map(|()| "unsealed"),
-        ),
+        Request::Status => Ok("ok".into()),
+        Request::Init {
+            passphrase,
+            recovery_key,
+        } => {
+            let passphrase = Passphrase::from_bytes(&passphrase)?;
+            let recovery = RecoveryKey::parse(&recovery_key)?;
+            store.initialize(&passphrase, &recovery, kdf)?;
+            Ok(format!(
+                "initialized and unsealed (recovery key {})",
+                recovery.id()
+            ))
+        }
+        Request::Unseal(raw) => {
+            store.unseal(&Passphrase::from_bytes(&raw)?)?;
+            Ok("unsealed".into())
+        }
         Request::Seal => {
             store.seal();
-            respond(Ok("sealed"))
+            Ok("sealed".into())
+        }
+        Request::Recover {
+            recovery_key,
+            new_passphrase,
+        } => {
+            let new_passphrase = Passphrase::from_bytes(&new_passphrase)?;
+            let recovery = RecoveryKey::parse(&recovery_key)?;
+            Ok(match store.recover(&recovery, &new_passphrase, kdf)? {
+                RecoveryOutcome::Unsealed => {
+                    "unsealed with the recovery key; the passphrase was replaced"
+                }
+                RecoveryOutcome::PassphraseReplaced => "the passphrase was replaced",
+            }
+            .into())
+        }
+        Request::ChangePassphrase { current, new } => {
+            let current = Passphrase::from_bytes(&current)?;
+            let new = Passphrase::from_bytes(&new)?;
+            store.change_passphrase(&current, &new, kdf)?;
+            Ok("passphrase changed".into())
+        }
+        Request::RotateRecovery {
+            passphrase,
+            new_recovery_key,
+        } => {
+            let passphrase = Passphrase::from_bytes(&passphrase)?;
+            let recovery = RecoveryKey::parse(&new_recovery_key)?;
+            let rotation = store.rotate_recovery_key(&passphrase, &recovery)?;
+            Ok(match rotation.previous {
+                Some(old) => format!("recovery key {old} replaced by {}", rotation.current),
+                None => format!("recovery key {} created", rotation.current),
+            })
         }
     }
 }
@@ -264,9 +324,16 @@ fn error_response(err: &StoreError, state: SealState) -> Response {
         StoreError::Passphrase(_) => {
             Response::new(Status::PassphraseRejected, state, err.to_string())
         }
-        StoreError::AlreadyInitialized | StoreError::NotInitialized => {
-            Response::new(Status::InvalidState, state, err.to_string())
+        StoreError::WrongRecoveryKey => {
+            Response::new(Status::WrongRecoveryKey, state, err.to_string())
         }
+        StoreError::RecoveryKey(_) => {
+            Response::new(Status::BadRequest, state, "malformed recovery key")
+        }
+        StoreError::AlreadyInitialized
+        | StoreError::NotInitialized
+        | StoreError::NoRecoveryKey
+        | StoreError::Sealed => Response::new(Status::InvalidState, state, err.to_string()),
         StoreError::AlreadyUnsealed => Response::new(Status::Ok, state, "already unsealed"),
         _ => Response::new(Status::Error, state, err.to_string()),
     }
@@ -324,31 +391,75 @@ mod tests {
     use crate::control::client::call;
 
     const PW: &[u8] = b"a long enough test passphrase";
+    const PW2: &[u8] = b"another long enough passphrase";
 
-    fn init_req(pw: &[u8]) -> Request {
-        Request::Init(Zeroizing::new(pw.to_vec()))
+    fn secret(b: &[u8]) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(b.to_vec())
+    }
+
+    fn key_text(key: &RecoveryKey) -> Zeroizing<Vec<u8>> {
+        secret(key.to_text().expose_secret().as_bytes())
+    }
+
+    fn init_req(pw: &[u8], key: &RecoveryKey) -> Request {
+        Request::Init {
+            passphrase: secret(pw),
+            recovery_key: key_text(key),
+        }
     }
 
     fn unseal_req(pw: &[u8]) -> Request {
-        Request::Unseal(Zeroizing::new(pw.to_vec()))
+        Request::Unseal(secret(pw))
+    }
+
+    fn recover_req(key: &RecoveryKey, new_pw: &[u8]) -> Request {
+        Request::Recover {
+            recovery_key: key_text(key),
+            new_passphrase: secret(new_pw),
+        }
+    }
+
+    fn rotate_req(pw: &[u8], key: &RecoveryKey) -> Request {
+        Request::RotateRecovery {
+            passphrase: secret(pw),
+            new_recovery_key: key_text(key),
+        }
     }
 
     fn store() -> Store {
         Store::open_in_memory().unwrap()
     }
 
+    fn kdf() -> KdfParams {
+        KdfParams::insecure_for_tests()
+    }
+
+    fn id_of(key: &RecoveryKey) -> WireRecovery {
+        WireRecovery::Present(key.id().to_bytes())
+    }
+
     #[test]
     fn dispatch_walks_the_whole_lifecycle() {
         let s = store();
-        let kdf = KdfParams::insecure_for_tests();
+        let kdf = kdf();
+        let key = RecoveryKey::generate().unwrap();
         let r = dispatch(&s, kdf, Request::Status);
         assert_eq!((r.status, r.state), (Status::Ok, WireState::Uninitialized));
+        assert_eq!(r.recovery, WireRecovery::NotReported);
 
-        let r = dispatch(&s, kdf, init_req(PW));
+        let r = dispatch(&s, kdf, init_req(PW, &key));
         assert_eq!((r.status, r.state), (Status::Ok, WireState::Unsealed));
+        assert_eq!(r.recovery, id_of(&key));
+        assert_eq!(
+            r.message,
+            format!("initialized and unsealed (recovery key {})", key.id())
+        );
+        // Status now shows the recovery key.
+        assert_eq!(dispatch(&s, kdf, Request::Status).recovery, id_of(&key));
 
         let r = dispatch(&s, kdf, Request::Seal);
         assert_eq!((r.status, r.state), (Status::Ok, WireState::Sealed));
+        assert_eq!(r.recovery, id_of(&key));
 
         let r = dispatch(&s, kdf, unseal_req(b"not the passphrase!!"));
         assert_eq!(
@@ -367,37 +478,286 @@ mod tests {
     #[test]
     fn dispatch_maps_state_and_passphrase_errors() {
         let s = store();
-        let kdf = KdfParams::insecure_for_tests();
+        let kdf = kdf();
+        let key = RecoveryKey::generate().unwrap();
         assert_eq!(
             dispatch(&s, kdf, unseal_req(PW)).status,
             Status::InvalidState
         );
         assert_eq!(
-            dispatch(&s, kdf, init_req(b"short")).status,
+            dispatch(&s, kdf, init_req(b"short", &key)).status,
             Status::PassphraseRejected
         );
         assert_eq!(
-            dispatch(&s, kdf, init_req(b"bad \x07 control characters")).status,
+            dispatch(&s, kdf, init_req(b"bad \x07 control characters", &key)).status,
             Status::PassphraseRejected
         );
         assert_eq!(
-            dispatch(&s, kdf, init_req(&[0xff, 0xfe, 0xfd])).status,
+            dispatch(&s, kdf, init_req(&[0xff, 0xfe, 0xfd], &key)).status,
             Status::PassphraseRejected
         );
-        assert_eq!(dispatch(&s, kdf, init_req(PW)).status, Status::Ok);
-        assert_eq!(dispatch(&s, kdf, init_req(PW)).status, Status::InvalidState);
+        assert_eq!(dispatch(&s, kdf, init_req(PW, &key)).status, Status::Ok);
+        assert_eq!(
+            dispatch(&s, kdf, init_req(PW, &key)).status,
+            Status::InvalidState
+        );
     }
 
     #[test]
-    fn dispatch_never_echoes_the_passphrase() {
+    fn a_malformed_recovery_key_is_a_bad_request() {
         let s = store();
-        let kdf = KdfParams::insecure_for_tests();
-        for req in [
-            init_req(b"hunter2 is far too short"),
-            unseal_req(b"hunter2 xx"),
-        ] {
-            let r = dispatch(&s, kdf, req);
-            assert!(!r.message.contains("hunter2"), "{}", r.message);
+        let kdf = kdf();
+        let bad = Request::Init {
+            passphrase: secret(PW),
+            recovery_key: secret(b"ABCD-EFGH"),
+        };
+        let r = dispatch(&s, kdf, bad);
+        assert_eq!(r.status, Status::BadRequest);
+        assert_eq!(r.message, "malformed recovery key");
+        assert_eq!(s.state(), SealState::Uninitialized);
+        // The passphrase is checked first.
+        let both_bad = Request::Init {
+            passphrase: secret(&[0xff]),
+            recovery_key: secret(b"nope"),
+        };
+        assert_eq!(
+            dispatch(&s, kdf, both_bad).status,
+            Status::PassphraseRejected
+        );
+    }
+
+    #[test]
+    fn recovery_unseals_a_sealed_store_and_replaces_the_passphrase() {
+        let s = store();
+        let kdf = kdf();
+        let key = RecoveryKey::generate().unwrap();
+        dispatch(&s, kdf, init_req(PW, &key));
+        dispatch(&s, kdf, Request::Seal);
+
+        // A wrong key changes nothing.
+        let other = RecoveryKey::generate().unwrap();
+        let r = dispatch(&s, kdf, recover_req(&other, PW2));
+        assert_eq!(
+            (r.status, r.state),
+            (Status::WrongRecoveryKey, WireState::Sealed)
+        );
+        assert_eq!(s.state(), SealState::Sealed);
+        assert_eq!(r.recovery, id_of(&key));
+        // A malformed key text is a bad request.
+        let r = dispatch(
+            &s,
+            kdf,
+            Request::Recover {
+                recovery_key: secret(b"garbage"),
+                new_passphrase: secret(PW2),
+            },
+        );
+        assert_eq!(r.status, Status::BadRequest);
+        // A too-short new passphrase is rejected.
+        let r = dispatch(&s, kdf, recover_req(&key, b"short"));
+        assert_eq!(r.status, Status::PassphraseRejected);
+        assert_eq!(s.state(), SealState::Sealed);
+
+        let r = dispatch(&s, kdf, recover_req(&key, PW2));
+        assert_eq!((r.status, r.state), (Status::Ok, WireState::Unsealed));
+        assert_eq!(
+            r.message,
+            "unsealed with the recovery key; the passphrase was replaced"
+        );
+        dispatch(&s, kdf, Request::Seal);
+        assert_eq!(
+            dispatch(&s, kdf, unseal_req(PW)).status,
+            Status::WrongPassphrase
+        );
+        assert_eq!(dispatch(&s, kdf, unseal_req(PW2)).status, Status::Ok);
+        // While unsealed, the same request only replaces the passphrase.
+        let r = dispatch(&s, kdf, recover_req(&key, PW));
+        assert_eq!((r.status, r.state), (Status::Ok, WireState::Unsealed));
+        assert_eq!(r.message, "the passphrase was replaced");
+    }
+
+    #[test]
+    fn rotation_needs_an_unsealed_store_and_the_passphrase() {
+        let s = store();
+        let kdf = kdf();
+        let key = RecoveryKey::generate().unwrap();
+        let new_key = RecoveryKey::generate().unwrap();
+        // Uninitialized.
+        assert_eq!(
+            dispatch(&s, kdf, rotate_req(PW, &new_key)).status,
+            Status::InvalidState
+        );
+        dispatch(&s, kdf, init_req(PW, &key));
+        dispatch(&s, kdf, Request::Seal);
+        assert_eq!(
+            dispatch(&s, kdf, rotate_req(PW, &new_key)).status,
+            Status::InvalidState
+        );
+        dispatch(&s, kdf, unseal_req(PW));
+        let r = dispatch(&s, kdf, rotate_req(b"not the passphrase!!", &new_key));
+        assert_eq!(r.status, Status::WrongPassphrase);
+        assert_eq!(r.recovery, id_of(&key));
+
+        let r = dispatch(&s, kdf, rotate_req(PW, &new_key));
+        assert_eq!(r.status, Status::Ok);
+        assert_eq!(
+            r.message,
+            format!("recovery key {} replaced by {}", key.id(), new_key.id())
+        );
+        assert_eq!(r.recovery, id_of(&new_key));
+        // The old key no longer works.
+        dispatch(&s, kdf, Request::Seal);
+        assert_eq!(
+            dispatch(&s, kdf, recover_req(&key, PW2)).status,
+            Status::WrongRecoveryKey
+        );
+        assert_eq!(
+            dispatch(&s, kdf, recover_req(&new_key, PW2)).status,
+            Status::Ok
+        );
+    }
+
+    /// An initialized file store, reopened sealed after `tamper` edited its database.
+    fn tampered_store(key: &RecoveryKey, tamper: &str) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seraf.db");
+        {
+            let s = Store::open(&path).unwrap();
+            dispatch(&s, kdf(), init_req(PW, key));
+        }
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(tamper, [])
+            .unwrap();
+        (dir, Store::open(&path).unwrap())
+    }
+
+    #[test]
+    fn a_store_without_a_recovery_key_reports_it_and_rotation_creates_one() {
+        let key = RecoveryKey::generate().unwrap();
+        let (_dir, s) = tampered_store(&key, "DELETE FROM recovery_key");
+        let kdf = kdf();
+        let r = dispatch(&s, kdf, Request::Status);
+        assert_eq!(r.recovery, WireRecovery::Missing);
+        assert_eq!(
+            dispatch(&s, kdf, recover_req(&key, PW2)).status,
+            Status::InvalidState
+        );
+        assert_eq!(dispatch(&s, kdf, unseal_req(PW)).status, Status::Ok);
+        let r = dispatch(&s, kdf, rotate_req(PW, &key));
+        assert_eq!(r.message, format!("recovery key {} created", key.id()));
+        assert_eq!(r.recovery, id_of(&key));
+    }
+
+    #[test]
+    fn a_damaged_recovery_record_is_reported_as_damaged() {
+        let key = RecoveryKey::generate().unwrap();
+        let (_dir, s) = tampered_store(&key, "UPDATE recovery_key SET master_key_id = 2");
+        let r = dispatch(&s, kdf(), Request::Status);
+        assert_eq!((r.status, r.recovery), (Status::Ok, WireRecovery::Damaged));
+        let r = dispatch(&s, kdf(), recover_req(&key, PW2));
+        assert_eq!(r.status, Status::Error);
+        assert_eq!(s.state(), SealState::Sealed);
+    }
+
+    #[test]
+    fn changing_the_passphrase_works() {
+        let s = store();
+        let kdf = kdf();
+        let key = RecoveryKey::generate().unwrap();
+        dispatch(&s, kdf, init_req(PW, &key));
+        let change = |cur: &[u8], new: &[u8]| {
+            dispatch(
+                &s,
+                kdf,
+                Request::ChangePassphrase {
+                    current: secret(cur),
+                    new: secret(new),
+                },
+            )
+        };
+        assert_eq!(
+            change(b"not the passphrase!!", PW2).status,
+            Status::WrongPassphrase
+        );
+        assert_eq!(change(PW, b"short").status, Status::PassphraseRejected);
+        let r = change(PW, PW2);
+        assert_eq!(
+            (r.status, r.message.as_str()),
+            (Status::Ok, "passphrase changed")
+        );
+        assert_eq!(r.recovery, id_of(&key));
+        dispatch(&s, kdf, Request::Seal);
+        assert_eq!(
+            dispatch(&s, kdf, unseal_req(PW)).status,
+            Status::WrongPassphrase
+        );
+        assert_eq!(dispatch(&s, kdf, unseal_req(PW2)).status, Status::Ok);
+        // Uninitialized stores cannot change anything.
+        let fresh = store();
+        assert_eq!(
+            dispatch(
+                &fresh,
+                kdf,
+                Request::ChangePassphrase {
+                    current: secret(PW),
+                    new: secret(PW2)
+                }
+            )
+            .status,
+            Status::InvalidState
+        );
+    }
+
+    #[test]
+    fn no_message_ever_contains_a_secret() {
+        let s = store();
+        let kdf = kdf();
+        let key = RecoveryKey::generate().unwrap();
+        let other = RecoveryKey::generate().unwrap();
+        let text = key.to_text().expose_secret().to_owned();
+        let other_text = other.to_text().expose_secret().to_owned();
+        let bare = |t: &str| t.replace('-', "");
+        let mut responses = vec![
+            dispatch(&s, kdf, init_req(b"hunter2 is far too short", &key)),
+            dispatch(&s, kdf, unseal_req(b"hunter2 xx")),
+            dispatch(&s, kdf, init_req(PW, &key)),
+            dispatch(&s, kdf, Request::Seal),
+            dispatch(&s, kdf, recover_req(&other, PW2)),
+            dispatch(&s, kdf, recover_req(&key, b"hunter2")),
+            dispatch(
+                &s,
+                kdf,
+                Request::Recover {
+                    recovery_key: secret(&text.as_bytes()[..20]),
+                    new_passphrase: secret(PW2),
+                },
+            ),
+            dispatch(&s, kdf, recover_req(&key, PW2)),
+            dispatch(&s, kdf, rotate_req(b"hunter2 is wrong", &other)),
+            dispatch(&s, kdf, rotate_req(PW2, &other)),
+            dispatch(
+                &s,
+                kdf,
+                Request::ChangePassphrase {
+                    current: secret(b"hunter2 current"),
+                    new: secret(b"hunter2 new"),
+                },
+            ),
+        ];
+        responses.push(dispatch(&s, kdf, Request::Status));
+        for r in responses {
+            for forbidden in [
+                "hunter2",
+                std::str::from_utf8(PW).unwrap(),
+                std::str::from_utf8(PW2).unwrap(),
+                text.as_str(),
+                other_text.as_str(),
+                bare(&text).as_str(),
+                bare(&other_text).as_str(),
+            ] {
+                assert!(!r.message.contains(forbidden), "{}", r.message);
+            }
         }
     }
 
@@ -432,7 +792,7 @@ mod tests {
         let slow_socket = socket.clone();
         let slow = thread::spawn(move || {
             let mut s = UnixStream::connect(slow_socket).unwrap();
-            for b in b"SRFC\x01\x01\x00\x00\x00\x00" {
+            for b in b"SRFC\x02\x01\x00\x00\x00\x00" {
                 if s.write_all(&[*b]).is_err() {
                     break;
                 }

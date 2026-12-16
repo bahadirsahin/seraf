@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread;
 
 use nix::sys::signal::{SigSet, Signal};
-use seraf_store::{KdfParams, SealState, Store};
+use seraf_store::{KdfParams, RecoveryStatus, SealState, Store};
 use tracing::{error, info, warn};
 
 use crate::cli::ServeArgs;
@@ -42,7 +42,22 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
     if store.state() == SealState::Uninitialized {
         info!("not initialized: run `docker exec -it serafd /serafd init`");
     }
+    warn_about_recovery_key(&store);
     server.serve()
+}
+
+/// Tells the operator at start if the store cannot be recovered from a lost passphrase.
+fn warn_about_recovery_key(store: &Store) {
+    if store.state() == SealState::Uninitialized {
+        return;
+    }
+    match store.recovery_status() {
+        Ok(RecoveryStatus::Present(id)) => info!(recovery_key = %id, "recovery key present"),
+        Ok(RecoveryStatus::Missing) => {
+            warn!("no recovery key: run `docker exec -it serafd /serafd recovery rotate`");
+        }
+        Err(e) => warn!("the recovery key record is damaged: {e}"),
+    }
 }
 
 fn init_tracing(args: &ServeArgs) {

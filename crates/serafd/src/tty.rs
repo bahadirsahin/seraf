@@ -1,16 +1,20 @@
-//! Reading a passphrase from the controlling terminal with echo off.
+//! Reading secrets from, and showing a recovery key on, the controlling terminal.
 //!
-//! The passphrase never comes from arguments, the environment or files.
+//! Secrets never come from arguments, the environment or files, and the
+//! recovery key is written only to `/dev/tty`, never to stdout or stderr.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 
 use nix::errno::Errno;
-use nix::sys::termios::{self, LocalFlags, SetArg, Termios};
-use zeroize::Zeroizing;
+use nix::sys::termios::{self, LocalFlags, SetArg, SpecialCharacterIndices, Termios};
+use zeroize::{Zeroize, Zeroizing};
 
-/// The longest line accepted, in bytes (the store's own limit).
+/// The longest passphrase line accepted, in bytes (the store's own limit).
 pub const MAX_PASSPHRASE_BYTES: usize = 1024;
+
+/// Clears the screen and the scrollback of terminals that support it (xterm, VTE, tmux).
+pub const CLEAR_SCREEN: &[u8] = b"\x1b[H\x1b[2J\x1b[3J";
 
 /// Why a passphrase could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -19,7 +23,7 @@ pub enum TtyError {
     #[error("no terminal available; run this with `docker exec -it`")]
     NoTerminal,
     /// The line is longer than the limit.
-    #[error("the passphrase is too long")]
+    #[error("the input is too long")]
     TooLong,
     /// The user pressed Ctrl-C or Ctrl-\ at the prompt.
     #[error("cancelled")]
@@ -42,14 +46,8 @@ impl Drop for EchoGuard {
     }
 }
 
-/// Prompts on `/dev/tty` and reads one line without echo.
-///
-/// # Errors
-///
-/// [`TtyError::NoTerminal`] without a controlling terminal,
-/// [`TtyError::TooLong`] past 1024 bytes, [`TtyError::Io`] otherwise.
-pub fn prompt_passphrase(prompt: &str) -> Result<Zeroizing<Vec<u8>>, TtyError> {
-    let mut tty = OpenOptions::new()
+fn open_tty() -> Result<File, TtyError> {
+    OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
@@ -58,7 +56,43 @@ pub fn prompt_passphrase(prompt: &str) -> Result<Zeroizing<Vec<u8>>, TtyError> {
                 TtyError::NoTerminal
             }
             _ => TtyError::Io(e),
-        })?;
+        })
+}
+
+/// Runs `f` on the terminal, opened for writing.
+///
+/// This is the only place a recovery key may be written: `f` gets the
+/// `/dev/tty` file itself, with no buffering layer, so nothing is copied.
+///
+/// # Errors
+///
+/// [`TtyError::NoTerminal`] without a controlling terminal, [`TtyError::Io`]
+/// if `f` or the terminal fails.
+pub fn write_tty(f: impl FnOnce(&mut File) -> io::Result<()>) -> Result<(), TtyError> {
+    let mut tty = open_tty()?;
+    f(&mut tty)?;
+    tty.flush()?;
+    Ok(())
+}
+
+/// Prompts for a passphrase on `/dev/tty` with echo off.
+///
+/// # Errors
+///
+/// See [`prompt_secret`].
+pub fn prompt_passphrase(prompt: &str) -> Result<Zeroizing<Vec<u8>>, TtyError> {
+    prompt_secret(prompt, MAX_PASSPHRASE_BYTES)
+}
+
+/// Prompts on `/dev/tty` and reads one line of at most `max` bytes without echo.
+///
+/// # Errors
+///
+/// [`TtyError::NoTerminal`] without a controlling terminal,
+/// [`TtyError::TooLong`] past `max` bytes, [`TtyError::Cancelled`] on Ctrl-C,
+/// [`TtyError::Io`] otherwise.
+pub fn prompt_secret(prompt: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, TtyError> {
+    let mut tty = open_tty()?;
     let original = termios::tcgetattr(&tty).map_err(|e| match e {
         Errno::ENOTTY => TtyError::NoTerminal,
         other => TtyError::Io(other.into()),
@@ -71,25 +105,42 @@ pub fn prompt_passphrase(prompt: &str) -> Result<Zeroizing<Vec<u8>>, TtyError> {
         original,
     };
     silent.local_flags.remove(LocalFlags::ECHO);
-    silent.local_flags.insert(LocalFlags::ECHONL);
+    // Canonical mode delivers input only once a line is complete, so Ctrl-C
+    // would not be seen until Enter. Non-canonical mode hands over every byte
+    // as it is typed; `read_line_limited` does the little line editing needed.
+    silent.local_flags.remove(LocalFlags::ICANON);
+    silent.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+    silent.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
     // Without ISIG, Ctrl-C and Ctrl-\ arrive as bytes instead of killing the
     // process with echo still off; `read_line_limited` turns them into a cancel.
     silent.local_flags.remove(LocalFlags::ISIG);
     termios::tcsetattr(&tty, SetArg::TCSAFLUSH, &silent).map_err(io::Error::from)?;
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;
-    read_line_limited(&mut tty, MAX_PASSPHRASE_BYTES)
+    let result = read_line_limited(&mut tty, max);
+    // ECHONL does nothing in non-canonical mode, so end the prompt line here.
+    let _ = tty.write_all(b"\n");
+    let _ = tty.flush();
+    result
 }
 
 /// Reads one line of at most `max` bytes, one byte at a time.
 ///
+/// The terminal is in non-canonical mode, so the line editing is done here.
 /// The buffer is sized up front and never grows, so no partial copy of the
-/// secret is left behind by a reallocation. Stops at LF or end of input;
-/// a trailing CR is removed.
+/// secret is left behind by a reallocation; erased bytes are zeroed.
+///
+/// - LF or CR ends the line (the terminal may or may not map CR to LF).
+/// - DEL or BS removes the last character, UTF-8 continuation bytes included.
+/// - Ctrl-U clears the line.
+/// - Ctrl-C and Ctrl-\ cancel.
+/// - Ctrl-D ends the input on an empty line and is ignored on a non-empty one.
+/// - End of input ends the line.
 ///
 /// # Errors
 ///
-/// [`TtyError::TooLong`] if the line is longer than `max`.
+/// [`TtyError::TooLong`] if the line is longer than `max`,
+/// [`TtyError::Cancelled`] on Ctrl-C or Ctrl-\.
 pub(crate) fn read_line_limited(
     mut r: impl Read,
     max: usize,
@@ -99,34 +150,58 @@ pub(crate) fn read_line_limited(
     loop {
         match r.read(&mut *byte) {
             Ok(0) => break,
-            Ok(_) => {
-                match byte[0] {
-                    b'\n' => break,
-                    0x03 | 0x1c => return Err(TtyError::Cancelled),
-                    _ => {}
+            Ok(_) => match byte[0] {
+                b'\n' | b'\r' => break,
+                0x03 | 0x1c => return Err(TtyError::Cancelled),
+                0x04 => {
+                    if line.is_empty() {
+                        break;
+                    }
                 }
-                // One byte of slack for a CR that is stripped below.
-                if line.len() > max {
-                    return Err(TtyError::TooLong);
+                0x15 => {
+                    line.as_mut_slice().zeroize();
+                    line.clear();
                 }
-                line.push(byte[0]);
-            }
+                0x7f | 0x08 => erase_last_char(&mut line),
+                other => {
+                    if line.len() >= max {
+                        return Err(TtyError::TooLong);
+                    }
+                    line.push(other);
+                }
+            },
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e.into()),
         }
     }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    if line.len() > max {
-        return Err(TtyError::TooLong);
-    }
     Ok(line)
+}
+
+/// Removes the last UTF-8 character (or stray byte), zeroing what it removes.
+fn erase_last_char(line: &mut Vec<u8>) {
+    while let Some(last) = line.last_mut() {
+        let is_continuation = *last & 0xc0 == 0x80;
+        *last = 0;
+        line.pop();
+        if !is_continuation {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clear_sequence_homes_and_erases_screen_and_scrollback() {
+        assert_eq!(CLEAR_SCREEN, b"\x1b[H\x1b[2J\x1b[3J");
+    }
+
+    #[test]
+    fn too_long_has_a_neutral_message() {
+        assert_eq!(TtyError::TooLong.to_string(), "the input is too long");
+    }
 
     #[test]
     fn stops_at_lf_and_leaves_the_rest() {
@@ -136,46 +211,75 @@ mod tests {
         assert_eq!(input, b"rest");
     }
 
+    fn read(input: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>, TtyError> {
+        read_line_limited(input, max)
+    }
+
     #[test]
-    fn strips_one_trailing_cr() {
-        let line = read_line_limited(&b"hello\r\n"[..], 16).unwrap();
-        assert_eq!(&**line, b"hello");
+    fn cr_ends_the_line_like_lf() {
+        assert_eq!(&**read(b"hello\r", 16).unwrap(), b"hello");
+        assert_eq!(&**read(b"hello\r\n", 16).unwrap(), b"hello");
     }
 
     #[test]
     fn end_of_input_ends_the_line() {
-        let line = read_line_limited(&b"no newline"[..], 16).unwrap();
-        assert_eq!(&**line, b"no newline");
-        let empty = read_line_limited(&b""[..], 16).unwrap();
-        assert!(empty.is_empty());
+        assert_eq!(&**read(b"no newline", 16).unwrap(), b"no newline");
+        assert!(read(b"", 16).unwrap().is_empty());
     }
 
     #[test]
     fn exactly_max_is_fine_and_one_more_is_too_long() {
-        let ok = read_line_limited(&b"abcd\n"[..], 4).unwrap();
-        assert_eq!(&**ok, b"abcd");
-        let err = read_line_limited(&b"abcde\n"[..], 4).unwrap_err();
-        assert!(matches!(err, TtyError::TooLong));
-        let err = read_line_limited(&b"abcde"[..], 4).unwrap_err();
-        assert!(matches!(err, TtyError::TooLong));
+        assert_eq!(&**read(b"abcd\n", 4).unwrap(), b"abcd");
+        assert!(matches!(read(b"abcde\n", 4), Err(TtyError::TooLong)));
+        assert!(matches!(read(b"abcde", 4), Err(TtyError::TooLong)));
     }
 
     #[test]
     fn the_buffer_never_grows() {
-        let line = read_line_limited(&b"abcd\r\n"[..], 4).unwrap();
+        let line = read(b"abcd\r", 4).unwrap();
         assert_eq!(&**line, b"abcd");
         assert_eq!(line.capacity(), 5);
-        let err = read_line_limited(&b"abcde\r\n"[..], 4).unwrap_err();
-        assert!(matches!(err, TtyError::TooLong));
-        // Only one CR is stripped, so a second one makes the line too long.
-        let line = read_line_limited(&b"abcd\r\r\n"[..], 4).unwrap_err();
-        assert!(matches!(line, TtyError::TooLong));
+    }
+
+    #[test]
+    fn backspace_removes_the_last_byte() {
+        assert_eq!(&**read(b"abc\x7fx\n", 16).unwrap(), b"abx");
+        assert_eq!(&**read(b"abc\x08\x08\n", 16).unwrap(), b"a");
+        // Nothing to remove is fine.
+        assert_eq!(&**read(b"\x7f\x7fab\n", 16).unwrap(), b"ab");
+    }
+
+    #[test]
+    fn backspace_removes_a_whole_multibyte_character() {
+        let input = "a\u{e9}\u{20ac}\u{1f600}".as_bytes();
+        let mut typed = input.to_vec();
+        typed.extend_from_slice(b"\x7f\x7f\n");
+        assert_eq!(&**read(&typed, 32).unwrap(), "a\u{e9}".as_bytes());
+    }
+
+    #[test]
+    fn backspace_frees_room_under_the_limit() {
+        assert_eq!(&**read(b"abcd\x7fe\n", 4).unwrap(), b"abce");
+    }
+
+    #[test]
+    fn ctrl_u_clears_the_line() {
+        assert_eq!(&**read(b"abc\x15xy\n", 16).unwrap(), b"xy");
+        assert!(read(b"abc\x15\n", 16).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ctrl_d_ends_input_only_on_an_empty_line() {
+        let mut input: &[u8] = b"\x04rest";
+        assert!(read_line_limited(&mut input, 16).unwrap().is_empty());
+        assert_eq!(input, b"rest");
+        assert_eq!(&**read(b"ab\x04c\n", 16).unwrap(), b"abc");
     }
 
     #[test]
     fn ctrl_c_and_ctrl_backslash_cancel() {
         for input in [&b"abc\x03def\n"[..], b"\x03", b"ab\x1c", b"\x1c\n"] {
-            let err = read_line_limited(input, 16).unwrap_err();
+            let err = read(input, 16).unwrap_err();
             assert!(matches!(err, TtyError::Cancelled), "{input:?}");
             assert_eq!(err.to_string(), "cancelled");
         }

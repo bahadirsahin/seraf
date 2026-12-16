@@ -21,6 +21,7 @@ zeroize.workspace = true
 # Tests need the weak KDF parameters.
 seraf-store = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [lints]

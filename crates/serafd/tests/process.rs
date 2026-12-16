@@ -60,6 +60,29 @@ fn usage_errors_exit_2() {
     assert_eq!(run(&[]).status.code(), Some(2));
     assert_eq!(run(&["bogus"]).status.code(), Some(2));
     assert_eq!(run(&["unseal", "--passphrase", "x"]).status.code(), Some(2));
+    // No option ever takes a secret.
+    assert_eq!(run(&["unseal", "--recovery", "KEY"]).status.code(), Some(2));
+    assert_eq!(
+        run(&["recovery", "rotate", "--key", "X"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(run(&["recovery"]).status.code(), Some(2));
+    assert_eq!(run(&["passphrase"]).status.code(), Some(2));
+}
+
+#[test]
+fn help_lists_the_new_commands() {
+    let out = run(&["--help"]);
+    assert!(out.status.success());
+    let help = text(&out.stdout);
+    for word in ["passphrase", "recovery"] {
+        assert!(help.contains(word), "{word}");
+    }
+    let out = run(&["unseal", "--help"]);
+    assert!(text(&out.stdout).contains("--recovery"));
+    let out = run(&["recovery", "--help"]);
+    let help = text(&out.stdout);
+    assert!(help.contains("rotate") && help.contains("status"));
 }
 
 #[test]
@@ -70,18 +93,26 @@ fn clients_report_a_missing_daemon() {
         .unwrap();
     let socket = dir.path().join("none.sock");
     let socket = socket.to_str().unwrap();
-    // status, init and unseal: 4. health: 1. None of them prompts.
-    for (cmd, code) in [
-        ("status", 4),
-        ("seal", 4),
-        ("unseal", 4),
-        ("init", 4),
-        ("health", 1),
-    ] {
-        let out = run(&[cmd, "--socket", socket]);
-        assert_eq!(out.status.code(), Some(code), "{cmd}");
-        assert!(text(&out.stdout).is_empty(), "{cmd}");
-        assert!(text(&out.stderr).contains("not running"), "{cmd}");
+    // Everything but health: 4. health: 1. None of them prompts.
+    let commands: [(&[&str], i32); 10] = [
+        (&["status"], 4),
+        (&["seal"], 4),
+        (&["unseal"], 4),
+        (&["unseal", "--recovery"], 4),
+        (&["init"], 4),
+        (&["passphrase", "change"], 4),
+        (&["passphrase", "reset"], 4),
+        (&["recovery", "rotate"], 4),
+        (&["recovery", "status"], 4),
+        (&["health"], 1),
+    ];
+    for (cmd, code) in commands {
+        let mut args = cmd.to_vec();
+        args.extend(["--socket", socket]);
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(code), "{cmd:?}");
+        assert!(text(&out.stdout).is_empty(), "{cmd:?}");
+        assert!(text(&out.stderr).contains("not running"), "{cmd:?}");
     }
 }
 
@@ -112,6 +143,23 @@ fn serve_status_health_and_sigterm() {
     let health = run(&["health", "--socket", socket_s]);
     assert_eq!(health.status.code(), Some(0));
     assert_eq!(text(&health.stdout), "uninitialized");
+    // No keystore, so no recovery key: exit 4, and the word says why.
+    let recovery = run(&["recovery", "status", "--socket", socket_s]);
+    assert_eq!(recovery.status.code(), Some(4));
+    assert_eq!(text(&recovery.stdout), "uninitialized");
+    // The commands that need a terminal refuse an uninitialized store before prompting.
+    for args in [
+        &["unseal", "--recovery"][..],
+        &["passphrase", "reset"],
+        &["passphrase", "change"],
+        &["recovery", "rotate"],
+    ] {
+        let mut full = args.to_vec();
+        full.extend(["--socket", socket_s]);
+        let out = run(&full);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(text(&out.stderr).contains("not initialized"), "{args:?}");
+    }
     // Sealing an uninitialized store is a harmless no-op.
     assert_eq!(run(&["seal", "--socket", socket_s]).status.code(), Some(0));
 

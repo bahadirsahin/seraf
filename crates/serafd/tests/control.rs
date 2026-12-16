@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use seraf_store::{KdfParams, SealState, Store};
+use seraf_store::{KdfParams, RecoveryKey, SealState, Store};
 use serafd::control::{
-    ClientError, ControlServer, Request, Response, ServeError, Status, WireState, call,
+    ClientError, ControlServer, Request, Response, ServeError, Status, WireRecovery, WireState,
+    call,
     protocol::{read_response, write_response},
 };
 use serafd::serve::shutdown;
@@ -33,6 +34,17 @@ fn short_dir() -> TempDir {
 
 fn secret(b: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(b.to_vec())
+}
+
+fn key_text(key: &RecoveryKey) -> Zeroizing<Vec<u8>> {
+    secret(key.to_text().expose_secret().as_bytes())
+}
+
+fn init_req(pw: &[u8], key: &RecoveryKey) -> Request {
+    Request::Init {
+        passphrase: secret(pw),
+        recovery_key: key_text(key),
+    }
 }
 
 fn new_store() -> Arc<Store> {
@@ -63,6 +75,7 @@ fn full_lifecycle_over_the_socket() {
         0o600
     );
     let handle = serve_n(server, 9);
+    let key = RecoveryKey::generate().unwrap();
 
     let state = |req| {
         let r = call(&socket, &req).unwrap();
@@ -74,16 +87,13 @@ fn full_lifecycle_over_the_socket() {
     );
     // Too short.
     assert_eq!(
-        state(Request::Init(secret(b"short"))),
+        state(init_req(b"short", &key)),
         (Status::PassphraseRejected, WireState::Uninitialized)
     );
-    assert_eq!(
-        state(Request::Init(secret(PW))),
-        (Status::Ok, WireState::Unsealed)
-    );
+    assert_eq!(state(init_req(PW, &key)), (Status::Ok, WireState::Unsealed));
     // Init twice.
     assert_eq!(
-        state(Request::Init(secret(PW))),
+        state(init_req(PW, &key)),
         (Status::InvalidState, WireState::Unsealed)
     );
     assert_eq!(state(Request::Seal), (Status::Ok, WireState::Sealed));
@@ -101,6 +111,86 @@ fn full_lifecycle_over_the_socket() {
         (Status::Ok, WireState::Unsealed)
     );
     assert_eq!(state(Request::Status), (Status::Ok, WireState::Unsealed));
+    handle.join().unwrap();
+}
+
+#[test]
+fn recovery_lifecycle_over_the_socket() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 12);
+    let key = RecoveryKey::generate().unwrap();
+    let newer = RecoveryKey::generate().unwrap();
+    let stranger = RecoveryKey::generate().unwrap();
+    let id = |k: &RecoveryKey| WireRecovery::Present(k.id().to_bytes());
+    let send = |req: Request| call(&socket, &req).unwrap();
+
+    let r = send(Request::Status);
+    assert_eq!(r.recovery, WireRecovery::NotReported);
+    let r = send(init_req(PW, &key));
+    assert_eq!((r.status, r.recovery), (Status::Ok, id(&key)));
+    assert!(r.message.contains(&key.id().to_string()), "{}", r.message);
+
+    // Rotate to a new key (needs the passphrase).
+    let r = send(Request::RotateRecovery {
+        passphrase: secret(b"the wrong passphrase!"),
+        new_recovery_key: key_text(&newer),
+    });
+    assert_eq!((r.status, r.recovery), (Status::WrongPassphrase, id(&key)));
+    let r = send(Request::RotateRecovery {
+        passphrase: secret(PW),
+        new_recovery_key: key_text(&newer),
+    });
+    assert_eq!((r.status, r.recovery), (Status::Ok, id(&newer)));
+
+    assert_eq!(send(Request::Seal).state, WireState::Sealed);
+    // A stranger's key and the retired key are refused, and the store stays sealed.
+    for bad in [&stranger, &key] {
+        let r = send(Request::Recover {
+            recovery_key: key_text(bad),
+            new_passphrase: secret(b"a brand new passphrase"),
+        });
+        assert_eq!(
+            (r.status, r.state),
+            (Status::WrongRecoveryKey, WireState::Sealed)
+        );
+    }
+    assert_eq!(store.state(), SealState::Sealed);
+    // The current key unseals and replaces the passphrase.
+    let r = send(Request::Recover {
+        recovery_key: key_text(&newer),
+        new_passphrase: secret(b"a brand new passphrase"),
+    });
+    assert_eq!((r.status, r.state), (Status::Ok, WireState::Unsealed));
+    assert_eq!(r.recovery, id(&newer));
+    // Change the passphrase once more, then check the old ones are gone.
+    let r = send(Request::ChangePassphrase {
+        current: secret(b"a brand new passphrase"),
+        new: secret(b"yet another passphrase"),
+    });
+    assert_eq!(r.status, Status::Ok);
+    assert_eq!(send(Request::Seal).state, WireState::Sealed);
+    assert_eq!(
+        send(Request::Unseal(secret(PW))).status,
+        Status::WrongPassphrase
+    );
+    let r = send(Request::Unseal(secret(b"yet another passphrase")));
+    assert_eq!((r.status, r.state), (Status::Ok, WireState::Unsealed));
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_version_1_client_is_refused() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 1);
+    let mut raw = UnixStream::connect(&socket).unwrap();
+    raw.write_all(b"SRFC\x01\x01\0\0\0\0").unwrap();
+    let resp = read_response(&mut raw).unwrap();
+    assert_eq!(resp.status, Status::BadRequest);
+    assert!(resp.message.contains("version 1"), "{}", resp.message);
     handle.join().unwrap();
 }
 
@@ -252,7 +342,7 @@ fn shutdown_seals_the_store_and_removes_the_socket() {
     store
         .initialize(
             &seraf_store::Passphrase::from_bytes(PW).unwrap(),
-            &seraf_store::RecoveryKey::generate().unwrap(),
+            &RecoveryKey::generate().unwrap(),
             KdfParams::insecure_for_tests(),
         )
         .unwrap();

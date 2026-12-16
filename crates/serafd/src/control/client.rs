@@ -18,7 +18,8 @@ pub struct Timeouts {
 }
 
 impl Timeouts {
-    /// For `init` and `unseal`: Argon2 can take seconds on a small machine.
+    /// For every interactive command (`init`, `unseal`, `passphrase change`, `recovery`
+    /// commands): Argon2 can take seconds on a small machine.
     pub const INTERACTIVE: Self = Self {
         write: Duration::from_secs(10),
         read: Duration::from_secs(300),
