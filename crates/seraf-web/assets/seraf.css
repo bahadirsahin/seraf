@@ -64,7 +64,7 @@ input.code{font-family:var(--font-mono);font-size:var(--text-20);letter-spacing:
 .error-summary a{color:var(--danger);font-weight:var(--weight-semibold)}
 .error-message{color:var(--danger);font-weight:var(--weight-semibold);font-size:var(--text-13);line-height:var(--leading-13);margin:var(--space-0) var(--space-0) var(--space-4)}
 input[aria-invalid=true],select[aria-invalid=true]{border-color:var(--danger);border-width:var(--border-width-thick);padding:calc(var(--space-8) - var(--border-width-thick)) calc(var(--space-12) - var(--border-width-thick) + var(--border-width))}
-.check input[aria-invalid=true]{outline:var(--border-width-thick) solid var(--danger)}
+.check input[aria-invalid=true]:not(:focus-visible){outline:var(--border-width-thick) solid var(--danger)}
 
 .notice{border:var(--border-width) solid var(--border);border-radius:var(--radius-sm);padding:var(--space-8) var(--space-16);margin-bottom:var(--space-24);background:var(--surface);font-size:var(--text-15)}
 .notice.error{border-color:var(--danger);background:var(--danger-bg)}

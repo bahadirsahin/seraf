@@ -35,6 +35,13 @@ Thanks for your interest! Seraf is in early development, so please **open an iss
 - New dependencies must pass `cargo deny` (licenses, advisories, sources). Prefer well-maintained crates; mention new dependencies in the pull request.
 - Significant design decisions get an ADR in `docs/adr/`.
 
+## Maintenance: UI check images
+
+Dependabot does not watch the two images in `crates/seraf-web/tests/ui/Dockerfile`. Bump them by hand:
+
+- **Playwright image** (`mcr.microsoft.com/playwright`): its tag must equal the `@playwright/test` version in `crates/seraf-web/tests/ui/package.json`. When Dependabot bumps the npm group, update the image tag and digest in the same pull request, then regenerate the screenshot baselines with `just ui-update` and check them with `just ui`.
+- **Rust builder image**: keep it on the same tag and digest as `docker/Dockerfile` whenever that one changes.
+
 ## Security issues
 
 Never report vulnerabilities in public issues. See [SECURITY.md](SECURITY.md).

@@ -54,6 +54,16 @@ workflows:
     GH_TOKEN="${GH_TOKEN:-$(gh auth token 2>/dev/null || true)}" zizmor --persona pedantic .
     actionlint
 
+# Browser checks of the admin UI (axe, keyboard, screenshots), in the pinned Playwright image.
+# Needs Docker. Not part of `just check`; CI runs the same script (job "ui").
+ui:
+    scripts/ui.sh all
+
+# Rewrite the screenshot baselines (review the images before committing them)
+ui-update:
+    scripts/ui.sh build
+    scripts/ui.sh update
+
 # Scan the git history for leaked secrets
 secrets:
     gitleaks git --redact --no-banner
@@ -66,9 +76,9 @@ coverage:
 build:
     cargo build --workspace --release --locked
 
-# Lint docker/Dockerfile exactly as CI does
+# Lint the Dockerfiles exactly as CI does
 image-lint:
-    hadolint --config .hadolint.yaml docker/Dockerfile
+    hadolint --config .hadolint.yaml docker/Dockerfile crates/seraf-web/tests/ui/Dockerfile
 
 # Build the serafd image for this machine's architecture (runs the Dockerfile "verify" stage first)
 image:
