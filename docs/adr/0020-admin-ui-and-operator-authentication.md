@@ -26,6 +26,14 @@ The UI listens only on a Unix socket, `/run/serafd-ui/ui.sock` in the container,
 - sshd cannot restrict which Unix sockets an account may forward to. File permissions are the gate, and tunnel accounts must not be in the `docker` group.
 - HTTP is plain between the browser and ssh and between sshd and serafd; SSH encrypts the hop between them. There is no TLS on the socket.
 
+### Opening the UI: `seraf ui`
+
+The `seraf` CLI gets a `ui` subcommand, behind its own `ui` cargo feature, so that opening the UI is one command: `seraf ui --host <ssh target>`.
+- It picks a free port on `127.0.0.1`, runs the system `ssh -N -L 127.0.0.1:<port>:<socket path> <ssh target>`, waits until the port accepts connections, then opens `http://seraf.localhost:<port>` in the default browser (`open` on macOS, `xdg-open` elsewhere). `--socket` overrides the remote socket path, `--port` fixes the local port, and `--no-browser` only prints the address.
+- It uses the operator's own ssh, config, agent and host-key checks; it handles no credentials and passes none on the command line. Stopping it (Ctrl-C) closes the tunnel.
+- If ssh fails or the port never opens, it prints ssh's error and the next step (check the ssh target, or that the UI socket exists on the host).
+- The local port is reachable by other users of the operator's machine, like any `ssh -L`; the sign-in, the session cookie and the checks under "Browser defenses" still apply. The command says so in its help.
+
 ### Crates and feature gate
 
 - `seraf-auth` contains users, roles, password hashing, temporary passwords, TOTP, recovery codes, sessions, CSRF tokens, rate limits and audit records. It also defines the storage traits `UserStore`, `SessionStore`, `AuditSink` and `AuditReader`.
@@ -130,20 +138,29 @@ It is built on the RustCrypto `hmac` and `sha1` crates and tested against the ve
 - **Cookie:** `seraf_session=<token>; Path=/; HttpOnly; SameSite=Strict`, without `Domain` or `Max-Age`.
   - There is no `Secure` attribute and no `__Host-` prefix. Safari refuses `Secure` cookies on `http://localhost`, and on a loopback origin behind SSH the attribute protects nothing.
   - The checks under "Browser defenses" do that work instead.
-- **Lifetimes:** 15 minutes idle and 8 hours in total; setup sessions as above.
+- **Lifetimes:** 30 minutes idle and 8 hours in total, so a working day needs one sign-in; setup sessions as above. The TOTP code is asked once, at sign-in, not per action.
 - **New token and CSRF token** at sign-in, at each setup step, at a password change and at a new TOTP key. Sign-out deletes the session.
 - **Ending sessions:** a password change, a new TOTP key, a reset, a role change, or disabling or removing a user raises the epoch and deletes that user's sessions. A change the user makes themselves keeps only the new session.
 - **Limits:** at most 5 sessions per user (the oldest is dropped) and 1000 in total.
 - Every request re-reads the user (disabled, epoch, state) and requires the peer uid that created the session.
 
-**Step-up** asks for the password and a fresh TOTP code again. It applies to:
+**Step-up** asks for the password and a fresh TOTP code again. It applies only to changes of the operator's own credentials, so that a stolen session cannot take over the account:
 - changing the password;
 - setting up a new TOTP key;
-- new recovery codes;
-- deleting a variable, which removes all its versions;
-- later, enrollment tokens and runner revocation.
+- new recovery codes.
 
-A step-up stays valid for 5 minutes in that session. Five failed attempts end the session.
+Everyday actions, including deleting a variable and, later, runner actions, need no step-up; deleting asks the operator to type the variable's key instead. A step-up stays valid for 5 minutes in that session. Five failed attempts end the session.
+
+### Errors tell the next step
+
+Every refusal, in the UI and in `seraf ui`, says what happened and what to do next, without revealing more than the attacker models above allow:
+- sealed: "Seraf is sealed. Run `docker exec -it seraf serafd unseal` on the host.";
+- expired or ended session: "Your session expired after 30 minutes without activity. Sign in again." (or "after 8 hours"; or "You were signed out because your password or role changed.");
+- failed sign-in: "Invalid username, password or code. Check them and try again." The message never says which part was wrong;
+- backoff: "Too many attempts. Try again in <n> minutes.";
+- missing permission: "Your role (viewer) cannot change variables. Ask an admin.";
+- CSRF or origin failure: "This form expired or came from another page. Reload the page and submit again.";
+- expired temporary password or abandoned setup: "Ask an admin to run `serafd user reset <name>`."
 
 ### Browser defenses
 
@@ -261,7 +278,7 @@ Every POST, successful or denied, and every sign-in attempt is audited. Page loa
 - Reaching the UI takes an SSH account with access to the socket, a password and an authenticator. A lost password, or a lost authenticator with no recovery codes left, needs `user reset`.
 - Nobody can sign in while the store is sealed. Sealing and restarting sign everyone out.
 - **A stolen session cookie works until it expires.**
-  - Its holder cannot change credentials or delete variables without the password and a code.
+  - Its holder cannot change credentials without the password and a code, but can change and delete variables as the session's role allows: the price of asking for the code only at sign-in. The 30-minute idle limit bounds it.
   - A local server on another `localhost` port receives the cookie whenever the same browser visits it. `seraf.localhost` or a separate browser profile avoids that.
   - Another tunnel account cannot use a stolen cookie.
 - Anyone who can reach the socket can slow down another user's sign-in, but not block it.
