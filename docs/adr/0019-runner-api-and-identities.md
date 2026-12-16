@@ -214,7 +214,7 @@ It is stored with the generation in a one-row table. Every change of the access 
 - the log names each failing row.
 
 The operator runs `serafd access verify` to see what failed, then one of:
-- `serafd access accept --generation N`, after reviewing the data, accepts it as it is;
+- `serafd access accept --generation N --fingerprint F`, after reviewing the data, accepts it as it is. `access verify` prints both values; the fingerprint is a MAC over the rows as stored, so `accept` takes exactly the data that was reviewed;
 - `serafd access reset` deletes all identities, rules, protections, and certificate and token records. The CA and the variables are kept, and every machine enrolls again.
 
 Both are audited. A row that fails is never used, and nothing gets a new MAC without an operator's command.
@@ -281,7 +281,7 @@ The UI comes in M4. Until then operators use the control socket, protocol versio
 | `serafd rule ls [NAME]`, `serafd rule rm NAME ...` | lists or removes rules |
 | `serafd token create NAME [--ttl DURATION] [--quiet]` | prints a one-time token, its expiry, the CA pin and an example `seraf enroll` line |
 | `serafd env protect\|unprotect --repo SLUG --env NAME`, `serafd env ls` | manages protected environments |
-| `serafd access verify`, `serafd access accept --generation N`, `serafd access reset` | recover from an integrity failure |
+| `serafd access verify`, `serafd access accept --generation N --fingerprint F`, `serafd access reset` | recover from an integrity failure |
 
 `serafd status` also shows the CA, whether the runner API is listening, and the state and generation of the access data.
 
@@ -396,3 +396,7 @@ JSON and shell output are written by hand into zeroizing buffers.
 - The `.proto` files change incompatibly (a `Context` message and new methods). Nothing has been released.
 - The CLI's exit codes, flags and file layout are public interface and follow SemVer.
 - Port 8443, `EXPOSE 8443` and `-p 8443:8443` are unchanged.
+
+## Amendments
+
+- 2026-12-16: `access accept` also takes the fingerprint that `access verify` prints. While the check fails, the stored generation is not authenticated, so someone with write access to the volume could change rows after the review and keep the same generation. The fingerprint is a MAC over the rows as stored and cannot be computed without the master key, so `accept` now takes exactly the data that was reviewed. `accept` is refused unless the check has failed, and `reset` keeps only CA rows that passed their check.

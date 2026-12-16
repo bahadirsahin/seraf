@@ -1309,6 +1309,7 @@ dependencies = [
 name = "seraf-core"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.4",
  "zeroize",
 ]
 
@@ -1351,6 +1352,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror",
+ "tracing",
  "unicode-normalization",
  "zeroize",
 ]

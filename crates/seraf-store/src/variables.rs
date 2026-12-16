@@ -877,29 +877,7 @@ impl Store {
         env: Option<&EnvironmentName>,
         name: &VariableName,
     ) -> Result<Option<Variable>, StoreError> {
-        self.with_unsealed(|mk, conn| {
-            let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
-            let raw = conn
-                .query_row(
-                    "SELECT v.scope, v.repository_id, v.environment_id, v.secured, \
-                            v.current_version, vv.value_blob \
-                     FROM variables v LEFT JOIN variable_versions vv \
-                       ON vv.variable_id = v.id AND vv.version = v.current_version \
-                     WHERE v.name = ?1 AND (v.scope = 1 \
-                        OR (v.scope = 2 AND v.repository_id = ?2) \
-                        OR (v.scope = 3 AND v.repository_id = ?2 AND v.environment_id = ?3)) \
-                     ORDER BY v.scope DESC LIMIT 1",
-                    params![name.as_str(), repo_id, env_id],
-                    |r| Ok(RawRow::read(r)),
-                )
-                .optional()?;
-            raw.map(|r| {
-                let r = r?;
-                let names = Names::for_lookup(scope_from_tag(r.scope)?, repo, env);
-                r.decrypt(mk, &names, name.clone())
-            })
-            .transpose()
-        })
+        self.with_unsealed(|mk, conn| resolve_in(mk, conn, repo, env, name, None, true))
     }
 
     /// Resolves every variable visible from a repository and environment.
@@ -920,37 +898,146 @@ impl Store {
         include_secured: bool,
     ) -> Result<Vec<Variable>, StoreError> {
         self.with_unsealed(|mk, conn| {
-            let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
-            let mut stmt = conn.prepare(
-                "SELECT v.scope, v.repository_id, v.environment_id, v.secured, \
-                        v.current_version, vv.value_blob, v.name \
-                 FROM variables v LEFT JOIN variable_versions vv \
-                   ON vv.variable_id = v.id AND vv.version = v.current_version \
-                 WHERE v.scope = 1 \
-                    OR (v.scope = 2 AND v.repository_id = ?1) \
-                    OR (v.scope = 3 AND v.repository_id = ?1 AND v.environment_id = ?2) \
-                 ORDER BY v.name, v.scope DESC",
-            )?;
-            let mut rows = stmt.query(params![repo_id, env_id])?;
-            let mut out = Vec::new();
-            let mut last: Option<String> = None;
-            while let Some(row) = rows.next()? {
-                let raw_name: String = row.get(6)?;
-                if last.as_deref() == Some(raw_name.as_str()) {
-                    continue; // a less specific definition of a name already decided
-                }
-                let name = parse_name(&raw_name)?;
-                last = Some(raw_name);
-                if !include_secured && flag(row.get(3)?)? {
-                    continue; // hidden winner: no fallback
-                }
-                let raw = RawRow::read(row)?;
-                let names = Names::for_lookup(scope_from_tag(raw.scope)?, repo, env);
-                out.push(raw.decrypt(mk, &names, name)?);
-            }
-            Ok(out)
+            resolve_all_in(mk, conn, repo, env, include_secured, &[], true)
         })
     }
+}
+
+/// [`Store::resolve`] with the global scope optional and a choice of version.
+///
+/// With `include_global` false, global definitions do not exist for this lookup: a name
+/// defined only globally looks the same as a missing one. `version` selects an older
+/// version of the winning definition; `None` if that version does not exist.
+pub(crate) fn resolve_in(
+    mk: &MasterKey,
+    conn: &Connection,
+    repo: &RepositorySlug,
+    env: Option<&EnvironmentName>,
+    name: &VariableName,
+    version: Option<u32>,
+    include_global: bool,
+) -> Result<Option<Variable>, StoreError> {
+    let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
+    let found = conn
+        .query_row(
+            "SELECT v.scope, v.repository_id, v.environment_id, v.secured, \
+                    v.current_version, vv.value_blob, v.id \
+             FROM variables v LEFT JOIN variable_versions vv \
+               ON vv.variable_id = v.id AND vv.version = v.current_version \
+             WHERE v.name = ?1 AND ((v.scope = 1 AND ?4 = 1) \
+                OR (v.scope = 2 AND v.repository_id = ?2) \
+                OR (v.scope = 3 AND v.repository_id = ?2 AND v.environment_id = ?3)) \
+             ORDER BY v.scope DESC LIMIT 1",
+            params![name.as_str(), repo_id, env_id, i64::from(include_global)],
+            |r| Ok((RawRow::read(r), r.get::<_, i64>(6)?)),
+        )
+        .optional()?;
+    let Some((raw, variable_id)) = found else {
+        return Ok(None);
+    };
+    let mut raw = raw?;
+    if let Some(wanted) = version
+        && i64::from(wanted) != raw.version
+    {
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value_blob FROM variable_versions WHERE variable_id = ?1 AND version = ?2",
+                params![variable_id, wanted],
+                |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()),
+            )
+            .optional()?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        raw.blob = Some(blob);
+        raw.version = i64::from(wanted);
+    }
+    let names = Names::for_lookup(scope_from_tag(raw.scope)?, repo, env);
+    raw.decrypt(mk, &names, name.clone()).map(Some)
+}
+
+/// [`Store::resolve_all`] with the global scope optional and an optional filter on names
+/// (empty means all). The filter only narrows what is returned: it never changes which
+/// definition wins.
+pub(crate) fn resolve_all_in(
+    mk: &MasterKey,
+    conn: &Connection,
+    repo: &RepositorySlug,
+    env: Option<&EnvironmentName>,
+    include_secured: bool,
+    only: &[VariableName],
+    include_global: bool,
+) -> Result<Vec<Variable>, StoreError> {
+    let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
+    let mut stmt = conn.prepare(
+        "SELECT v.scope, v.repository_id, v.environment_id, v.secured, \
+                v.current_version, vv.value_blob, v.name \
+         FROM variables v LEFT JOIN variable_versions vv \
+           ON vv.variable_id = v.id AND vv.version = v.current_version \
+         WHERE (v.scope = 1 AND ?3 = 1) \
+            OR (v.scope = 2 AND v.repository_id = ?1) \
+            OR (v.scope = 3 AND v.repository_id = ?1 AND v.environment_id = ?2) \
+         ORDER BY v.name, v.scope DESC",
+    )?;
+    let mut rows = stmt.query(params![repo_id, env_id, i64::from(include_global)])?;
+    let mut out = Vec::new();
+    let mut last: Option<String> = None;
+    while let Some(row) = rows.next()? {
+        let raw_name: String = row.get(6)?;
+        if last.as_deref() == Some(raw_name.as_str()) {
+            continue; // a less specific definition of a name already decided
+        }
+        let name = parse_name(&raw_name)?;
+        last = Some(raw_name);
+        if !include_secured && flag(row.get(3)?)? {
+            continue; // hidden winner: no fallback
+        }
+        if !only.is_empty() && !only.contains(&name) {
+            continue;
+        }
+        let raw = RawRow::read(row)?;
+        let names = Names::for_lookup(scope_from_tag(raw.scope)?, repo, env);
+        out.push(raw.decrypt(mk, &names, name)?);
+    }
+    Ok(out)
+}
+
+/// The names, scopes and versions of what [`resolve_all_in`] would find, secured ones
+/// included. No value is read or decrypted.
+pub(crate) fn resolve_info_in(
+    conn: &Connection,
+    repo: &RepositorySlug,
+    env: Option<&EnvironmentName>,
+    include_global: bool,
+) -> Result<Vec<VariableInfo>, StoreError> {
+    let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
+    let mut stmt = conn.prepare(
+        "SELECT v.scope, v.secured, v.current_version, v.updated_at, v.name \
+         FROM variables v \
+         WHERE (v.scope = 1 AND ?3 = 1) \
+            OR (v.scope = 2 AND v.repository_id = ?1) \
+            OR (v.scope = 3 AND v.repository_id = ?1 AND v.environment_id = ?2) \
+         ORDER BY v.name, v.scope DESC",
+    )?;
+    let mut rows = stmt.query(params![repo_id, env_id, i64::from(include_global)])?;
+    let mut out = Vec::new();
+    let mut last: Option<String> = None;
+    while let Some(row) = rows.next()? {
+        let raw_name: String = row.get(4)?;
+        if last.as_deref() == Some(raw_name.as_str()) {
+            continue;
+        }
+        let name = parse_name(&raw_name)?;
+        last = Some(raw_name);
+        out.push(VariableInfo {
+            name,
+            secured: flag(row.get(1)?)?,
+            scope: scope_from_tag(row.get(0)?)?,
+            current_version: version_from(row.get(2)?)?,
+            updated_at: row.get(3)?,
+        });
+    }
+    Ok(out)
 }
 
 /// Looks up the repository and environment ids; unknown ones become `None`.

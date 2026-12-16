@@ -1,10 +1,14 @@
 //! The store: seal state and the key lifecycle (initialize, unseal, seal, change passphrase).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use rusqlite::{Connection, TransactionBehavior};
+use seraf_core::IdentityId;
+
+use crate::access::AccessState;
 
 use crate::audit::{self, AuditEvent, AuditOutcome, action};
 use crate::crypto::{
@@ -95,6 +99,10 @@ pub struct Store {
     conn: Mutex<Connection>,
     keys: RwLock<KeyState>,
     kdf_gate: Mutex<()>,
+    /// The verified access data (ADR 0019). Lock order: after `keys` and `conn`.
+    pub(crate) access: RwLock<AccessState>,
+    /// When a throttled audit entry was last written, per identity and reason.
+    pub(crate) throttle: Mutex<HashMap<(IdentityId, &'static str), i64>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -138,6 +146,8 @@ impl Store {
             conn: Mutex::new(conn),
             keys: RwLock::new(state),
             kdf_gate: Mutex::new(()),
+            access: RwLock::new(AccessState::Sealed),
+            throttle: Mutex::new(HashMap::new()),
         })
     }
 
@@ -201,6 +211,7 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        self.load_access(&mk);
         *keys = KeyState::Unsealed(mk);
         Ok(())
     }
@@ -221,7 +232,10 @@ impl Store {
             SealState::Sealed => {}
         }
         let (mk, _record) = self.open_keystore(passphrase)?;
-        *self.keys_write() = KeyState::Unsealed(mk);
+        let mut keys = self.keys_write();
+        // The access data is verified now, but a failure never stops the unseal.
+        self.load_access(&mk);
+        *keys = KeyState::Unsealed(mk);
         Ok(())
     }
 
@@ -233,6 +247,7 @@ impl Store {
         if matches!(*keys, KeyState::Unsealed(_)) {
             *keys = KeyState::Sealed;
         }
+        self.clear_access();
         keys.seal_state()
     }
 
@@ -389,6 +404,7 @@ impl Store {
             checkpoint(&conn);
         }
         if prior_sealed {
+            self.load_access(&mk);
             *keys = KeyState::Unsealed(mk);
             Ok(RecoveryOutcome::Unsealed)
         } else {
@@ -517,12 +533,25 @@ impl Store {
         &self,
         op: impl FnOnce(&MasterKey, &mut Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.with_unsealed_as(op)
+    }
+
+    /// Like [`Store::with_unsealed`], for operations with their own error type.
+    pub(crate) fn with_unsealed_as<T, E: From<StoreError>>(
+        &self,
+        op: impl FnOnce(&MasterKey, &mut Connection) -> Result<T, E>,
+    ) -> Result<T, E> {
         let keys = self.keys_read();
         match &*keys {
-            KeyState::Uninitialized => Err(StoreError::NotInitialized),
-            KeyState::Sealed => Err(StoreError::Sealed),
+            KeyState::Uninitialized => Err(StoreError::NotInitialized.into()),
+            KeyState::Sealed => Err(StoreError::Sealed.into()),
             KeyState::Unsealed(mk) => op(mk, &mut lock(&self.conn)),
         }
+    }
+
+    /// Runs `op` on the connection only, without the key. Lock order: `keys`, then this.
+    pub(crate) fn with_conn_raw<T>(&self, op: impl FnOnce(&Connection) -> T) -> T {
+        op(&lock(&self.conn))
     }
 
     /// Loads the keystore row, checks the passphrase and unwraps the master key.

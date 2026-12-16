@@ -1,0 +1,694 @@
+//! Identities, access rules, certificate records and the integrity of the access data
+//! (ADR 0019). The store treats CA certificates and keys, serials, token ids and
+//! verifiers as opaque bytes: it links neither `seraf-pki` nor a TLS library.
+
+mod integrity;
+mod ops;
+mod policy;
+mod snapshot;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+use std::sync::Arc;
+
+use secrecy::{ExposeSecret, SecretBox};
+use seraf_core::{
+    EnvironmentName, IdentityId, IdentityKind, IdentityName, RepositorySlug, format_utc,
+};
+use zeroize::Zeroizing;
+
+pub use integrity::Table;
+pub use policy::{DenyReason, Pattern, Rule};
+pub use snapshot::{IntegrityReport, TokenVerifier};
+
+use crate::crypto::MasterKey;
+use crate::error::StoreError;
+use crate::store::Store;
+use snapshot::AccessSnapshot;
+
+/// How long a replaced certificate keeps working after the new one is first used.
+pub(crate) const GRACE_SECS: i64 = 3600;
+/// Records are deleted this long after they expire.
+pub(crate) const RETENTION_SECS: i64 = 7 * 86_400;
+/// How long a personal identity lives after enrollment.
+pub(crate) const PERSONAL_LIFETIME_SECS: i64 = 30 * 86_400;
+/// `last_seen_at` is written at most this often.
+pub(crate) const LAST_SEEN_SECS: i64 = 3600;
+
+/// An identity's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityStatus {
+    /// Created, not enrolled yet.
+    Pending,
+    /// Enrolled.
+    Active,
+    /// Revoked; enrolling again with a new token brings it back.
+    Revoked,
+}
+
+impl IdentityStatus {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Pending => 1,
+            Self::Active => 2,
+            Self::Revoked => 3,
+        }
+    }
+
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Pending),
+            2 => Some(Self::Active),
+            3 => Some(Self::Revoked),
+            _ => None,
+        }
+    }
+
+    /// The word shown to operators.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+/// A certificate record's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertificateState {
+    /// The newest certificate.
+    Current,
+    /// The one before it; works during the grace period.
+    Previous,
+    /// Replaced by a newer renewal; refused.
+    Replaced,
+    /// Revoked; refused.
+    Revoked,
+}
+
+impl CertificateState {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Current => 1,
+            Self::Previous => 2,
+            Self::Replaced => 3,
+            Self::Revoked => 4,
+        }
+    }
+
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Current),
+            2 => Some(Self::Previous),
+            3 => Some(Self::Replaced),
+            4 => Some(Self::Revoked),
+            _ => None,
+        }
+    }
+}
+
+/// A CA's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaState {
+    /// Signs new certificates.
+    Active,
+    /// Prepared for a rollover.
+    Next,
+    /// No longer signs.
+    Retired,
+}
+
+impl CaState {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Active => 1,
+            Self::Next => 2,
+            Self::Retired => 3,
+        }
+    }
+
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Active),
+            2 => Some(Self::Next),
+            3 => Some(Self::Retired),
+            _ => None,
+        }
+    }
+}
+
+/// A stored CA, without its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaRecord {
+    /// The CA's number, 1 or more.
+    pub ca_id: u32,
+    /// Its state.
+    pub state: CaState,
+    /// Its certificate, DER (1 to 16384 bytes).
+    pub cert_der: Vec<u8>,
+    /// When it was created, Unix seconds.
+    pub created_at: i64,
+}
+
+/// A CA's private key, PKCS#8 bytes. Zeroized on drop; `Debug` is redacted.
+pub struct CaKey(Zeroizing<Vec<u8>>);
+
+impl CaKey {
+    /// Wraps the key bytes.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// The key bytes. Handle with care.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for CaKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CaKey([REDACTED])")
+    }
+}
+
+/// The key that enrollment-token verifiers are derived under (ADR 0018). Zeroized on
+/// drop; `Debug` is redacted.
+pub struct TokenKey(SecretBox<[u8; 32]>);
+
+impl TokenKey {
+    /// The 32 key bytes. Handle with care.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.expose_secret()
+    }
+}
+
+impl fmt::Debug for TokenKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenKey([REDACTED])")
+    }
+}
+
+/// The state of the access data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessStatus {
+    /// The store is sealed or not initialized.
+    Sealed,
+    /// Verified, and nothing has been stored yet.
+    Empty,
+    /// Verified at this generation.
+    Verified {
+        /// The generation of the verified data.
+        generation: u64,
+    },
+    /// A check failed; the runner API refuses every call.
+    Failed(IntegrityReport),
+}
+
+/// The in-memory state behind [`AccessStatus`]. `Ready` with generation 0 is `Empty`.
+pub(crate) enum AccessState {
+    Sealed,
+    Ready(Arc<AccessSnapshot>),
+    Failed(IntegrityReport),
+}
+
+/// What an identity looks like to an operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityInfo {
+    /// The identity's id.
+    pub id: IdentityId,
+    /// Its name.
+    pub name: IdentityName,
+    /// Its kind.
+    pub kind: IdentityKind,
+    /// Its status.
+    pub status: IdentityStatus,
+    /// When it expires, if it does (personal identities).
+    pub expires_at: Option<i64>,
+    /// When it was created.
+    pub created_at: i64,
+    /// When it last enrolled.
+    pub enrolled_at: Option<i64>,
+    /// When a request last used it. Outside the MAC; at most one write an hour.
+    pub last_seen_at: Option<i64>,
+    /// When its current certificate expires.
+    pub certificate_not_after: Option<i64>,
+    /// Whether the row passed its integrity check. Only `false` after a failed check.
+    pub verified: bool,
+}
+
+/// A rule as an operator sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleInfo {
+    /// The identity the rule belongs to.
+    pub identity: IdentityName,
+    /// The rule.
+    pub rule: Rule,
+    /// Whether the row passed its integrity check. Only `false` after a failed check.
+    pub verified: bool,
+}
+
+/// A protected environment as an operator sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtectedEnvironmentInfo {
+    /// The repository.
+    pub repository: RepositorySlug,
+    /// The environment.
+    pub environment: EnvironmentName,
+    /// Whether the row passed its integrity check. Only `false` after a failed check.
+    pub verified: bool,
+}
+
+/// What a reset did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResetOutcome {
+    /// The new generation.
+    pub generation: u64,
+    /// CAs that failed their row check and were deleted, by number.
+    pub dropped_cas: Vec<u32>,
+}
+
+impl ResetOutcome {
+    /// What the operator must do next, if the reset removed a CA.
+    #[must_use]
+    pub fn notice(&self) -> Option<String> {
+        (!self.dropped_cas.is_empty()).then(|| {
+            format!(
+                "{} CA(s) failed their integrity check and were deleted: run `serafd ca init` to create a new CA, then enroll the machines again",
+                self.dropped_cas.len()
+            )
+        })
+    }
+}
+
+/// Whether adding a rule changed anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleChange {
+    /// A new rule.
+    Added,
+    /// The rule existed with another `allow_protected`; it now has the new one.
+    Updated,
+    /// The same rule already existed.
+    Unchanged,
+}
+
+/// A certificate as presented by a client, parsed by `seraf-pki`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentedCertificate {
+    /// The identity id from the certificate's URI.
+    pub identity: IdentityId,
+    /// The kind from the URI.
+    pub kind: IdentityKind,
+    /// The serial number.
+    pub serial: [u8; 16],
+    /// The end of validity, Unix seconds.
+    pub not_after: i64,
+}
+
+/// A certificate that was just issued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewCertificate {
+    /// The serial number.
+    pub serial: [u8; 16],
+    /// The CA that signed it.
+    pub ca_id: u32,
+    /// When it was issued, Unix seconds.
+    pub issued_at: i64,
+    /// The end of validity, Unix seconds.
+    pub not_after: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Current,
+    PreviousInGrace,
+}
+
+/// An authenticated request's identity and the credential that proved it.
+#[derive(Clone, Debug)]
+pub struct Principal {
+    pub(crate) identity: IdentityId,
+    pub(crate) name: IdentityName,
+    pub(crate) kind: IdentityKind,
+    pub(crate) serial: [u8; 16],
+    pub(crate) standing: Standing,
+}
+
+impl Principal {
+    /// The identity's id.
+    #[must_use]
+    pub const fn identity(&self) -> IdentityId {
+        self.identity
+    }
+
+    /// The identity's name, for logs and audit entries.
+    #[must_use]
+    pub const fn name(&self) -> &IdentityName {
+        &self.name
+    }
+
+    /// The identity's kind.
+    #[must_use]
+    pub const fn kind(&self) -> IdentityKind {
+        self.kind
+    }
+
+    /// The serial of the certificate it presented.
+    #[must_use]
+    pub const fn serial(&self) -> [u8; 16] {
+        self.serial
+    }
+
+    /// Whether the certificate was replaced and is only working in its grace period.
+    #[must_use]
+    pub const fn is_in_grace(&self) -> bool {
+        matches!(self.standing, Standing::PreviousInGrace)
+    }
+}
+
+/// What `GetStatus` reports about the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrincipalStatus {
+    /// The identity's name.
+    pub name: IdentityName,
+    /// Its id.
+    pub id: IdentityId,
+    /// Its kind.
+    pub kind: IdentityKind,
+    /// Its status.
+    pub status: IdentityStatus,
+    /// When it expires, if it does.
+    pub expires_at: Option<i64>,
+    /// The serial of the certificate presented.
+    pub serial: [u8; 16],
+    /// That certificate's state.
+    pub certificate_state: CertificateState,
+    /// That certificate's end of validity.
+    pub certificate_not_after: i64,
+    /// The identity's rules, sorted.
+    pub rules: Vec<Rule>,
+}
+
+/// An enrollment token as stored. The store never sees the token, only its verifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredTokenRecord {
+    /// The token's public id.
+    pub id: [u8; 10],
+    /// The identity it enrolls.
+    pub identity_id: IdentityId,
+    /// That identity's kind.
+    pub kind: IdentityKind,
+    /// The verifier to check a presented token against.
+    pub verifier: TokenVerifier,
+    /// When it was created.
+    pub created_at: i64,
+    /// When it expires.
+    pub expires_at: i64,
+    /// When it was used, if it was.
+    pub used_at: Option<i64>,
+    /// Who created it.
+    pub created_by: String,
+}
+
+/// Why a certificate is not accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFailure {
+    /// The server has no record of the certificate (or its record names someone else).
+    UnknownCertificate {
+        /// Whether a record exists but disagrees with the certificate.
+        recorded_mismatch: bool,
+    },
+    /// The identity or the certificate was revoked.
+    Revoked,
+    /// A replaced certificate was used after its grace period.
+    Superseded,
+    /// The identity expired.
+    IdentityExpired,
+}
+
+/// Why an enrollment token was not accepted. The caller always gets one answer;
+/// the exact reason goes to the log and the audit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenRefusal {
+    /// No token with this id.
+    Unknown,
+    /// The id exists but the secret does not match.
+    WrongSecret,
+    /// The token was used before.
+    AlreadyUsed {
+        /// When.
+        at: i64,
+    },
+    /// The token expired.
+    Expired {
+        /// When.
+        at: i64,
+    },
+}
+
+impl TokenRefusal {
+    pub(crate) fn describe(self) -> String {
+        match self {
+            Self::Unknown => "unknown token id".to_owned(),
+            Self::WrongSecret => "wrong secret".to_owned(),
+            Self::AlreadyUsed { at } => format!("already used at {}", format_utc(at)),
+            Self::Expired { at } => format!("expired at {}", format_utc(at)),
+        }
+    }
+}
+
+/// Everything the access operations can refuse or fail with. The `Display` text says
+/// what to do next and never says why a context was refused.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum AccessError {
+    /// The store is sealed.
+    #[error("the store is sealed: run `serafd unseal` first")]
+    Sealed,
+    /// The access data failed its integrity check.
+    #[error("access data failed its integrity check: run `serafd access verify`")]
+    AccessIntegrity,
+    /// The certificate is not accepted.
+    #[error("{}", .0.message())]
+    Unauthenticated(AuthFailure),
+    /// The context is not allowed. The reason is for the log, never for the caller.
+    #[error(
+        "no access to the requested context: ask an operator to check the identity's access rules"
+    )]
+    ContextDenied(DenyReason),
+    /// A personal identity is too close to its expiry to renew.
+    #[error(
+        "the identity expires on {} and cannot renew: ask an operator for a new enrollment token, then run `seraf enroll`",
+        format_utc(*.expires_at)
+    )]
+    ReenrollmentRequired {
+        /// When the identity expires.
+        expires_at: i64,
+    },
+    /// The enrollment token was not accepted.
+    #[error(
+        "enrollment token not accepted (wrong, expired or already used): ask an operator for a new token"
+    )]
+    EnrollmentRefused(TokenRefusal),
+    /// No identity has this name.
+    #[error("no such identity: see `serafd identity ls`")]
+    NoSuchIdentity,
+    /// An identity with this name exists.
+    #[error("the identity already exists: choose another name, or see `serafd identity ls`")]
+    IdentityExists,
+    /// A CA with this number, or another active CA, exists.
+    #[error("a CA already exists: nothing to do, or see `serafd ca show`")]
+    CaExists,
+    /// The reviewed generation is not the current one.
+    #[error(
+        "the reviewed generation is not the current one (it is {current}): run `serafd access verify` again and review it"
+    )]
+    GenerationMismatch {
+        /// The generation in the database now.
+        current: u64,
+    },
+    /// The rows changed after they were reviewed, or the fingerprint is wrong.
+    #[error(
+        "the access data is not the data that was reviewed: run `serafd access verify` again and review it"
+    )]
+    FingerprintMismatch,
+    /// The fingerprint is not in the form `serafd access verify` shows.
+    #[error(
+        "the fingerprint must be 32 hex characters as shown by `serafd access verify`: copy it from there"
+    )]
+    InvalidFingerprint,
+    /// Accepting only makes sense after a failed check.
+    #[error(
+        "the access data has not failed its check, so there is nothing to accept: change it with the normal commands, or run `serafd access verify`"
+    )]
+    NothingToAccept,
+    /// Another store error.
+    #[error(transparent)]
+    Store(StoreError),
+}
+
+/// Hand-written so that no `{:?}` of a refusal can print why a context was denied or
+/// which token check failed.
+impl fmt::Debug for AccessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sealed => f.write_str("Sealed"),
+            Self::AccessIntegrity => f.write_str("AccessIntegrity"),
+            Self::Unauthenticated(failure) => {
+                f.debug_tuple("Unauthenticated").field(failure).finish()
+            }
+            Self::ContextDenied(_) => f.write_str("ContextDenied"),
+            Self::ReenrollmentRequired { expires_at } => f
+                .debug_struct("ReenrollmentRequired")
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::EnrollmentRefused(_) => f.write_str("EnrollmentRefused"),
+            Self::NoSuchIdentity => f.write_str("NoSuchIdentity"),
+            Self::IdentityExists => f.write_str("IdentityExists"),
+            Self::CaExists => f.write_str("CaExists"),
+            Self::GenerationMismatch { current } => f
+                .debug_struct("GenerationMismatch")
+                .field("current", current)
+                .finish(),
+            Self::FingerprintMismatch => f.write_str("FingerprintMismatch"),
+            Self::InvalidFingerprint => f.write_str("InvalidFingerprint"),
+            Self::NothingToAccept => f.write_str("NothingToAccept"),
+            Self::Store(e) => f.debug_tuple("Store").field(e).finish(),
+        }
+    }
+}
+
+impl AuthFailure {
+    fn message(self) -> &'static str {
+        match self {
+            Self::UnknownCertificate { .. } => {
+                "this certificate is not known to the server: ask an operator for a new enrollment token, then run `seraf enroll`"
+            }
+            Self::Revoked => {
+                "the identity or this certificate was revoked: if this machine should have access, ask an operator for a new enrollment token"
+            }
+            Self::Superseded => {
+                "this certificate was replaced by a renewal: start the job again to load the new one; if this machine did not renew, ask an operator to revoke the identity"
+            }
+            Self::IdentityExpired => {
+                "the identity expired: ask an operator for a new enrollment token"
+            }
+        }
+    }
+}
+
+impl From<StoreError> for AccessError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::Sealed => Self::Sealed,
+            other => Self::Store(other),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for AccessError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Store(err.into())
+    }
+}
+
+/// The enrollment-token key: bytes 0 to 31 of `BLAKE2b-512(key = master key,
+/// lp8("seraf/enrollment-token-key") | 0x01)` (ADR 0018).
+pub(crate) fn derive_token_key(mk: &MasterKey) -> Result<TokenKey, StoreError> {
+    Ok(TokenKey(mk.derive_key(integrity::TOKEN_KEY_LABEL)?))
+}
+
+impl Store {
+    /// Loads and checks the access data after the master key is available. Never
+    /// fails: a failed check leaves the store unsealed with the access data
+    /// [`AccessStatus::Failed`], so that an operator can work.
+    pub(crate) fn load_access(&self, mk: &MasterKey) {
+        let state = self.with_conn_raw(|conn| {
+            let loaded = integrity::AccessKey::derive(mk)
+                .and_then(|key| snapshot::load(conn, &key).map(|l| (key, l)));
+            match loaded {
+                Ok((key, loaded)) if loaded.report.is_ok() => {
+                    let generation = loaded.report.generation.unwrap_or(0);
+                    match loaded
+                        .data
+                        .macs(&key)
+                        .and_then(|m| integrity::set_mac(&key, generation, &m))
+                    {
+                        Ok(set_mac) => {
+                            tracing::info!("access data verified, generation {generation}");
+                            AccessState::Ready(Arc::new(AccessSnapshot {
+                                data: loaded.data,
+                                generation,
+                                set_mac,
+                            }))
+                        }
+                        Err(_) => AccessState::Failed(IntegrityReport::unreadable()),
+                    }
+                }
+                Ok((_, loaded)) => {
+                    log_failure(&loaded.report);
+                    AccessState::Failed(loaded.report)
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "cannot read the access data: the runner API refuses every call; run `serafd access verify`"
+                    );
+                    AccessState::Failed(IntegrityReport::unreadable())
+                }
+            }
+        });
+        *self
+            .access
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    /// Forgets the verified copy and throttle state, at seal.
+    pub(crate) fn clear_access(&self) {
+        *self
+            .access
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = AccessState::Sealed;
+        self.throttle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// The state of the access data.
+    pub fn access_status(&self) -> AccessStatus {
+        match &*self
+            .access
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            AccessState::Sealed => AccessStatus::Sealed,
+            AccessState::Ready(s) if s.generation == 0 => AccessStatus::Empty,
+            AccessState::Ready(s) => AccessStatus::Verified {
+                generation: s.generation,
+            },
+            AccessState::Failed(r) => AccessStatus::Failed(r.clone()),
+        }
+    }
+}
+
+fn log_failure(report: &IntegrityReport) {
+    for (table, key) in &report.failed_rows {
+        tracing::error!("access data row failed its check: {table} {key}");
+    }
+    tracing::error!(
+        "access data failed its integrity check ({} rows, set MAC {}): the runner API refuses every call; run `serafd access verify` and review the rows: {}",
+        report.failed_rows.len(),
+        if report.set_mac_ok {
+            "matches"
+        } else {
+            "does not match"
+        },
+        report.advice()
+    );
+}

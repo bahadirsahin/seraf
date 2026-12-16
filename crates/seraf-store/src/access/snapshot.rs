@@ -1,0 +1,1073 @@
+//! The verified copy of the access data (ADR 0019): the rows of the six protected
+//! tables with their generation, how they are loaded and checked against their
+//! MACs, and how a change is written back.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use blake2::digest::typenum::U32;
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use seraf_core::{IdentityId, IdentityKind, IdentityName, format_utc};
+use zeroize::Zeroize;
+
+use super::integrity::{
+    AccessKey, Mac, Table, ca_mac, cert_mac, identity_mac, macs_equal, protected_mac, rule_mac,
+    set_mac, token_mac,
+};
+use super::policy::Rule;
+use super::{CaState, CertificateState, IdentityStatus};
+use crate::error::StoreError;
+
+/// An enrollment token's verifier. Zeroized on drop; `Debug` is redacted.
+pub struct TokenVerifier([u8; 32]);
+
+impl TokenVerifier {
+    /// Wraps the 32 verifier bytes.
+    #[must_use]
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The verifier bytes. Handle with care.
+    #[must_use]
+    pub const fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Clone for TokenVerifier {
+    fn clone(&self) -> Self {
+        Self(self.0)
+    }
+}
+
+impl PartialEq for TokenVerifier {
+    fn eq(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq;
+        bool::from(self.0.ct_eq(&other.0))
+    }
+}
+
+impl Eq for TokenVerifier {}
+
+impl Drop for TokenVerifier {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for TokenVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenVerifier([REDACTED])")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CaRow {
+    pub ca_id: u32,
+    pub state: CaState,
+    pub cert_der: Vec<u8>,
+    pub key_blob: Vec<u8>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IdentityRow {
+    pub id: IdentityId,
+    pub kind: IdentityKind,
+    pub name: IdentityName,
+    pub status: IdentityStatus,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    pub enrolled_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RuleRow {
+    pub identity_id: IdentityId,
+    pub rule: Rule,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProtectedRow {
+    pub repository: String,
+    pub environment: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CertRow {
+    pub serial: [u8; 16],
+    pub identity_id: IdentityId,
+    pub ca_id: u32,
+    pub state: CertificateState,
+    pub issued_at: i64,
+    pub not_after: i64,
+    pub first_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TokenRow {
+    pub id: [u8; 10],
+    pub identity_id: IdentityId,
+    pub kind: IdentityKind,
+    pub verifier: TokenVerifier,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub used_at: Option<i64>,
+    pub created_by: String,
+}
+
+pub(crate) type RuleKey = (IdentityId, u8, String, String);
+
+pub(crate) fn rule_key(identity: IdentityId, rule: &Rule) -> RuleKey {
+    let (kind, repository, environment, _) = rule.columns();
+    (
+        identity,
+        kind,
+        repository.to_owned(),
+        environment.to_owned(),
+    )
+}
+
+/// The rows of the six protected tables, by primary key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AccessData {
+    pub cas: BTreeMap<u32, CaRow>,
+    pub identities: BTreeMap<IdentityId, IdentityRow>,
+    pub rules: BTreeMap<RuleKey, RuleRow>,
+    pub protected: BTreeMap<(String, String), ProtectedRow>,
+    pub certs: BTreeMap<[u8; 16], CertRow>,
+    pub tokens: BTreeMap<[u8; 10], TokenRow>,
+}
+
+impl AccessData {
+    /// The row MACs of every table, as the set MAC needs them.
+    pub(crate) fn macs(&self, key: &AccessKey) -> Result<[Vec<Mac>; 6], StoreError> {
+        Ok([
+            self.cas
+                .values()
+                .map(|r| ca_mac(key, r))
+                .collect::<Result<_, _>>()?,
+            self.identities
+                .values()
+                .map(|r| identity_mac(key, r))
+                .collect::<Result<_, _>>()?,
+            self.rules
+                .values()
+                .map(|r| rule_mac(key, r))
+                .collect::<Result<_, _>>()?,
+            self.protected
+                .values()
+                .map(|r| protected_mac(key, r))
+                .collect::<Result<_, _>>()?,
+            self.certs
+                .values()
+                .map(|r| cert_mac(key, r))
+                .collect::<Result<_, _>>()?,
+            self.tokens
+                .values()
+                .map(|r| token_mac(key, r))
+                .collect::<Result<_, _>>()?,
+        ])
+    }
+
+    /// Whether a rule's repository/environment pair is protected.
+    pub(crate) fn is_protected(&self, repository: &str, environment: &str) -> bool {
+        self.protected
+            .contains_key(&(repository.to_owned(), environment.to_owned()))
+    }
+
+    /// Describes how `self` (the database) differs from `other` (memory), row by row.
+    pub(crate) fn differences(&self, other: &Self) -> Vec<String> {
+        let mut out = Vec::new();
+        diff_maps(
+            "certificate_authorities",
+            &self.cas,
+            &other.cas,
+            &mut out,
+            ToString::to_string,
+        );
+        diff_maps(
+            "identities",
+            &self.identities,
+            &other.identities,
+            &mut out,
+            ToString::to_string,
+        );
+        diff_maps("access_rules", &self.rules, &other.rules, &mut out, |k| {
+            format!("{} {} {} {}", k.0, k.1, k.2, k.3)
+        });
+        diff_maps(
+            "protected_environments",
+            &self.protected,
+            &other.protected,
+            &mut out,
+            |k| format!("{}/{}", k.0, k.1),
+        );
+        diff_maps("certificates", &self.certs, &other.certs, &mut out, |k| {
+            hex(k)
+        });
+        diff_maps(
+            "enrollment_tokens",
+            &self.tokens,
+            &other.tokens,
+            &mut out,
+            |k| hex(k),
+        );
+        out
+    }
+}
+
+fn diff_maps<K: Ord, V: PartialEq>(
+    table: &str,
+    db: &BTreeMap<K, V>,
+    memory: &BTreeMap<K, V>,
+    out: &mut Vec<String>,
+    show: impl Fn(&K) -> String,
+) {
+    for (k, v) in db {
+        match memory.get(k) {
+            None => out.push(format!(
+                "{table} {}: in the database but not in memory",
+                show(k)
+            )),
+            Some(m) if m != v => out.push(format!(
+                "{table} {}: differs from the copy in memory",
+                show(k)
+            )),
+            Some(_) => {}
+        }
+    }
+    for k in memory.keys() {
+        if !db.contains_key(k) {
+            out.push(format!(
+                "{table} {}: in memory but not in the database",
+                show(k)
+            ));
+        }
+    }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The verified access data in memory: every decision is made from this copy.
+#[derive(Debug)]
+pub(crate) struct AccessSnapshot {
+    pub data: AccessData,
+    /// 0 while there is no integrity row yet (the data is empty).
+    pub generation: u64,
+    pub set_mac: Mac,
+}
+
+/// What a check of the access data found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntegrityReport {
+    /// The generation in the integrity row; `None` if there is no integrity row.
+    pub generation: Option<u64>,
+    /// Rows whose MAC does not match, or that cannot be read: table and printable key.
+    pub failed_rows: Vec<(Table, String)>,
+    /// Whether the set MAC matches (with no integrity row: whether the tables are empty).
+    pub set_mac_ok: bool,
+    /// Row counts in the database, in table order.
+    pub counts: [u32; 6],
+    /// How the database differs from the verified copy in memory, if there is one.
+    pub differences_from_memory: Option<Vec<String>>,
+    /// The decoded contents of each row in `failed_rows`, in the same order, so that
+    /// an operator can review what accepting would make permanent. Never holds keys,
+    /// verifiers or other secrets.
+    pub failed_details: Vec<String>,
+    /// The set MAC over the rows as they are in the database, under the access key.
+    pub(crate) fingerprint_mac: Mac,
+}
+
+/// How many bytes of the fingerprint an operator sees and types: 16, or 32 hex
+/// characters.
+pub(crate) const FINGERPRINT_BYTES: usize = 16;
+
+impl IntegrityReport {
+    /// The fingerprint of the rows as they are in the database: 32 hex characters. An
+    /// operator reviews the rows, then passes this to `accept`; it is refused if the
+    /// rows changed in between.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        hex(&self.fingerprint_mac[..FINGERPRINT_BYTES])
+    }
+
+    /// What to do next, in words an operator can act on.
+    #[must_use]
+    pub fn advice(&self) -> String {
+        if self.failed_rows.is_empty() && !self.set_mac_ok {
+            "every row verifies but the set does not match: rows may have been deleted or rolled back, which accepting would make permanent; prefer `serafd access reset`, and use `serafd access accept` only if you know why the data changed".to_owned()
+        } else {
+            format!(
+                "review the rows above, then run `serafd access accept --generation {} --fingerprint {}` if they are right, or `serafd access reset` to start the access data over",
+                self.generation.unwrap_or(0),
+                self.fingerprint()
+            )
+        }
+    }
+
+    /// Whether everything matched.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.failed_rows.is_empty() && self.set_mac_ok
+    }
+
+    /// A report for a check that could not even read the database.
+    pub(crate) fn unreadable() -> Self {
+        Self {
+            generation: None,
+            failed_rows: Vec::new(),
+            set_mac_ok: false,
+            counts: [0; 6],
+            differences_from_memory: None,
+            failed_details: Vec::new(),
+            fingerprint_mac: [0; 32],
+        }
+    }
+}
+
+/// The access data as read from the database, with the outcome of every check.
+pub(crate) struct Loaded {
+    pub data: AccessData,
+    pub report: IntegrityReport,
+    /// Whether some row could not be read into a typed row at all.
+    pub has_unreadable_rows: bool,
+}
+
+fn arr<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    bytes.try_into().ok()
+}
+
+fn id_text(bytes: &[u8]) -> String {
+    arr::<16>(bytes)
+        .and_then(|b| IdentityId::from_bytes(b).ok())
+        .map_or_else(|| hex(bytes), |id| id.to_string())
+}
+
+type Parsed<T> = Result<(T, Vec<u8>), String>;
+
+fn parse_ca(r: &Row<'_>) -> rusqlite::Result<Parsed<CaRow>> {
+    let ca_id: i64 = r.get(0)?;
+    let state: i64 = r.get(1)?;
+    let key = format!("ca {ca_id}");
+    Ok((|| {
+        Some(CaRow {
+            ca_id: u32::try_from(ca_id).ok()?,
+            state: CaState::from_code(u8::try_from(state).ok()?)?,
+            cert_der: r.get(2).ok()?,
+            key_blob: r.get(3).ok()?,
+            created_at: r.get(4).ok()?,
+        })
+    })()
+    .zip(r.get::<_, Vec<u8>>(5).ok())
+    .ok_or(key))
+}
+
+fn parse_identity(r: &Row<'_>) -> rusqlite::Result<Parsed<IdentityRow>> {
+    let id: Vec<u8> = r.get(0)?;
+    let key = id_text(&id);
+    let (kind, name, status): (i64, String, i64) = (r.get(1)?, r.get(2)?, r.get(3)?);
+    Ok((|| {
+        Some(IdentityRow {
+            id: IdentityId::from_bytes(arr(&id)?).ok()?,
+            kind: IdentityKind::from_code(u8::try_from(kind).ok()?)?,
+            name: IdentityName::new(&name).ok()?,
+            status: IdentityStatus::from_code(u8::try_from(status).ok()?)?,
+            expires_at: r.get(4).ok()?,
+            created_at: r.get(5).ok()?,
+            enrolled_at: r.get(6).ok()?,
+        })
+    })()
+    .zip(r.get::<_, Vec<u8>>(7).ok())
+    .ok_or(key))
+}
+
+fn parse_rule(r: &Row<'_>) -> rusqlite::Result<Parsed<RuleRow>> {
+    let id: Vec<u8> = r.get(0)?;
+    let (kind, repository, environment, allow): (i64, String, String, i64) =
+        (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+    let key = format!("{} {kind} {repository} {environment}", id_text(&id));
+    Ok((|| {
+        Some(RuleRow {
+            identity_id: IdentityId::from_bytes(arr(&id)?).ok()?,
+            rule: Rule::from_columns(
+                u8::try_from(kind).ok()?,
+                &repository,
+                &environment,
+                allow == 1,
+            )?,
+            created_at: r.get(5).ok()?,
+        })
+    })()
+    .zip(r.get::<_, Vec<u8>>(6).ok())
+    .ok_or(key))
+}
+
+fn parse_protected(r: &Row<'_>) -> rusqlite::Result<Parsed<ProtectedRow>> {
+    let (repository, environment): (String, String) = (r.get(0)?, r.get(1)?);
+    let key = format!("{repository}/{environment}");
+    Ok(r.get::<_, i64>(2)
+        .ok()
+        .zip(r.get::<_, Vec<u8>>(3).ok())
+        .map(|(created_at, mac)| {
+            (
+                ProtectedRow {
+                    repository,
+                    environment,
+                    created_at,
+                },
+                mac,
+            )
+        })
+        .ok_or(key))
+}
+
+fn parse_cert(r: &Row<'_>) -> rusqlite::Result<Parsed<CertRow>> {
+    let serial: Vec<u8> = r.get(0)?;
+    let key = hex(&serial);
+    let (identity, ca_id, state): (Vec<u8>, i64, i64) = (r.get(1)?, r.get(2)?, r.get(3)?);
+    Ok((|| {
+        Some(CertRow {
+            serial: arr(&serial)?,
+            identity_id: IdentityId::from_bytes(arr(&identity)?).ok()?,
+            ca_id: u32::try_from(ca_id).ok()?,
+            state: CertificateState::from_code(u8::try_from(state).ok()?)?,
+            issued_at: r.get(4).ok()?,
+            not_after: r.get(5).ok()?,
+            first_used_at: r.get(6).ok()?,
+            revoked_at: r.get(7).ok()?,
+        })
+    })()
+    .zip(r.get::<_, Vec<u8>>(8).ok())
+    .ok_or(key))
+}
+
+fn parse_token(r: &Row<'_>) -> rusqlite::Result<Parsed<TokenRow>> {
+    let id: Vec<u8> = r.get(0)?;
+    let key = hex(&id);
+    let (identity, kind, verifier): (Vec<u8>, i64, Vec<u8>) = (r.get(1)?, r.get(2)?, r.get(3)?);
+    Ok((|| {
+        Some(TokenRow {
+            id: arr(&id)?,
+            identity_id: IdentityId::from_bytes(arr(&identity)?).ok()?,
+            kind: IdentityKind::from_code(u8::try_from(kind).ok()?)?,
+            verifier: TokenVerifier::new(arr(&verifier)?),
+            created_at: r.get(4).ok()?,
+            expires_at: r.get(5).ok()?,
+            used_at: r.get(6).ok()?,
+            created_by: r.get(7).ok()?,
+        })
+    })()
+    .zip(r.get::<_, Vec<u8>>(8).ok())
+    .ok_or(key))
+}
+
+fn opt_utc(t: Option<i64>) -> String {
+    t.map_or_else(|| "never".to_owned(), format_utc)
+}
+
+fn cert_fingerprint(der: &[u8]) -> String {
+    use blake2::Digest;
+    hex(&blake2::Blake2b::<U32>::digest(der))
+}
+
+fn describe_ca(r: &CaRow) -> String {
+    format!(
+        "state {:?}, certificate fingerprint (BLAKE2b-256) {}, created {}",
+        r.state,
+        cert_fingerprint(&r.cert_der),
+        format_utc(r.created_at)
+    )
+}
+
+fn describe_identity(r: &IdentityRow) -> String {
+    format!(
+        "name {}, kind {}, status {}, expires {}, created {}",
+        r.name,
+        r.kind,
+        r.status.as_str(),
+        opt_utc(r.expires_at),
+        format_utc(r.created_at)
+    )
+}
+
+fn describe_rule(r: &RuleRow) -> String {
+    format!("identity {}, rule {}", r.identity_id, r.rule)
+}
+
+fn describe_protected(r: &ProtectedRow) -> String {
+    format!(
+        "{}/{} is protected, created {}",
+        r.repository,
+        r.environment,
+        format_utc(r.created_at)
+    )
+}
+
+fn describe_cert(r: &CertRow) -> String {
+    format!(
+        "identity {}, ca {}, state {:?}, not after {}, revoked {}",
+        r.identity_id,
+        r.ca_id,
+        r.state,
+        format_utc(r.not_after),
+        opt_utc(r.revoked_at)
+    )
+}
+
+fn describe_token(r: &TokenRow) -> String {
+    format!(
+        "identity {}, kind {}, expires {}, used {}",
+        r.identity_id,
+        r.kind,
+        format_utc(r.expires_at),
+        opt_utc(r.used_at)
+    )
+}
+
+/// Reads the integrity row: generation and set MAC.
+pub(crate) fn read_integrity(conn: &Connection) -> Result<Option<(u64, Mac)>, StoreError> {
+    let row: Option<(i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT generation, set_mac FROM access_integrity WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(generation, mac)| {
+        Ok((
+            u64::try_from(generation).map_err(|_| StoreError::Integrity)?,
+            arr(&mac).ok_or(StoreError::Integrity)?,
+        ))
+    })
+    .transpose()
+}
+
+/// Reads all six tables and the integrity row and checks
+/// every row MAC and the set MAC. Rows that fail are still returned in `data`, so
+/// that an operator can accept them as they are; nothing uses them before that.
+/// The caller holds the connection lock, and the database is opened exclusively, so
+/// nothing changes between the reads.
+#[allow(clippy::too_many_lines)] // one block per table
+pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreError> {
+    let mut data = AccessData::default();
+    let mut failed: Vec<(Table, String)> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    let mut unreadable = false;
+    let mut counts = [0_u32; 6];
+
+    macro_rules! read_table {
+        ($table:expr, $sql:expr, $parse:ident, $mac:ident, $describe:ident, |$row:ident| $insert:expr) => {{
+            let mut stmt = conn.prepare($sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                counts[$table.index()] = counts[$table.index()].saturating_add(1);
+                match $parse(r)? {
+                    Ok(($row, stored_mac)) => {
+                        let expected = $mac(key, &$row)?;
+                        let bad = !macs_equal(&expected, &stored_mac);
+                        let text = if bad { $describe(&$row) } else { String::new() };
+                        let k: String = $insert;
+                        if bad {
+                            failed.push(($table, k));
+                            details.push(text);
+                        }
+                    }
+                    Err(k) => {
+                        unreadable = true;
+                        failed.push(($table, k));
+                        details.push(
+                            "this row cannot be read at all; only a reset removes it".to_owned(),
+                        );
+                    }
+                }
+            }
+        }};
+    }
+
+    read_table!(
+        Table::CertificateAuthorities,
+        "SELECT ca_id, state, cert_der, key_blob, created_at, mac FROM certificate_authorities",
+        parse_ca,
+        ca_mac,
+        describe_ca,
+        |row| {
+            let k = format!("ca {}", row.ca_id);
+            data.cas.insert(row.ca_id, row);
+            k
+        }
+    );
+    read_table!(
+        Table::Identities,
+        "SELECT id, kind, name, status, expires_at, created_at, enrolled_at, mac FROM identities",
+        parse_identity,
+        identity_mac,
+        describe_identity,
+        |row| {
+            let k = row.id.to_string();
+            data.identities.insert(row.id, row);
+            k
+        }
+    );
+    read_table!(
+        Table::AccessRules,
+        "SELECT identity_id, kind, repository, environment, allow_protected, created_at, mac FROM access_rules",
+        parse_rule,
+        rule_mac,
+        describe_rule,
+        |row| {
+            let key = rule_key(row.identity_id, &row.rule);
+            let k = format!("{} {} {} {}", key.0, key.1, key.2, key.3);
+            data.rules.insert(key, row);
+            k
+        }
+    );
+    read_table!(
+        Table::ProtectedEnvironments,
+        "SELECT repository, environment, created_at, mac FROM protected_environments",
+        parse_protected,
+        protected_mac,
+        describe_protected,
+        |row| {
+            let k = format!("{}/{}", row.repository, row.environment);
+            data.protected
+                .insert((row.repository.clone(), row.environment.clone()), row);
+            k
+        }
+    );
+    read_table!(
+        Table::Certificates,
+        "SELECT serial, identity_id, ca_id, state, issued_at, not_after, first_used_at, revoked_at, mac FROM certificates",
+        parse_cert,
+        cert_mac,
+        describe_cert,
+        |row| {
+            let k = hex(&row.serial);
+            data.certs.insert(row.serial, row);
+            k
+        }
+    );
+    read_table!(
+        Table::EnrollmentTokens,
+        "SELECT id, identity_id, kind, verifier, created_at, expires_at, used_at, created_by, mac FROM enrollment_tokens",
+        parse_token,
+        token_mac,
+        describe_token,
+        |row| {
+            let k = hex(&row.id);
+            data.tokens.insert(row.id, row);
+            k
+        }
+    );
+    let integrity = read_integrity(conn)?;
+
+    let macs = data.macs(key)?;
+    let fingerprint_mac = set_mac(key, integrity.map_or(0, |(g, _)| g), &macs)?;
+    let (generation, set_mac_ok) = match integrity {
+        None => (None, !unreadable && counts.iter().all(|c| *c == 0)),
+        Some((generation, stored_mac)) => (
+            Some(generation),
+            !unreadable && macs_equal(&fingerprint_mac, &stored_mac),
+        ),
+    };
+    Ok(Loaded {
+        data,
+        report: IntegrityReport {
+            generation,
+            failed_rows: failed,
+            set_mac_ok,
+            counts,
+            differences_from_memory: None,
+            failed_details: details,
+            fingerprint_mac,
+        },
+        has_unreadable_rows: unreadable,
+    })
+}
+
+/// Writes the difference between `old` and `new` to the database inside `tx`, with
+/// fresh row MACs for every row that is added or changed. Deletes go children
+/// first, inserts parents first, and certificate state changes in an order that
+/// never breaks the "one current, one previous" indexes.
+#[allow(clippy::too_many_lines)] // one block per table
+pub(crate) fn write_diff(
+    tx: &Transaction<'_>,
+    old: &AccessData,
+    new: &AccessData,
+    key: &AccessKey,
+) -> Result<(), StoreError> {
+    // Deletes, children first.
+    for k in old.tokens.keys().filter(|k| !new.tokens.contains_key(*k)) {
+        tx.execute(
+            "DELETE FROM enrollment_tokens WHERE id = ?1",
+            [k.as_slice()],
+        )?;
+    }
+    for k in old.certs.keys().filter(|k| !new.certs.contains_key(*k)) {
+        tx.execute("DELETE FROM certificates WHERE serial = ?1", [k.as_slice()])?;
+    }
+    for k in old.rules.keys().filter(|k| !new.rules.contains_key(*k)) {
+        tx.execute(
+            "DELETE FROM access_rules WHERE identity_id = ?1 AND kind = ?2 \
+             AND repository = ?3 AND environment = ?4",
+            params![k.0.to_bytes().as_slice(), k.1, k.2, k.3],
+        )?;
+    }
+    for k in old
+        .protected
+        .keys()
+        .filter(|k| !new.protected.contains_key(*k))
+    {
+        tx.execute(
+            "DELETE FROM protected_environments WHERE repository = ?1 AND environment = ?2",
+            params![k.0, k.1],
+        )?;
+    }
+    for k in old
+        .identities
+        .keys()
+        .filter(|k| !new.identities.contains_key(*k))
+    {
+        tx.execute(
+            "DELETE FROM identities WHERE id = ?1",
+            [k.to_bytes().as_slice()],
+        )?;
+    }
+    for k in old.cas.keys().filter(|k| !new.cas.contains_key(*k)) {
+        tx.execute("DELETE FROM certificate_authorities WHERE ca_id = ?1", [k])?;
+    }
+
+    // Changes and inserts, parents first.
+    for row in new.cas.values() {
+        let mac = ca_mac(key, row)?;
+        match old.cas.get(&row.ca_id) {
+            Some(o) if o == row => {}
+            Some(_) => {
+                tx.execute(
+                    "UPDATE certificate_authorities SET state = ?2, cert_der = ?3, key_blob = ?4, \
+                     created_at = ?5, mac = ?6 WHERE ca_id = ?1",
+                    params![
+                        row.ca_id,
+                        row.state.code(),
+                        row.cert_der,
+                        row.key_blob,
+                        row.created_at,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO certificate_authorities (ca_id, state, cert_der, key_blob, created_at, mac) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        row.ca_id,
+                        row.state.code(),
+                        row.cert_der,
+                        row.key_blob,
+                        row.created_at,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+        }
+    }
+    for row in new.identities.values() {
+        let mac = identity_mac(key, row)?;
+        let id = row.id.to_bytes();
+        match old.identities.get(&row.id) {
+            Some(o) if o == row => {}
+            Some(_) => {
+                // last_seen_at is not touched: it is outside the MAC.
+                tx.execute(
+                    "UPDATE identities SET kind = ?2, name = ?3, status = ?4, expires_at = ?5, \
+                     created_at = ?6, enrolled_at = ?7, mac = ?8 WHERE id = ?1",
+                    params![
+                        id.as_slice(),
+                        row.kind.code(),
+                        row.name.as_str(),
+                        row.status.code(),
+                        row.expires_at,
+                        row.created_at,
+                        row.enrolled_at,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO identities (id, kind, name, status, expires_at, created_at, enrolled_at, mac) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        id.as_slice(),
+                        row.kind.code(),
+                        row.name.as_str(),
+                        row.status.code(),
+                        row.expires_at,
+                        row.created_at,
+                        row.enrolled_at,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+        }
+    }
+    for row in new.protected.values() {
+        let k = (row.repository.clone(), row.environment.clone());
+        let mac = protected_mac(key, row)?;
+        match old.protected.get(&k) {
+            Some(o) if o == row => {}
+            Some(_) => {
+                tx.execute(
+                    "UPDATE protected_environments SET created_at = ?3, mac = ?4 \
+                     WHERE repository = ?1 AND environment = ?2",
+                    params![
+                        row.repository,
+                        row.environment,
+                        row.created_at,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO protected_environments (repository, environment, created_at, mac) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        row.repository,
+                        row.environment,
+                        row.created_at,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+        }
+    }
+    for (k, row) in &new.rules {
+        let mac = rule_mac(key, row)?;
+        let (kind, repository, environment, allow) = row.rule.columns();
+        match old.rules.get(k) {
+            Some(o) if o == row => {}
+            Some(_) => {
+                tx.execute(
+                    "UPDATE access_rules SET allow_protected = ?5, created_at = ?6, mac = ?7 \
+                     WHERE identity_id = ?1 AND kind = ?2 AND repository = ?3 AND environment = ?4",
+                    params![
+                        row.identity_id.to_bytes().as_slice(),
+                        kind,
+                        repository,
+                        environment,
+                        i64::from(allow),
+                        row.created_at,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO access_rules (identity_id, kind, repository, environment, \
+                     allow_protected, created_at, mac) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        row.identity_id.to_bytes().as_slice(),
+                        kind,
+                        repository,
+                        environment,
+                        i64::from(allow),
+                        row.created_at,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+        }
+    }
+    write_certs(tx, old, new, key)?;
+    for row in new.tokens.values() {
+        let mac = token_mac(key, row)?;
+        match old.tokens.get(&row.id) {
+            Some(o) if o == row => {}
+            Some(_) => {
+                tx.execute(
+                    "UPDATE enrollment_tokens SET identity_id = ?2, kind = ?3, verifier = ?4, \
+                     created_at = ?5, expires_at = ?6, used_at = ?7, created_by = ?8, mac = ?9 \
+                     WHERE id = ?1",
+                    params![
+                        row.id.as_slice(),
+                        row.identity_id.to_bytes().as_slice(),
+                        row.kind.code(),
+                        row.verifier.expose().as_slice(),
+                        row.created_at,
+                        row.expires_at,
+                        row.used_at,
+                        row.created_by,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO enrollment_tokens (id, identity_id, kind, verifier, created_at, \
+                     expires_at, used_at, created_by, mac) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        row.id.as_slice(),
+                        row.identity_id.to_bytes().as_slice(),
+                        row.kind.code(),
+                        row.verifier.expose().as_slice(),
+                        row.created_at,
+                        row.expires_at,
+                        row.used_at,
+                        row.created_by,
+                        mac.as_slice()
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Certificates: the partial unique indexes allow one current and one previous per
+/// identity, and SQLite checks them after each statement. So: states that free a
+/// slot first (replaced, revoked), then previous, then current, then inserts
+/// (previous before current).
+fn write_certs(
+    tx: &Transaction<'_>,
+    old: &AccessData,
+    new: &AccessData,
+    key: &AccessKey,
+) -> Result<(), StoreError> {
+    let mut updates: Vec<&CertRow> = Vec::new();
+    let mut inserts: Vec<&CertRow> = Vec::new();
+    for row in new.certs.values() {
+        match old.certs.get(&row.serial) {
+            Some(o) if o == row => {}
+            Some(_) => updates.push(row),
+            None => inserts.push(row),
+        }
+    }
+    let rank = |s: CertificateState| match s {
+        CertificateState::Replaced | CertificateState::Revoked => 0,
+        CertificateState::Previous => 1,
+        CertificateState::Current => 2,
+    };
+    updates.sort_by_key(|r| rank(r.state));
+    inserts.sort_by_key(|r| rank(r.state));
+    for row in updates {
+        let mac = cert_mac(key, row)?;
+        tx.execute(
+            "UPDATE certificates SET identity_id = ?2, ca_id = ?3, state = ?4, issued_at = ?5, \
+             not_after = ?6, first_used_at = ?7, revoked_at = ?8, mac = ?9 WHERE serial = ?1",
+            params![
+                row.serial.as_slice(),
+                row.identity_id.to_bytes().as_slice(),
+                row.ca_id,
+                row.state.code(),
+                row.issued_at,
+                row.not_after,
+                row.first_used_at,
+                row.revoked_at,
+                mac.as_slice()
+            ],
+        )?;
+    }
+    for row in inserts {
+        let mac = cert_mac(key, row)?;
+        tx.execute(
+            "INSERT INTO certificates (serial, identity_id, ca_id, state, issued_at, not_after, \
+             first_used_at, revoked_at, mac) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.serial.as_slice(),
+                row.identity_id.to_bytes().as_slice(),
+                row.ca_id,
+                row.state.code(),
+                row.issued_at,
+                row.not_after,
+                row.first_used_at,
+                row.revoked_at,
+                mac.as_slice()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Writes the integrity row: an insert for generation 1, an update after that.
+pub(crate) fn write_integrity(
+    tx: &Transaction<'_>,
+    generation: u64,
+    set_mac: &Mac,
+    now: i64,
+) -> Result<(), StoreError> {
+    let generation = i64::try_from(generation).map_err(|_| StoreError::Integrity)?;
+    tx.execute(
+        "INSERT INTO access_integrity (id, generation, set_mac, updated_at) VALUES (1, ?1, ?2, ?3) \
+         ON CONFLICT (id) DO UPDATE SET generation = ?1, set_mac = ?2, updated_at = ?3",
+        params![generation, set_mac.as_slice(), now],
+    )?;
+    Ok(())
+}
+
+/// Rewrites the MAC of every row in `data`, as `accept` and `reset` do.
+pub(crate) fn rewrite_all_macs(
+    tx: &Transaction<'_>,
+    data: &AccessData,
+    key: &AccessKey,
+) -> Result<(), StoreError> {
+    for r in data.cas.values() {
+        tx.execute(
+            "UPDATE certificate_authorities SET mac = ?2 WHERE ca_id = ?1",
+            params![r.ca_id, ca_mac(key, r)?.as_slice()],
+        )?;
+    }
+    for r in data.identities.values() {
+        tx.execute(
+            "UPDATE identities SET mac = ?2 WHERE id = ?1",
+            params![r.id.to_bytes().as_slice(), identity_mac(key, r)?.as_slice()],
+        )?;
+    }
+    for (k, r) in &data.rules {
+        tx.execute(
+            "UPDATE access_rules SET mac = ?5 WHERE identity_id = ?1 AND kind = ?2 \
+             AND repository = ?3 AND environment = ?4",
+            params![
+                k.0.to_bytes().as_slice(),
+                k.1,
+                k.2,
+                k.3,
+                rule_mac(key, r)?.as_slice()
+            ],
+        )?;
+    }
+    for r in data.protected.values() {
+        tx.execute(
+            "UPDATE protected_environments SET mac = ?3 WHERE repository = ?1 AND environment = ?2",
+            params![
+                r.repository,
+                r.environment,
+                protected_mac(key, r)?.as_slice()
+            ],
+        )?;
+    }
+    for r in data.certs.values() {
+        tx.execute(
+            "UPDATE certificates SET mac = ?2 WHERE serial = ?1",
+            params![r.serial.as_slice(), cert_mac(key, r)?.as_slice()],
+        )?;
+    }
+    for r in data.tokens.values() {
+        tx.execute(
+            "UPDATE enrollment_tokens SET mac = ?2 WHERE id = ?1",
+            params![r.id.as_slice(), token_mac(key, r)?.as_slice()],
+        )?;
+    }
+    Ok(())
+}

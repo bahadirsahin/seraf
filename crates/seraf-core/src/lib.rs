@@ -1,4 +1,4 @@
-//! Shared types for Seraf: variable names, scopes and errors.
+//! Shared types for Seraf: variable names, scopes, identities and errors.
 //!
 //! This crate is used by both the server (`serafd`) and the CLI (`seraf`),
 //! so the rules defined here are enforced identically on both sides.
@@ -312,6 +312,290 @@ identifier! {
     EnvironmentName, MAX_ENVIRONMENT_LEN
 }
 
+/// Why an identity value was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityError {
+    /// Not a lowercase UUID version 4.
+    InvalidId,
+    /// Not `runner` or `personal`.
+    InvalidKind,
+    /// Not 1 to 64 characters of `[A-Za-z0-9][A-Za-z0-9._-]*`.
+    InvalidName,
+}
+
+impl fmt::Display for IdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidId => "the identity id is not a lowercase UUID v4",
+            Self::InvalidKind => "the identity kind is not known",
+            Self::InvalidName => "the identity name is not valid",
+        })
+    }
+}
+
+impl std::error::Error for IdentityError {}
+
+/// The operating system could not provide random bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RandomUnavailable;
+
+impl fmt::Display for RandomUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the operating system could not provide random bytes")
+    }
+}
+
+impl std::error::Error for RandomUnavailable {}
+
+/// A random identity id, shown as a lowercase UUID version 4.
+///
+/// ```
+/// use seraf_core::IdentityId;
+///
+/// let id: IdentityId = "0b9e5c6a-3f0e-4d8e-9a51-7a3c2f1e4b6d".parse()?;
+/// assert_eq!(id.to_string(), "0b9e5c6a-3f0e-4d8e-9a51-7a3c2f1e4b6d");
+/// assert!("0B9E5C6A-3F0E-4D8E-9A51-7A3C2F1E4B6D".parse::<IdentityId>().is_err());
+/// # Ok::<(), seraf_core::IdentityError>(())
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IdentityId([u8; 16]);
+
+impl IdentityId {
+    /// Draws a new id from the system random number generator.
+    ///
+    /// # Errors
+    ///
+    /// [`RandomUnavailable`] if no random bytes are available.
+    pub fn generate() -> Result<Self, RandomUnavailable> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| RandomUnavailable)?;
+        Ok(Self::from_random(bytes))
+    }
+
+    /// Builds an id from random bytes by setting the UUID version (4) and variant bits.
+    #[must_use]
+    pub const fn from_random(mut bytes: [u8; 16]) -> Self {
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Self(bytes)
+    }
+
+    /// Reads a stored id back.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::InvalidId`] unless the bytes carry the UUID v4 bits.
+    pub fn from_bytes(bytes: [u8; 16]) -> Result<Self, IdentityError> {
+        if bytes[6] >> 4 == 4 && bytes[8] >> 6 == 0b10 {
+            Ok(Self(bytes))
+        } else {
+            Err(IdentityError::InvalidId)
+        }
+    }
+
+    /// The 16 id bytes.
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+impl fmt::Display for IdentityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, b) in self.0.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                f.write_str("-")?;
+            }
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for IdentityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IdentityId({self})")
+    }
+}
+
+impl FromStr for IdentityId {
+    type Err = IdentityError;
+
+    /// Strict: 36 characters, lowercase hex, hyphens at 8, 13, 18 and 23, version 4,
+    /// variant 10xx. Nothing before or after.
+    fn from_str(s: &str) -> Result<Self, IdentityError> {
+        let b = s.as_bytes();
+        if b.len() != 36 {
+            return Err(IdentityError::InvalidId);
+        }
+        let mut nibbles = Vec::with_capacity(32);
+        for (i, &c) in b.iter().enumerate() {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                if c != b'-' {
+                    return Err(IdentityError::InvalidId);
+                }
+            } else {
+                nibbles.push(match c {
+                    b'0'..=b'9' => c - b'0',
+                    b'a'..=b'f' => c - b'a' + 10,
+                    _ => return Err(IdentityError::InvalidId),
+                });
+            }
+        }
+        let mut out = [0_u8; 16];
+        for (slot, pair) in out.iter_mut().zip(nibbles.as_chunks::<2>().0) {
+            *slot = (pair[0] << 4) | pair[1];
+        }
+        Self::from_bytes(out)
+    }
+}
+
+/// What kind of party an identity is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum IdentityKind {
+    /// A CI runner.
+    Runner,
+    /// A person using the CLI.
+    Personal,
+}
+
+impl IdentityKind {
+    /// The name used in the identity URI.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Runner => "runner",
+            Self::Personal => "personal",
+        }
+    }
+
+    /// The code stored in the database and bound into MACs: 1 or 2.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Runner => 1,
+            Self::Personal => 2,
+        }
+    }
+
+    /// Reads a stored code back.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Runner),
+            2 => Some(Self::Personal),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for IdentityKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for IdentityKind {
+    type Err = IdentityError;
+
+    fn from_str(s: &str) -> Result<Self, IdentityError> {
+        match s {
+            "runner" => Ok(Self::Runner),
+            "personal" => Ok(Self::Personal),
+            _ => Err(IdentityError::InvalidKind),
+        }
+    }
+}
+
+/// A display name: 1 to 64 characters of `[A-Za-z0-9][A-Za-z0-9._-]*`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IdentityName(String);
+
+impl IdentityName {
+    /// Longest name.
+    pub const MAX_LEN: usize = 64;
+
+    /// Validates a name.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::InvalidName`] if the name breaks the rules above.
+    pub fn new(name: &str) -> Result<Self, IdentityError> {
+        let mut chars = name.bytes();
+        let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+        let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'));
+        if first_ok && rest_ok && name.len() <= Self::MAX_LEN {
+            Ok(Self(name.to_owned()))
+        } else {
+            Err(IdentityError::InvalidName)
+        }
+    }
+
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for IdentityName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What a request asks for: a repository and, optionally, an environment.
+///
+/// The context is the caller's claim (ADR 0017, ADR 0019): it only chooses among what
+/// the caller's access rules allow.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Context {
+    /// The repository; required.
+    pub repository: RepositorySlug,
+    /// The environment, if any.
+    pub environment: Option<EnvironmentName>,
+}
+
+impl fmt::Display for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.environment {
+            Some(env) => write!(f, "repository `{}`, environment `{env}`", self.repository),
+            None => write!(f, "repository `{}` (no environment)", self.repository),
+        }
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` in UTC. No time crate: the civil date comes from the day count.
+#[must_use]
+pub fn format_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60
+    )
+}
+
+/// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    (year_of_era + era * 400 + i64::from(month <= 2), month, day)
+}
+
 /// Why a string is not a valid [`SecretValue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueError {
@@ -400,8 +684,104 @@ impl fmt::Debug for SecretValue {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    const ID: &str = "0b9e5c6a-3f0e-4d8e-9a51-7a3c2f1e4b6d";
+
+    #[test]
+    fn identity_id_round_trip_and_version_bits() {
+        let id: IdentityId = ID.parse().unwrap();
+        assert_eq!(id.to_string(), ID);
+        let random = IdentityId::from_random([0xff; 16]);
+        let text = random.to_string();
+        assert_eq!(&text[14..15], "4");
+        assert!(matches!(&text[19..20], "8" | "9" | "a" | "b"));
+        assert_eq!(text.parse::<IdentityId>().unwrap(), random);
+        assert_eq!(IdentityId::from_bytes(id.to_bytes()), Ok(id));
+        assert!(IdentityId::from_bytes([0; 16]).is_err());
+        let fresh = IdentityId::generate().unwrap();
+        assert_eq!(fresh.to_string().parse::<IdentityId>().unwrap(), fresh);
+    }
+
+    #[test]
+    fn identity_id_parsing_is_strict() {
+        for bad in [
+            "",
+            &ID.to_uppercase(),
+            "0b9e5c6a-3f0e-1d8e-9a51-7a3c2f1e4b6d",
+            "0b9e5c6a-3f0e-4d8e-7a51-7a3c2f1e4b6d",
+            "0b9e5c6a3f0e4d8e9a517a3c2f1e4b6d",
+            &format!("{ID}0"),
+            &format!("{ID}/"),
+            &format!(" {ID}"),
+            "0b9e5c6a-3f0e-4d8e-9a51-7a3c2f1e4b6%",
+            "0b9e5c6a_3f0e-4d8e-9a51-7a3c2f1e4b6d",
+        ] {
+            assert!(bad.parse::<IdentityId>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn identity_kinds() {
+        assert_eq!("runner".parse(), Ok(IdentityKind::Runner));
+        assert_eq!("personal".parse(), Ok(IdentityKind::Personal));
+        assert!("Runner".parse::<IdentityKind>().is_err());
+        assert_eq!(IdentityKind::Runner.code(), 1);
+        assert_eq!(IdentityKind::Personal.code(), 2);
+        assert_eq!(IdentityKind::from_code(2), Some(IdentityKind::Personal));
+        assert_eq!(IdentityKind::from_code(3), None);
+        assert_eq!(IdentityKind::Personal.to_string(), "personal");
+    }
+
+    #[test]
+    fn identity_names() {
+        for ok in ["a", "runner-01", "A.b_c-d", &"x".repeat(64)] {
+            assert!(IdentityName::new(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-a",
+            ".a",
+            "_a",
+            "a b",
+            "a/b",
+            "\u{e9}",
+            &"x".repeat(65),
+            "a\n",
+        ] {
+            assert!(IdentityName::new(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn contexts_are_described_in_words() {
+        let repo = RepositorySlug::new("web").unwrap();
+        let both = Context {
+            repository: repo.clone(),
+            environment: Some(EnvironmentName::new("prod").unwrap()),
+        };
+        assert_eq!(both.to_string(), "repository `web`, environment `prod`");
+        let only = Context {
+            repository: repo,
+            environment: None,
+        };
+        assert_eq!(only.to_string(), "repository `web` (no environment)");
+    }
+
+    #[test]
+    fn times_are_formatted_in_utc() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00");
+        assert_eq!(format_utc(951_782_400), "2000-02-29 00:00");
+        assert_eq!(
+            format_utc(951_782_400 + 86_400 + 3600 * 23 + 60 * 59 + 59),
+            "2000-03-01 23:59"
+        );
+        assert_eq!(format_utc(1_797_424_496), "2026-12-16 12:34");
+        assert_eq!(format_utc(-1), "1969-12-31 23:59");
+        assert_eq!(format_utc(1_798_761_599), "2026-12-31 23:59");
+    }
 
     #[test]
     fn accepts_valid_names() {

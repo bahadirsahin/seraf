@@ -25,7 +25,7 @@ fn fresh_database_has_the_expected_pragmas() {
     assert_eq!(store.state(), SealState::Uninitialized);
     drop(store);
     assert_eq!(pragma(&path, "application_id"), 0x5345_5241);
-    assert_eq!(pragma(&path, "user_version"), 2);
+    assert_eq!(pragma(&path, "user_version"), 3);
     let conn = Connection::open(&path).unwrap();
     let mode: String = conn
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
@@ -39,7 +39,7 @@ fn reopening_is_a_no_op() {
     let path = db_path(&dir);
     drop(Store::open(&path).unwrap());
     drop(Store::open(&path).unwrap());
-    assert_eq!(pragma(&path, "user_version"), 2);
+    assert_eq!(pragma(&path, "user_version"), 3);
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn a_newer_schema_is_refused() {
         Store::open(&path),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 2
+            supported: 3
         })
     ));
 }

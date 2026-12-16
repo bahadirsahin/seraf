@@ -22,6 +22,7 @@ rusqlite.workspace = true
 secrecy.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 unicode-normalization.workspace = true
 zeroize.workspace = true
 
