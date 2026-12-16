@@ -78,7 +78,15 @@ fn is_unsafe_char(c: char) -> bool {
         )
 }
 
+/// What starts every enrollment token.
+pub(crate) const TOKEN_PREFIX: &str = "seraf_enr_";
+
+/// Text from outside, safe to print, and never a token: a token typed into the wrong
+/// option is not repeated.
 fn echo(text: &str) -> String {
+    if text.contains(TOKEN_PREFIX) {
+        return "[token removed]".to_owned();
+    }
     clean(text, MAX_ECHO_CHARS)
 }
 
@@ -459,6 +467,250 @@ pub fn cannot_write_output(error: &std::io::Error) -> Failure {
 }
 
 // ---------------------------------------------------------------------------
+// Enrolling, renewing and unenrolling: C14 to C17, C22, C23, C25 and C40 to C49
+// ---------------------------------------------------------------------------
+
+/// C14: the server's CA is not the one that was pinned.
+#[must_use]
+pub fn pin_mismatch(pin: &str) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "the server's CA does not match --ca-pin {}: stop and compare the pin with the one `serafd token create` printed; if they match, something between this machine and the server is intercepting the connection",
+            echo(pin)
+        ),
+    )
+}
+
+/// Why a token was refused, in words that never repeat the token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenFault {
+    /// Not `seraf_enr_` first.
+    Prefix,
+    /// Too short, too long or empty.
+    Length,
+    /// A typo: the checksum does not match.
+    Checksum,
+    /// A character that no token has.
+    Character,
+}
+
+impl TokenFault {
+    const fn words(self) -> &'static str {
+        match self {
+            Self::Prefix => "does not start with seraf_enr_",
+            Self::Length => "wrong length",
+            Self::Checksum => "checksum mismatch",
+            Self::Character => "it has a character that no token has",
+        }
+    }
+}
+
+/// C15: the enrollment token is malformed (found before connecting).
+#[must_use]
+pub fn malformed_token(fault: TokenFault) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "the enrollment token is not valid ({}): copy it again, or ask an operator for a new one",
+            fault.words()
+        ),
+    )
+}
+
+/// C16: `--token-stdin` and nothing on standard input.
+#[must_use]
+pub fn empty_stdin() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "no token on standard input: pipe the token in, or leave out --token-stdin to type it",
+    )
+}
+
+/// C17: as root, `--owner` is needed.
+#[must_use]
+pub fn root_needs_owner() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "as root, seraf enroll needs --owner USER, the account that jobs run as: pass --owner USER",
+    )
+}
+
+/// C22: another `seraf` command holds the lock of the directory.
+#[must_use]
+pub fn already_running(command: &str, dir: &Path) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "another `seraf {command}` is running for {}: wait for it to finish",
+            show(dir)
+        ),
+    )
+}
+
+/// C23: the certificate is not due for renewal (said on standard output; not a failure).
+#[must_use]
+pub fn renewal_not_due(not_after: i64, due_from: i64) -> String {
+    format!(
+        "certificate valid until {}; renewal is due from {}: nothing to do yet, or use --force to renew now",
+        date(not_after),
+        date(due_from)
+    )
+}
+
+/// C25: a file could not be written.
+#[must_use]
+pub fn cannot_write(path: &Path, error: &std::io::Error, unchanged: &str) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {}: {}: check that the directory exists and belongs to you; {unchanged}",
+            show(path),
+            clean(&error.to_string(), 120)
+        ),
+    )
+}
+
+/// C40: `--server` is not an address.
+#[must_use]
+pub fn bad_server_address(value: &str, why: &str) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "--server `{}` is not valid ({}): use HOST or HOST:PORT, the address printed by `serafd token create`",
+            echo(value),
+            clean(why, 120)
+        ),
+    )
+}
+
+/// C41: `--ca-pin` is not a pin.
+#[must_use]
+pub fn bad_pin(value: &str) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "--ca-pin `{}` is not valid: use the `sha256:` and 64 hex digits that `serafd token create` printed",
+            echo(value)
+        ),
+    )
+}
+
+/// C42: no terminal to type the token on.
+#[must_use]
+pub fn no_terminal() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "there is no terminal to type the token on: pipe the token in and use --token-stdin",
+    )
+}
+
+/// What the server's answer to `Enroll` or `Renew` got wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnswerFault {
+    /// The CA that was pinned is not in the answer's bundle.
+    PinnedCaMissing,
+    /// The certificate is for another key.
+    WrongKey,
+    /// The certificate does not verify against the answer's CAs.
+    NotVerified,
+    /// The answer holds no certificate, or one that cannot be read.
+    Unreadable,
+}
+
+impl AnswerFault {
+    const fn words(self) -> &'static str {
+        match self {
+            Self::PinnedCaMissing => "its CA bundle lacks the pinned or a previously trusted CA",
+            Self::WrongKey => "its certificate is not for this machine's key",
+            Self::NotVerified => "its certificate does not verify against its CA bundle",
+            Self::Unreadable => "its certificate or CA bundle cannot be read",
+        }
+    }
+}
+
+/// C43: the server's answer failed the checks made before anything is written.
+#[must_use]
+pub fn answer_refused(command: &str, fault: AnswerFault) -> Failure {
+    let next = if command == "enroll" {
+        "ask an operator for a new token and run `seraf enroll` again; if it happens again, report a bug and do not trust this server"
+    } else {
+        "nothing was changed: run `seraf renew` again; if it happens again, report a bug and do not trust this server"
+    };
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "the server's answer was refused ({}): {next}",
+            fault.words()
+        ),
+    )
+}
+
+/// C44: `--owner` names a user this machine does not have.
+#[must_use]
+pub fn unknown_owner(name: &str) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "user `{}` does not exist on this machine: check the name given to --owner",
+            echo(name)
+        ),
+    )
+}
+
+/// C45: only root can give files to another user.
+#[must_use]
+pub fn owner_needs_root(name: &str) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "only root can give files to `{}`: run seraf enroll as root, or leave out --owner",
+            echo(name)
+        ),
+    )
+}
+
+/// C46: there is no directory to enroll into.
+#[must_use]
+pub fn no_config_dir() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "cannot tell where to write the files: pass --config-dir, or set HOME",
+    )
+}
+
+/// C48: a directory or file that cannot be trusted with the credentials.
+#[must_use]
+pub fn unsafe_directory(path: &Path, why: &str) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "{} cannot be used ({}): use a directory that only you control, with --config-dir, and remove anything that is not yours",
+            show(path),
+            clean(why, 120)
+        ),
+    )
+}
+
+/// C49: the token entry was cancelled with a control key.
+#[must_use]
+pub fn token_cancelled() -> Failure {
+    Failure::new(
+        exit::ERROR,
+        "token entry cancelled: nothing was sent; run `seraf enroll` again when you have the token",
+    )
+}
+
+/// C47: `unenroll` is done (said on standard output; not a failure).
+#[must_use]
+pub fn unenrolled(dir: &Path) -> String {
+    format!(
+        "unenrolled: the server revoked this machine's certificates and the files in {} are deleted: to use this machine again, ask an operator for a token and run `seraf enroll`",
+        show(dir)
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Answers of the server: G1 to G20, in the client's words
 // ---------------------------------------------------------------------------
 
@@ -719,6 +971,94 @@ mod tests {
                 cannot_write_output(&std::io::Error::other("closed")),
                 1,
             ),
+            (
+                "C14".into(),
+                pin_mismatch(
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                ),
+                1,
+            ),
+            ("C15a".into(), malformed_token(TokenFault::Prefix), 1),
+            ("C15b".into(), malformed_token(TokenFault::Length), 1),
+            ("C15c".into(), malformed_token(TokenFault::Checksum), 1),
+            ("C15d".into(), malformed_token(TokenFault::Character), 1),
+            ("C16".into(), empty_stdin(), 64),
+            ("C17".into(), root_needs_owner(), 64),
+            ("C22a".into(), already_running("renew", &path("/c")), 1),
+            ("C22b".into(), already_running("enroll", &path("/c")), 1),
+            ("C22c".into(), already_running("unenroll", &path("/c")), 1),
+            (
+                "C23".into(),
+                Failure::new(exit::OK, renewal_not_due(1_800_000_000, 1_790_000_000)),
+                0,
+            ),
+            (
+                "C25a".into(),
+                cannot_write(
+                    &path("/c/credentials.pem"),
+                    &std::io::Error::other("disk full"),
+                    "the old credentials are unchanged and still work: run `seraf renew` again",
+                ),
+                1,
+            ),
+            (
+                "C25b".into(),
+                cannot_write(
+                    &path("/c"),
+                    &std::io::Error::other("denied"),
+                    "nothing was written",
+                ),
+                1,
+            ),
+            (
+                "C40".into(),
+                bad_server_address("a b", "the host is empty"),
+                64,
+            ),
+            ("C41".into(), bad_pin("sha256:12"), 64),
+            ("C42".into(), no_terminal(), 64),
+            (
+                "C43a".into(),
+                answer_refused("enroll", AnswerFault::PinnedCaMissing),
+                1,
+            ),
+            (
+                "C43b".into(),
+                answer_refused("renew", AnswerFault::WrongKey),
+                1,
+            ),
+            (
+                "C43c".into(),
+                answer_refused("renew", AnswerFault::NotVerified),
+                1,
+            ),
+            (
+                "C43d".into(),
+                answer_refused("enroll", AnswerFault::Unreadable),
+                1,
+            ),
+            ("C44".into(), unknown_owner("ci-runner"), 64),
+            ("C45".into(), owner_needs_root("ci-runner"), 64),
+            ("C46".into(), no_config_dir(), 64),
+            ("C49".into(), token_cancelled(), 1),
+            (
+                "C48a".into(),
+                unsafe_directory(&path("/c"), "it is a symbolic link"),
+                1,
+            ),
+            (
+                "C48b".into(),
+                unsafe_directory(
+                    &path("/c/.lock"),
+                    "the lock file is not a plain file of this user",
+                ),
+                1,
+            ),
+            (
+                "C47".into(),
+                Failure::new(exit::OK, unenrolled(&path("/c"))),
+                0,
+            ),
         ];
         // G1 to G20: every reason, and G2 with a version.
         for reason in Reason::ALL {
@@ -751,9 +1091,9 @@ mod tests {
     // Test 67.
     #[test]
     fn every_message_gives_a_next_step() {
-        const VERBS: [&str; 15] = [
+        const VERBS: [&str; 16] = [
             "check", "run", "ask", "use", "fix", "pass", "wait", "upgrade", "try", "enroll",
-            "start", "update", "pipe", "report", "point",
+            "start", "update", "pipe", "report", "point", "compare",
         ];
         for (id, failure, _) in catalogue() {
             assert!(!failure.message.is_empty(), "{id}: empty message");
@@ -811,7 +1151,7 @@ mod tests {
                         // Commands that exist now must really exist.
                         if seraf.find_subcommand(sub).is_none() {
                             assert!(
-                                ["enroll", "run", "export", "renew", "unenroll"].contains(&sub),
+                                ["run", "export"].contains(&sub),
                                 "{id}: `{span}` is not a seraf command"
                             );
                         }
@@ -855,7 +1195,7 @@ mod tests {
             }
         }
         // The messages do name the commands of this pull request.
-        for sub in ["enroll", "ls", "status", "renew"] {
+        for sub in ["enroll", "ls", "status", "renew", "unenroll"] {
             assert!(seen_seraf.contains(sub), "no message names `seraf {sub}`");
         }
         assert!(seen_serafd >= 2);

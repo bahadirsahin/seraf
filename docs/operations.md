@@ -246,6 +246,45 @@ docker exec -it serafd /serafd access reset
 - **Renewal.** `Renew` needs a certificate and a request for a new key (the same key is refused). The new certificate becomes current and the old one previous: it keeps working until an hour after the new one is first used, so jobs that started just before can finish. If the response was lost, the old certificate may renew again and the unused certificate is revoked. Using a replaced certificate after that is refused and audited (`certificate.reuse`); nothing is revoked automatically, so read the audit log and decide. A personal identity's certificate never ends after the identity does, and a personal identity with less than an hour left cannot renew and must enroll again with a new token. Every renewal is audited as `certificate.renew`. When a retry replaces an unused certificate, that certificate is deleted from the records, so retries do not add rows. **Renew rate limit:** one identity may renew 3 times at once and then 6 times an hour (one every ten minutes); over that it gets "this identity renewed too often: wait ten minutes, then run `seraf renew` again" and the log names the identity. A client that renews daily never meets it; if the log shows an identity renewing that often, its credentials may be copied, so revoke it with `serafd identity revoke NAME`.
 - **Unenroll.** `Unenroll` revokes the caller's identity, all its certificates and its unused token (audited as `identity.unenroll`). To bring the identity back, make a new token with `serafd token create NAME`; its rules are kept.
 
+### Enrolling, renewing and removing a runner
+
+These commands run on the runner machine, not in the container.
+
+**Enroll.** Make a token for the identity (see "Enrollment tokens"), then on the machine:
+
+```sh
+printf '%s' "$TOKEN" | seraf enroll --server ci.example.org:8443 --ca-pin sha256:PIN --token-stdin
+```
+
+Without `--token-stdin`, `seraf enroll` asks for the token on the terminal and does not show what you type.
+
+- **The token never goes on the command line or in the environment.** A usage error that includes the token in an argument does not repeat it. Take the pin from the `token create` output, through a channel the server's network path cannot change: `seraf` compares the server's CA with it before it sends anything, and a server that does not match gets no request (`the server's CA does not match --ca-pin ...`: stop, and compare the pin with the operator's copy).
+- A token that is mistyped is found on the machine, before connecting (`the enrollment token is not valid (checksum mismatch)`), so it is not spent.
+- `seraf enroll` generates the key on the machine: P-384, or P-256 with `--key-type p256` for keys that hardware cannot make as P-384. It checks the answer (the pinned CA is in the bundle, the certificate is for its key and verifies against the bundle) before it writes anything. The key is never sent and is not encrypted on disk.
+- **Where the files go:** `--config-dir`, `SERAF_CONFIG_DIR`, `/etc/seraf` as root, otherwise `~/.config/seraf`. The directory is made with mode 0700, and `ca.pem`, `client.toml` and `credentials.pem` with mode 0600. As root, `--owner USER` is required: the files belong to USER, the account that jobs run as. Root enrolls only into root-controlled paths such as `/etc/seraf`: every parent directory must belong to root and be closed to group and others, so `/tmp` and anything under it is refused. Without root, `--owner` can only name yourself.
+- `--default-repo` and `--default-env` write the default context to `client.toml`.
+- Enrolling again with a new token replaces the files, and revokes the identity's earlier certificates on the server.
+
+**Renew.** `seraf renew` replaces the certificate when less than a third of its life is left (around day 20 of 30), and does nothing, with exit 0, before that. `--force` renews anyway. It keeps the key type, makes a new key, and replaces `ca.pem` with the bundle in the answer (refused, with nothing written, if the bundle holds none of the CAs the machine trusted until then), then `credentials.pem`, each with an atomic rename: a crash at any point leaves files that work, and the next run renews again. A lock on `.lock` in the directory means two renewals cannot run at once (`another seraf renew is running`). An expired certificate cannot renew: enroll again with a new token. `seraf` warns on standard error once renewal is due. Run it daily, as the user that owns the files, with a systemd timer:
+
+```ini
+# /etc/systemd/system/seraf-renew.service
+[Service]
+Type=oneshot
+User=ci
+ExecStart=/usr/local/bin/seraf renew
+
+# /etc/systemd/system/seraf-renew.timer
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+**Unenroll.** `seraf unenroll` asks the server to revoke the machine's certificates and, only after the server agrees, deletes the local files. If the server cannot be reached nothing is deleted, so it can be run again. To bring the identity back, make a new token.
+
 ### The files of a runner
 
 `seraf` keeps `client.toml`, `ca.pem` and `credentials.pem` in one directory (`--config-dir`, `SERAF_CONFIG_DIR`, `~/.config/seraf`, or `/etc/seraf`). It checks each of them, and the directory itself, on the open file before it uses them, and refuses to go on if a check fails. The message names the fix.

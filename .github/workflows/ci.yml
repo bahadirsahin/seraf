@@ -73,6 +73,30 @@ jobs:
       - run: cargo nextest run --workspace --all-features --locked --no-tests=pass
       - run: cargo test --workspace --all-features --locked --doc
 
+  root-tests:
+    name: Root-only tests
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Built as the normal user; only the finished test binary runs as root. These tests (`root_*`, ignored
+      # elsewhere) cover `seraf enroll --owner` and the refusal of symlinks that root would
+      # otherwise follow while giving files to another user.
+      - name: Build the test binary, then run only that binary as root
+        run: |
+          bin="$(cargo test -p seraf --test enroll --no-run --locked --message-format=json | jq -r 'select(.target.name == "enroll" and .executable != null) | .executable')"
+          test -x "$bin"
+          sudo "$bin" --include-ignored root_
+
   msrv:
     name: MSRV
     runs-on: ubuntu-26.04
@@ -311,7 +335,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [fmt, clippy, test, msrv, deny, machete, typos, workflows, dockerfile, image, ui, secrets]
+    needs: [fmt, clippy, test, root-tests, msrv, deny, machete, typos, workflows, dockerfile, image, ui, secrets]
     runs-on: ubuntu-26.04
     permissions: {}
     steps:

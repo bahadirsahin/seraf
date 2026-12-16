@@ -4,9 +4,12 @@
 //! the server calls [`prepare`] itself, so a command that does not (a later `ui`, for
 //! example) is not forced to load credentials.
 
+pub mod enroll;
 pub mod get;
 pub mod ls;
+pub mod renew;
 pub mod status;
+pub mod unenroll;
 
 use std::io::Write;
 
@@ -38,6 +41,9 @@ pub struct Ctx<'a> {
 /// The failure to print, with its exit code.
 pub async fn dispatch(ctx: &mut Ctx<'_>) -> Result<(), Failure> {
     match &ctx.cli.command {
+        Command::Enroll(args) => enroll::run(ctx, args).await,
+        Command::Renew(args) => renew::run(ctx, args).await,
+        Command::Unenroll => unenroll::run(ctx).await,
         Command::Get(args) => get::run(ctx, args).await,
         Command::Ls(args) => ls::run(ctx, args).await,
         Command::Status => status::run(ctx).await,

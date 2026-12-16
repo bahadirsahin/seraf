@@ -6,15 +6,19 @@
 //! CA certificates in `ca.pem`, and its name is checked against the host of `server`.
 //! This machine proves its key with a certificate from `credentials.pem`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustls::client::Resumption;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::sign::{CertifiedKey, SigningKey, SingleCertAndKey};
 use rustls::version::TLS13;
-use rustls::{ClientConfig, RootCertStore, SignatureScheme};
-use rustls_pki_types::CertificateDer;
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use seraf_pki::{CaCertificate, CaPin, PkiError, verify_server_with_pin};
 use webpki::aws_lc_rs::ECDSA_P384_SHA384;
 
 /// What the client verifies: the server's chain and handshake signature are P-384 and
@@ -55,6 +59,115 @@ pub fn client_config(
     config.resumption = Resumption::disabled();
     config.enable_early_data = false;
     Ok(Arc::new(config))
+}
+
+/// What the pinned verifier learned, for the code that started the handshake.
+#[derive(Debug, Default)]
+struct Outcome {
+    ca: Option<CaCertificate>,
+    error: Option<PkiError>,
+}
+
+/// Reads what a [`PinnedVerifier`] concluded.
+#[derive(Clone, Debug)]
+pub struct PinHandle(Arc<Mutex<Outcome>>);
+
+impl PinHandle {
+    /// The CA the server presented that matches the pin, once a handshake has passed.
+    #[must_use]
+    pub fn pinned_ca(&self) -> Option<CaCertificate> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ca
+            .clone()
+    }
+
+    /// Why the last handshake was refused, if the pin check refused it.
+    #[must_use]
+    pub fn refusal(&self) -> Option<PkiError> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).error
+    }
+}
+
+/// Trusts a server whose chain holds a CA with the pinned public key and verifies to it
+/// (ADR 0018). It is used by `seraf enroll` before this machine has a CA bundle: nothing
+/// is sent to the server until this has passed.
+#[derive(Debug)]
+struct PinnedVerifier {
+    pin: CaPin,
+    outcome: Arc<Mutex<Outcome>>,
+}
+
+impl ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        match verify_server_with_pin(end_entity, intermediates, server_name, &self.pin, now) {
+            Ok(ca) => {
+                outcome.ca = Some(ca);
+                outcome.error = None;
+                Ok(ServerCertVerified::assertion())
+            }
+            Err(e) => {
+                outcome.ca = None;
+                outcome.error = Some(e);
+                Err(rustls::Error::InvalidCertificate(
+                    CertificateError::ApplicationVerificationFailure,
+                ))
+            }
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 is not used".to_owned()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &CLIENT_ALGS)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        CLIENT_ALGS.supported_schemes()
+    }
+}
+
+/// The client configuration of `seraf enroll`: no client certificate, and the server is
+/// trusted only through `pin`. The handle tells what the pin check concluded.
+///
+/// # Errors
+///
+/// rustls refuses the protocol versions.
+pub fn pinned_config(pin: CaPin) -> Result<(Arc<ClientConfig>, PinHandle), rustls::Error> {
+    let outcome = Arc::new(Mutex::new(Outcome::default()));
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
+            pin,
+            outcome: Arc::clone(&outcome),
+        }))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    config.resumption = Resumption::disabled();
+    config.enable_early_data = false;
+    Ok((Arc::new(config), PinHandle(outcome)))
 }
 
 #[cfg(test)]
