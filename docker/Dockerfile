@@ -62,7 +62,9 @@ USER 65532:65532
 # never publish it. How the UI is reached is decided before it lands: loopback publishing alone
 # would leave it reachable from other containers (see docs/container.md, ADR 0007).
 EXPOSE 8443
-# Exec form (no shell). `serafd health`: exit 0 only when unsealed and serving, 1 otherwise.
+# Exec form (no shell). `serafd health` exits 0 whenever the daemon answers, in any seal state, so a
+# sealed container stays up to be unsealed. `serafd status` checks for unsealed (exit 4 when sealed or
+# uninitialized). See docs/operations.md.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD ["/serafd", "health"]
 ENTRYPOINT ["/serafd"]
 CMD ["serve"]
