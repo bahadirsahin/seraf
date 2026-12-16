@@ -40,10 +40,6 @@ impl fmt::Display for SealState {
 enum KeyState {
     Uninitialized,
     Sealed,
-    #[allow(
-        dead_code,
-        reason = "read by the variable operations added in a later change"
-    )]
     Unsealed(MasterKey),
 }
 
@@ -220,6 +216,23 @@ impl Store {
         // The keys guard is held across the write so no data operation sees a half state.
         let _keys = self.keys_write();
         record.update(&lock(&self.conn))
+    }
+
+    /// Runs a data operation with the master key and the connection.
+    ///
+    /// The `keys` read guard is held for the whole operation, so the store
+    /// cannot be sealed halfway through, and the master key is never copied
+    /// out. Lock order: `keys`, then `conn`.
+    pub(crate) fn with_unsealed<T>(
+        &self,
+        op: impl FnOnce(&MasterKey, &mut Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let keys = self.keys_read();
+        match &*keys {
+            KeyState::Uninitialized => Err(StoreError::NotInitialized),
+            KeyState::Sealed => Err(StoreError::Sealed),
+            KeyState::Unsealed(mk) => op(mk, &mut lock(&self.conn)),
+        }
     }
 
     /// Loads the keystore row, checks the passphrase and unwraps the master key.

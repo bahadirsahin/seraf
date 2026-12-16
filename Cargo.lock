@@ -582,6 +582,9 @@ version = "0.0.0"
 [[package]]
 name = "seraf-core"
 version = "0.0.0"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "seraf-proto"

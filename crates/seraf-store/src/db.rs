@@ -56,7 +56,40 @@ fn configure(mut conn: Connection, is_file: bool) -> Result<Connection, StoreErr
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "trusted_schema", "OFF")?;
     migrate(&mut conn)?;
+    verify_schema(&conn, MIGRATIONS)?;
     Ok(conn)
+}
+
+type SchemaEntry = (String, String, String, Option<String>);
+
+/// Every schema object, in a fixed order. Only SQLite's statistics and
+/// sequence tables are skipped, by exact name: a prefix filter such as
+/// `sqlite_%` would let a planted `sqlite_x` trigger or view through.
+fn schema_of(conn: &Connection) -> Result<Vec<SchemaEntry>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema \
+         WHERE NOT (type = 'table' AND name IN \
+             ('sqlite_stat1', 'sqlite_stat2', 'sqlite_stat3', 'sqlite_stat4', 'sqlite_sequence')) \
+         ORDER BY type, name",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Checks that the schema is exactly what `migrations` create.
+///
+/// An offline attacker who rewrites the schema (dropping a UNIQUE constraint,
+/// say) could make name lookups ambiguous; the value contexts bind names, but
+/// this refuses such a database outright. The comparison is exact, with no
+/// normalisation, against a fresh in-memory database.
+fn verify_schema(conn: &Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    let mut reference = Connection::open_in_memory()?;
+    migrate_with(&mut reference, migrations)?;
+    if schema_of(conn)? == schema_of(&reference)? {
+        Ok(())
+    } else {
+        Err(StoreError::SchemaMismatch)
+    }
 }
 
 /// Applies all pending migrations in one transaction.
@@ -190,6 +223,39 @@ mod tests {
         .unwrap();
         assert_eq!(user_version(&conn), 2);
         assert_eq!(table_count(&conn), 2);
+    }
+
+    #[test]
+    fn a_fresh_database_matches_its_own_schema() {
+        let conn = open_in_memory().unwrap();
+        verify_schema(&conn, MIGRATIONS).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_index_is_a_schema_mismatch() {
+        let conn = open_in_memory().unwrap();
+        conn.execute_batch("DROP INDEX variables_identity;")
+            .unwrap();
+        assert!(matches!(
+            verify_schema(&conn, MIGRATIONS),
+            Err(StoreError::SchemaMismatch)
+        ));
+    }
+
+    #[test]
+    fn a_table_rebuilt_without_unique_is_a_schema_mismatch() {
+        let conn = open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(
+            "DROP TABLE variable_versions; DROP TABLE variables; DROP TABLE environments;
+             CREATE TABLE environments (id INTEGER PRIMARY KEY, repository_id INTEGER NOT NULL,
+                 name TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_schema(&conn, MIGRATIONS),
+            Err(StoreError::SchemaMismatch)
+        ));
     }
 
     #[test]

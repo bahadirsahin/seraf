@@ -6,6 +6,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use zeroize::Zeroizing;
+
 /// Maximum length of a variable name, in bytes.
 pub const MAX_NAME_LEN: usize = 128;
 
@@ -155,6 +157,248 @@ pub enum Scope {
     Deployment,
 }
 
+/// Maximum length of a repository slug, in bytes.
+pub const MAX_SLUG_LEN: usize = 128;
+
+/// Maximum length of an environment name, in bytes.
+pub const MAX_ENVIRONMENT_LEN: usize = 64;
+
+/// Maximum length of a variable value, in bytes.
+pub const MAX_VALUE_LEN: usize = 65_536;
+
+/// Why a string is not a valid [`RepositorySlug`] or [`EnvironmentName`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentifierError {
+    /// The identifier is empty.
+    Empty,
+    /// The identifier is longer than the maximum.
+    TooLong {
+        /// Actual length in bytes.
+        len: usize,
+        /// Maximum length in bytes.
+        max: usize,
+    },
+    /// The identifier contains a character that is not allowed at that position.
+    InvalidChar {
+        /// The offending character.
+        ch: char,
+        /// Position of the character (0-based, in characters).
+        index: usize,
+    },
+}
+
+impl fmt::Display for IdentifierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("identifier must not be empty"),
+            Self::TooLong { len, max } => {
+                write!(f, "identifier is {len} bytes long; the maximum is {max}")
+            }
+            Self::InvalidChar { ch, index: 0 } => {
+                write!(
+                    f,
+                    "identifier must start with a letter or digit, not {ch:?}"
+                )
+            }
+            Self::InvalidChar { ch, index } => write!(
+                f,
+                "identifier contains {ch:?} at position {index}; only letters, digits, '.', '_' and '-' are allowed"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IdentifierError {}
+
+/// Letters, digits, `.`, `_` and `-`; the first character is a letter or digit.
+fn validate_identifier(s: &str, max: usize) -> Result<(), IdentifierError> {
+    if s.is_empty() {
+        return Err(IdentifierError::Empty);
+    }
+    if s.len() > max {
+        return Err(IdentifierError::TooLong { len: s.len(), max });
+    }
+    for (index, ch) in s.chars().enumerate() {
+        let allowed = if index == 0 {
+            ch.is_ascii_alphanumeric()
+        } else {
+            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
+        };
+        if !allowed {
+            return Err(IdentifierError::InvalidChar { ch, index });
+        }
+    }
+    Ok(())
+}
+
+macro_rules! identifier {
+    ($(#[$meta:meta])* $name:ident, $max:expr) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Validates `value` and wraps it.
+            ///
+            /// # Errors
+            ///
+            /// Returns an [`IdentifierError`] if the value is empty, too long,
+            /// starts with something other than an ASCII letter or digit, or
+            /// contains a character other than ASCII letters, digits, `.`, `_`
+            /// and `-`.
+            pub fn new(value: impl Into<String>) -> Result<Self, IdentifierError> {
+                let value = value.into();
+                validate_identifier(&value, $max)?;
+                Ok(Self(value))
+            }
+
+            /// Returns the value as a string slice.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = IdentifierError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::new(s)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = IdentifierError;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                Self::new(value)
+            }
+        }
+    };
+}
+
+identifier! {
+    /// A validated repository slug, such as `web-app`.
+    ///
+    /// 1 to [`MAX_SLUG_LEN`] bytes of ASCII letters, digits, `.`, `_` and `-`,
+    /// starting with a letter or digit. Case-sensitive.
+    ///
+    /// ```
+    /// use seraf_core::RepositorySlug;
+    ///
+    /// assert!("web-app".parse::<RepositorySlug>().is_ok());
+    /// assert!("-web".parse::<RepositorySlug>().is_err());
+    /// ```
+    RepositorySlug, MAX_SLUG_LEN
+}
+
+identifier! {
+    /// A validated deployment environment name, such as `production`.
+    ///
+    /// Same character rules as [`RepositorySlug`], at most
+    /// [`MAX_ENVIRONMENT_LEN`] bytes.
+    EnvironmentName, MAX_ENVIRONMENT_LEN
+}
+
+/// Why a string is not a valid [`SecretValue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueError {
+    /// The value is longer than [`MAX_VALUE_LEN`] bytes.
+    TooLong {
+        /// Actual length in bytes.
+        len: usize,
+    },
+    /// The value contains a NUL character.
+    ContainsNul,
+}
+
+impl fmt::Display for ValueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLong { len } => write!(
+                f,
+                "value is {len} bytes long; the maximum is {MAX_VALUE_LEN}"
+            ),
+            Self::ContainsNul => f.write_str("value must not contain NUL characters"),
+        }
+    }
+}
+
+impl std::error::Error for ValueError {}
+
+/// A variable value: UTF-8, no NUL characters, at most [`MAX_VALUE_LEN`]
+/// bytes (empty is allowed). Zeroized on drop.
+///
+/// There is no `Clone` or `Display`, and `Debug` is redacted, so a value does
+/// not end up in logs by accident.
+///
+/// ```
+/// use seraf_core::SecretValue;
+///
+/// let v = SecretValue::new("hunter2".to_owned())?;
+/// assert_eq!(v.expose_secret(), "hunter2");
+/// assert_eq!(format!("{v:?}"), "SecretValue([REDACTED])");
+/// # Ok::<(), seraf_core::ValueError>(())
+/// ```
+pub struct SecretValue(Zeroizing<String>);
+
+impl SecretValue {
+    /// Validates `value` and wraps it.
+    ///
+    /// The string is wrapped before it is checked, so it is zeroized on the
+    /// error path too.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::TooLong`] or [`ValueError::ContainsNul`].
+    pub fn new(value: String) -> Result<Self, ValueError> {
+        let value = Zeroizing::new(value);
+        if value.len() > MAX_VALUE_LEN {
+            return Err(ValueError::TooLong { len: value.len() });
+        }
+        if value.contains('\0') {
+            return Err(ValueError::ContainsNul);
+        }
+        Ok(Self(value))
+    }
+
+    /// The value. Handle with care.
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+
+    /// Length in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the value is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretValue([REDACTED])")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +488,105 @@ mod tests {
         let scopes = [Scope::Repository, Scope::Deployment, Scope::Workspace];
         assert_eq!(scopes.into_iter().max(), Some(Scope::Deployment));
         assert!(Scope::Repository > Scope::Workspace);
+    }
+
+    #[test]
+    fn identifiers_accept_valid_values() {
+        for s in ["web-app", "a", "my.repo_2", "9lives", "A-b.c_d"] {
+            assert!(RepositorySlug::new(s).is_ok(), "{s}");
+            assert!(EnvironmentName::new(s).is_ok(), "{s}");
+        }
+    }
+
+    #[test]
+    fn identifiers_enforce_their_limits() {
+        assert!(RepositorySlug::new("a".repeat(MAX_SLUG_LEN)).is_ok());
+        assert_eq!(
+            RepositorySlug::new("a".repeat(MAX_SLUG_LEN + 1)),
+            Err(IdentifierError::TooLong {
+                len: MAX_SLUG_LEN + 1,
+                max: MAX_SLUG_LEN
+            })
+        );
+        assert!(EnvironmentName::new("a".repeat(MAX_ENVIRONMENT_LEN)).is_ok());
+        assert_eq!(
+            EnvironmentName::new("a".repeat(MAX_ENVIRONMENT_LEN + 1)),
+            Err(IdentifierError::TooLong {
+                len: MAX_ENVIRONMENT_LEN + 1,
+                max: MAX_ENVIRONMENT_LEN
+            })
+        );
+        assert_eq!(RepositorySlug::new(""), Err(IdentifierError::Empty));
+    }
+
+    #[test]
+    fn identifiers_reject_bad_characters() {
+        for (s, ch, index) in [
+            ("-web", '-', 0),
+            (".web", '.', 0),
+            ("_web", '_', 0),
+            ("we b", ' ', 2),
+            ("a/b", '/', 1),
+            ("ş", 'ş', 0),
+            ("ab\0", '\0', 2),
+        ] {
+            assert_eq!(
+                EnvironmentName::new(s),
+                Err(IdentifierError::InvalidChar { ch, index }),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn identifiers_are_case_sensitive_and_display_unchanged() {
+        let a: RepositorySlug = "Web".parse().unwrap();
+        let b: RepositorySlug = "web".parse().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.to_string(), "Web");
+        assert_eq!(a.as_ref(), "Web");
+    }
+
+    #[test]
+    fn identifier_error_messages_are_readable() {
+        assert_eq!(
+            IdentifierError::InvalidChar { ch: '-', index: 0 }.to_string(),
+            "identifier must start with a letter or digit, not '-'"
+        );
+        assert_eq!(
+            IdentifierError::Empty.to_string(),
+            "identifier must not be empty"
+        );
+    }
+
+    #[test]
+    fn secret_value_accepts_empty_unicode_and_the_maximum() {
+        assert!(SecretValue::new(String::new()).unwrap().is_empty());
+        let v = SecretValue::new("s3cr3t-ş".to_owned()).unwrap();
+        assert_eq!(v.expose_secret(), "s3cr3t-ş");
+        assert_eq!(v.len(), 9);
+        assert!(SecretValue::new("a".repeat(MAX_VALUE_LEN)).is_ok());
+    }
+
+    #[test]
+    fn secret_value_rejects_too_long_and_nul() {
+        assert_eq!(
+            SecretValue::new("a".repeat(MAX_VALUE_LEN + 1)).unwrap_err(),
+            ValueError::TooLong {
+                len: MAX_VALUE_LEN + 1
+            }
+        );
+        assert_eq!(
+            SecretValue::new("a\0b".to_owned()).unwrap_err(),
+            ValueError::ContainsNul
+        );
+    }
+
+    #[test]
+    fn secret_value_debug_is_redacted() {
+        let v = SecretValue::new("hunter2".to_owned()).unwrap();
+        let shown = format!("{v:?}");
+        assert_eq!(shown, "SecretValue([REDACTED])");
+        assert!(!shown.contains("hunter2"));
     }
 }
