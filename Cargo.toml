@@ -14,6 +14,7 @@ publish = false
 seraf-core = { path = "crates/seraf-core" }
 seraf-store = { path = "crates/seraf-store" }
 seraf-pki = { path = "crates/seraf-pki" }
+seraf-auth = { path = "crates/seraf-auth" }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
@@ -37,6 +38,13 @@ nix = { version = "0.32.0", default-features = false, features = ["fs", "process
 clap = { version = "4.6.10", features = ["derive"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form", "query", "matched-path"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "time", "sync"] }
+tower = { version = "0.5.3", features = ["limit", "timeout", "util"] }
+askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = { version = "0.11.3", default-features = false }
 proptest = "1.12.0"
 tempfile = "3.27.0"
 

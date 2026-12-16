@@ -1,0 +1,8 @@
+<main id="main" class="center">{% include "logo.html" %}<section class="card wide" aria-labelledby="h">{% if forced_or_setup %}{% let step = 2 %}{% include "stepper.html" %}{% endif %}<h1 id="h">Set up two-factor</h1>
+{% include "notice.html" %}<div class="qr-row"><div class="qr"><img src="/setup/totp/qr.svg" width="144" height="144" alt="QR code of the key below"></div>
+<div><div class="label" id="kl">Key, shown once</div><code class="secret" aria-labelledby="kl">{{ key }}</code><p class="hint">Copy it now. It will not be shown again.</p></div></div>
+<details><summary>Show otpauth URI</summary><code class="otpauth">{{ uri }}</code></details>
+<form method="post" action="/setup/totp" hx-post="/setup/totp" hx-target="main" hx-swap="outerHTML">
+<div class="field"><label for="c">6-digit code</label><input id="c" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required><div class="hint">Enter the current code from your app.</div></div>
+<div class="actions"><button class="btn primary" type="submit">Verify</button></div></form>
+{% if can_cancel %}<form method="post" action="/setup/totp/cancel" hx-post="/setup/totp/cancel" hx-target="main" hx-swap="outerHTML"><div class="actions"><button class="btn" type="submit">Cancel and keep the old key</button></div></form>{% endif %}</section></main>

@@ -1,0 +1,222 @@
+//! Askama templates and the data they show. Every value is escaped by askama; the only
+//! unescaped insertion is a fragment that another template already rendered.
+
+use askama::Template;
+use askama::filters::Safe;
+
+/// What the page frame needs.
+pub struct Chrome {
+    pub title: &'static str,
+    /// The session's CSRF token, on authenticated pages.
+    pub csrf: Option<String>,
+    pub user: Option<UserBar>,
+}
+
+/// The signed-in user in the sidebar.
+pub struct UserBar {
+    pub name: String,
+    pub role: &'static str,
+    pub active: &'static str,
+    pub audit: bool,
+    pub runners: bool,
+}
+
+/// A message with an optional command to run.
+pub struct Notice {
+    pub lead: String,
+    pub cmd: Option<&'static str>,
+    pub tail: &'static str,
+}
+
+impl Notice {
+    pub fn text(s: impl Into<String>) -> Self {
+        Self {
+            lead: s.into(),
+            cmd: None,
+            tail: "",
+        }
+    }
+    pub fn with_cmd(lead: &str, cmd: &'static str, tail: &'static str) -> Self {
+        Self {
+            lead: lead.to_owned(),
+            cmd: Some(cmd),
+            tail,
+        }
+    }
+}
+
+pub struct Link {
+    pub href: String,
+    pub label: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "base.html")]
+pub struct Base {
+    pub chrome: Chrome,
+    pub main: Safe<String>,
+}
+
+#[derive(Template)]
+#[template(path = "login.html")]
+pub struct Login {
+    pub notice: Option<Notice>,
+    pub disabled: bool,
+}
+
+#[derive(Template)]
+#[template(path = "login_recovery.html")]
+pub struct LoginRecovery {
+    pub notice: Option<Notice>,
+    pub disabled: bool,
+}
+
+#[derive(Template)]
+#[template(path = "setup_password.html")]
+pub struct SetupPassword {
+    pub notice: Option<Notice>,
+}
+
+#[derive(Template)]
+#[template(path = "setup_totp.html")]
+pub struct SetupTotp {
+    pub notice: Option<Notice>,
+    pub key: String,
+    pub uri: String,
+    pub can_cancel: bool,
+    pub forced_or_setup: bool,
+}
+
+#[derive(Template)]
+#[template(path = "setup_codes.html")]
+pub struct SetupCodes {
+    pub notice: Option<Notice>,
+    pub codes: Vec<String>,
+    pub csrf: String,
+}
+
+#[derive(Template)]
+#[template(path = "account_codes.html")]
+pub struct AccountCodes {
+    pub codes: Vec<String>,
+}
+
+pub struct Tab {
+    pub selected: bool,
+    pub href: String,
+    pub label: &'static str,
+}
+
+pub struct Opt {
+    pub name: String,
+    pub selected: bool,
+}
+
+pub struct VarRow {
+    pub name: String,
+    pub value: Option<String>,
+    pub secured: bool,
+    pub scope_label: String,
+    pub updated: String,
+    pub edit_href: String,
+    pub delete_href: String,
+}
+
+#[derive(Template)]
+#[template(path = "variables.html")]
+pub struct Variables {
+    pub notice: Option<Notice>,
+    pub can_write: bool,
+    pub add_href: String,
+    pub scope: &'static str,
+    pub tabs: Vec<Tab>,
+    pub show_repo: bool,
+    pub show_env: bool,
+    pub repos: Vec<Opt>,
+    pub envs: Vec<Opt>,
+    pub q: String,
+    pub rows: Vec<VarRow>,
+}
+
+pub struct ScopeOpt {
+    pub value: &'static str,
+    pub label: &'static str,
+    pub selected: bool,
+}
+
+#[derive(Template)]
+#[template(path = "variable_edit.html")]
+pub struct VariableEdit {
+    pub notice: Option<Notice>,
+    pub existing: bool,
+    pub key: String,
+    pub value: String,
+    pub secured: bool,
+    pub scopes: Vec<ScopeOpt>,
+    pub repo: String,
+    pub env: String,
+    pub back_href: String,
+    pub delete_href: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "delete_confirm.html")]
+pub struct DeleteConfirm {
+    pub notice: Option<Notice>,
+    pub scope: &'static str,
+    pub scope_label: String,
+    pub repo: String,
+    pub env: String,
+    pub key: String,
+    pub back_href: String,
+}
+
+#[derive(Template)]
+#[template(path = "account.html")]
+pub struct Account {
+    pub notice: Option<Notice>,
+    pub username: String,
+    pub role: &'static str,
+    pub codes_left: u8,
+    pub low_codes: bool,
+}
+
+pub struct AuditRow {
+    pub time: String,
+    pub actor: String,
+    pub action: String,
+    pub detail: String,
+    pub outcome: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "audit.html")]
+pub struct Audit {
+    pub actor: String,
+    pub action: String,
+    pub from: String,
+    pub to: String,
+    pub rows: Vec<AuditRow>,
+    pub shown: usize,
+}
+
+#[derive(Template)]
+#[template(path = "runners.html")]
+pub struct Runners;
+
+#[derive(Template)]
+#[template(path = "sealed.html")]
+pub struct Sealed {
+    pub heading: &'static str,
+    pub lead: &'static str,
+    pub cmd: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "error.html")]
+pub struct ErrorPage {
+    pub centered: bool,
+    pub heading: &'static str,
+    pub notice: Option<Notice>,
+    pub link: Option<Link>,
+}

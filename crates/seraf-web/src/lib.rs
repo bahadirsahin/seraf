@@ -1,0 +1,48 @@
+//! Seraf admin UI (ADR 0020): an axum router with askama templates, embedded assets and the
+//! browser defenses of the ADR, served over a Unix socket.
+//!
+//! Everything is behind the `ui` feature, which is off by default. Without it the crate is empty.
+//!
+//! The UI reaches variables only through [`VariableStore`], which has no method that returns a
+//! secured value. All calls into the synchronous `seraf-auth` and `VariableStore` traits run on
+//! blocking threads.
+
+#![allow(clippy::missing_errors_doc)]
+
+#[cfg(feature = "ui")]
+mod assets;
+#[cfg(feature = "ui")]
+mod cookie;
+#[cfg(feature = "ui")]
+mod guard;
+#[cfg(feature = "ui")]
+mod pages;
+#[cfg(feature = "ui")]
+mod peer;
+#[cfg(feature = "ui")]
+mod server;
+#[cfg(feature = "ui")]
+mod state;
+#[cfg(feature = "ui")]
+mod time;
+#[cfg(feature = "ui")]
+mod vars;
+#[cfg(feature = "ui")]
+mod views;
+
+#[cfg(all(test, feature = "ui"))]
+mod tests;
+
+#[cfg(feature = "ui")]
+pub use peer::PeerInfo;
+#[cfg(feature = "ui")]
+pub use server::{router, serve};
+#[cfg(feature = "ui")]
+pub use state::AppState;
+#[cfg(feature = "test-util")]
+pub use vars::MemoryVariables;
+#[cfg(feature = "ui")]
+pub use vars::{
+    RepositoryEntry, SecuredChoice, SetResult, StoreStatus, TargetRef, VarStoreError, VariableRow,
+    VariableStore,
+};
