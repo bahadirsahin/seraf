@@ -364,7 +364,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Log in to Docker Hub
         env:
-          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME || 'bahadirsahin' }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
       - name: Log in to GHCR

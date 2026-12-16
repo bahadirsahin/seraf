@@ -132,17 +132,16 @@ xattr -d com.apple.quarantine ./seraf-X.Y.Z-aarch64-macos/seraf
 
 ## 8. One-time setup
 
-1. **Docker Hub token.** Create it yourself: Docker Hub, Account settings, Personal access tokens, Generate.
-   - Permissions: **Read & Write**. Not Delete.
-   - Expiry: 1 year. Set a calendar reminder to rotate it before then.
-2. **GitHub `release` environment.** In the repository: Settings, Environments, `release`.
-   - Add the token as environment secret `DOCKERHUB_TOKEN` (Environment secrets).
-   - Optional: add the variable `DOCKERHUB_USERNAME`. The default is `bahadirsahin`.
-   - Deployment branches and tags: only tags matching `v*`.
-   - Required reviewer: the maintainer.
-   - Turn off admin bypass.
-3. **Immutable releases.** Enable them in the repository settings. A published release can then no longer change.
-4. **`.github/allowed_signers`.** It holds the maintainer's SSH signing public key. The workflow refuses a tag if the file is missing or empty, or the tag is not signed by a key in it. Set up Git for SSH signing:
+These settings are already in place for this repository. The list records what they are, so you can check them or set them up again.
+
+1. **GitHub `release` environment** (Settings, Environments, `release`):
+   - environment secret `DOCKERHUB_TOKEN`: a Docker Hub personal access token with **Read & Write** permissions (not Delete), expiring after 1 year;
+   - environment variable `DOCKERHUB_USERNAME` = `bahadirsahin`;
+   - deployment branches and tags: only tags matching `v*`;
+   - required reviewers: on. **Every tag run waits for you:** approve the `publish` job's `release` deployment in the Actions UI (step 4 below). Nothing is pushed, signed or released before that.
+2. **Immutable releases** are on, so a published release can no longer change.
+3. Keep a calendar reminder to rotate the Docker Hub token before it expires (see section 13).
+4. **`.github/allowed_signers`** is on `main`. It holds the maintainer's SSH signing public key. The workflow refuses a tag if the file is missing or empty, or the tag is not signed by a key in it. Set up Git for SSH signing:
 
    ```bash
    git config gpg.format ssh
