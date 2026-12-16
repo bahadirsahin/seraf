@@ -118,7 +118,17 @@ release() {
     [ -n "$id" ] || fail "release: docker load printed no image"
     docker tag "$id" "$image"
     smoke
-    scan
+    # trivy reads an OCI image layout only as a directory, so scan an unpacked copy of the archive.
+    local layout="$out/oci-layout" ignore=()
+    rm -rf "$layout"
+    mkdir "$layout"
+    tar -xf "$tarball" -C "$layout"
+    if [ -f .trivyignore.yaml ]; then ignore=(--ignorefile .trivyignore.yaml); fi
+    trivy --version
+    trivy image --input "$layout" --scanners vuln,secret --severity HIGH,CRITICAL \
+        --ignore-unfixed --exit-code 1 --disable-telemetry --skip-version-check \
+        --no-progress --timeout 10m ${ignore[@]+"${ignore[@]}"}
+    rm -rf "$layout"
     # The serafd in the release archive must be byte-identical to /serafd in the image.
     local cid
     cid="$(docker create "$image")"

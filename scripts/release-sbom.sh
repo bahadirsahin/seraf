@@ -20,6 +20,12 @@ for archive in "$files"/seraf-*.tar.gz "$files"/serafd-*.tar.gz; do
     tar -xzf "$archive" -C "$tmp/$base" --no-same-owner
     trivy rootfs "${common[@]}" --output "$files/$base.cdx.json" "$tmp/$base"
 done
-trivy image "${common[@]}" --input "$amd64" --output "$files/serafd-$version-image-amd64.cdx.json"
-trivy image "${common[@]}" --input "$arm64" --output "$files/serafd-$version-image-arm64.cdx.json"
+# trivy reads an OCI image layout only as a directory.
+for arch in amd64 arm64; do
+    if [ "$arch" = amd64 ]; then oci="$amd64"; else oci="$arm64"; fi
+    [ -f "$oci" ] || fail "no $oci"
+    mkdir "$tmp/image-$arch"
+    tar -xf "$oci" -C "$tmp/image-$arch"
+    trivy image "${common[@]}" --input "$tmp/image-$arch" --output "$files/serafd-$version-image-$arch.cdx.json"
+done
 for f in "$files"/*.cdx.json; do jq -e '.bomFormat == "CycloneDX"' "$f" >/dev/null || fail "$f is not a CycloneDX SBOM"; done
