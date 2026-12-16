@@ -1,6 +1,6 @@
 # 9. Runner enrollment with one-time tokens
 
-- Status: Accepted
+- Status: Accepted (amended by [ADR 0018](0018-internal-ca-and-runner-enrollment.md))
 - Date: 2026-12-15
 
 ## Context
