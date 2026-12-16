@@ -4,23 +4,36 @@
 //! lock memory: it lives for milliseconds, and runner hosts should run without swap.
 
 use std::io;
+use std::sync::OnceLock;
 
 use nix::sys::resource::{Resource, setrlimit};
 use nix::sys::stat::{Mode, umask};
 
+/// The umask the process was started with, kept by the first [`harden_process`] so that
+/// `seraf run` can give it back to the command it starts.
+static CALLER_UMASK: OnceLock<Mode> = OnceLock::new();
+
+/// The umask `seraf` was started with, if [`harden_process`] has run.
+#[must_use]
+pub fn caller_umask() -> Option<Mode> {
+    CALLER_UMASK.get().copied()
+}
+
 /// Sets umask 077, disables core dumps and, on Linux, marks the process non-dumpable
-/// (no ptrace or `/proc/<pid>/mem` access by other processes of the same user).
+/// (no ptrace or `/proc/<pid>/mem` access by other processes of the same user). Returns
+/// the umask that was in force before.
 ///
 /// # Errors
 ///
 /// Any failure is fatal for the caller: a process that cannot harden itself must not
 /// handle secrets.
-pub fn harden_process() -> io::Result<()> {
-    umask(Mode::from_bits_truncate(0o077));
+pub fn harden_process() -> io::Result<Mode> {
+    let previous = umask(Mode::from_bits_truncate(0o077));
+    let _ = CALLER_UMASK.set(previous);
     setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(io::Error::from)?;
     #[cfg(target_os = "linux")]
     nix::sys::prctl::set_dumpable(false).map_err(io::Error::from)?;
-    Ok(())
+    Ok(previous)
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-//! Tests 65, 66 and 68: the `seraf` library against a real runner API server, in process.
+//! Tests 65, 66, 68, 76 and 77: the `seraf` library against a real runner API server, in
+//! process. `seraf run` replaces its process, so its tests start the real binary.
 //!
 //! The server is `serafd`'s own, over loopback, with a file store. The client side is
 //! `seraf::run`, the same entry point `main` calls. Enrolling is done here through the
@@ -17,10 +18,14 @@
     clippy::manual_assert_eq
 )]
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -764,4 +769,564 @@ fn a_tls12_only_server_fails_the_handshake() {
         accepted.load(Ordering::SeqCst) == 1,
         "a protocol mismatch is not retried"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Tests 76 and 77: `seraf run` and `seraf export`.
+//
+// `run` replaces the process, so these tests start the real `seraf` binary with an empty
+// environment of its own; the server stays in this process. `export` runs in process.
+// ---------------------------------------------------------------------------
+
+/// Stores one more variable in the repository `web`.
+fn add_repo_var(server: &Server, name: &str, value: &str) {
+    let repo = RepositorySlug::new("web").unwrap();
+    let id = server.store.ensure_repository(&repo).unwrap();
+    server
+        .store
+        .set_variable(
+            &VarTarget::Repository(id),
+            &VariableName::new(name).unwrap(),
+            &SecretValue::new(value.to_owned()).unwrap(),
+            false,
+        )
+        .unwrap();
+}
+
+struct Spawned {
+    status: std::process::ExitStatus,
+    out: Vec<u8>,
+    err: String,
+    pid: u32,
+}
+
+impl Spawned {
+    fn code(&self) -> Option<i32> {
+        self.status.code()
+    }
+}
+
+/// Runs the real binary with `env` as its whole environment and the repository `web`.
+fn spawn_seraf(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> Spawned {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_seraf"))
+        .env_clear()
+        .envs(env.iter().copied())
+        .arg("--config-dir")
+        .arg(dir)
+        .args(["--repo", "web", "--no-env"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    let mut err = Vec::new();
+    child.stderr.take().unwrap().read_to_end(&mut err).unwrap();
+    let status = child.wait().unwrap();
+    Spawned {
+        status,
+        out,
+        err: String::from_utf8_lossy(&err).into_owned(),
+        pid,
+    }
+}
+
+/// The names that `/usr/bin/env` printed.
+fn env_names(out: &[u8]) -> BTreeSet<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, _)| name)
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+/// A command that prints one variable's value, nothing else.
+fn print_var(name: &str) -> [String; 3] {
+    [
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("printf %s \"${name}\""),
+    ]
+}
+
+// Test 76: what `run` sets, and how the command starts.
+#[test]
+fn run_sets_only_the_requested_names_and_becomes_the_command() {
+    let server = start_server();
+    let guard = server.enroll("runner-1", &server.addr());
+    let dir = guard.path();
+
+    // Only the requested names, with the prefix; nothing else is added.
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "PLAIN_VAR,GLOBAL_VAR",
+            "--prefix",
+            "CI_",
+            "--",
+            "/usr/bin/env",
+        ],
+    );
+    assert!(r.code() == Some(0) && r.err.is_empty());
+    assert!(env_names(&r.out) == set(&["CI_GLOBAL_VAR", "CI_PLAIN_VAR"]));
+
+    // The value is exact, newlines and all.
+    let printer = print_var("CI_PLAIN_VAR");
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "PLAIN_VAR",
+            "--prefix",
+            "CI_",
+            "--",
+            &printer[0],
+            &printer[1],
+            &printer[2],
+        ],
+    );
+    assert!(r.code() == Some(0) && r.out == PLAIN.as_bytes());
+
+    // Without --only: everything the context shows, secured values too.
+    let r = spawn_seraf(dir, &[], &["run", "--", "/usr/bin/env"]);
+    assert!(r.code() == Some(0));
+    assert!(env_names(&r.out) == set(&["GLOBAL_VAR", "PLAIN_VAR", "SECRET_VAR"]));
+    let printer = print_var("SECRET_VAR");
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &["run", "--", &printer[0], &printer[1], &printer[2]],
+    );
+    assert!(r.out == SECURED.as_bytes());
+
+    // The environment it was started with is kept, and a variable wins over it.
+    let r = spawn_seraf(
+        dir,
+        &[("KEEP_ME", "1"), ("GLOBAL_VAR", "old")],
+        &["run", "--only", "GLOBAL_VAR", "--", "/usr/bin/env"],
+    );
+    assert!(env_names(&r.out) == set(&["KEEP_ME", "GLOBAL_VAR"]));
+    let printer = print_var("GLOBAL_VAR");
+    let r = spawn_seraf(
+        dir,
+        &[("GLOBAL_VAR", "old")],
+        &[
+            "run",
+            "--only",
+            "GLOBAL_VAR",
+            "--",
+            &printer[0],
+            &printer[1],
+            &printer[2],
+        ],
+    );
+    assert!(r.out == b"global value");
+
+    // Nothing of the values reaches standard error.
+    assert!(!r.err.contains("global value"));
+}
+
+#[test]
+fn run_keeps_the_process_id_and_passes_the_exit_status_through() {
+    let server = start_server();
+    let guard = server.enroll("runner-1", &server.addr());
+    let dir = guard.path();
+
+    // `exec`, not a fork: the command is the process that was started.
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "GLOBAL_VAR",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo $$",
+        ],
+    );
+    assert!(r.code() == Some(0));
+    assert!(
+        String::from_utf8_lossy(&r.out).trim() == r.pid.to_string(),
+        "the command runs in the process that was started"
+    );
+
+    // The exit code is the command's.
+    for code in [0, 1, 7, 42, 255] {
+        let script = format!("exit {code}");
+        let r = spawn_seraf(
+            dir,
+            &[],
+            &[
+                "run",
+                "--only",
+                "GLOBAL_VAR",
+                "--",
+                "/bin/sh",
+                "-c",
+                &script,
+            ],
+        );
+        assert!(r.code() == Some(code), "the exit code passes through");
+    }
+    // A signal is the command's too: there is no process in between to turn it into a code.
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "GLOBAL_VAR",
+            "--",
+            "/bin/sh",
+            "-c",
+            "kill -KILL $$",
+        ],
+    );
+    assert!(r.code().is_none() && r.status.signal() == Some(9));
+
+    // 127: not found.
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "GLOBAL_VAR",
+            "--",
+            "/nonexistent/seraf-test",
+        ],
+    );
+    assert!(r.code() == Some(127) && r.out.is_empty());
+    assert!(
+        r.err
+            .contains("cannot run `/nonexistent/seraf-test`: not found")
+    );
+    assert!(r.err.contains("check the command name and PATH"));
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "GLOBAL_VAR",
+            "--",
+            "seraf-test-no-such-command",
+        ],
+    );
+    assert!(r.code() == Some(127));
+
+    // 126: found, but not executable.
+    let scripts = tempfile::tempdir().unwrap();
+    let file = scripts.path().join("script.sh");
+    std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for target in [file.to_str().unwrap(), scripts.path().to_str().unwrap()] {
+        let r = spawn_seraf(dir, &[], &["run", "--only", "GLOBAL_VAR", "--", target]);
+        assert!(r.code() == Some(126) && r.out.is_empty());
+        assert!(r.err.contains("check that it is executable"));
+    }
+}
+
+#[test]
+fn the_command_gets_the_callers_umask_and_no_core_dumps() {
+    let server = start_server();
+    let guard = server.enroll("runner-1", &server.addr());
+    // Start `seraf` from a shell that has umask 027.
+    let output = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 027; exec \"$0\" \"$@\"",
+            env!("CARGO_BIN_EXE_seraf"),
+        ])
+        .env_clear()
+        .arg("--config-dir")
+        .arg(guard.path())
+        .args([
+            "--repo",
+            "web",
+            "--no-env",
+            "run",
+            "--only",
+            "GLOBAL_VAR",
+            "--",
+        ])
+        .args(["/bin/sh", "-c", "umask; ulimit -c"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.code() == Some(0));
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut lines = text.lines();
+    let mask = u32::from_str_radix(lines.next().unwrap_or_default(), 8).unwrap();
+    assert!(
+        mask == 0o027,
+        "the command has the umask seraf was started with"
+    );
+    assert!(lines.next() == Some("0"), "core dumps stay off");
+}
+
+#[test]
+fn run_with_a_missing_only_name_exits_2_and_starts_nothing() {
+    let server = start_server();
+    let guard = server.enroll("runner-1", &server.addr());
+    let dir = guard.path();
+
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "NOPE,PLAIN_VAR,ALSO_NOPE",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo ran",
+        ],
+    );
+    assert!(r.code() == Some(2));
+    assert!(r.out.is_empty(), "the command must not start");
+    assert!(
+        r.err.contains(
+            "not found for repository `web` (no environment): ALSO_NOPE, NOPE: check the names with `seraf ls`"
+        )
+    );
+    assert!(!r.err.contains("line one"));
+
+    // Secured values can be asked for by name, and are set.
+    let printer = print_var("SECRET_VAR");
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "SECRET_VAR",
+            "--",
+            &printer[0],
+            &printer[1],
+            &printer[2],
+        ],
+    );
+    assert!(r.code() == Some(0) && r.out == SECURED.as_bytes());
+}
+
+#[test]
+fn run_and_export_refuse_the_names_that_change_how_programs_start() {
+    let server = start_server();
+    add_repo_var(&server, "LD_PRELOAD", "/tmp/not-used.so");
+    add_repo_var(&server, "PATH", "/tmp/not-used");
+    let guard = server.enroll("runner-1", &server.addr());
+    let dir = guard.path();
+    let ran = ["/bin/sh", "-c", "echo ran"];
+
+    // Without --only the refused names are found in the answer: C19, nothing starts.
+    let r = spawn_seraf(dir, &[], &["run", "--", ran[0], ran[1], ran[2]]);
+    assert!(r.code() == Some(1) && r.out.is_empty());
+    assert!(
+        r.err
+            .contains("`LD_PRELOAD` cannot be set by seraf because it changes how programs start")
+    );
+    assert!(
+        r.err
+            .contains("rename the variable on the server, or use --prefix")
+    );
+    assert!(!r.err.contains("/tmp/not-used"));
+
+    // With --only they are found before any connection is made.
+    for name in ["PATH", "LD_PRELOAD"] {
+        let r = spawn_seraf(dir, &[], &["run", "--only", name, "--", "/bin/true"]);
+        assert!(r.code() == Some(1) && r.out.is_empty());
+        assert!(r.err.contains(&format!("`{name}` cannot be set by seraf")));
+    }
+
+    // A prefix is the way out.
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "PATH,LD_PRELOAD",
+            "--prefix",
+            "X_",
+            "--",
+            "/usr/bin/env",
+        ],
+    );
+    assert!(r.code() == Some(0));
+    assert!(env_names(&r.out) == set(&["X_PATH", "X_LD_PRELOAD"]));
+
+    // A prefix can also make a name refused.
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "PRELOAD",
+            "--prefix",
+            "LD_",
+            "--",
+            "/bin/true",
+        ],
+    );
+    assert!(r.code() == Some(1));
+    assert!(r.err.contains("`LD_PRELOAD` cannot be set by seraf"));
+
+    // `export`: the shell format refuses them, JSON is only data.
+    let env = no_env();
+    let r = seraf_in(dir, &env, false, &["--repo", "web", "export"]);
+    assert!(r.code == 1 && r.out.is_empty());
+    assert!(r.err.contains("`LD_PRELOAD` cannot be set by seraf"));
+    let r = seraf_in(
+        dir,
+        &env,
+        false,
+        &["--repo", "web", "export", "--format", "json"],
+    );
+    assert!(r.code == 0);
+    let parsed: BTreeMap<String, String> = serde_json::from_slice(&r.out).unwrap();
+    assert!(parsed.contains_key("PATH") && parsed.contains_key("LD_PRELOAD"));
+    let r = seraf_in(
+        dir,
+        &env,
+        false,
+        &[
+            "--repo", "web", "export", "--prefix", "X_", "--only", "PATH",
+        ],
+    );
+    assert!(r.code == 0 && r.out == b"export X_PATH='/tmp/not-used'\n");
+}
+
+// Test 77: `export`.
+#[test]
+fn export_writes_shell_and_json_and_keeps_secured_values_off_terminals() {
+    let server = start_server();
+    let guard = server.enroll("runner-1", &server.addr());
+    let dir = guard.path();
+    let env = no_env();
+    let export = |terminal: bool, args: &[&str]| {
+        let mut all = vec!["--repo", "web", "export"];
+        all.extend_from_slice(args);
+        seraf_in(dir, &env, terminal, &all)
+    };
+
+    // Shell: secured values are left out by default.
+    let r = export(false, &[]);
+    assert!(r.code == 0 && r.err.is_empty());
+    let expected = format!("export GLOBAL_VAR='global value'\nexport PLAIN_VAR='{PLAIN}'\n");
+    assert!(r.out == expected.as_bytes(), "plain values, sorted, quoted");
+
+    // With --include-secured they are in, to a pipe.
+    let r = export(false, &["--include-secured"]);
+    assert!(r.code == 0);
+    let expected = format!(
+        "export GLOBAL_VAR='global value'\nexport PLAIN_VAR='{PLAIN}'\nexport SECRET_VAR='{SECURED}'\n"
+    );
+    assert!(r.out == expected.as_bytes());
+
+    // And what `eval` in a shell gives back is what is stored.
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "eval \"$(cat)\"; printf '%s\\0%s\\0%s' \"$PLAIN_VAR\" \"$SECRET_VAR\" \"$GLOBAL_VAR\"",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), &r.out).unwrap();
+    let evaluated = child.wait_with_output().unwrap();
+    let parts: Vec<&[u8]> = evaluated.stdout.split(|b| *b == 0).collect();
+    assert!(parts.len() == 3);
+    assert!(parts[0] == PLAIN.as_bytes() && parts[1] == SECURED.as_bytes());
+    assert!(parts[2] == b"global value");
+
+    // To a terminal: plain values are written, secured ones are never.
+    let r = export(true, &[]);
+    assert!(r.code == 0 && !r.out.is_empty());
+    assert!(!String::from_utf8_lossy(&r.out).contains("SECRET_VAR"));
+    let r = export(true, &["--include-secured"]);
+    assert!(r.code == 1 && r.out.is_empty());
+    assert!(
+        r.err
+            .contains("`seraf export --include-secured` would write secured values to a terminal")
+    );
+    assert!(!r.err.contains("fixture-secured-value"));
+    let r = export(true, &["--include-secured", "--format", "json"]);
+    assert!(r.code == 1 && r.out.is_empty());
+
+    // JSON: one object, read back by serde_json.
+    let r = export(false, &["--format", "json", "--include-secured"]);
+    assert!(r.code == 0);
+    let parsed: BTreeMap<String, String> = serde_json::from_slice(&r.out).unwrap();
+    assert!(parsed.len() == 3);
+    assert!(parsed["PLAIN_VAR"] == PLAIN);
+    assert!(parsed["SECRET_VAR"] == SECURED);
+    assert!(parsed["GLOBAL_VAR"] == "global value");
+    let r = export(false, &["--format", "json"]);
+    let parsed: BTreeMap<String, String> = serde_json::from_slice(&r.out).unwrap();
+    assert!(parsed.len() == 2 && !parsed.contains_key("SECRET_VAR"));
+
+    // --only and --prefix.
+    let r = export(
+        false,
+        &["--format", "json", "--only", "PLAIN_VAR", "--prefix", "P_"],
+    );
+    let parsed: BTreeMap<String, String> = serde_json::from_slice(&r.out).unwrap();
+    assert!(parsed.len() == 1 && parsed["P_PLAIN_VAR"] == PLAIN);
+
+    // A secured name asked for by --only, without --include-secured, is left out, not
+    // missing. A name that does not exist is missing.
+    let r = export(false, &["--only", "SECRET_VAR"]);
+    assert!(r.code == 0 && r.out.is_empty());
+    let r = export(false, &["--only", "SECRET_VAR", "--format", "json"]);
+    assert!(r.code == 0 && r.out == b"{}\n");
+    let r = export(false, &["--only", "SECRET_VAR,NOPE"]);
+    assert!(r.code == 2 && r.out.is_empty());
+    assert!(
+        r.err
+            .contains("not found for repository `web` (no environment): NOPE: check the names")
+    );
+
+    // A narrower context sees the environment's value.
+    let r = seraf_in(
+        dir,
+        &env,
+        false,
+        &[
+            "--repo",
+            "web",
+            "--env",
+            "production",
+            "export",
+            "--only",
+            "PLAIN_VAR",
+        ],
+    );
+    assert!(r.code == 0 && r.out == b"export PLAIN_VAR='production value'\n");
 }

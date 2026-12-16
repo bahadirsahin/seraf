@@ -5,9 +5,12 @@
 //! example) is not forced to load credentials.
 
 pub mod enroll;
+pub mod export;
 pub mod get;
 pub mod ls;
 pub mod renew;
+pub mod run;
+pub mod select;
 pub mod status;
 pub mod unenroll;
 
@@ -45,6 +48,8 @@ pub async fn dispatch(ctx: &mut Ctx<'_>) -> Result<(), Failure> {
         Command::Renew(args) => renew::run(ctx, args).await,
         Command::Unenroll => unenroll::run(ctx).await,
         Command::Get(args) => get::run(ctx, args).await,
+        Command::Run(args) => run::run(ctx, args).await,
+        Command::Export(args) => export::run(ctx, args).await,
         Command::Ls(args) => ls::run(ctx, args).await,
         Command::Status => status::run(ctx).await,
         // No credentials and no server: `prepare` is not called.
