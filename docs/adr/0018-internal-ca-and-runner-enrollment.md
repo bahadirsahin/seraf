@@ -178,7 +178,7 @@ The CLI verifies the server's chain, the server name and the pin before it sends
 - **Copy of the volume:** verifiers are MACs of 160-bit secrets, and the CA key is encrypted. No server TLS key is stored.
 - **Write access to the volume while serafd is stopped:** tokens cannot be forged or retargeted, the CA key cannot be swapped, and the CA cannot be replaced. The rows for access rules, identity status and serials are not yet protected (see Consequences).
 - **Stolen runner key and certificate:** access ends at revocation, which is checked on every request, or within 30 days. Duplicate renewals are detected.
-- **Stolen CA key:** needs the master key. Certificates minted with it are still refused unless their serial is in the table.
+- **Stolen CA key:** needs the master key. Client certificates minted with it are still refused by the server unless their serial is in the table. Server certificates minted with it would pass the runners' pin check, so a thief who can also intercept traffic could serve false values or capture enrollment tokens until the CA is rotated.
 - **Clock errors:** the 1-hour backdating absorbs small skew. NTP is required.
 
 ## Consequences
