@@ -1,0 +1,181 @@
+//! Associated data (AAD) for every encryption, exactly as ADR 0015 specifies.
+//!
+//! Integers are big-endian. `lp8(x)` is one length byte followed by the bytes
+//! of `x`. Every variable-length field is length-prefixed, so the encodings
+//! are unambiguous.
+
+use seraf_core::{Scope, VariableName};
+
+use crate::error::StoreError;
+use crate::kdf::{KDF_ARGON2ID_V19, KdfParams};
+
+/// Version byte of the wrapped-master-key and encrypted-value formats.
+pub(crate) const FORMAT_V1: u8 = 1;
+
+const MASTER_KEY_LABEL: &[u8] = b"seraf/master-key";
+const DATA_KEY_LABEL: &[u8] = b"seraf/data-key";
+const VALUE_LABEL: &[u8] = b"seraf/value";
+const VARIABLE_LABEL: &[u8] = b"variable";
+
+/// Appends `lp8(x)`.
+fn put_lp8(out: &mut Vec<u8>, x: &[u8]) -> Result<(), StoreError> {
+    let len = u8::try_from(x.len()).map_err(|_| StoreError::Integrity)?;
+    out.push(len);
+    out.extend_from_slice(x);
+    Ok(())
+}
+
+/// Scope tag: 1 workspace, 2 repository, 3 deployment. Explicit, never `as u8`.
+pub(crate) const fn scope_tag(scope: Scope) -> u8 {
+    match scope {
+        Scope::Workspace => 1,
+        Scope::Repository => 2,
+        Scope::Deployment => 3,
+    }
+}
+
+/// What identifies a variable value, and so what its ciphertext is bound to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VariableContext<'a> {
+    pub scope: Scope,
+    /// Internal repository id; 0 if none.
+    pub repository_id: u64,
+    /// Internal environment id; 0 if none.
+    pub environment_id: u64,
+    pub secured: bool,
+    pub version: u32,
+    pub name: &'a VariableName,
+}
+
+/// Context bytes of a variable value.
+///
+/// `lp8("variable") | scope (u8) | repository_id (u64) | environment_id (u64)
+/// | secured (u8) | version (u32) | lp8(name)`
+pub(crate) fn variable_context(ctx: &VariableContext<'_>) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::with_capacity(32 + ctx.name.as_str().len());
+    put_lp8(&mut out, VARIABLE_LABEL)?;
+    out.push(scope_tag(ctx.scope));
+    out.extend_from_slice(&ctx.repository_id.to_be_bytes());
+    out.extend_from_slice(&ctx.environment_id.to_be_bytes());
+    out.push(u8::from(ctx.secured));
+    out.extend_from_slice(&ctx.version.to_be_bytes());
+    put_lp8(&mut out, ctx.name.as_str().as_bytes())?;
+    Ok(out)
+}
+
+/// AAD of the wrapped master key.
+///
+/// `lp8("seraf/master-key") | 0x01 | master_key_id (u32) | kdf_algorithm (u8)
+/// | m_KiB (u32) | t (u32) | p (u32) | lp8(salt)`
+pub(crate) fn master_key_aad(
+    master_key_id: u32,
+    params: KdfParams,
+    salt: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::with_capacity(48 + salt.len());
+    put_lp8(&mut out, MASTER_KEY_LABEL)?;
+    out.push(FORMAT_V1);
+    out.extend_from_slice(&master_key_id.to_be_bytes());
+    out.push(KDF_ARGON2ID_V19);
+    out.extend_from_slice(&params.memory_kib().to_be_bytes());
+    out.extend_from_slice(&params.iterations().to_be_bytes());
+    out.extend_from_slice(&params.parallelism().to_be_bytes());
+    put_lp8(&mut out, salt)?;
+    Ok(out)
+}
+
+fn labelled(label: &[u8], master_key_id: u32, context: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::with_capacity(8 + label.len() + context.len());
+    put_lp8(&mut out, label)?;
+    out.push(FORMAT_V1);
+    out.extend_from_slice(&master_key_id.to_be_bytes());
+    out.extend_from_slice(context);
+    Ok(out)
+}
+
+/// AAD of a wrapped data key: `lp8("seraf/data-key") | 0x01 | master_key_id | context`.
+pub(crate) fn data_key_aad(master_key_id: u32, context: &[u8]) -> Result<Vec<u8>, StoreError> {
+    labelled(DATA_KEY_LABEL, master_key_id, context)
+}
+
+/// AAD of a value: `lp8("seraf/value") | 0x01 | master_key_id | context`.
+pub(crate) fn value_aad(master_key_id: u32, context: &[u8]) -> Result<Vec<u8>, StoreError> {
+    labelled(VALUE_LABEL, master_key_id, context)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn name(s: &str) -> VariableName {
+        VariableName::new(s).unwrap()
+    }
+
+    #[test]
+    fn variable_context_bytes_are_exact() {
+        let n = name("DB_PASSWORD");
+        let ctx = variable_context(&VariableContext {
+            scope: Scope::Deployment,
+            repository_id: 0x0102_0304_0506_0708,
+            environment_id: 0x1112_1314_1516_1718,
+            secured: true,
+            version: 0x2122_2324,
+            name: &n,
+        })
+        .unwrap();
+        let mut expected = vec![8];
+        expected.extend_from_slice(b"variable");
+        expected.push(3);
+        expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        expected.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
+        expected.push(1);
+        expected.extend_from_slice(&[0x21, 0x22, 0x23, 0x24]);
+        expected.push(11);
+        expected.extend_from_slice(b"DB_PASSWORD");
+        assert_eq!(ctx, expected);
+    }
+
+    #[test]
+    fn scope_tags_are_fixed() {
+        assert_eq!(scope_tag(Scope::Workspace), 1);
+        assert_eq!(scope_tag(Scope::Repository), 2);
+        assert_eq!(scope_tag(Scope::Deployment), 3);
+    }
+
+    #[test]
+    fn master_key_aad_bytes_are_exact() {
+        let aad = master_key_aad(7, KdfParams::RECOMMENDED, b"0123456789abcdef").unwrap();
+        let mut expected = vec![16];
+        expected.extend_from_slice(b"seraf/master-key");
+        expected.push(1);
+        expected.extend_from_slice(&7_u32.to_be_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&131_072_u32.to_be_bytes());
+        expected.extend_from_slice(&3_u32.to_be_bytes());
+        expected.extend_from_slice(&1_u32.to_be_bytes());
+        expected.push(16);
+        expected.extend_from_slice(b"0123456789abcdef");
+        assert_eq!(aad, expected);
+    }
+
+    #[test]
+    fn data_key_and_value_aad_bytes_are_exact() {
+        let ctx = [0xaa, 0xbb];
+        let mut expected = vec![14];
+        expected.extend_from_slice(b"seraf/data-key");
+        expected.extend_from_slice(&[1, 0, 0, 0, 9, 0xaa, 0xbb]);
+        assert_eq!(data_key_aad(9, &ctx).unwrap(), expected);
+        let mut expected = vec![11];
+        expected.extend_from_slice(b"seraf/value");
+        expected.extend_from_slice(&[1, 0, 0, 0, 9, 0xaa, 0xbb]);
+        assert_eq!(value_aad(9, &ctx).unwrap(), expected);
+    }
+
+    #[test]
+    fn oversized_fields_are_refused_not_truncated() {
+        let salt: [u8; 256] = crate::crypto::random().unwrap();
+        assert!(master_key_aad(1, KdfParams::RECOMMENDED, &salt).is_err());
+        assert!(master_key_aad(1, KdfParams::RECOMMENDED, &salt[..255]).is_ok());
+    }
+}

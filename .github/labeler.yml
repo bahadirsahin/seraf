@@ -7,7 +7,7 @@
       - any-glob-to-any-file: crates/seraf/**
 "area/core":
   - changed-files:
-      - any-glob-to-any-file: crates/seraf-core/**
+      - any-glob-to-any-file: [crates/seraf-core/**, crates/seraf-store/**]
 "area/proto":
   - changed-files:
       - any-glob-to-any-file: [proto/**, crates/seraf-proto/**]
