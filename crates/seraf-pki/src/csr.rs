@@ -1,6 +1,8 @@
 //! Certificate requests: verified, and reduced to the public key they carry.
 
 use rcgen::SubjectPublicKeyInfo;
+use rustls_pki_types::CertificateDer;
+use x509_parser::certificate::X509Certificate;
 use x509_parser::certification_request::X509CertificationRequest;
 use x509_parser::prelude::FromDer;
 use x509_parser::x509::X509Version;
@@ -81,5 +83,23 @@ impl VerifiedCsr {
     #[must_use]
     pub fn public_point(&self) -> &[u8] {
         &self.point
+    }
+
+    /// Whether `cert` carries the same public key as this request.
+    ///
+    /// Used at renewal to tell whether a client reused its key. Public keys
+    /// are not secret, so the comparison need not be constant-time.
+    ///
+    /// # Errors
+    ///
+    /// [`PkiError::InvalidCertificate`] if `cert` is not a parsable certificate.
+    pub fn has_same_key(&self, cert: &CertificateDer<'_>) -> Result<bool, PkiError> {
+        let (rest, x) =
+            X509Certificate::from_der(cert.as_ref()).map_err(|_| PkiError::InvalidCertificate)?;
+        if !rest.is_empty() {
+            return Err(PkiError::InvalidCertificate);
+        }
+        Ok(ec_point(x.public_key())
+            .is_some_and(|(a, p)| a == self.algorithm && p == self.point.as_slice()))
     }
 }

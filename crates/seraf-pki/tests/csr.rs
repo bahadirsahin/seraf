@@ -289,3 +289,38 @@ fn everything_but_the_key_in_a_request_is_ignored() {
         key.public_key_raw()
     );
 }
+
+#[test]
+fn has_same_key_compares_the_public_key() {
+    let ca = new_ca();
+    for alg in ALGS {
+        let key = ClientKey::generate_with(alg).unwrap();
+        let (cert, _) = issue(&ca, &key, IdentityKind::Runner, t(T0));
+        assert_eq!(verified(&key).has_same_key(&cert.der), Ok(true));
+
+        let other = ClientKey::generate_with(alg).unwrap();
+        assert_eq!(verified(&other).has_same_key(&cert.der), Ok(false));
+    }
+    // A key on the other curve is never the same key.
+    let p384 = ClientKey::generate_with(ClientKeyAlgorithm::P384).unwrap();
+    let p256 = ClientKey::generate_with(ClientKeyAlgorithm::P256).unwrap();
+    let (cert, _) = issue(&ca, &p384, IdentityKind::Runner, t(T0));
+    assert_eq!(verified(&p256).has_same_key(&cert.der), Ok(false));
+    // The CA certificate's key is not the client's.
+    assert_eq!(
+        verified(&p384).has_same_key(ca.certificate().der()),
+        Ok(false)
+    );
+    // Garbage and trailing bytes are errors, not "different key".
+    let garbage = seraf_pki::CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x01]);
+    assert_eq!(
+        verified(&p384).has_same_key(&garbage),
+        Err(PkiError::InvalidCertificate)
+    );
+    let mut trailing = cert.der.as_ref().to_vec();
+    trailing.push(0);
+    assert_eq!(
+        verified(&p384).has_same_key(&seraf_pki::CertificateDer::from(trailing)),
+        Err(PkiError::InvalidCertificate)
+    );
+}

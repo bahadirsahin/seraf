@@ -556,14 +556,16 @@ mod tests {
         let s = n.token.to_text().expose_secret().to_owned();
         let upper_body = format!("seraf_enr_{}", s[10..].to_lowercase());
         let confusable = format!("seraf_enr_{}", s[10..].replace('0', "O").replace('1', "l"));
-        for text in [
+        let cases = [
             format!("{s}\n"),
             format!("  {s}\r\n"),
             upper_body,
             confusable,
-        ] {
+        ];
+        for (i, text) in cases.iter().enumerate() {
             let p = EnrollmentToken::parse(text.as_bytes()).unwrap();
-            assert_eq!(p.id(), n.token.id(), "{text}");
+            // Name the case by index: a failing test must not print a token.
+            assert_eq!(p.id(), n.token.id(), "case {i}");
         }
     }
 
@@ -600,12 +602,12 @@ mod tests {
                 TokenError::InvalidCharacter { position: 14 },
             ),
         ];
-        for (input, want) in cases {
+        for (i, (input, want)) in cases.iter().enumerate() {
+            // Name the case by index: a failing test must not print a token.
             assert_eq!(
-                EnrollmentToken::parse(&input).unwrap_err(),
-                want,
-                "{}",
-                String::from_utf8_lossy(&input)
+                EnrollmentToken::parse(input).unwrap_err(),
+                *want,
+                "case {i}"
             );
         }
     }
