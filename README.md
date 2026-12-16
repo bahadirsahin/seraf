@@ -1,63 +1,378 @@
-# seraf
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seraf-logo-dark.svg">
+  <img src="docs/assets/seraf-logo.svg" alt="seraf" width="380">
+</picture>
+
+### Self-hosted. Sealed. Secret.
+
+Secrets and config for CI runners, fetched on demand over mutual TLS from one hardened container.
 
 [![CI](https://github.com/bahadirsahin/seraf/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bahadirsahin/seraf/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/bahadirsahin/seraf/badge)](https://scorecard.dev/viewer/?uri=github.com/bahadirsahin/seraf)
+[![Release](https://img.shields.io/github/v/release/bahadirsahin/seraf?include_prereleases)](https://github.com/bahadirsahin/seraf/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**Self-hosted secrets and config server for CI runners.**
-Replace plaintext env files on your Linux runners with values fetched on demand, over mutual TLS, from a single hardened container.
+[Quick start →](#quick-start)
+
+</div>
 
 > [!WARNING]
-> **Pre-alpha: nothing works yet.** The design is settled and implementation has just started.
-> Don't use Seraf for real secrets until `v0.1.0` is released.
+> **Pre-1.0 software.** The storage format and the API can still change between 0.x releases, and the code has not had an outside security review yet. Read the [security model](#security-model) and the [status](#status-and-roadmap) before you trust it with real secrets.
 
-## How it will work
+<!-- RECHECK: written against main at 28ecdc1 plus ADR 0021 / docs/release.md (PR #33, #34, not merged when this was drafted). Re-check every command in "Quick start" and "Install" against the merged docs/release.md and scripts/run.sh.in. The `seraf` CLI is not implemented on main yet: everything marked RECHECK(M2) must be verified against the real CLI. -->
 
-```bash
-# once per runner: enroll with a one-time token created in the admin UI
-# (the token is typed at a prompt, never passed as an argument)
-sudo seraf enroll --server seraf.internal:8443 --ca-fingerprint sha256:AB12…9F --name runner-01
+-----
 
-# in pipelines: read a value, or run a command with variables injected
-seraf get DB_PASSWORD
-seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh
-```
+## What is seraf?
 
-- **`serafd`**: one container with the database, the gRPC API for runners and the admin UI. Values are encrypted at rest (AES-256-GCM, envelope encryption) and the server starts **sealed** until an operator unseals it.
-- **`seraf`**: a static CLI for runners. Each runner authenticates with its own client certificate.
-- **Variables** have flat names such as `CRED_1`, global, repository and environment scopes, and a *secured* flag for credentials. Plain configuration values live next to secrets.
-- **Admin UI** is reachable only through an SSH tunnel. Admin users are created from inside the container, never from the UI, and must use TOTP.
+CI runners often keep credentials in plaintext env files on disk. seraf replaces those files:
 
-## Project layout
+- You enter each value **once**, on the server.
+- A runner **fetches** the values a job needs, **when** the job needs them, and keeps them off disk.
+- Everything is **encrypted at rest**, and the server starts **sealed**: nothing can be read until an operator unseals it.
 
-| Path | What it is |
+It has two programs:
+
+| Program | Where it runs | What it does |
+|---|---|---|
+| `serafd` | One container | Stores variables, encrypted, in SQLite. Serves them to enrolled runners over gRPC with mutual TLS |
+| `seraf` | Each runner | Static CLI. Enrolls the runner, then reads variables for the current job |
+
+Variables are plain configuration or **secured** credentials, and live in three scopes (the most specific wins):
+
+| Scope | Visible to |
 |---|---|
-| `crates/serafd` | Server daemon |
-| `crates/seraf` | Runner CLI |
-| `crates/seraf-core` | Shared types (variable names, scopes) |
-| `crates/seraf-store` | Encrypted store: keystore, key hierarchy and SQLite layer |
-| `crates/seraf-proto` | gRPC API (`proto/seraf/v1`) |
-| `docker` | Container image (`Dockerfile`), see [docs/container.md](docs/container.md) |
-| `scripts` | Helper scripts (image build, commit check) |
-| `docs/operations.md` | Running `serafd`: init, unseal, status, exit codes |
-| `docs/adr` | Architecture decision records |
+| global | every repository and environment |
+| repository | one repository, all its environments |
+| environment | one environment of one repository (for example `production`) |
 
-## Development
+A secured value is write-only: it can be replaced but never shown again. What a runner may read is decided on the server by its **identity** and the **rules** you give it, not by what the job claims.
 
-Requires [rustup](https://rustup.rs) (the toolchain is pinned in `rust-toolchain.toml`), [just](https://just.systems) and Docker. The container image is described in [docs/container.md](docs/container.md).
+-----
+
+## Quick start
+
+You need a Linux host with Docker, [cosign](https://github.com/sigstore/cosign/releases) 3 or newer, and `curl`. Nothing below pipes a download into a shell: every file is verified before you use it. The full details are in [docs/release.md](docs/release.md).
+
+**1. Download and verify the release.** Pick the version, then fetch three files from its [release page](https://github.com/bahadirsahin/seraf/releases):
 
 ```bash
-just setup   # install git hooks (prek)
-just check   # everything CI runs: fmt, clippy, tests, deny, machete, typos, workflow lint,
-             # image lint, build, smoke test and scan (needs Docker)
+VERSION=0.1.0   # RECHECK: first published version
+BASE=https://github.com/bahadirsahin/seraf/releases/download/v$VERSION
+curl -fLO "$BASE/SHA256SUMS"
+curl -fLO "$BASE/SHA256SUMS.sigstore.json"
+curl -fLO "$BASE/run.sh"
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for branching, commit and pull request conventions.
+`SHA256SUMS` is signed by this repository's release workflow. Check the signature against the **exact** identity of the version you asked for, so an older signed release cannot be swapped in:
 
-## Security
+```bash
+cosign verify-blob SHA256SUMS \
+  --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/bahadirsahin/seraf/.github/workflows/release.yml@refs/tags/v$VERSION" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-trigger push
+```
 
-Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+It must print `Verified OK`. If it fails, stop. Then check `run.sh` against the signed list:
+
+```bash
+grep ' run.sh$' SHA256SUMS | sha256sum -c -     # macOS: shasum -a 256 -c -
+```
+
+**2. Deploy the image.** `run.sh` is rendered for this release only (version, commit, image digest and CLI hashes are fixed inside it). Read it, then run it. It verifies the image signature with cosign, pulls the image **by digest**, and starts the container with the [hardened settings](docs/container.md):
+
+```bash
+bash run.sh verify    # checks everything, changes nothing
+bash run.sh deploy
+```
+
+**3. Create the encrypted store.** It asks for a passphrase twice, then shows a **recovery key** once. Write the key down and keep it away from the server:
+
+```bash
+docker exec -it serafd /serafd init
+```
+
+After every restart the server is sealed. Unseal it with `docker exec -it serafd /serafd unseal`.
+
+**4. Add a variable and a runner.** Values are typed at the terminal or piped on stdin, never passed as arguments:
+
+```bash
+docker exec -it serafd /serafd var set --repo myapp --env production --create DB_PASSWORD
+docker exec serafd /serafd identity add runner-01
+docker exec serafd /serafd rule add runner-01 --repo myapp --env production
+docker exec serafd /serafd token create runner-01
+```
+
+`token create` prints a one-time enrollment token **once**, the server's CA pin, and the `seraf enroll` line to run on the runner.
+
+**5. Install the CLI and enroll the runner** (on the runner):
+
+```bash
+bash run.sh install-cli --dest /usr/local/bin
+sudo seraf enroll --server <server>:8443 --ca-pin <pin>      # RECHECK(M2): flags and prompts
+seraf get DB_PASSWORD                                        # RECHECK(M2)
+```
+
+<!-- RECHECK(M2): `seraf` is only a version stub on main. Replace this step with real commands and real output once the CLI ships. -->
+
+-----
+
+## Usage
+
+### On the server
+
+Everything runs inside the container with `docker exec`. These commands exist today; see [docs/operations.md](docs/operations.md) for all of them, exit codes and the recovery key.
+
+| I want to… | Command |
+|---|---|
+| create the store (first start only) | `docker exec -it serafd /serafd init` |
+| unseal after a restart | `docker exec -it serafd /serafd unseal` |
+| see the seal state (`uninitialized`, `sealed`, `unsealed`) | `docker exec serafd /serafd status` |
+| set a variable (value typed twice, never shown) | `docker exec -it serafd /serafd var set --repo myapp --env production DB_PASSWORD` |
+| read a value from stdin | `… \| docker exec -i serafd /serafd var set --repo myapp --stdin TLS_KEY` |
+| list variables (names and metadata, never values) | `docker exec serafd /serafd var ls --repo myapp` |
+| add a runner, and say what it may read | `docker exec serafd /serafd identity add runner-01` then `rule add runner-01 --repo myapp` |
+| create a one-time enrollment token | `docker exec serafd /serafd token create runner-01` |
+| change the passphrase | `docker exec -it serafd /serafd passphrase change` |
+| use the recovery key after losing the passphrase | `docker exec -it serafd /serafd unseal --recovery` |
+
+Passphrases, recovery keys and values are read from the terminal or stdin only, never from arguments, environment variables or files.
+
+### On a runner
+
+<!-- RECHECK(M2): the whole table. The CLI is planned; do not show output until it exists. -->
+
+| I want to… | Command |
+|---|---|
+| read one value | `seraf get DB_PASSWORD` |
+| pipe a secret into another tool | `seraf get REGISTRY_TOKEN \| docker login -u ci --password-stdin registry.example.com` |
+| run a command with the variables as env vars | `seraf run -- ./deploy.sh` |
+| run with only some variables | `seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh` |
+| list the names this job can read (never the values) | `seraf ls` |
+| check the connection and the certificate | `seraf status` |
+| renew the runner certificate | `sudo seraf renew` |
+
+The repository and environment of a job are detected from the CI platform when possible. Otherwise they come from flags, `SERAF_*` variables or `client.toml`. Detected values only select among the variables the runner is already allowed to read. They never grant access.
+
+-----
+
+## CI snippets
+
+<!-- RECHECK(M2): run both snippets on a real runner of each platform. -->
+
+seraf supports two platforms equally: **Bitbucket Pipelines** and **GitHub Actions**. Both use self-hosted Linux runners with `seraf` installed and enrolled.
+
+<table>
+<tr>
+<th>Bitbucket Pipelines</th>
+<th>GitHub Actions</th>
+</tr>
+<tr>
+<td>
+
+```yaml
+pipelines:
+  branches:
+    main:
+      - step:
+          name: Deploy
+          deployment: production
+          runs-on:
+            - self.hosted
+            - linux
+          script:
+            - seraf run -- ./deploy.sh
+```
+
+</td>
+<td>
+
+```yaml
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux]
+    env:
+      SERAF_ENV: production
+    steps:
+      - uses: actions/checkout@v4
+      - run: seraf run -- ./deploy.sh
+```
+
+</td>
+</tr>
+<tr>
+<td>
+
+Repository and environment come from `BITBUCKET_REPO_SLUG` and `BITBUCKET_DEPLOYMENT_ENVIRONMENT`.
+
+</td>
+<td>
+
+The repository comes from `GITHUB_REPOSITORY`. GitHub sets no variable for the job's environment name, so pass it with `SERAF_ENV` (or `--env`).
+
+</td>
+</tr>
+</table>
+
+`seraf run` puts the values in the environment of the command it starts, not in the calling shell.
+
+-----
+
+## Install
+
+### Server: container image
+
+The image is distroless, runs as a non-root user, and is signed with [Sigstore](https://www.sigstore.dev) (keyless).
+
+| Registry | Image |
+|---|---|
+| Docker Hub | `docker.io/bahadirsahin/serafd` |
+| GitHub Container Registry | `ghcr.io/bahadirsahin/serafd` |
+
+Both carry the same multi-arch build (amd64 and arm64) with the same digest. Tags are `X.Y.Z` and `X.Y`; there is no `latest`. **Pull by digest.** `run.sh deploy` does this for you after checking the signature. To check by hand, use the digest from the release notes:
+
+```bash
+cosign verify docker.io/bahadirsahin/serafd@sha256:<digest> \
+  --certificate-identity "https://github.com/bahadirsahin/seraf/.github/workflows/release.yml@refs/tags/v$VERSION" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-trigger push
+```
+
+<details>
+<summary><b>Run the container yourself (hardened settings)</b></summary>
+
+Prefer `run.sh deploy`: it uses the same flags and refuses an unverified image. By hand, with `IMAGE` set to the verified `image@sha256:<digest>`:
+
+```bash
+docker run -d \
+  --name serafd \
+  --restart unless-stopped \
+  --read-only \
+  --user 65532:65532 \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --tmpfs /run:rw,noexec,nosuid,size=1m,mode=0700,uid=65532,gid=65532 \
+  --tmpfs /tmp:rw,noexec,nosuid,size=8m,mode=0700,uid=65532,gid=65532 \
+  --pids-limit 256 \
+  --memory 256m --memory-swap 256m \
+  --ulimit core=0 \
+  -p 8443:8443 \
+  -v serafd-data:/data \
+  "$IMAGE"
+```
+
+Every flag is explained in [docs/container.md](docs/container.md).
+
+</details>
+
+### Runner: CLI
+
+| Platform | Archive |
+|---|---|
+| Linux x86_64 | `seraf-X.Y.Z-x86_64-linux.tar.gz` |
+| Linux aarch64 | `seraf-X.Y.Z-aarch64-linux.tar.gz` |
+| macOS Apple silicon | `seraf-X.Y.Z-aarch64-macos.tar.gz` |
+| macOS Intel | `seraf-X.Y.Z-x86_64-macos.tar.gz` |
+
+They are on the [GitHub Releases](https://github.com/bahadirsahin/seraf/releases) page with `SHA256SUMS`, its signature, SBOMs and build provenance. The simplest safe way is `bash run.sh install-cli`, which checks the archive against a hash fixed in the verified script. There is no install script to pipe into a shell, and no self-update.
+
+<details>
+<summary><b>Verify and install by hand, and the macOS quarantine step</b></summary>
+
+After verifying `SHA256SUMS` (Quick start, step 1), download the archive for your platform and check it:
+
+```bash
+curl -fLO "$BASE/seraf-$VERSION-x86_64-linux.tar.gz"
+grep " seraf-$VERSION-x86_64-linux.tar.gz\$" SHA256SUMS | sha256sum -c -
+tar -xzf "seraf-$VERSION-x86_64-linux.tar.gz"
+sudo install -m 0755 "seraf-$VERSION-x86_64-linux/seraf" /usr/local/bin/seraf
+```
+
+The macOS binaries are ad-hoc signed, not notarized. If you downloaded the archive with a browser, remove the quarantine mark once, after verifying it:
+
+```bash
+xattr -d com.apple.quarantine "./seraf-$VERSION-aarch64-macos/seraf"
+```
+
+GitHub build attestations can also be checked with `gh attestation verify`; see [docs/release.md](docs/release.md).
+
+</details>
+
+-----
+
+## How it works
+
+```mermaid
+flowchart LR
+    R["CI job<br/>(runner with seraf)"] -- "gRPC over mTLS<br/>client certificate per runner" --> S["serafd<br/>(one container)"]
+    S --> D[("SQLite<br/>values encrypted<br/>AES-256-GCM")]
+    A["Operator"] -- "docker exec:<br/>init · unseal · var · token" --> S
+```
+
+1. An operator creates the store with a passphrase. A random master key is generated and wrapped by a key derived from the passphrase (Argon2id). The recovery key is a second way to unwrap it.
+2. Each value is encrypted with its own data key, which is wrapped by the master key. The ciphertext is bound to the variable's scope, name and version, so swapped or renamed rows are detected.
+3. The master key lives only in memory. A restart seals the server until an operator unseals it.
+4. Each runner enrolls once with a one-time token and gets its own client certificate from the server's internal CA. Every request is authenticated with it, and the server decides what the runner may read.
+
+-----
+
+## Security model
+
+- Values are encrypted at rest. The server is **sealed** until an operator unseals it from inside the container, with a passphrase read only from the terminal.
+- Runners authenticate with their own client certificates (mutual TLS).
+- Admin users are created only from inside the container, and the admin UI is reachable only through an SSH tunnel.
+- The image is distroless and non-root, with a read-only root filesystem and no shell. Releases are signed keylessly with Sigstore and carry an SBOM and build provenance.
+- seraf does **not** defend against root on the server host, root on a runner, or the memory of an unsealed server. See the scope in [SECURITY.md](SECURITY.md).
+
+Design decisions are recorded as [architecture decision records](docs/adr/README.md). The most relevant ones:
+
+| ADR | Topic |
+|---|---|
+| [0003](docs/adr/0003-grpc-over-mutual-tls-for-the-runner-api.md) | gRPC over mutual TLS |
+| [0005](docs/adr/0005-envelope-encryption-sealed-on-start-unsealed-from-the-container.md) | Envelope encryption, sealed on start |
+| [0009](docs/adr/0009-runner-enrollment-with-one-time-tokens.md) | Runner enrollment with one-time tokens |
+| [0010](docs/adr/0010-a-cli-for-runners-secrets-stay-out-of-argv-and-files.md) | Secrets stay out of argv and files |
+| [0015](docs/adr/0015-encrypted-store-key-hierarchy-and-database-layout.md) | Key hierarchy and database layout |
+| [0016](docs/adr/0016-recovery-key-for-the-encrypted-store.md) | Recovery key |
+| [0017](docs/adr/0017-ci-neutral-variables-scopes-and-platform-presets.md) | Variables, scopes and platform presets |
+| [0018](docs/adr/0018-internal-ca-and-runner-enrollment.md) | Internal CA and runner enrollment |
+| [0021](docs/adr/0021-release-and-supply-chain.md) | Release and supply chain |
+
+Found a vulnerability? Please report it **privately**, as described in [SECURITY.md](SECURITY.md).
+
+-----
+
+## Status and roadmap
+
+seraf is pre-1.0.
+
+| Milestone | Delivers | State |
+|---|---|---|
+| M1 | Encrypted store, `init` / `unseal` / `seal` / `status`, recovery key, `var` commands | done |
+| M2 | Internal CA, identities, rules and enrollment tokens, mTLS server, the `seraf` CLI | in progress |
+| M3 · **v0.1.0** | First signed release, backup and restore, command-line management of variables | in progress |
+| M4 · v0.2.0 | Admin UI | planned |
+| M5 · v0.3.0 | Hardening, fuzzing, reproducible builds | planned |
+| M6 · **v1.0.0** | Stable API and storage format, generic OIDC job tokens for Bitbucket Pipelines and GitHub Actions, outside security review | planned |
+
+<!-- RECHECK: update the State column on the day v0.1.0 is tagged. -->
+
+-----
+
+## Contributing
+
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first for branching, commit and pull request conventions, and the [code of conduct](CODE_OF_CONDUCT.md). To build and test locally you need [rustup](https://rustup.rs), [just](https://just.systems) and Docker:
+
+```bash
+just setup   # install git hooks
+just check   # everything CI runs
+```
+
+-----
 
 ## License
 
-[Apache-2.0](LICENSE)
+Apache-2.0. See [LICENSE](LICENSE).
