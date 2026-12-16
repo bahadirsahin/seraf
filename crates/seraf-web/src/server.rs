@@ -15,6 +15,9 @@ use tokio::sync::Semaphore;
 use tower::limit::GlobalConcurrencyLimitLayer;
 
 use crate::guard::{self, BODY_LIMIT, CONCURRENCY};
+
+/// Consecutive accept failures (about 5 minutes at the 1 s backoff) before `serve` gives up.
+const MAX_ACCEPT_FAILURES: u32 = 300;
 use crate::pages;
 use crate::peer::PeerInfo;
 use crate::state::AppState;
@@ -109,8 +112,12 @@ pub async fn serve_with(
     let app = router(state);
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     let graceful = GracefulShutdown::new();
+    let mut conns = tokio::task::JoinSet::new();
+    let mut failures: u32 = 0;
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
+        // Reap finished connection tasks so the set does not grow.
+        while conns.try_join_next().is_some() {}
         // A slot is taken before accepting, so a full server leaves new clients in the backlog.
         let permit = tokio::select! {
             () = &mut shutdown => break,
@@ -122,10 +129,24 @@ pub async fn serve_with(
         let (stream, _) = tokio::select! {
             () = &mut shutdown => break,
             r = listener.accept() => match r {
-                Ok(c) => c,
+                Ok(c) => {
+                    failures = 0;
+                    c
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "accept failed");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    // Log the first error of a run, back off up to 1 s, and give up
+                    // after a long run so the caller notices a broken listener.
+                    if failures == 0 {
+                        tracing::warn!(error = %e, "accept failed");
+                    }
+                    failures += 1;
+                    if failures >= MAX_ACCEPT_FAILURES {
+                        drop(listener);
+                        conns.abort_all();
+                        return Err(e);
+                    }
+                    let backoff = 50u64.saturating_mul(1 << failures.min(5)).min(1000);
+                    tokio::time::sleep(Duration::from_millis(backoff)).await;
                     continue;
                 }
             },
@@ -146,7 +167,7 @@ pub async fn serve_with(
         http.timer(TokioTimer::new())
             .header_read_timeout(limits.header_timeout);
         let conn = graceful.watch(http.serve_connection(TokioIo::new(stream), svc));
-        tokio::spawn(async move {
+        conns.spawn(async move {
             let _permit = permit;
             let _ = conn.await;
         });
@@ -154,5 +175,8 @@ pub async fn serve_with(
     // Stop accepting, then give open requests a limited time.
     drop(listener);
     let _ = tokio::time::timeout(limits.shutdown_grace, graceful.shutdown()).await;
+    // Connections still open after the grace period must not outlive the server.
+    conns.abort_all();
+    while conns.join_next().await.is_some() {}
     Ok(())
 }
