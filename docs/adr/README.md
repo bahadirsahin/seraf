@@ -18,4 +18,5 @@ Each file records one decision: the context, what was decided and what follows f
 | [0012](0012-repository-practices.md) | Repository practices | Accepted |
 | [0013](0013-release-tags-are-created-locally-and-signed.md) | Release tags are created locally and signed | Accepted |
 | [0014](0014-container-image-build.md) | Container image build: native per-architecture builds on Alpine | Accepted |
-| [0015](0015-encrypted-store-key-hierarchy-and-database-layout.md) | Encrypted store: key hierarchy, sealing and database layout | Accepted |
+| [0015](0015-encrypted-store-key-hierarchy-and-database-layout.md) | Encrypted store: key hierarchy, sealing and database layout | Accepted (amended by 0016) |
+| [0016](0016-recovery-key-for-the-encrypted-store.md) | Recovery key for the encrypted store | Accepted |

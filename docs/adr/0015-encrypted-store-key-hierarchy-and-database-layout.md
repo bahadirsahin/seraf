@@ -1,6 +1,6 @@
 # 15. Encrypted store: key hierarchy, sealing and database layout
 
-- Status: Accepted (amends ADR 0005)
+- Status: Accepted (amends ADR 0005); recovery key added by [ADR 0016](0016-recovery-key-for-the-encrypted-store.md)
 - Date: 2026-12-16
 
 ## Context
