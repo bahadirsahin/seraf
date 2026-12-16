@@ -225,7 +225,9 @@ fn securing_a_variable_reencrypts_its_whole_history() {
 
 fn reopen_new(path: &std::path::Path) -> Store {
     let store = Store::open(path).unwrap();
-    store.initialize(&pass(), common::params()).unwrap();
+    store
+        .initialize(&pass(), &common::recovery(), common::params())
+        .unwrap();
     store
 }
 
@@ -366,7 +368,9 @@ fn ensure_is_idempotent_and_environments_are_per_repository() {
 fn a_target_of_a_missing_repository_is_a_database_error() {
     let store = unsealed();
     let other = Store::open_in_memory().unwrap();
-    other.initialize(&pass(), common::params()).unwrap();
+    other
+        .initialize(&pass(), &common::recovery(), common::params())
+        .unwrap();
     // Ids are only meaningful in their own store; id 1 does not exist here.
     let foreign = other.ensure_repository(&slug("x")).unwrap();
     let r = store.set_variable(
@@ -580,6 +584,10 @@ fn proptest_values_roundtrip_through_the_store() {
     let store = unsealed();
     let (repo, dep) = targets(&store);
     let all = [Target::Workspace, repo, dep];
+    // The store is shared by all cases, so each case gets its own name: a
+    // generated name that repeats would otherwise hit `CannotUnsecure` when a
+    // secured variable is set again as plain.
+    let case = std::cell::Cell::new(0_usize);
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(64));
     runner
         .run(
@@ -591,7 +599,8 @@ fn proptest_values_roundtrip_through_the_store() {
             ),
             |(text, which, secured, n)| {
                 let target = &all[which];
-                let n = name(&n);
+                case.set(case.get() + 1);
+                let n = name(&format!("{n}_{}", case.get()));
                 let v = store
                     .set_variable(target, &n, &val(&text), secured)
                     .unwrap();

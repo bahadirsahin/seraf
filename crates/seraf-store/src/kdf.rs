@@ -1,6 +1,10 @@
 //! Argon2id key derivation: passphrase to key-encryption key (KEK) and check value.
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
+use blake2::Blake2bMac512;
+use blake2::digest::array::Array;
+use blake2::digest::typenum::U64;
+use blake2::digest::{FixedOutput, KeyInit, Update};
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -146,6 +150,38 @@ pub(crate) fn derive_kek(
             blocks.as_mut_slice(),
         )
         .map_err(|_| StoreError::KeystoreCorrupt)?;
+    Ok(Kek { parts })
+}
+
+const RECOVERY_KEK_LABEL: &[u8] = b"seraf/recovery-kek";
+
+/// Keyed BLAKE2b-512 as a PRF: `BLAKE2b-512(key, lp8(label) | 0x01)`.
+///
+/// `out` receives the 64 output bytes directly, so no un-zeroized copy is left.
+pub(crate) fn blake2b_prf(
+    key: &[u8; 32],
+    label: &[u8],
+    out: &mut [u8; 64],
+) -> Result<(), StoreError> {
+    let label_len = u8::try_from(label.len()).map_err(|_| StoreError::Integrity)?;
+    let mut mac = Blake2bMac512::new_from_slice(key).map_err(|_| StoreError::Integrity)?;
+    mac.update(&[label_len]);
+    mac.update(label);
+    mac.update(&[0x01]);
+    let out: &mut Array<u8, U64> = out.into();
+    mac.finalize_into(out);
+    Ok(())
+}
+
+/// Derives the recovery KEK and check value from the recovery key (ADR 0016).
+pub(crate) fn derive_recovery_kek(key: &[u8; 32]) -> Result<Kek, StoreError> {
+    let mut parts = SecretBox::new(Box::new([[0_u8; 32]; 2]));
+    let out: &mut [u8; 64] = parts
+        .expose_secret_mut()
+        .as_flattened_mut()
+        .try_into()
+        .map_err(|_| StoreError::Integrity)?;
+    blake2b_prf(key, RECOVERY_KEK_LABEL, out)?;
     Ok(Kek { parts })
 }
 

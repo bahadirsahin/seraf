@@ -1,20 +1,25 @@
 //! Seraf's encrypted store: key hierarchy, sealing and the SQLite database layer.
 //!
-//! See ADR 0015 for the design and the normative byte formats. This crate is
+//! See ADR 0015 for the design and the normative byte formats, and ADR 0016
+//! for the recovery key and the audit log. This crate is
 //! used only by the server (`serafd`); the runner CLI never links it.
 
 mod aad;
+mod audit;
 mod crypto;
 mod db;
 mod error;
 mod kdf;
 mod keystore;
 mod passphrase;
+mod recovery;
 mod store;
 mod variables;
 
+pub use audit::{AuditEvent, AuditOutcome};
 pub use error::StoreError;
 pub use kdf::KdfParams;
 pub use passphrase::{Passphrase, PassphraseError};
-pub use store::{SealState, Store};
+pub use recovery::{RecoveryKey, RecoveryKeyError, RecoveryKeyId, RecoveryKeyText};
+pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
 pub use variables::{EnvironmentId, RepositoryId, Target, Variable, VariableInfo};

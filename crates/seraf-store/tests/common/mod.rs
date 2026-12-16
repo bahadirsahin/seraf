@@ -6,13 +6,18 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
-use seraf_store::{KdfParams, Passphrase, Store};
+use seraf_store::{KdfParams, Passphrase, RecoveryKey, Store};
 use tempfile::TempDir;
 
 pub const PASS: &str = "correct horse battery staple";
 
 pub fn pass() -> Passphrase {
     Passphrase::from_bytes(PASS.as_bytes()).unwrap()
+}
+
+/// A fresh random recovery key.
+pub fn recovery() -> RecoveryKey {
+    RecoveryKey::generate().unwrap()
 }
 
 pub fn params() -> KdfParams {
@@ -38,7 +43,7 @@ pub fn val(s: &str) -> SecretValue {
 /// An initialized, unsealed in-memory store.
 pub fn unsealed() -> Store {
     let store = Store::open_in_memory().unwrap();
-    store.initialize(&pass(), params()).unwrap();
+    store.initialize(&pass(), &recovery(), params()).unwrap();
     store
 }
 

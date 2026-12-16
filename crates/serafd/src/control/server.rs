@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use seraf_store::{KdfParams, Passphrase, SealState, Store, StoreError};
+use seraf_store::{KdfParams, Passphrase, RecoveryKey, SealState, Store, StoreError};
 use tracing::{debug, error, info, warn};
 
 use super::peer::{PeerCred, is_authorized, own_euid, peer_cred};
@@ -234,7 +234,12 @@ pub(crate) fn dispatch(store: &Store, kdf: KdfParams, req: Request) -> Response 
         Request::Init(raw) => respond(
             Passphrase::from_bytes(&raw)
                 .map_err(StoreError::from)
-                .and_then(|p| store.initialize(&p, kdf))
+                .and_then(|p| {
+                    // TODO(ADR 0016 PR3): the client generates the recovery key, shows it
+                    // and sends it in the `init` request. Until then it is discarded.
+                    let recovery = RecoveryKey::generate()?;
+                    store.initialize(&p, &recovery, kdf)
+                })
                 .map(|()| "initialized and unsealed"),
         ),
         Request::Unseal(raw) => respond(

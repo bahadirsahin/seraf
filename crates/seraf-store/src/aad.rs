@@ -13,6 +13,7 @@ use crate::kdf::{KDF_ARGON2ID_V19, KdfParams};
 pub(crate) const FORMAT_V1: u8 = 1;
 
 const MASTER_KEY_LABEL: &[u8] = b"seraf/master-key";
+const RECOVERY_WRAP_LABEL: &[u8] = b"seraf/recovery-wrap";
 const DATA_KEY_LABEL: &[u8] = b"seraf/data-key";
 const VALUE_LABEL: &[u8] = b"seraf/value";
 const VARIABLE_LABEL: &[u8] = b"variable";
@@ -101,6 +102,11 @@ fn labelled(label: &[u8], master_key_id: u32, context: &[u8]) -> Result<Vec<u8>,
     out.extend_from_slice(&master_key_id.to_be_bytes());
     out.extend_from_slice(context);
     Ok(out)
+}
+
+/// AAD of the recovery-wrapped master key: `lp8("seraf/recovery-wrap") | 0x01 | master_key_id (u32)`.
+pub(crate) fn recovery_wrap_aad(master_key_id: u32) -> Result<Vec<u8>, StoreError> {
+    labelled(RECOVERY_WRAP_LABEL, master_key_id, &[])
 }
 
 /// AAD of a wrapped data key: `lp8("seraf/data-key") | 0x01 | master_key_id | context`.
@@ -198,6 +204,24 @@ mod tests {
         expected.push(16);
         expected.extend_from_slice(b"0123456789abcdef");
         assert_eq!(aad, expected);
+    }
+
+    #[test]
+    fn recovery_wrap_aad_bytes_are_exact() {
+        let mut expected = vec![19];
+        expected.extend_from_slice(b"seraf/recovery-wrap");
+        expected.push(1);
+        expected.extend_from_slice(&1_u32.to_be_bytes());
+        assert_eq!(expected.len(), 25);
+        assert_eq!(
+            expected,
+            [
+                0x13, 0x73, 0x65, 0x72, 0x61, 0x66, 0x2f, 0x72, 0x65, 0x63, 0x6f, 0x76, 0x65, 0x72,
+                0x79, 0x2d, 0x77, 0x72, 0x61, 0x70, 0x01, 0x00, 0x00, 0x00, 0x01
+            ]
+        );
+        assert_eq!(recovery_wrap_aad(1).unwrap(), expected);
+        assert_ne!(recovery_wrap_aad(2).unwrap(), expected);
     }
 
     #[test]

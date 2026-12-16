@@ -6,13 +6,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
 use rusqlite::Connection;
-use seraf_store::{KdfParams, Passphrase, PassphraseError, SealState, Store, StoreError};
+use seraf_store::{
+    KdfParams, Passphrase, PassphraseError, RecoveryKey, SealState, Store, StoreError,
+};
 use tempfile::TempDir;
 
 const PASS: &str = "correct horse battery staple";
 
 fn pass(s: &str) -> Passphrase {
     Passphrase::from_bytes(s.as_bytes()).unwrap()
+}
+
+fn recovery() -> RecoveryKey {
+    RecoveryKey::generate().unwrap()
 }
 
 fn params() -> KdfParams {
@@ -28,7 +34,9 @@ fn new_db() -> (TempDir, PathBuf) {
 fn initialized() -> (TempDir, PathBuf) {
     let (dir, path) = new_db();
     let store = Store::open(&path).unwrap();
-    store.initialize(&pass(PASS), params()).unwrap();
+    store
+        .initialize(&pass(PASS), &recovery(), params())
+        .unwrap();
     drop(store);
     (dir, path)
 }
@@ -49,7 +57,9 @@ fn full_lifecycle() {
     let (_dir, path) = new_db();
     let store = Store::open(&path).unwrap();
     assert_eq!(store.state(), SealState::Uninitialized);
-    store.initialize(&pass(PASS), params()).unwrap();
+    store
+        .initialize(&pass(PASS), &recovery(), params())
+        .unwrap();
     assert_eq!(store.state(), SealState::Unsealed);
     drop(store);
 
@@ -85,7 +95,7 @@ fn unseal_accepts_nfd_and_nfc_forms_alike() {
     let (_dir, path) = new_db();
     let store = Store::open(&path).unwrap();
     store
-        .initialize(&pass("s\u{327}ifre parola uzun"), params())
+        .initialize(&pass("s\u{327}ifre parola uzun"), &recovery(), params())
         .unwrap();
     store.seal();
     store.unseal(&pass("\u{15f}ifre parola uzun")).unwrap();
@@ -104,9 +114,11 @@ fn errors_for_wrong_states() {
         store.change_passphrase(&pass(PASS), &pass("another long passphrase"), params()),
         Err(StoreError::NotInitialized)
     ));
-    store.initialize(&pass(PASS), params()).unwrap();
+    store
+        .initialize(&pass(PASS), &recovery(), params())
+        .unwrap();
     assert!(matches!(
-        store.initialize(&pass(PASS), params()),
+        store.initialize(&pass(PASS), &recovery(), params()),
         Err(StoreError::AlreadyInitialized)
     ));
     // Unsealed: no Argon2 run, so even a wrong passphrase reports "already unsealed".
@@ -116,7 +128,7 @@ fn errors_for_wrong_states() {
     ));
     store.seal();
     assert!(matches!(
-        store.initialize(&pass(PASS), params()),
+        store.initialize(&pass(PASS), &recovery(), params()),
         Err(StoreError::AlreadyInitialized)
     ));
 }
@@ -126,7 +138,7 @@ fn weak_passphrase_is_refused_at_init() {
     let (_dir, path) = new_db();
     let store = Store::open(&path).unwrap();
     assert!(matches!(
-        store.initialize(&pass("too short"), params()),
+        store.initialize(&pass("too short"), &recovery(), params()),
         Err(StoreError::Passphrase(PassphraseError::TooShort {
             min: 16
         }))
@@ -138,7 +150,9 @@ fn weak_passphrase_is_refused_at_init() {
 fn in_memory_store_works() {
     let store = Store::open_in_memory().unwrap();
     assert_eq!(store.state(), SealState::Uninitialized);
-    store.initialize(&pass(PASS), params()).unwrap();
+    store
+        .initialize(&pass(PASS), &recovery(), params())
+        .unwrap();
     assert_eq!(store.seal(), SealState::Sealed);
     store.unseal(&pass(PASS)).unwrap();
 }

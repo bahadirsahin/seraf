@@ -12,7 +12,10 @@ use crate::error::StoreError;
 pub(crate) const APPLICATION_ID: i64 = 0x5345_5241;
 
 /// All migrations in order. The database's `user_version` counts how many are applied.
-pub(crate) const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+pub(crate) const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_recovery_key_and_audit_log.sql"),
+];
 
 /// Opens (creating if needed) the database file and migrates it.
 pub(crate) fn open(path: &Path) -> Result<Connection, StoreError> {
@@ -261,9 +264,11 @@ mod tests {
     #[test]
     fn real_migrations_create_the_schema() {
         let conn = open_in_memory().unwrap();
-        assert_eq!(user_version(&conn), 1);
+        assert_eq!(user_version(&conn), 2);
         for table in [
             "keystore",
+            "recovery_key",
+            "audit_log",
             "repositories",
             "environments",
             "variables",
