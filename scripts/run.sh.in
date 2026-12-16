@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Seraf @@VERSION@@: verify, deploy and install. Release asset run.sh (ADR 0021, ADR 0011).
+#
+# This file is rendered by scripts/release-render.sh from scripts/run.sh.in. The values between the
+# "baked" markers come from the release workflow and cannot be changed by the environment. It is not
+# a "curl | sh" installer: download it together with SHA256SUMS and SHA256SUMS.sigstore.json, check it
+# with `cosign verify-blob` (see the release notes), read it, then run it.
+#
+#   run.sh deploy                 verify the image, pull it by digest, replace the container
+#   run.sh install-cli [--dest D] download the seraf CLI for this host, check its hash, install it
+#   run.sh verify                 do all the checks and change nothing
+#   run.sh version                print what this script is bound to
+#
+# Settings (all optional, validated): SERAF_REGISTRY (docker.io | ghcr.io), SERAF_CONTAINER_NAME,
+# SERAF_VOLUME, SERAF_PORT, SERAF_BIND (IPv4 address to publish on), SERAF_DEST (install-cli).
+# Nothing here can skip a check, select another release or change the expected signer.
+set -euo pipefail
+
+# ---- baked: do not edit. Checked again below, so an unrendered template refuses to run.
+readonly RELEASE_VERSION='@@VERSION@@'
+readonly RELEASE_COMMIT='@@COMMIT@@'
+readonly IMAGE_DIGEST='@@IMAGE_DIGEST@@'
+readonly SHA256_X86_64_LINUX='@@SHA256_X86_64_LINUX@@'
+readonly SHA256_AARCH64_LINUX='@@SHA256_AARCH64_LINUX@@'
+readonly SHA256_AARCH64_MACOS='@@SHA256_AARCH64_MACOS@@'
+readonly SHA256_X86_64_MACOS='@@SHA256_X86_64_MACOS@@'
+readonly REPO='bahadirsahin/seraf'
+readonly IMAGE_NAME='bahadirsahin/serafd'
+readonly CERT_ISSUER='https://token.actions.githubusercontent.com'
+readonly CERT_TRIGGER='push'
+readonly CERT_IDENTITY="https://github.com/$REPO/.github/workflows/release.yml@refs/tags/v$RELEASE_VERSION"
+readonly CERT_REF="refs/tags/v$RELEASE_VERSION"
+readonly DOWNLOAD_BASE="https://github.com/$REPO/releases/download/v$RELEASE_VERSION"
+# ---- end baked
+
+die() { echo "run.sh: $*" >&2; exit 1; }
+
+[[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || die "this script was not rendered by a release (bad version); download run.sh from the release page"
+[[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "bad baked commit; download run.sh from the release page"
+[[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "bad baked image digest; download run.sh from the release page"
+for h in "$SHA256_X86_64_LINUX" "$SHA256_AARCH64_LINUX" "$SHA256_AARCH64_MACOS" "$SHA256_X86_64_MACOS"; do
+    [[ "$h" =~ ^[0-9a-f]{64}$ ]] || die "bad baked archive hash; download run.sh from the release page"
+done
+
+# ---- settings from SERAF_* variables: allow-list patterns, never shell-evaluated, always quoted.
+registry="${SERAF_REGISTRY:-docker.io}"
+case "$registry" in
+    docker.io | ghcr.io) ;;
+    *) die "SERAF_REGISTRY must be docker.io or ghcr.io, got '$registry'" ;;
+esac
+container="${SERAF_CONTAINER_NAME:-serafd}"
+[[ "$container" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ ]] || die "SERAF_CONTAINER_NAME may only hold letters, digits, '_', '.' and '-'"
+volume="${SERAF_VOLUME:-serafd-data}"
+[[ "$volume" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ ]] || die "SERAF_VOLUME may only hold letters, digits, '_', '.' and '-'"
+port="${SERAF_PORT:-8443}"
+[[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "SERAF_PORT must be a number from 1 to 65535"
+bind="${SERAF_BIND:-}"
+if [ -n "$bind" ]; then
+    [[ "$bind" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "SERAF_BIND must be an IPv4 address such as 127.0.0.1"
+    bind="$bind:"
+fi
+dest="${SERAF_DEST:-/usr/local/bin}"
+
+image_ref="$registry/$IMAGE_NAME@$IMAGE_DIGEST"
+tmp=""
+cleanup() { if [ -n "$tmp" ]; then rm -rf "$tmp"; fi; }
+trap cleanup EXIT
+
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is required but not installed. $2"; }
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+    else die "sha256sum or shasum is required to check downloads"; fi
+}
+
+check_cosign() {
+    need cosign "Install cosign 3 or newer from https://github.com/sigstore/cosign/releases and check its SHA-256."
+    local major
+    major="$(cosign version 2>&1 | sed -n 's/^GitVersion:[[:space:]]*v\{0,1\}\([0-9][0-9]*\)\..*/\1/p' | head -n 1)"
+    [ -n "$major" ] && [ "$major" -ge 3 ] || die "cosign 3 or newer is required (found major version '${major:-unknown}')"
+}
+
+# Verify the image signature: exact identity of THIS release (so an older signed release cannot be
+# swapped in), the GitHub OIDC issuer, a push-triggered run and the release commit.
+verify_image() {
+    echo "verifying the signature of $image_ref"
+    cosign verify "$image_ref" \
+        --certificate-identity "$CERT_IDENTITY" \
+        --certificate-oidc-issuer "$CERT_ISSUER" \
+        --certificate-github-workflow-repository "$REPO" \
+        --certificate-github-workflow-trigger "$CERT_TRIGGER" \
+        --certificate-github-workflow-sha "$RELEASE_COMMIT" \
+        --certificate-github-workflow-ref "$CERT_REF" >/dev/null \
+        || die "signature check failed for $image_ref; do not run this image (see the release notes)"
+}
+
+# Pull by digest (Docker checks the content against it), then check the labels.
+pull_and_check_image() {
+    docker pull --quiet "$image_ref" >/dev/null || die "docker pull $image_ref failed"
+    local digests version revision
+    digests="$(docker image inspect --format '{{json .RepoDigests}}' "$image_ref")"
+    # Docker lists Docker Hub images without the "docker.io/" prefix.
+    case "$digests" in
+        *"\"$image_ref\""* | *"\"${image_ref#docker.io/}\""*) ;;
+        *) die "the pulled image is not $image_ref (RepoDigests: $digests)" ;;
+    esac
+    version="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image_ref")"
+    revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_ref")"
+    [ "$version" = "$RELEASE_VERSION" ] || die "image label version is '$version', expected $RELEASE_VERSION"
+    [ "$revision" = "$RELEASE_COMMIT" ] || die "image label revision is '$revision', expected $RELEASE_COMMIT"
+}
+
+# archive_name TARGET (for example x86_64-linux)
+archive_name() { echo "seraf-$RELEASE_VERSION-$1.tar.gz"; }
+
+expected_hash() {
+    case "$1" in
+        x86_64-linux) echo "$SHA256_X86_64_LINUX" ;;
+        aarch64-linux) echo "$SHA256_AARCH64_LINUX" ;;
+        aarch64-macos) echo "$SHA256_AARCH64_MACOS" ;;
+        x86_64-macos) echo "$SHA256_X86_64_MACOS" ;;
+        *) die "unknown target '$1'" ;;
+    esac
+}
+
+host_target() {
+    case "$(uname -s)-$(uname -m)" in
+        Linux-x86_64) echo x86_64-linux ;;
+        Linux-aarch64 | Linux-arm64) echo aarch64-linux ;;
+        Darwin-arm64) echo aarch64-macos ;;
+        Darwin-x86_64) echo x86_64-macos ;;
+        *) die "unsupported platform $(uname -s)-$(uname -m); build seraf from source (see the repository)" ;;
+    esac
+}
+
+# download_archive TARGET -> path; exits unless the SHA-256 equals the baked one. Nothing unchecked is extracted.
+download_archive() {
+    local target="$1" file got
+    file="$tmp/$(archive_name "$target")"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$file" "$DOWNLOAD_BASE/$(archive_name "$target")" \
+        || die "download of $(archive_name "$target") failed"
+    got="$(sha256_of "$file")"
+    [ "$got" = "$(expected_hash "$target")" ] || die "$(archive_name "$target") has SHA-256 $got, expected $(expected_hash "$target"); not installing"
+    echo "$file"
+}
+
+cmd_deploy() {
+    need docker "Install Docker Engine."
+    need curl "Install curl."
+    check_cosign
+    verify_image
+    pull_and_check_image
+    # Only now change anything. If a step above failed, the old container is still running.
+    if docker container inspect "$container" >/dev/null 2>&1; then
+        docker rm -f "$container" >/dev/null
+    fi
+    # Flags from docs/container.md. --pull=never: run exactly what was verified.
+    docker run -d \
+        --pull=never \
+        --name "$container" \
+        --restart unless-stopped \
+        --read-only \
+        --user 65532:65532 \
+        --cap-drop ALL \
+        --security-opt no-new-privileges:true \
+        --tmpfs /run:rw,noexec,nosuid,size=1m,mode=0700,uid=65532,gid=65532 \
+        --tmpfs /tmp:rw,noexec,nosuid,size=8m,mode=0700,uid=65532,gid=65532 \
+        --pids-limit 256 \
+        --memory 256m --memory-swap 256m \
+        --ulimit core=0 \
+        -p "$bind$port:8443" \
+        -v "$volume:/data" \
+        "$image_ref" >/dev/null
+    echo "started $container from $image_ref"
+    echo "next: docker exec -it $container /serafd unseal"
+}
+
+cmd_install_cli() {
+    need curl "Install curl."
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dest) [ $# -ge 2 ] || die "--dest needs a directory"; dest="$2"; shift 2 ;;
+            *) die "unknown option '$1'" ;;
+        esac
+    done
+    [[ "$dest" == /* ]] || die "the install directory must be an absolute path, got '$dest'"
+    [ -d "$dest" ] || die "install directory $dest does not exist"
+    [ -w "$dest" ] || die "cannot write to $dest; run with sudo or choose --dest DIR (or SERAF_DEST)"
+    tmp="$(mktemp -d)"
+    local target archive member version_out
+    target="$(host_target)"
+    archive="$(download_archive "$target")"
+    member="seraf-$RELEASE_VERSION-$target/seraf"
+    tar -xzf "$archive" -C "$tmp" --no-same-owner "$member"
+    install -m 0755 "$tmp/$member" "$dest/seraf"
+    version_out="$("$dest/seraf" --version)"
+    case "$version_out" in "seraf $RELEASE_VERSION"*) ;; *) die "installed seraf prints '$version_out', expected 'seraf $RELEASE_VERSION'" ;; esac
+    echo "installed $dest/seraf ($version_out)"
+}
+
+cmd_verify() {
+    need docker "Install Docker Engine."
+    need curl "Install curl."
+    check_cosign
+    verify_image
+    pull_and_check_image
+    tmp="$(mktemp -d)"
+    local target
+    for target in x86_64-linux aarch64-linux aarch64-macos x86_64-macos; do
+        download_archive "$target" >/dev/null
+        echo "ok: $(archive_name "$target")"
+    done
+    echo "verified: image $image_ref and all seraf archives of v$RELEASE_VERSION"
+}
+
+case "${1:-}" in
+    deploy) [ $# -eq 1 ] || die "deploy takes no arguments"; cmd_deploy ;;
+    install-cli) shift; cmd_install_cli "$@" ;;
+    verify) [ $# -eq 1 ] || die "verify takes no arguments"; cmd_verify ;;
+    version) echo "seraf $RELEASE_VERSION commit $RELEASE_COMMIT image $IMAGE_DIGEST" ;;
+    *) echo "usage: run.sh deploy | install-cli [--dest DIR] | verify | version" >&2; exit 2 ;;
+esac

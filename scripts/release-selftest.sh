@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Offline self-test of the rendered run.sh (ADR 0021): nothing here talks to a registry or to GitHub.
+#   release-selftest.sh FILES_DIR VERSION
+# FILES_DIR holds run.sh and the archives. A fake `curl` serves them from FILES_DIR. Checks that the
+# baked values cannot be overridden by the environment, that bad settings are refused, that a missing
+# cosign stops `verify` and `deploy`, that a tampered archive is never installed, and (on Linux
+# x86_64) that the real archive installs and starts.
+set -euo pipefail
+
+fail() { echo "release-selftest: FAIL: $*" >&2; exit 1; }
+[ $# -eq 2 ] || fail "usage: FILES_DIR VERSION"
+files="$(cd "$1" && pwd)"
+version="$2"
+run="$files/run.sh"
+[ -f "$run" ] || fail "no $run"
+bash_bin="$(command -v bash)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+bash -n "$run"
+if command -v shellcheck >/dev/null 2>&1; then shellcheck -s bash "$run"; fi
+
+out="$("$bash_bin" "$run" version)"
+case "$out" in "seraf $version commit "*) ;; *) fail "version printed '$out'" ;; esac
+
+# The environment cannot replace baked values.
+env_out="$(IMAGE_DIGEST="sha256:$(printf 'f%.0s' {1..64})" RELEASE_VERSION=9.9.9 CERT_IDENTITY=x "$bash_bin" "$run" version)"
+[ "$env_out" = "$out" ] || fail "environment changed baked values: '$env_out'"
+
+# Settings are validated.
+if SERAF_REGISTRY=evil.example "$bash_bin" "$run" version >/dev/null 2>&1; then fail "bad SERAF_REGISTRY accepted"; fi
+if SERAF_CONTAINER_NAME='a b;rm' "$bash_bin" "$run" version >/dev/null 2>&1; then fail "bad SERAF_CONTAINER_NAME accepted"; fi
+if SERAF_PORT=70000 "$bash_bin" "$run" version >/dev/null 2>&1; then fail "bad SERAF_PORT accepted"; fi
+if SERAF_BIND='1.2.3.4;x' "$bash_bin" "$run" version >/dev/null 2>&1; then fail "bad SERAF_BIND accepted"; fi
+if "$bash_bin" "$run" install-cli --skip-verify >/dev/null 2>&1; then fail "unknown flag accepted"; fi
+
+# No cosign: verify and deploy must fail before touching anything.
+mkdir "$work/nocosign"
+for t in docker curl; do printf '#!/bin/sh\necho "unexpected %s call" >&2\nexit 99\n' "$t" >"$work/nocosign/$t"; chmod +x "$work/nocosign/$t"; done
+for sub in verify deploy; do
+    if err="$(PATH="$work/nocosign:/usr/bin:/bin" "$bash_bin" "$run" "$sub" 2>&1)"; then fail "$sub passed without cosign"; fi
+    case "$err" in *cosign*) ;; *) fail "$sub error does not mention cosign: $err" ;; esac
+    case "$err" in *"unexpected"*) fail "$sub called docker or curl before checking cosign" ;; esac
+done
+
+# deploy with fake docker and cosign: Docker lists Docker Hub images without "docker.io/" in
+# RepoDigests, and that short form must be accepted; a different digest must be refused.
+digest="$(sed -n "s/^readonly IMAGE_DIGEST='\(.*\)'$/\1/p" "$run")"
+commit="$(sed -n "s/^readonly RELEASE_COMMIT='\(.*\)'$/\1/p" "$run")"
+fakedocker() { # fakedocker DIR REPO_DIGEST
+    mkdir -p "$1"
+    cat >"$1/cosign" <<'FAKE'
+#!/bin/sh
+if [ "$1" = version ]; then echo "GitVersion:    v3.1.6"; fi
+exit 0
+FAKE
+    cat >"$1/docker" <<FAKE
+#!/bin/sh
+case "\$1 \$2" in
+    "image inspect")
+        case "\$*" in
+            *RepoDigests*) echo '["$2"]' ;;
+            *image.version*) echo '$version' ;;
+            *image.revision*) echo '$commit' ;;
+        esac ;;
+    "container inspect") exit 1 ;;
+    *) echo "\$@" >>"$1/calls" ;;
+esac
+FAKE
+    chmod +x "$1/cosign" "$1/docker"
+}
+fakedocker "$work/fd-ok" "bahadirsahin/serafd@$digest"
+PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy >/dev/null || fail "deploy refused the short Docker Hub RepoDigests form"
+grep -q -- '--pull=never' "$work/fd-ok/calls" || fail "deploy did not start the container"
+fakedocker "$work/fd-bad" "bahadirsahin/serafd@sha256:$(printf 'e%.0s' {1..64})"
+if PATH="$work/fd-bad:$PATH" "$bash_bin" "$run" deploy >/dev/null 2>&1; then fail "deploy accepted a different digest"; fi
+
+# install-cli with a fake curl that serves FILES_DIR.
+fake() { # fake DIR SOURCE_DIR
+    mkdir -p "$1"
+    cat >"$1/curl" <<FAKE
+#!/bin/sh
+out=""; url=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in -o) out="\$2"; shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac
+done
+cp "$2/\$(basename "\$url")" "\$out"
+FAKE
+    chmod +x "$1/curl"
+}
+target=""
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) target=x86_64-linux ;;
+    Linux-aarch64) target=aarch64-linux ;;
+    Darwin-arm64) target=aarch64-macos ;;
+    Darwin-x86_64) target=x86_64-macos ;;
+esac
+if [ -n "$target" ]; then
+    archive="seraf-$version-$target.tar.gz"
+    # Tampered archive: refused, nothing installed.
+    mkdir "$work/bad" "$work/dest-bad"
+    cp "$files/$archive" "$work/bad/$archive"
+    printf 'x' >>"$work/bad/$archive"
+    fake "$work/fake-bad" "$work/bad"
+    if PATH="$work/fake-bad:$PATH" "$bash_bin" "$run" install-cli --dest "$work/dest-bad" >/dev/null 2>&1; then
+        fail "tampered archive was installed"
+    fi
+    [ ! -e "$work/dest-bad/seraf" ] || fail "tampered archive left a binary behind"
+    # Genuine archive: installs and starts (only where it can run: Linux x86_64 in CI).
+    if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+        mkdir "$work/dest-ok"
+        fake "$work/fake-ok" "$files"
+        PATH="$work/fake-ok:$PATH" "$bash_bin" "$run" install-cli --dest "$work/dest-ok" >/dev/null
+        case "$("$work/dest-ok/seraf" --version)" in "seraf $version"*) ;; *) fail "installed seraf has the wrong version" ;; esac
+    fi
+fi
+echo "release-selftest: ok"

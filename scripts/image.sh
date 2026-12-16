@@ -6,6 +6,9 @@
 #   smoke  check the image config; run it with the hardening flags; make sure there's no shell
 #   scan   trivy: fail on HIGH/CRITICAL vulnerabilities that have a fix
 #   check  build, smoke, scan (what CI runs)
+#   release  (ADR 0021; needs SERAF_IMAGE_PLATFORM=linux/amd64 or linux/arm64) fresh builder, targets
+#          "verify" and "verify-cli", then writes target/release/<arch>/{bin/serafd,bin/seraf,
+#          serafd-image.oci.tar}; smoke-tests and scans that exact archive
 # Env: SERAF_IMAGE (default serafd:dev), SERAF_IMAGE_PLATFORM (default linux/<host arch>),
 #      SOURCE_DATE_EPOCH (default: commit time of HEAD).
 # Must work with macOS's bash 3.2 (no empty "${a[@]}" under set -u). Never pipe into grep -q/head.
@@ -88,10 +91,48 @@ scan() {
         --no-progress --timeout 10m ${ignore[@]+"${ignore[@]}"}
 }
 
+release() {
+    case "$platform" in linux/amd64 | linux/arm64) ;; *) fail "release: set SERAF_IMAGE_PLATFORM to linux/amd64 or linux/arm64" ;; esac
+    local arch="${platform#linux/}"
+    local out="target/release/$arch"
+    image="serafd:release-$arch"
+    tarball="$out/serafd-image.oci.tar"
+    rm -rf "$out"
+    mkdir -p "$out/bin"
+    # A fresh builder per run: no cargo or layer cache from earlier builds.
+    local rb="serafd-release-$arch-$$"
+    docker buildx create --name "$rb" --driver docker-container \
+        --driver-opt "image=$BUILDKIT_IMAGE" --bootstrap >/dev/null
+    trap 'docker buildx rm --force "'"$rb"'" >/dev/null 2>&1 || true' EXIT
+    local args=(--builder "$rb" --file docker/Dockerfile --platform "$platform"
+        --provenance=false --sbom=false
+        --build-arg "SOURCE_DATE_EPOCH=$sde" --build-arg "VERSION=$version"
+        --build-arg "REVISION=$revision" --build-arg "CREATED=$created")
+    docker buildx build "${args[@]}" --target verify --output type=cacheonly .
+    docker buildx build "${args[@]}" --target verify-cli --output type=cacheonly .
+    docker buildx build "${args[@]}" --target binaries --output "type=local,dest=$out/bin" .
+    docker buildx build "${args[@]}" --target serafd \
+        --output "type=oci,name=$image,dest=$tarball,rewrite-timestamp=true" .
+    local id
+    id="$(docker load --quiet --input "$tarball" | sed -n 's/^Loaded image\( ID\)\{0,1\}: //p' | tail -n 1)"
+    [ -n "$id" ] || fail "release: docker load printed no image"
+    docker tag "$id" "$image"
+    smoke
+    scan
+    # The serafd in the release archive must be byte-identical to /serafd in the image.
+    local cid
+    cid="$(docker create "$image")"
+    docker cp "$cid:/serafd" "$out/serafd.from-image"
+    docker rm "$cid" >/dev/null
+    cmp "$out/serafd.from-image" "$out/bin/serafd" || fail "release: /serafd in the image differs from bin/serafd"
+    rm "$out/serafd.from-image"
+}
+
 case "${1:-}" in
     build) build ;;
     smoke) smoke ;;
     scan) scan ;;
     check) build; smoke; scan ;;
-    *) echo "usage: $0 build|smoke|scan|check" >&2; exit 2 ;;
+    release) release ;;
+    *) echo "usage: $0 build|smoke|scan|check|release" >&2; exit 2 ;;
 esac
