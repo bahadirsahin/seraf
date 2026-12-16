@@ -7,6 +7,7 @@
 mod aad;
 mod access;
 mod audit;
+mod auth;
 mod crypto;
 mod db;
 mod error;
@@ -24,6 +25,7 @@ pub use access::{
     StoredTokenRecord, Table, TokenKey, TokenRefusal, TokenVerifier,
 };
 pub use audit::{AuditEvent, AuditOutcome};
+pub use auth::AuthStore;
 pub use error::StoreError;
 pub use kdf::KdfParams;
 pub use passphrase::{Passphrase, PassphraseError};
