@@ -2724,3 +2724,115 @@ fn identity_ids_are_the_ones_the_store_hands_out() {
         .unwrap();
     assert_eq!(info.id.to_string().parse::<IdentityId>().unwrap(), info.id);
 }
+
+// ---- initialize_with_ca (PR 4, test 29) ----
+
+fn initial_ca(ca_id: u32, state: CaState) -> (CaRecord, CaKey) {
+    (
+        CaRecord {
+            ca_id,
+            state,
+            cert_der: vec![0x30, 0x03, 0x01],
+            created_at: T0,
+        },
+        CaKey::new(vec![0xa1; 64]),
+    )
+}
+
+#[test]
+fn initialize_with_ca_stores_one_active_ca_at_generation_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seraf.db");
+    let store = Store::open(&path).unwrap();
+    let (record, key) = initial_ca(1, CaState::Active);
+    store
+        .initialize_with_ca(
+            &pass(),
+            &RecoveryKey::generate().unwrap(),
+            KdfParams::insecure_for_tests(),
+            Some((&record, &key)),
+        )
+        .unwrap();
+    assert_eq!(
+        store.access_status(),
+        AccessStatus::Verified { generation: 1 }
+    );
+    let cas = store.cas().unwrap();
+    assert_eq!(cas.len(), 1);
+    assert_eq!(cas[0].0, record);
+    assert!(cas[0].1.as_bytes().eq(key.as_bytes()));
+    assert_eq!(audit_actions(&store, "ca.create").len(), 1);
+    drop(store);
+
+    // After a restart the access data verifies again, at the same generation.
+    let store = reopen(&path);
+    assert_eq!(
+        store.access_status(),
+        AccessStatus::Verified { generation: 1 }
+    );
+    assert_eq!(store.cas().unwrap().len(), 1);
+    // The CA is the active one: a second active CA is refused.
+    let (second, second_key) = initial_ca(2, CaState::Active);
+    assert!(matches!(
+        store.put_ca(&second, &second_key),
+        Err(AccessError::CaExists)
+    ));
+}
+
+#[test]
+fn a_failed_initialize_with_ca_leaves_no_keystore() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seraf.db");
+    let store = Store::open(&path).unwrap();
+    let invalid: Vec<(CaRecord, CaKey)> = vec![
+        initial_ca(0, CaState::Active),
+        initial_ca(1, CaState::Next),
+        initial_ca(1, CaState::Retired),
+        (
+            CaRecord {
+                cert_der: Vec::new(),
+                ..initial_ca(1, CaState::Active).0
+            },
+            CaKey::new(vec![1; 8]),
+        ),
+        (initial_ca(1, CaState::Active).0, CaKey::new(Vec::new())),
+    ];
+    for (record, key) in &invalid {
+        let result = store.initialize_with_ca(
+            &pass(),
+            &RecoveryKey::generate().unwrap(),
+            KdfParams::insecure_for_tests(),
+            Some((record, key)),
+        );
+        assert!(matches!(result, Err(StoreError::Integrity)));
+        assert_eq!(store.state(), crate::SealState::Uninitialized);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM keystore"), 0);
+        assert_eq!(
+            count(&store, "SELECT COUNT(*) FROM certificate_authorities"),
+            0
+        );
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM access_integrity"), 0);
+        assert!(store.audit_events(100).unwrap().is_empty());
+    }
+    // The failures did not use the store up: it can still be initialized, with a CA.
+    let (record, key) = initial_ca(1, CaState::Active);
+    store
+        .initialize_with_ca(
+            &pass(),
+            &RecoveryKey::generate().unwrap(),
+            KdfParams::insecure_for_tests(),
+            Some((&record, &key)),
+        )
+        .unwrap();
+    assert_eq!(store.cas().unwrap().len(), 1);
+    drop(store);
+    // And what is on disk is one keystore with one CA.
+    assert_eq!(reopen(&path).cas().unwrap().len(), 1);
+}
+
+#[test]
+fn initialize_without_a_ca_is_unchanged() {
+    let store = new_store();
+    assert!(store.cas().unwrap().is_empty());
+    assert_eq!(store.access_status(), AccessStatus::Empty);
+}

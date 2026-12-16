@@ -17,6 +17,9 @@ ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} \
     CARGO_INCREMENTAL=0 \
     CARGO_TERM_COLOR=never
 
+# Always build AWS-LC from the vendored source in aws-lc-sys; never link a system copy.
+ENV AWS_LC_SYS_USE_SYSTEM=0
+
 RUN --mount=type=bind,source=rust-toolchain.toml,target=/tmp/rust-toolchain.toml \
     channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' /tmp/rust-toolchain.toml)"; \
     if [ "$channel" != "$RUST_VERSION" ]; then \

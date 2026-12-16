@@ -92,6 +92,12 @@ pub enum PkiError {
     Lifetime,
 }
 
+impl From<seraf_core::RandomUnavailable> for PkiError {
+    fn from(_: seraf_core::RandomUnavailable) -> Self {
+        Self::Random
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::PkiError;

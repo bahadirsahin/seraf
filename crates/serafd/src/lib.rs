@@ -1,9 +1,10 @@
 //! The `serafd` daemon and its control commands.
 //!
 //! `serafd serve` runs the daemon. `init`, `unseal`, `seal`, `status`,
-//! `health`, `passphrase`, `recovery` and `var` are clients of its control socket
+//! `health`, `passphrase`, `recovery`, `ca` and `var` are clients of its control socket
 //! (see ADRs 0015 and 0016).
 
+pub mod ca;
 pub mod cli;
 pub mod commands;
 pub mod control;
@@ -16,7 +17,7 @@ pub mod var;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-pub use cli::{Cli, Command, PassphraseCommand, RecoveryCommand, VarCommand};
+pub use cli::{CaCommand, Cli, Command, PassphraseCommand, RecoveryCommand, VarCommand};
 pub use harden::harden_process;
 
 /// What is printed when the arguments of a `var` command do not parse. Clap
@@ -94,6 +95,10 @@ pub fn run(cli: &Cli) -> ExitCode {
             RecoveryCommand::Status(a) => {
                 commands::run_client(commands::Kind::RecoveryStatus, &a.socket)
             }
+        },
+        Command::Ca { command } => match command {
+            CaCommand::Init(a) => commands::run_client(commands::Kind::CaInit, &a.socket),
+            CaCommand::Show(a) => commands::run_client(commands::Kind::CaShow, &a.socket),
         },
         Command::Var { command } => match command {
             VarCommand::Set(a) => var::run_set(a),

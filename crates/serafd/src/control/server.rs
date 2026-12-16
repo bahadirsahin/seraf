@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use seraf_store::{
-    KdfParams, Passphrase, RecoveryKey, RecoveryOutcome, RecoveryStatus, SealState, Store,
-    StoreError,
+    AccessError, KdfParams, Passphrase, PassphraseError, RecoveryKey, RecoveryKeyError,
+    RecoveryOutcome, RecoveryStatus, SealState, Store, StoreError,
 };
 use tracing::{debug, error, info, warn};
 
@@ -20,6 +20,7 @@ use super::protocol::{
     Request, Response, Status, WireRecovery, WireState, read_request, write_response,
 };
 use super::vars;
+use crate::ca::{self, CaError};
 
 /// The whole time a connection has to deliver its request, counted from accept.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -244,7 +245,8 @@ pub(crate) fn dispatch(store: &Store, kdf: KdfParams, req: Request) -> Response 
         }
         req => match apply(store, kdf, req) {
             Ok(message) => Response::new(Status::Ok, store.state().into(), message),
-            Err(err) => error_response(&err, store.state()),
+            Err(Failure::Store(err)) => error_response(&err, store.state()),
+            Err(Failure::Ca(err)) => ca_error_response(&err, store.state()),
         },
     };
     let recovery = recovery_state(store);
@@ -262,24 +264,108 @@ fn recovery_state(store: &Store) -> WireRecovery {
     }
 }
 
+/// Why a request failed.
+enum Failure {
+    Store(StoreError),
+    Ca(CaError),
+}
+
+impl From<StoreError> for Failure {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<PassphraseError> for Failure {
+    fn from(err: PassphraseError) -> Self {
+        Self::Store(err.into())
+    }
+}
+
+impl From<RecoveryKeyError> for Failure {
+    fn from(err: RecoveryKeyError) -> Self {
+        Self::Store(err.into())
+    }
+}
+
+impl From<CaError> for Failure {
+    fn from(err: CaError) -> Self {
+        Self::Ca(err)
+    }
+}
+
+impl From<AccessError> for Failure {
+    fn from(err: AccessError) -> Self {
+        Self::Ca(err.into())
+    }
+}
+
+/// The message of `status`: "ok", and once unsealed the CA's pin and expiry.
+fn status_message(store: &Store) -> String {
+    if store.state() == SealState::Unsealed {
+        ca::status_line(store)
+    } else {
+        "ok".into()
+    }
+}
+
+/// `ca init`: creates the CA of a store from before M2; does nothing if there is one.
+fn ca_init(store: &Store) -> Result<String, Failure> {
+    let found = ca::load_active(store);
+    ca::remember(store, &found);
+    if let Some(loaded) = found? {
+        return Ok(format!(
+            "a CA already exists (pin {}): nothing to do; show it with `serafd ca show`",
+            ca::summarize(&loaded.ca).pin
+        ));
+    }
+    let (record, key, summary) = ca::generate(ca::next_id(store)?, ca::now())?;
+    let put = store.put_ca(&record, &key);
+    ca::refresh(store);
+    match put {
+        Ok(()) => Ok(format!("CA created\n{}", summary.describe())),
+        // Another request created it in the meantime.
+        Err(AccessError::CaExists) => {
+            Ok("a CA already exists: nothing to do; show it with `serafd ca show`".into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Passphrases are validated before recovery keys.
-fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, StoreError> {
+fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure> {
     match req {
-        Request::Status => Ok("ok".into()),
+        Request::Status => Ok(status_message(store)),
+        Request::CaInit => ca_init(store),
+        Request::CaShow => {
+            let found = ca::load_active(store);
+            ca::remember(store, &found);
+            let loaded = found?.ok_or(CaError::Missing)?;
+            Ok(ca::summarize(&loaded.ca).describe())
+        }
         Request::Init {
             passphrase,
             recovery_key,
         } => {
             let passphrase = Passphrase::from_bytes(&passphrase)?;
             let recovery = RecoveryKey::parse(&recovery_key)?;
-            store.initialize(&passphrase, &recovery, kdf)?;
+            // The CA is made before anything is stored, and stored in the same
+            // transaction as the keystore: a failure leaves no keystore behind.
+            if store.state() != SealState::Uninitialized {
+                return Err(StoreError::AlreadyInitialized.into());
+            }
+            let (record, key, summary) = ca::generate(ca::FIRST_CA_ID, ca::now())?;
+            store.initialize_with_ca(&passphrase, &recovery, kdf, Some((&record, &key)))?;
+            ca::refresh(store);
             Ok(format!(
-                "initialized and unsealed (recovery key {})",
-                recovery.id()
+                "initialized and unsealed (recovery key {}; CA pin {})",
+                recovery.id(),
+                summary.pin
             ))
         }
         Request::Unseal(raw) => {
             store.unseal(&Passphrase::from_bytes(&raw)?)?;
+            ca::check_after_unseal(store);
             Ok("unsealed".into())
         }
         Request::Seal => {
@@ -294,6 +380,7 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, StoreErr
             let recovery = RecoveryKey::parse(&recovery_key)?;
             Ok(match store.recover(&recovery, &new_passphrase, kdf)? {
                 RecoveryOutcome::Unsealed => {
+                    ca::check_after_unseal(store);
                     "unsealed with the recovery key; the passphrase was replaced"
                 }
                 RecoveryOutcome::PassphraseReplaced => "the passphrase was replaced",
@@ -320,8 +407,19 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, StoreErr
         }
         // Routed to `vars::handle` by `dispatch`.
         Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
-            Err(StoreError::Integrity)
+            Err(StoreError::Integrity.into())
         }
+    }
+}
+
+fn ca_error_response(err: &CaError, seal: SealState) -> Response {
+    let state = WireState::from(seal);
+    match err {
+        CaError::Access(AccessError::Sealed | AccessError::Store(StoreError::NotInitialized)) => {
+            Response::new(Status::InvalidState, state, err.to_string())
+        }
+        CaError::Missing => Response::new(Status::NotFound, state, err.to_string()),
+        _ => Response::new(Status::Error, state, err.to_string()),
     }
 }
 
@@ -460,9 +558,13 @@ mod tests {
         let r = dispatch(&s, kdf, init_req(PW, &key));
         assert_eq!((r.status, r.state), (Status::Ok, WireState::Unsealed));
         assert_eq!(r.recovery, id_of(&key));
-        assert_eq!(
-            r.message,
-            format!("initialized and unsealed (recovery key {})", key.id())
+        assert!(
+            r.message.starts_with(&format!(
+                "initialized and unsealed (recovery key {}; CA pin sha256:",
+                key.id()
+            )),
+            "{}",
+            r.message
         );
         // Status now shows the recovery key.
         assert_eq!(dispatch(&s, kdf, Request::Status).recovery, id_of(&key));

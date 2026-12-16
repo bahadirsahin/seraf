@@ -1,14 +1,15 @@
 //! The store: seal state and the key lifecycle (initialize, unseal, seal, change passphrase).
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use rusqlite::{Connection, TransactionBehavior};
 use seraf_core::IdentityId;
 
-use crate::access::AccessState;
+use crate::access::{AccessState, CaKey, CaRecord};
 
 use crate::audit::{self, AuditEvent, AuditOutcome, action};
 use crate::crypto::{
@@ -103,6 +104,8 @@ pub struct Store {
     pub(crate) access: RwLock<AccessState>,
     /// When a throttled audit entry was last written, per identity and reason.
     pub(crate) throttle: Mutex<HashMap<(IdentityId, &'static str), i64>>,
+    /// A value the daemon keeps with the unsealed store (the state of the CA). Dropped at seal.
+    pub(crate) note: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -148,7 +151,20 @@ impl Store {
             kdf_gate: Mutex::new(()),
             access: RwLock::new(AccessState::Sealed),
             throttle: Mutex::new(HashMap::new()),
+            note: Mutex::new(None),
         })
+    }
+
+    /// Keeps `note` with the unsealed store, replacing the previous one; `None` removes it.
+    /// The store never looks inside. It is dropped when the store is sealed, so nothing
+    /// derived from the unsealed data outlives it.
+    pub fn set_note(&self, note: Option<Arc<dyn Any + Send + Sync>>) {
+        *lock(&self.note) = note;
+    }
+
+    /// The note set with [`Store::set_note`], if any and if the store is still unsealed.
+    pub fn note(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        lock(&self.note).clone()
     }
 
     fn keys_read(&self) -> RwLockReadGuard<'_, KeyState> {
@@ -181,6 +197,27 @@ impl Store {
         recovery: &RecoveryKey,
         params: KdfParams,
     ) -> Result<(), StoreError> {
+        self.initialize_with_ca(passphrase, recovery, params, None)
+    }
+
+    /// Like [`Store::initialize`], and also stores the first CA as access generation 1
+    /// in the same transaction (ADR 0019). `serafd init` always passes one; `None` is
+    /// for stores that get their CA later with `serafd ca init`.
+    ///
+    /// If anything fails, including the CA being invalid (not active, number 0, no
+    /// certificate or no key), the transaction rolls back: no keystore is left behind
+    /// and the store stays uninitialized.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::initialize`], and [`StoreError::Integrity`] for an invalid CA.
+    pub fn initialize_with_ca(
+        &self,
+        passphrase: &Passphrase,
+        recovery: &RecoveryKey,
+        params: KdfParams,
+        ca: Option<(&CaRecord, &CaKey)>,
+    ) -> Result<(), StoreError> {
         let _gate = lock(&self.kdf_gate);
         if self.state() != SealState::Uninitialized {
             return Err(StoreError::AlreadyInitialized);
@@ -209,6 +246,9 @@ impl Store {
                 AuditOutcome::Success,
                 &format!("recovery key {}", recovery.id()),
             )?;
+            if let Some((record, key)) = ca {
+                crate::access::write_initial_ca(&tx, &mk, record, key)?;
+            }
             tx.commit()?;
         }
         self.load_access(&mk);

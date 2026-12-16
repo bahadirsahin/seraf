@@ -1645,6 +1645,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-webpki",
  "secrecy",
+ "seraf-core",
  "subtle",
  "thiserror",
  "time",
@@ -1711,16 +1712,19 @@ dependencies = [
 name = "serafd"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "clap",
  "nix",
  "proptest",
  "rusqlite",
  "seraf-core",
+ "seraf-pki",
  "seraf-store",
  "tempfile",
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "x509-parser",
  "zeroize",
 ]
 

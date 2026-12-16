@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 seraf-core.workspace = true
 seraf-store.workspace = true
+seraf-pki.workspace = true
 clap.workspace = true
 nix.workspace = true
 thiserror.workspace = true
@@ -21,9 +22,11 @@ zeroize.workspace = true
 [dev-dependencies]
 # Tests need the weak KDF parameters.
 seraf-store = { workspace = true, features = ["test-util"] }
+aws-lc-rs.workspace = true
 proptest.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
+x509-parser.workspace = true
 
 [lints]
 workspace = true

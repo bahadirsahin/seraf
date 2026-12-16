@@ -18,6 +18,8 @@ use seraf_core::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) use ops::write_initial_ca;
+
 pub use integrity::Table;
 pub use policy::{DenyReason, Pattern, Rule};
 pub use snapshot::{IntegrityReport, TokenVerifier};
@@ -654,6 +656,10 @@ impl Store {
             .access
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = AccessState::Sealed;
+        *self
+            .note
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.throttle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
