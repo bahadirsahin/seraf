@@ -19,19 +19,20 @@ Root on the host and the memory of the running server stay out of scope (SECURIT
 
 ### Listener
 
-The UI listens only on a Unix socket, `/run/serafd-ui/ui.sock` in the container, in a directory bind-mounted from the host. There is no TCP port; this replaces ADR 0007's `127.0.0.1:9443`. Operators run `ssh -N -L 127.0.0.1:<port>:<host dir>/ui.sock <tunnel account>@<host>`. They then open `http://seraf.localhost:<port>` where the browser resolves it (Chrome, Firefox, Safari on recent macOS), or `http://127.0.0.1:<port>`.
+The UI listens only on a Unix socket, `/run/serafd-ui/ui.sock` in the container, in a directory bind-mounted from the host at the same path, so the host socket is `/run/serafd-ui/ui.sock` too. There is no TCP port; this replaces ADR 0007's `127.0.0.1:9443`. Operators run `ssh -N -L 127.0.0.1:<port>:/run/serafd-ui/ui.sock <tunnel account>@<host>`. They then open `http://seraf.localhost:<port>` where the browser resolves it (Chrome, Firefox, Safari on recent macOS), or `http://127.0.0.1:<port>`.
 
 - serafd refuses to start unless the socket directory is a real directory owned by its user, with no access for others and no group write. The intended mode is `2710`: the setgid bit gives the socket the directory's group (the host group of tunnel accounts). serafd sets the socket to `0660` after binding. A stale socket is replaced; a live one or a non-socket is refused, as for the control socket.
-- The peer's uid (`SO_PEERCRED`) is the tunnel account sshd forwards for. It is written to audit entries, used as a rate-limit key and bound to sessions. Under user-namespace remapping all peers show one uid, and these uses fall back to the global limits.
+- The peer's uid (`SO_PEERCRED`) is the tunnel account sshd forwards for. It is written to audit entries, used as a rate-limit key and bound to sessions. Under user-namespace remapping all peers show one uid, the session's peer-uid binding has no effect, and the rate-limit uses fall back to the global limits. serafd logs a warning at start when the peer uid is the overflow uid.
 - sshd cannot restrict which Unix sockets an account may forward to. File permissions are the gate, and tunnel accounts must not be in the `docker` group.
 - HTTP is plain between the browser and ssh and between sshd and serafd; SSH encrypts the hop between them. There is no TLS on the socket.
 
 ### Opening the UI: `seraf ui`
 
 The `seraf` CLI gets a `ui` subcommand, behind its own `ui` cargo feature, so that opening the UI is one command: `seraf ui --host <ssh target>`.
-- It picks a free port on `127.0.0.1`, runs the system `ssh -N -L 127.0.0.1:<port>:<socket path> <ssh target>`, waits until the port accepts connections, then opens `http://seraf.localhost:<port>` in the default browser (`open` on macOS, `xdg-open` elsewhere). `--socket` overrides the remote socket path, `--port` fixes the local port, and `--no-browser` only prints the address.
+- It binds the local TCP port itself (`127.0.0.1:0`, or `--port`) and keeps it for its whole run, so no other local user can take it in a gap. It creates a fresh `0700` temporary directory and runs the system `ssh -N -o ExitOnForwardFailure=yes -L <private dir>/ui.sock:<socket path> -- <ssh target>`. It relays each accepted TCP connection to that local socket. Only after the forwarded socket accepts a connection does it open `http://seraf.localhost:<port>` in the default browser (`open` on macOS, `xdg-open` elsewhere). It stops if ssh exits. `--socket` overrides the remote socket path (default `/run/serafd-ui/ui.sock`), `--port` fixes the local port, and `--no-browser` only prints the address.
+- It rejects `--host` values that start with `-`, and `--socket` values that are not an absolute path or contain `:`, whitespace or control characters. It is Unix only. The temporary directory is removed at exit.
 - It uses the operator's own ssh, config, agent and host-key checks; it handles no credentials and passes none on the command line. Stopping it (Ctrl-C) closes the tunnel.
-- If ssh fails or the port never opens, it prints ssh's error and the next step (check the ssh target, or that the UI socket exists on the host).
+- If ssh fails or the forwarded socket never accepts a connection, it prints ssh's error and the next step (check the ssh target, or that the UI socket exists on the host).
 - The local port is reachable by other users of the operator's machine, like any `ssh -L`; the sign-in, the session cookie and the checks under "Browser defenses" still apply. The command says so in its help.
 
 ### Crates and feature gate
@@ -72,13 +73,15 @@ Container commands run over the control socket, with actor `container`, and need
 - `user remove <name>`
 - `sessions revoke --user <name>|--all`
 
+User ids are never reused (`AUTOINCREMENT`). `user role` re-encrypts the password hash and TOTP key under the new context in the same transaction, because the role is part of it.
+
 `user reset` issues a new temporary password and deletes the password, TOTP key and recovery codes. It covers both a lost password and a lost authenticator. So no account ever exists whose password alone could set up a new authenticator. The UI has no user management.
 
 **Temporary password**
 - 24 Crockford base32 characters (120 bits) from the OS random number generator.
 - Printed once on the terminal in six groups of four, and read with ADR 0016's rules. Stored as an Argon2id hash.
 - Valid for 24 hours, or for `--expires` between 5 minutes and 24 hours.
-- Works once: the first successful sign-in consumes it (compare-and-set). If someone else used it first, the real user's sign-in fails and they report it.
+- Works once: step 1 of the first sign-in marks it used in the store (compare-and-set on a `used` flag). The hash stays, so a later sign-in with it can be checked and gets the "already used" message. If someone else used it first, the real user's sign-in fails and they report it.
 
 ### First sign-in
 
@@ -87,9 +90,9 @@ Container commands run over the control socket, with actor `container`, and need
 3. The page shows a QR code of the `otpauth://` URI, the key in base32 in groups of four, and the URI. The QR code is an SVG served at `GET /setup/totp/qr.svg` and shown with an `<img>` tag. It is made by the `qrcode` crate (default features off), is sent with `Cache-Control: no-store`, and needs no change to the CSP. A correct code from the app saves the password hash, the TOTP key, the accepted time step and ten recovery-code hashes in one transaction. The same transaction deletes the temporary password, sets the state to `recovery_codes_pending` and raises the epoch. The response shows the ten codes once. New token; step `recovery-codes`.
 4. "I have saved them" sets the state to `active`. New token; full session.
 
-Nothing is saved before step 3, and an abandoned setup needs `user reset`. A user in `recovery_codes_pending` signs in with password and TOTP and gets step 4 with a new set. Codes are only ever generated by a POST, never by a page load.
+Apart from the `used` flag set in step 1, nothing is saved before step 3, and an abandoned setup needs `user reset`. A user in `recovery_codes_pending` signs in with password and TOTP and gets step 4 with a new set. Codes are only ever generated by a POST, never by a page load.
 
-A setup session reaches only its current step's pages, sign-out and static files; everything else redirects to the current step. It lasts 10 minutes idle and 20 minutes in total, and never past the temporary password's expiry.
+When step 3 raises the epoch, the setup session takes on the new epoch in the same step. A setup session reaches only its current step's pages, sign-out and static files; everything else redirects to the current step. It lasts 10 minutes idle and 20 minutes in total, and never past the temporary password's expiry.
 
 ### Sign-in
 
@@ -102,11 +105,11 @@ One form holds the username, the password and a 6-digit code. There is one gener
 
 A disabled, expired or already-used account gets a specific message only after every supplied factor is verified. Success resets the username's backoff, issues a session and records the sign-in time.
 
-**Recovery-code sign-in** is a separate form (username, password, recovery code) and works only for `active` accounts. It consumes the code. Before reaching the UI, the session must set up a new TOTP key (the `totp` step) and receives a new set of codes. If the user abandons this, the old key and the remaining codes still work.
+**Recovery-code sign-in** is a separate form (username, password, recovery code) and works only for `active` accounts. It consumes the code. It opens a setup session at the `totp` step, with the setup-session limits (10 minutes idle, 20 minutes in total). Before reaching the UI, the session must set up a new TOTP key and receives a new set of codes. This sign-in counts as the step-up for this one re-enrollment only; a full session always needs step-up for a new TOTP key. If the user abandons this, the old key and the remaining codes still work.
 
 ### Passwords
 
-Passwords follow the same rules as unseal passphrases (ADR 0015): normalized to NFC, no control characters, at most 1024 bytes. They need at least 12 characters, because a TOTP code is always required as well. They must not equal the username, the temporary password or the current password. There are no composition rules and no password strength estimator (no zxcvbn).
+Passwords follow the same rules as unseal passphrases (ADR 0015): normalized to NFC, no control characters, at most 1024 bytes. They need at least 12 characters, because a TOTP code is always required as well. They must not equal the username, the temporary password or the current password. The temporary password is checked against its hash; its plaintext is never kept in the session. There are no composition rules and no password strength estimator (no zxcvbn).
 
 Hashing is Argon2id v19 with m = 64 MiB, t = 3, p = 1, a 16-byte salt and a 32-byte hash. It is stored as a PHC string (`$argon2id$v=19$m=65536,t=3,p=1$<salt>$<hash>`).
 - This is RFC 9106's second recommended setting, with p = 1. It is separate from the store's KDF: a sign-in costs about 0.2 s, not the unseal's 128 MiB and one second.
@@ -135,12 +138,13 @@ It is built on the RustCrypto `hmac` and `sha1` crates and tested against the ve
 ### Sessions
 
 - **Token:** 32 bytes from the OS random number generator, base64url without padding. Only the cookie holds it. The server keys sessions by `BLAKE2b-256(lp8("seraf/ui-session") | 0x01 | token)`.
-- **Cookie:** `seraf_session=<token>; Path=/; HttpOnly; SameSite=Strict`, without `Domain` or `Max-Age`.
+- **Cookie:** `seraf_session=<token>; Path=/; HttpOnly; SameSite=Strict`, without `Domain` or `Max-Age`. Sign-out is a POST and sends `Set-Cookie: seraf_session=; Max-Age=0`.
   - There is no `Secure` attribute and no `__Host-` prefix. Safari refuses `Secure` cookies on `http://localhost`, and on a loopback origin behind SSH the attribute protects nothing.
   - The checks under "Browser defenses" do that work instead.
-- **Lifetimes:** 30 minutes idle and 8 hours in total, so a working day needs one sign-in; setup sessions as above. The TOTP code is asked once, at sign-in, not per action.
+- **Lifetimes:** 30 minutes idle and 8 hours in total, so a working day needs one sign-in; setup sessions as above. The TOTP code is asked once, at sign-in, not per action. Requests with `Sec-Fetch-Site: same-site` or `cross-site` do not refresh the idle timer.
 - **New token and CSRF token** at sign-in, at each setup step, at a password change and at a new TOTP key. Sign-out deletes the session.
 - **Ending sessions:** a password change, a new TOTP key, a reset, a role change, or disabling or removing a user raises the epoch and deletes that user's sessions. A change the user makes themselves keeps only the new session.
+- **Cookies:** a token the server does not know is never adopted. Sign-in deletes any session the request presented. If several `seraf_session` cookies arrive, each is checked and only one valid session bound to this peer is used.
 - **Limits:** at most 5 sessions per user (the oldest is dropped) and 1000 in total.
 - Every request re-reads the user (disabled, epoch, state) and requires the peer uid that created the session.
 
@@ -165,8 +169,8 @@ Every refusal, in the UI and in `seraf ui`, says what happened and what to do ne
 ### Browser defenses
 
 Checks on every request:
-1. `Host` must be `localhost`, `127.0.0.1`, `[::1]` or end in `.localhost`, with any port. This defeats DNS rebinding.
-2. Only GET, HEAD and POST are allowed.
+1. `Host` must be `localhost`, `127.0.0.1`, `[::1]` or end in `.localhost`, with any port. This defeats DNS rebinding. It is checked the same way in the Host header and in the absolute-form request line, and repeated Host headers are rejected.
+2. Only GET, HEAD and POST are allowed. GET and HEAD never change state.
 3. Every POST must:
    - carry `Origin` equal to `http://` plus the `Host` value;
    - carry `Sec-Fetch-Site: same-origin`, if that header is sent at all;
@@ -175,6 +179,7 @@ Checks on every request:
 4. Every POST with a session must carry `X-CSRF-Token` equal to the session's token: 32 random bytes, compared in constant time.
    - This is a synchronizer token, not a double-submit cookie, because any other local port can set cookies for `localhost`.
    - The token sits in `hx-headers` on `<body>`, and every state-changing form is sent by htmx.
+   - A response that rotates the token reloads the full page (`HX-Redirect` or `HX-Refresh`). Old tokens are never accepted.
 
 Every response carries:
 
@@ -210,10 +215,11 @@ Every response carries:
 
 A Unix socket gives no client address. Failed sign-ins are counted per submitted username (existing or not, in a table of 4096 entries), per peer uid, and globally.
 - **Global:** a bucket of 30 attempts, refilled at one every 2 seconds.
-- **Per username:** 5 consecutive failures are free; after that, each attempt must wait 2^(n−5) seconds, up to 15 minutes. Success resets the count. Unknown names behave identically.
+- **Per username:** 5 consecutive failures are free; after that, each attempt must wait 2^(n−5) seconds, up to 15 minutes. An attempt during a wait is refused without counting or extending it. Success resets the count. Unknown names behave identically. When the table of 4096 names is full, the entry idle longest and not in backoff is evicted; if none qualifies, new names share one overflow key.
 - **Per peer uid:** 10 free failures, then the same growth.
 - **Backoff, not lockout:** a lockout would let anyone who reaches the socket lock every admin out. The cap allows about 110 guesses per username per day. Even with the right password, each guess at the code succeeds with probability 3 in a million.
 - Recovery-code sign-ins and step-up count the same way. Counters live in memory.
+- Attempts refused by a limit are not audited one by one: each limit key records one `ui.login` entry with `reason=rate_limited` per backoff window, with a count.
 
 ### Roles
 
@@ -237,7 +243,7 @@ Access is denied by default:
 Every POST, successful or denied, and every sign-in attempt is audited. Page loads are not.
 
 - **Actor:** `container`, `user:<name>` or `anonymous`. Failed sign-ins use `anonymous` and name the account only if it exists: an unknown name is often a password typed into the wrong field.
-- **Details:** fixed `key=value` texts with the peer uid and the first 8 hex characters of the session id. Sign-ins and setup also record the user agent, cut to 96 printable characters.
+- **Details:** fixed `key=value` texts with the peer uid and the first 8 hex characters of the session id. The session id is the first 8 hex characters of the BLAKE2 key, never the token. Sign-ins and setup also record the user agent, cut to 96 printable characters. Client-supplied values (the user agent) are percent-encoded (everything outside `[A-Za-z0-9._-]`) and written last as `ua=`; no other client-supplied text goes into details.
 - **Never recorded:** passwords, temporary passwords, TOTP keys or codes, recovery codes, tokens or values.
 - **Transactions:** as in ADR 0016, a change and its entry are written in one transaction, so storage methods that change state take the audit record. Denials are recorded best effort.
 
@@ -278,10 +284,10 @@ Every POST, successful or denied, and every sign-in attempt is audited. Page loa
 - Reaching the UI takes an SSH account with access to the socket, a password and an authenticator. A lost password, or a lost authenticator with no recovery codes left, needs `user reset`.
 - Nobody can sign in while the store is sealed. Sealing and restarting sign everyone out.
 - **A stolen session cookie works until it expires.**
-  - Its holder cannot change credentials without the password and a code, but can change and delete variables as the session's role allows: the price of asking for the code only at sign-in. The 30-minute idle limit bounds it.
-  - A local server on another `localhost` port receives the cookie whenever the same browser visits it. `seraf.localhost` or a separate browser profile avoids that.
-  - Another tunnel account cannot use a stolen cookie.
-- Anyone who can reach the socket can slow down another user's sign-in, but not block it.
+  - Its holder cannot change credentials without the password and a code, but can change and delete variables as the session's role allows: the price of asking for the code only at sign-in. The 8-hour limit bounds it, because the holder can keep the session alive.
+  - A local server on another `localhost` port receives the cookie whenever the same browser visits it. `seraf.localhost` keeps the cookie away from unrelated dev servers, not from a hostile local listener; only a separate browser profile does. A local process on the operator's machine shares the operator's tunnel uid, so the uid binding does not stop it.
+  - Another tunnel account cannot use a stolen cookie, except under user-namespace remapping, where the peer-uid binding has no effect.
+- Anyone who can reach the socket can delay another user's sign-in by up to 15 minutes per attempt; under user-namespace remapping, can block sign-in entirely.
 - The UI works in Safari, Chrome and Firefox, and needs JavaScript.
 - Later changes:
   - `seraf-store` needs migrations for users and recovery codes, the credential context (amending ADR 0015) and an actor in audit entries.
