@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 
-use seraf_core::{MAX_VALUE_LEN, VariableName};
+use seraf_core::{MAX_VALUE_LEN, VariableName, format_utc};
 use zeroize::Zeroizing;
 
 use crate::cli::{VarLsArgs, VarRmArgs, VarSetArgs};
@@ -155,36 +155,6 @@ pub(crate) fn plan_line(
             if secured { "secured" } else { "plain" }
         ),
     }
-}
-
-/// `YYYY-MM-DD HH:MM` in UTC. No time crate: the civil date comes from the day count.
-pub(crate) fn format_utc(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rest = secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
-        rest / 3600,
-        rest % 3600 / 60
-    )
-}
-
-/// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    (year_of_era + era * 400 + i64::from(month <= 2), month, day)
 }
 
 fn scope_word(e: &VarEntry) -> &'static str {
@@ -722,21 +692,6 @@ mod tests {
             describe(&Selector::Environment(r, e)),
             "environment myapp/production"
         );
-    }
-
-    #[test]
-    fn times_are_formatted_in_utc() {
-        assert_eq!(format_utc(0), "1970-01-01 00:00");
-        assert_eq!(format_utc(951_782_400), "2000-02-29 00:00");
-        assert_eq!(
-            format_utc(951_782_400 + 86_400 + 3600 * 23 + 60 * 59 + 59),
-            "2000-03-01 23:59"
-        );
-        // 2026-12-16 12:34:56 UTC.
-        assert_eq!(format_utc(1_797_424_496), "2026-12-16 12:34");
-        // Before 1970 and the last second of a year.
-        assert_eq!(format_utc(-1), "1969-12-31 23:59");
-        assert_eq!(format_utc(1_798_761_599), "2026-12-31 23:59");
     }
 
     #[test]

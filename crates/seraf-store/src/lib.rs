@@ -5,6 +5,7 @@
 //! used only by the server (`serafd`); the runner CLI never links it.
 
 mod aad;
+mod access;
 mod audit;
 mod crypto;
 mod db;
@@ -16,6 +17,12 @@ mod recovery;
 mod store;
 mod variables;
 
+pub use access::{
+    AccessError, AccessStatus, AuthFailure, CaKey, CaRecord, CaState, CertificateState, DenyReason,
+    IdentityInfo, IdentityStatus, IntegrityReport, NewCertificate, Pattern, PresentedCertificate,
+    Principal, PrincipalStatus, ProtectedEnvironmentInfo, ResetOutcome, Rule, RuleChange, RuleInfo,
+    StoredTokenRecord, Table, TokenKey, TokenRefusal, TokenVerifier,
+};
 pub use audit::{AuditEvent, AuditOutcome};
 pub use error::StoreError;
 pub use kdf::KdfParams;

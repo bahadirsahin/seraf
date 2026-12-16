@@ -61,6 +61,26 @@ impl MasterKey {
         self.id
     }
 
+    /// Derives a 32-byte key for `label` from the master key (ADR 0016's PRF):
+    /// bytes 0 to 31 of `BLAKE2b-512(key = master key, lp8(label) | 0x01)`.
+    pub(crate) fn derive_key(&self, label: &[u8]) -> Result<SecretBox<[u8; KEY_LEN]>, StoreError> {
+        let mut out = Zeroizing::new([0_u8; 64]);
+        crate::kdf::blake2b_prf(self.key.expose_secret(), label, &mut out)?;
+        let mut key = SecretBox::new(Box::new([0_u8; KEY_LEN]));
+        key.expose_secret_mut()
+            .copy_from_slice(out.first_chunk::<KEY_LEN>().ok_or(StoreError::Integrity)?);
+        Ok(key)
+    }
+
+    /// A master key with known bytes, for known-answer tests.
+    #[cfg(test)]
+    pub(crate) fn from_bytes_for_tests(id: u32, bytes: [u8; KEY_LEN]) -> Self {
+        Self {
+            id,
+            key: SecretBox::new(Box::new(bytes)),
+        }
+    }
+
     /// Constant-time comparison of the key bytes (not the id).
     pub(crate) fn same_key(&self, other: &Self) -> bool {
         bool::from(self.key.expose_secret().ct_eq(other.key.expose_secret()))

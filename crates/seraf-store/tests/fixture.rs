@@ -14,18 +14,26 @@ use std::fmt::Write as _;
 use common::{env, name, new_db, slug};
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
-use seraf_core::Scope;
+use seraf_core::{Context, IdentityKind, IdentityName, Scope};
 use seraf_store::{
-    AuditOutcome, KdfParams, Passphrase, RecoveryKey, RecoveryOutcome, RecoveryStatus, SealState,
+    AccessStatus, AuditOutcome, CaKey, CaRecord, CaState, KdfParams, NewCertificate, Passphrase,
+    Pattern, PresentedCertificate, RecoveryKey, RecoveryOutcome, RecoveryStatus, Rule, SealState,
     Store, Target,
 };
 
 const FIXTURE: &str = include_str!("fixtures/v1.sql");
 const FIXTURE_V2: &str = include_str!("fixtures/v2.sql");
+const FIXTURE_V3: &str = include_str!("fixtures/v3.sql");
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_recovery_key_and_audit_log.sql");
 const FIXTURE_PASSPHRASE: &str = "seraf fixture passphrase v1"; // gitleaks:allow
 const FIXTURE_PASSPHRASE_V2: &str = "seraf fixture passphrase v2"; // gitleaks:allow
+const FIXTURE_PASSPHRASE_V3: &str = "seraf fixture passphrase v3"; // gitleaks:allow
+const MIGRATION_0003: &str = include_str!("../migrations/0003_identities_and_access.sql");
+/// The generation of the access data in `fixtures/v3.sql`.
+const FIXTURE_GENERATION_V3: u64 = 11;
+/// The time the v3 fixture's certificates were issued, Unix seconds.
+const T0: i64 = 1_800_000_000;
 /// Generated once at random, then frozen: the recovery key of `fixtures/v2.sql`.
 const FIXTURE_RECOVERY_KEY: &str =
     "HEMZ-XSDB-H40Z-KKRT-ZHSM-C1M3-YYYB-13N2-4YNB-EF3N-G2CP-YQQC-HJHW-WX8M"; // gitleaks:allow
@@ -38,6 +46,22 @@ const TABLES_V2: [(&str, &str); 7] = [
     ("environments", "id"),
     ("variables", "id"),
     ("variable_versions", "variable_id, version"),
+];
+const TABLES_V3: [(&str, &str); 14] = [
+    ("keystore", "id"),
+    ("recovery_key", "id"),
+    ("audit_log", "id"),
+    ("repositories", "id"),
+    ("environments", "id"),
+    ("variables", "id"),
+    ("variable_versions", "variable_id, version"),
+    ("certificate_authorities", "ca_id"),
+    ("identities", "id"),
+    ("access_rules", "identity_id, kind, repository, environment"),
+    ("protected_environments", "repository, environment"),
+    ("certificates", "serial"),
+    ("enrollment_tokens", "id"),
+    ("access_integrity", "id"),
 ];
 const TABLES: [(&str, &str); 5] = [
     ("keystore", "id"),
@@ -182,6 +206,254 @@ fn generate_fixture_v2() {
     out.push_str("PRAGMA user_version = 2;\n");
     out.push_str("-----END FIXTURE-----\n");
     println!("{out}");
+}
+
+fn peer() -> std::net::SocketAddr {
+    "127.0.0.1:4000".parse().unwrap()
+}
+
+fn iname(s: &str) -> IdentityName {
+    IdentityName::new(s).unwrap()
+}
+
+/// The sample data of `populate`, plus a CA, identities, rules, a protected environment,
+/// an enrolled runner and a pending one with an unused token.
+fn populate_access(store: &Store) {
+    store
+        .put_ca(
+            &CaRecord {
+                ca_id: 1,
+                state: CaState::Active,
+                cert_der: vec![0x30, 0x03, 0x01],
+                created_at: T0,
+            },
+            &CaKey::new(vec![0xc1; 64]),
+        )
+        .unwrap();
+    store
+        .create_identity(&iname("fixture-runner"), IdentityKind::Runner)
+        .unwrap();
+    store
+        .create_identity(&iname("fixture-person"), IdentityKind::Personal)
+        .unwrap();
+    store
+        .create_identity(&iname("fixture-pending"), IdentityKind::Runner)
+        .unwrap();
+    store
+        .put_enrollment_token(
+            &iname("fixture-runner"),
+            [0x11; 10],
+            &[0x22; 32],
+            IdentityKind::Runner,
+            T0,
+            T0 + 900,
+        )
+        .unwrap();
+    store
+        .complete_enrollment(
+            [0x11; 10],
+            &NewCertificate {
+                serial: [0x33; 16],
+                ca_id: 1,
+                issued_at: T0,
+                not_after: T0 + 30 * 86_400,
+            },
+            T0 + 1,
+            peer(),
+        )
+        .unwrap();
+    store
+        .put_enrollment_token(
+            &iname("fixture-pending"),
+            [0x44; 10],
+            &[0x55; 32],
+            IdentityKind::Runner,
+            T0,
+            T0 + 900,
+        )
+        .unwrap();
+    let web = Pattern::Exact(slug("web-app"));
+    store
+        .add_rule(&iname("fixture-runner"), &Rule::Global)
+        .unwrap();
+    store
+        .add_rule(
+            &iname("fixture-runner"),
+            &Rule::Environment {
+                repository: web.clone(),
+                environment: Pattern::Exact(env("production")),
+                allow_protected: false,
+            },
+        )
+        .unwrap();
+    store
+        .add_rule(&iname("fixture-person"), &Rule::Repository(web))
+        .unwrap();
+    store
+        .set_environment_protected(&slug("web-app"), &env("production"), true)
+        .unwrap();
+}
+
+/// Prints `fixtures/v3.sql` (ADR 0019: the CA, identities and the access data). Uses the
+/// frozen recovery key, so the output is only reproducible up to the random salts and nonces.
+///
+/// ```text
+/// cargo test -p seraf-store --all-features --test fixture -- --ignored --nocapture generate_fixture_v3
+/// ```
+#[test]
+#[ignore = "generator: prints tests/fixtures/v3.sql"]
+fn generate_fixture_v3() {
+    let (_dir, path) = new_db();
+    {
+        let store = Store::open(&path).unwrap();
+        let passphrase = Passphrase::from_bytes(FIXTURE_PASSPHRASE_V3.as_bytes()).unwrap();
+        let key = RecoveryKey::parse(FIXTURE_RECOVERY_KEY.as_bytes()).unwrap();
+        store
+            .initialize(&passphrase, &key, KdfParams::insecure_for_tests())
+            .unwrap();
+        populate(&store);
+        populate_access(&store);
+        match store.access_status() {
+            AccessStatus::Verified { generation } => {
+                assert_eq!(
+                    generation, FIXTURE_GENERATION_V3,
+                    "update FIXTURE_GENERATION_V3"
+                );
+            }
+            other => panic!("unexpected access status {other:?}"),
+        }
+    }
+    let conn = Connection::open(&path).unwrap();
+    let mut out = String::new();
+    out.push_str("-----BEGIN FIXTURE-----\n");
+    out.push_str(
+        "-- Seraf store format version 3 (ADR 0019). Generated by `generate_fixture_v3`.\n",
+    );
+    out.push_str("-- Passphrase: \"seraf fixture passphrase v3\" with the test KDF parameters.\n");
+    out.push_str("-- The recovery key is FIXTURE_RECOVERY_KEY in tests/fixture.rs.\n\n");
+    out.push_str(MIGRATION_0001);
+    out.push('\n');
+    out.push_str(MIGRATION_0002);
+    out.push('\n');
+    out.push_str(MIGRATION_0003);
+    out.push('\n');
+    dump_rows(&conn, &TABLES_V3, &mut out);
+    writeln!(out, "\nPRAGMA application_id = {APPLICATION_ID};").unwrap();
+    out.push_str("PRAGMA user_version = 3;\n");
+    out.push_str("-----END FIXTURE-----\n");
+    println!("{out}");
+}
+
+#[test]
+fn the_v3_fixture_unseals_with_verified_access_data() {
+    let (_dir, path) = new_db();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(FIXTURE_V3)
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.access_status(), AccessStatus::Sealed);
+    let passphrase = Passphrase::from_bytes(FIXTURE_PASSPHRASE_V3.as_bytes()).unwrap();
+    store.unseal(&passphrase).unwrap();
+    assert_eq!(
+        store.access_status(),
+        AccessStatus::Verified {
+            generation: FIXTURE_GENERATION_V3
+        }
+    );
+    assert!(store.verify_access().unwrap().is_ok());
+    check_sample_data(&store);
+
+    let cas = store.cas().unwrap();
+    assert_eq!(
+        (cas.len(), cas[0].0.ca_id, cas[0].0.state),
+        (1, 1, CaState::Active)
+    );
+    assert!(cas[0].1.as_bytes() == [0xc1; 64].as_slice());
+    let listed = store.list_identities().unwrap();
+    let names: Vec<_> = listed.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["fixture-pending", "fixture-person", "fixture-runner"]
+    );
+    assert_eq!(
+        store
+            .list_protected_environments()
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.repository, p.environment, p.verified))
+            .collect::<Vec<_>>(),
+        [(slug("web-app"), env("production"), true)]
+    );
+    assert_eq!(store.list_rules(None).unwrap().len(), 3);
+    assert!(store.enrollment_token([0x44; 10]).unwrap().is_some());
+
+    // The enrolled runner reads the protected environment its exact rule names, and the
+    // global variable its global rule allows.
+    let runner = listed
+        .iter()
+        .find(|i| i.name.as_str() == "fixture-runner")
+        .unwrap();
+    let cert = PresentedCertificate {
+        identity: runner.id,
+        kind: IdentityKind::Runner,
+        serial: [0x33; 16],
+        not_after: T0 + 30 * 86_400,
+    };
+    let principal = store.authenticate(&cert, T0 + 100, peer()).unwrap();
+    let ctx = Context {
+        repository: slug("web-app"),
+        environment: Some(env("production")),
+    };
+    let got = store
+        .read_variable(&principal, &ctx, &name("DB_PASSWORD"), None, peer())
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.value.expose_secret(), "s3cr3t-ş");
+    let level = store
+        .read_variable(&principal, &ctx, &name("LOG_LEVEL"), None, peer())
+        .unwrap();
+    assert_eq!(level.unwrap().value.expose_secret(), "info");
+    let audit = store.audit_events(100).unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|e| e.action == "variable.read" && e.actor == "identity:fixture-runner")
+    );
+}
+
+#[test]
+fn the_v2_fixture_migrates_to_the_current_schema_with_empty_access_data() {
+    let (_dir, path) = open_v2();
+    let store = Store::open(&path).unwrap();
+    drop(store);
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 3);
+    for table in [
+        "identities",
+        "access_rules",
+        "certificates",
+        "certificate_authorities",
+        "access_integrity",
+    ] {
+        assert_eq!(
+            common::query_i64(&path, &format!("SELECT count(*) FROM {table}")),
+            0,
+            "{table}"
+        );
+    }
+    let store = Store::open(&path).unwrap();
+    let passphrase = Passphrase::from_bytes(FIXTURE_PASSPHRASE_V2.as_bytes()).unwrap();
+    store.unseal(&passphrase).unwrap();
+    assert_eq!(store.access_status(), AccessStatus::Empty);
+    check_sample_data(&store);
+    // The first change from the empty state writes generation 1.
+    store
+        .create_identity(&iname("first"), IdentityKind::Runner)
+        .unwrap();
+    assert_eq!(
+        store.access_status(),
+        AccessStatus::Verified { generation: 1 }
+    );
 }
 
 #[test]
