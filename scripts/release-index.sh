@@ -67,10 +67,14 @@ build() {
         m="$(jq -r '.manifests[0].digest' "$tmp/$arch/index.json")"
         valid_digest "$m"
         # Blobs are content-addressed and the archives share some (base layers), and tar may
-        # extract them read-only: copy only blobs the layout does not have yet.
+        # extract them read-only: copy blobs the layout lacks, and require shared ones to be identical.
         local f
         for f in "$tmp/$arch/blobs/sha256/"*; do
-            [ -e "$layout/blobs/sha256/${f##*/}" ] || cp "$f" "$layout/blobs/sha256/"
+            if [ -e "$layout/blobs/sha256/${f##*/}" ]; then
+                cmp -s "$f" "$layout/blobs/sha256/${f##*/}" || fail "blob ${f##*/} differs between arches"
+            else
+                cp "$f" "$layout/blobs/sha256/"
+            fi
         done
         local mb
         mb="$(blob "$layout" "$m")"
