@@ -501,6 +501,14 @@ async fn probe(fx: &Fixture, config: ClientConfig) -> Answer {
     answer(fx.identities(channel).get_status(GetStatusRequest {}).await)
 }
 
+/// The server refused the client's certificate during the handshake. In TLS 1.3 the
+/// client finishes its side first and learns of the refusal from an alert, so it sees
+/// either a failed connection or a gRPC error that is not from the catalogue, depending
+/// on timing. Either way nothing was served.
+fn refused_by_tls(answer: &Answer) -> bool {
+    matches!(answer, Answer::Transport | Answer::Other(_))
+}
+
 fn global_rule() -> Rule {
     Rule::Global
 }
@@ -762,7 +770,10 @@ async fn a_certificate_from_another_ca_is_refused() {
         )
         .unwrap();
     let config = client_with(&fx, &key, vec![issued.der]);
-    assert!(probe(&fx, config).await == Answer::Transport);
+    assert!(
+        refused_by_tls(&probe(&fx, config).await),
+        "a refused client certificate was served"
+    );
 }
 
 #[tokio::test]
@@ -777,7 +788,10 @@ async fn a_chain_signed_by_a_p256_ca_is_refused() {
     let subject = keypair_p384();
     let cert = forged_certificate(ca_cert.der().as_ref(), &ca_key, &subject);
     let config = client_with(&fx, &subject, vec![cert.clone()]);
-    assert!(probe(&fx, config).await == Answer::Transport);
+    assert!(
+        refused_by_tls(&probe(&fx, config).await),
+        "a refused client certificate was served"
+    );
 
     // Even if the server trusted that CA, its chains are verified with P-384/SHA-384
     // only: the verifier of the TLS configuration refuses it.
@@ -826,7 +840,10 @@ async fn p521_rsa_and_ed25519_client_keys_are_refused() {
         &ECDSA_P521_SHA512_ASN1_SIGNING,
         SignatureScheme::ECDSA_NISTP384_SHA384,
     );
-    assert!(probe(&fx, config).await == Answer::Transport);
+    assert!(
+        refused_by_tls(&probe(&fx, config).await),
+        "a refused client certificate was served"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -878,7 +895,10 @@ async fn a_key_signing_for_the_other_curve_is_refused() {
         &ECDSA_P384_SHA384_ASN1_SIGNING,
         SignatureScheme::ECDSA_NISTP256_SHA256,
     );
-    assert!(probe(&fx, config).await == Answer::Transport);
+    assert!(
+        refused_by_tls(&probe(&fx, config).await),
+        "a refused client certificate was served"
+    );
     let config = mislabelled_config(
         &fx,
         p256.chain.clone(),
@@ -886,7 +906,10 @@ async fn a_key_signing_for_the_other_curve_is_refused() {
         &ECDSA_P256_SHA256_ASN1_SIGNING,
         SignatureScheme::ECDSA_NISTP384_SHA384,
     );
-    assert!(probe(&fx, config).await == Answer::Transport);
+    assert!(
+        refused_by_tls(&probe(&fx, config).await),
+        "a refused client certificate was served"
+    );
     // The honest versions of the same two keys are fine.
     let honest = mislabelled_config(
         &fx,
