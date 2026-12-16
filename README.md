@@ -1,4 +1,4 @@
-# Seraf
+# seraf
 
 [![CI](https://github.com/bahadirsahin/seraf/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bahadirsahin/seraf/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/bahadirsahin/seraf/badge)](https://scorecard.dev/viewer/?uri=github.com/bahadirsahin/seraf)
