@@ -1,0 +1,59 @@
+//! The commands.
+//!
+//! [`dispatch`] has one arm per variant of [`crate::cli::Command`]. A command that needs
+//! the server calls [`prepare`] itself, so a command that does not (a later `ui`, for
+//! example) is not forced to load credentials.
+
+pub mod get;
+pub mod ls;
+pub mod status;
+
+use std::io::Write;
+
+use crate::Options;
+use crate::cli::{Cli, Command};
+use crate::env::Env;
+use crate::exit::Failure;
+use crate::output::Output;
+use crate::session::Prepared;
+
+/// What a command is given.
+pub struct Ctx<'a> {
+    /// The parsed command line.
+    pub cli: &'a Cli,
+    /// The environment variables.
+    pub env: &'a Env,
+    /// How this run was set up.
+    pub options: &'a Options,
+    /// Standard output.
+    pub out: &'a mut dyn Output,
+    /// Standard error.
+    pub err: &'a mut dyn Write,
+}
+
+/// Runs the command of `ctx.cli`.
+///
+/// # Errors
+///
+/// The failure to print, with its exit code.
+pub async fn dispatch(ctx: &mut Ctx<'_>) -> Result<(), Failure> {
+    match &ctx.cli.command {
+        Command::Get(args) => get::run(ctx, args).await,
+        Command::Ls(args) => ls::run(ctx, args).await,
+        Command::Status => status::run(ctx).await,
+    }
+}
+
+/// Loads the configuration and credentials and prints the renewal warning (C3).
+///
+/// # Errors
+///
+/// See [`Prepared::load`].
+pub fn prepare(ctx: &mut Ctx<'_>) -> Result<Prepared, Failure> {
+    let prepared = Prepared::load(ctx.cli, ctx.env, ctx.options.now(), ctx.options.detect)?;
+    if let Some(warning) = &prepared.warning {
+        // A warning that cannot be printed is not worth failing for.
+        let _ = writeln!(ctx.err, "seraf: {warning}");
+    }
+    Ok(prepared)
+}

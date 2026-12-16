@@ -1,0 +1,138 @@
+//! The command line.
+//!
+//! Adding a command is one variant of [`Command`] and one arm in
+//! [`crate::commands::dispatch`]. Nothing here takes a value on the command line: values
+//! come from the server and go to standard output, and tokens are never accepted as
+//! arguments (ADR 0010).
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::context::Flags;
+
+/// `seraf`: reads secrets and configs from `serafd`.
+#[derive(Debug, Parser)]
+#[command(name = "seraf", version, about)]
+pub struct Cli {
+    /// The directory with `client.toml`, `ca.pem` and `credentials.pem`.
+    ///
+    /// Without it: `SERAF_CONFIG_DIR`, then `~/.config/seraf` if it has a
+    /// `client.toml`, then `/etc/seraf`.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub config_dir: Option<PathBuf>,
+
+    /// The repository (overrides `SERAF_REPO`, the CI platform and `client.toml`).
+    #[arg(long, global = true, value_name = "REPOSITORY")]
+    pub repo: Option<String>,
+
+    /// The environment (overrides `SERAF_ENV`, the CI platform and `client.toml`).
+    #[arg(
+        long = "env",
+        global = true,
+        value_name = "ENVIRONMENT",
+        conflicts_with = "no_env"
+    )]
+    pub env: Option<String>,
+
+    /// Use no environment, whatever the CI platform or `client.toml` say.
+    #[arg(long, global = true)]
+    pub no_env: bool,
+
+    /// What to do.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+impl Cli {
+    /// The context flags, for [`crate::context::resolve`].
+    #[must_use]
+    pub fn context_flags(&self) -> Flags {
+        Flags {
+            repo: self.repo.clone(),
+            env: self.env.clone(),
+            no_env: self.no_env,
+        }
+    }
+}
+
+/// The commands. More arrive with later pull requests (ADR 0019): `enroll`, `renew`,
+/// `unenroll`, `run` and `export`.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Write one value to standard output, exactly as stored.
+    Get(GetArgs),
+    /// List the names, scopes and versions of the variables this machine can read.
+    Ls(LsArgs),
+    /// Show the server, this machine's identity and certificate, and the context.
+    Status,
+}
+
+/// Arguments of `seraf get`.
+#[derive(Debug, Args)]
+pub struct GetArgs {
+    /// The name of the variable.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// A version other than the current one.
+    #[arg(long, value_name = "N")]
+    pub version: Option<u32>,
+
+    /// Write a secured value even though standard output is a terminal.
+    #[arg(long)]
+    pub reveal: bool,
+}
+
+/// Arguments of `seraf ls`.
+#[derive(Debug, Args)]
+pub struct LsArgs {
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("seraf").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn global_options_work_before_and_after_the_command() {
+        for args in [
+            ["--repo", "web", "ls"].as_slice(),
+            ["ls", "--repo", "web"].as_slice(),
+        ] {
+            assert!(parse(args).unwrap().repo.as_deref() == Some("web"));
+        }
+        let cli = parse(&["get", "CRED_1", "--version", "3", "--reveal", "--no-env"]).unwrap();
+        assert!(cli.no_env);
+        let Command::Get(get) = cli.command else {
+            panic!("expected get");
+        };
+        assert!(get.name == "CRED_1" && get.version == Some(3) && get.reveal);
+    }
+
+    #[test]
+    fn env_and_no_env_conflict() {
+        assert!(parse(&["--env", "x", "--no-env", "ls"]).is_err());
+    }
+
+    #[test]
+    fn a_command_is_required() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["nope"]).is_err());
+        assert!(parse(&["get"]).is_err());
+        assert!(parse(&["get", "A", "--version", "x"]).is_err());
+    }
+}

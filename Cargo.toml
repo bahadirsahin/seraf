@@ -16,6 +16,7 @@ seraf-store = { path = "crates/seraf-store" }
 seraf-pki = { path = "crates/seraf-pki" }
 seraf-auth = { path = "crates/seraf-auth" }
 seraf-proto = { path = "crates/seraf-proto" }
+serafd = { path = "crates/serafd" }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
@@ -50,6 +51,8 @@ tokio-stream = { version = "0.1.19", default-features = false, features = ["sync
 askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 sha2 = { version = "0.11.3", default-features = false }
 prost = "0.14.6"
 prost-build = "0.14.6"

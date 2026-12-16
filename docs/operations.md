@@ -246,6 +246,17 @@ docker exec -it serafd /serafd access reset
 - **Renewal.** `Renew` needs a certificate and a request for a new key (the same key is refused). The new certificate becomes current and the old one previous: it keeps working until an hour after the new one is first used, so jobs that started just before can finish. If the response was lost, the old certificate may renew again and the unused certificate is revoked. Using a replaced certificate after that is refused and audited (`certificate.reuse`); nothing is revoked automatically, so read the audit log and decide. A personal identity's certificate never ends after the identity does, and a personal identity with less than an hour left cannot renew and must enroll again with a new token. Every renewal is audited as `certificate.renew`. When a retry replaces an unused certificate, that certificate is deleted from the records, so retries do not add rows. **Renew rate limit:** one identity may renew 3 times at once and then 6 times an hour (one every ten minutes); over that it gets "this identity renewed too often: wait ten minutes, then run `seraf renew` again" and the log names the identity. A client that renews daily never meets it; if the log shows an identity renewing that often, its credentials may be copied, so revoke it with `serafd identity revoke NAME`.
 - **Unenroll.** `Unenroll` revokes the caller's identity, all its certificates and its unused token (audited as `identity.unenroll`). To bring the identity back, make a new token with `serafd token create NAME`; its rules are kept.
 
+### The files of a runner
+
+`seraf` keeps `client.toml`, `ca.pem` and `credentials.pem` in one directory (`--config-dir`, `SERAF_CONFIG_DIR`, `~/.config/seraf`, or `/etc/seraf`). It checks each of them, and the directory itself, on the open file before it uses them, and refuses to go on if a check fails. The message names the fix.
+
+| What | Required | If not |
+|---|---|---|
+| The directory, `client.toml`, `ca.pem` | Owned by the user running `seraf` or by root; not writable by the group or others; a directory and regular files | `... can be changed by other users: run chmod go-w PATH`, or `... belongs to uid N, who is neither you nor root: change its owner with chown ...` |
+| `credentials.pem` | A regular file owned by the user running `seraf`; no access at all for the group or others (mode 0600) | `... can be read by other users: run chmod 600 PATH`, or `... belongs to uid N, not to you ...` |
+
+Anyone who can change `ca.pem` or `client.toml` can point a runner at a server of their choosing, so these are treated like the key. A FIFO or another special file in their place is refused, and never waited on.
+
 ### Audit
 
 Every change to the access data (for example `identity.create`, `token.create`, `environment.protect`, `access.accept`, `access.reset`) is recorded in the `audit_log` table in the same transaction as the change, and the detail ends with `generation N`. Tokens and keys are never recorded; a token is recorded by its id.

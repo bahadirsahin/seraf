@@ -97,6 +97,13 @@ impl ClientKey {
         out
     }
 
+    /// The key as PKCS#8 DER in a buffer that is zeroized on drop, for loading into a
+    /// signer by borrowing it.
+    #[must_use]
+    pub fn to_pkcs8_der(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.key.serialize_der())
+    }
+
     /// A certificate request with an empty subject and no attributes.
     ///
     /// # Errors
