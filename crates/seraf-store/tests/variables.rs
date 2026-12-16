@@ -584,6 +584,10 @@ fn proptest_values_roundtrip_through_the_store() {
     let store = unsealed();
     let (repo, dep) = targets(&store);
     let all = [Target::Workspace, repo, dep];
+    // The store is shared by all cases, so each case gets its own name: a
+    // generated name that repeats would otherwise hit `CannotUnsecure` when a
+    // secured variable is set again as plain.
+    let case = std::cell::Cell::new(0_usize);
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(64));
     runner
         .run(
@@ -595,7 +599,8 @@ fn proptest_values_roundtrip_through_the_store() {
             ),
             |(text, which, secured, n)| {
                 let target = &all[which];
-                let n = name(&n);
+                case.set(case.get() + 1);
+                let n = name(&format!("{n}_{}", case.get()));
                 let v = store
                     .set_variable(target, &n, &val(&text), secured)
                     .unwrap();
