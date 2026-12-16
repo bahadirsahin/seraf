@@ -66,6 +66,13 @@ pub enum Command {
     Ls(LsArgs),
     /// Show the server, this machine's identity and certificate, and the context.
     Status,
+    /// Open the admin UI of a server in the browser, through an ssh tunnel.
+    ///
+    /// Needs no credentials and does not contact `serafd`: it runs the system `ssh` to the
+    /// UI socket on the host and opens `http://seraf.localhost:<port>/` once the UI answers.
+    /// The local port is reachable by other users of this machine, like any `ssh -L`; the
+    /// UI's own sign-in and session checks still apply (ADR 0020).
+    Ui(UiArgs),
 }
 
 /// Arguments of `seraf get`.
@@ -90,6 +97,30 @@ pub struct LsArgs {
     /// Print JSON instead of a table.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments of `seraf ui`.
+#[derive(Debug, Args)]
+pub struct UiArgs {
+    /// ssh target: `host`, `user@host`, `[::1]` or an ssh config alias.
+    #[arg(long, value_name = "SSH_TARGET")]
+    pub host: String,
+
+    /// Absolute path of the UI socket on the host.
+    #[arg(long, value_name = "PATH", default_value = "/run/serafd-ui/ui.sock")]
+    pub socket: String,
+
+    /// Local port (1024-65535). Default: a free port.
+    #[arg(
+        long,
+        value_name = "PORT",
+        value_parser = clap::value_parser!(u16).range(1024..)
+    )]
+    pub port: Option<u16>,
+
+    /// Only print the address; do not open the browser.
+    #[arg(long)]
+    pub no_browser: bool,
 }
 
 #[cfg(test)]
@@ -126,6 +157,46 @@ mod tests {
     #[test]
     fn env_and_no_env_conflict() {
         assert!(parse(&["--env", "x", "--no-env", "ls"]).is_err());
+    }
+
+    #[test]
+    fn ui_takes_its_options() {
+        let cli = parse(&["ui", "--host", "me@h", "--port", "4242", "--no-browser"]).unwrap();
+        let Command::Ui(ui) = cli.command else {
+            panic!("expected ui");
+        };
+        assert!(ui.host == "me@h" && ui.port == Some(4242) && ui.no_browser);
+        assert!(ui.socket == "/run/serafd-ui/ui.sock");
+        let Command::Ui(ui) = parse(&["ui", "--host", "h"]).unwrap().command else {
+            panic!("expected ui");
+        };
+        assert!(ui.port.is_none() && !ui.no_browser);
+    }
+
+    #[test]
+    fn ui_needs_a_host_and_a_port_from_1024() {
+        assert!(parse(&["ui"]).is_err());
+        assert!(parse(&["ui", "--host", "h", "--port", "1023"]).is_err());
+        assert!(parse(&["ui", "--host", "h", "--port", "0"]).is_err());
+        assert!(parse(&["ui", "--host", "h", "--port", "70000"]).is_err());
+        assert!(parse(&["ui", "--host", "h", "--port", "1024"]).is_ok());
+    }
+
+    #[test]
+    fn ui_help_describes_the_command() {
+        let err = parse(&["ui", "--help"]).unwrap_err();
+        assert!(err.kind() == clap::error::ErrorKind::DisplayHelp);
+        let text = err.render().to_string();
+        for needle in [
+            "--host",
+            "--socket",
+            "--port",
+            "--no-browser",
+            "ssh",
+            "other users",
+        ] {
+            assert!(text.contains(needle), "help lacks {needle}");
+        }
     }
 
     #[test]

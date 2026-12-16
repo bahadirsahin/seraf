@@ -41,6 +41,14 @@ pub async fn dispatch(ctx: &mut Ctx<'_>) -> Result<(), Failure> {
         Command::Get(args) => get::run(ctx, args).await,
         Command::Ls(args) => ls::run(ctx, args).await,
         Command::Status => status::run(ctx).await,
+        // No credentials and no server: `prepare` is not called.
+        #[cfg(unix)]
+        Command::Ui(args) => crate::ui::run(args, &mut *ctx.out, &mut *ctx.err),
+        #[cfg(not(unix))]
+        Command::Ui(_) => Err(Failure::new(
+            crate::exit::ERROR,
+            "`seraf ui` needs a Unix system: run it from Linux or macOS, or forward the UI socket with ssh by hand",
+        )),
     }
 }
 

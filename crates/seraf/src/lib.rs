@@ -1,7 +1,7 @@
 //! `seraf`: the Seraf CLI used on CI runners (ADRs 0010, 0017 and 0019).
 //!
 //! It reads variables from `serafd` over mutual TLS. This build has the read commands:
-//! `get`, `ls` and `status`.
+//! `get`, `ls` and `status`, and `ui` (the tunnel to the admin UI).
 //!
 //! * [`cli`] and [`commands`]: the command line and what each command does. A new command
 //!   is one variant of [`cli::Command`] and one arm of [`commands::dispatch`].
@@ -10,6 +10,7 @@
 //! * [`tls`], [`client`] and [`session`]: the connection to the server.
 //! * [`messages`] and [`exit`]: what is printed on failure and the exit code that goes
 //!   with it. [`output`]: where values go.
+//! * [`ui`]: `seraf ui`, the ssh tunnel to the admin UI (ADR 0020). It needs no credentials.
 //! * [`harden`]: no core dumps and no ptrace, before anything else happens.
 //!
 //! Values never go in an argument or a file: they are written to standard output only,
@@ -33,6 +34,8 @@ pub mod output;
 pub mod session;
 pub mod tls;
 pub mod trust;
+#[cfg(unix)]
+pub mod ui;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -180,6 +183,23 @@ mod tests {
         assert!(code == 0 && String::from_utf8_lossy(&out).starts_with("seraf "));
         let (code, _, _) = run_args(&["get", "--help"]);
         assert!(code == 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ui_help_exits_0_and_bad_ui_arguments_exit_64_before_ssh_runs() {
+        let (code, out, _) = run_args(&["ui", "--help"]);
+        assert!(code == 0 && String::from_utf8_lossy(&out).contains("--host"));
+        for args in [
+            ["ui", "--host", "-oProxyCommand=x"].as_slice(),
+            ["ui", "--host", "h", "--socket", "relative.sock"].as_slice(),
+            ["ui", "--host", "h", "--socket", "/run/%h.sock"].as_slice(),
+            ["ui", "--host", "h", "--port", "80"].as_slice(),
+        ] {
+            let (code, out, err) = run_args(args);
+            assert!(code == exit::USAGE, "{args:?}");
+            assert!(out.is_empty() && !err.is_empty());
+        }
     }
 
     #[test]
