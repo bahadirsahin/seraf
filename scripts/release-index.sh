@@ -66,7 +66,12 @@ build() {
         local m
         m="$(jq -r '.manifests[0].digest' "$tmp/$arch/index.json")"
         valid_digest "$m"
-        cp -R "$tmp/$arch/blobs/sha256/." "$layout/blobs/sha256/"
+        # Blobs are content-addressed and the archives share some (base layers), and tar may
+        # extract them read-only: copy only blobs the layout does not have yet.
+        local f
+        for f in "$tmp/$arch/blobs/sha256/"*; do
+            [ -e "$layout/blobs/sha256/${f##*/}" ] || cp "$f" "$layout/blobs/sha256/"
+        done
         local mb
         mb="$(blob "$layout" "$m")"
         [ "sha256:$(sha256_of "$mb")" = "$m" ] || fail "$arch manifest does not match its digest"
