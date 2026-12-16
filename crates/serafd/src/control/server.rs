@@ -19,8 +19,8 @@ use super::peer::{PeerCred, is_authorized, own_euid, peer_cred};
 use super::protocol::{
     Request, Response, Status, WireRecovery, WireState, read_request, write_response,
 };
-use super::vars;
-use crate::ca::{self, CaError};
+use super::{access, vars};
+use crate::ca::{self, CaError, CaSummary};
 
 /// The whole time a connection has to deliver its request, counted from accept.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +54,8 @@ pub struct ControlServer {
     own_euid: u32,
     socket: PathBuf,
     io_timeout: Duration,
+    /// The first `--server-name` of `serve`, for the example line of `token create`.
+    server_name: Option<String>,
 }
 
 /// A socket whose reads and writes all share one deadline.
@@ -130,7 +132,16 @@ impl ControlServer {
             own_euid: euid,
             socket: socket.to_owned(),
             io_timeout: IO_TIMEOUT,
+            server_name: None,
         })
+    }
+
+    /// Sets the name `token create` puts in its `seraf enroll` example: the first
+    /// `--server-name` of `serve`.
+    #[must_use]
+    pub fn with_server_name(mut self, name: impl Into<String>) -> Self {
+        self.server_name = Some(name.into());
+        self
     }
 
     /// The socket path.
@@ -189,7 +200,8 @@ impl ControlServer {
         }
         let response = match read_request(&mut io) {
             Ok(req) => {
-                let response = dispatch(&self.store, self.kdf, req);
+                let response =
+                    dispatch_with(&self.store, self.kdf, self.server_name.as_deref(), req);
                 log_outcome(&response, peer);
                 response
             }
@@ -238,11 +250,25 @@ fn log_outcome(response: &Response, peer: PeerCred) {
 /// Applies a request to the store. Needs no socket, so tests call it directly.
 ///
 /// The response always carries the store's recovery state after the request.
+#[cfg(test)]
 pub(crate) fn dispatch(store: &Store, kdf: KdfParams, req: Request) -> Response {
+    dispatch_with(store, kdf, None, req)
+}
+
+/// [`dispatch`] with the daemon's first `--server-name`, which `token create` reports.
+pub(crate) fn dispatch_with(
+    store: &Store,
+    kdf: KdfParams,
+    server_name: Option<&str>,
+    req: Request,
+) -> Response {
     let response = match req {
         Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
             vars::handle(store, req)
         }
+        req if access::handles(&req) => access::handle(store, server_name, req),
+        Request::CaInit => ca_reply(store, ca_init(store)),
+        Request::CaShow => ca_reply(store, ca_show(store)),
         req => match apply(store, kdf, req) {
             Ok(message) => Response::new(Status::Ok, store.state().into(), message),
             Err(Failure::Store(err)) => error_response(&err, store.state()),
@@ -300,49 +326,64 @@ impl From<AccessError> for Failure {
     }
 }
 
-/// The message of `status`: "ok", and once unsealed the CA's pin and expiry.
-fn status_message(store: &Store) -> String {
-    if store.state() == SealState::Unsealed {
-        ca::status_line(store)
-    } else {
-        "ok".into()
-    }
-}
+/// What `ca init` and `ca show` found: the text for the log and the CA's pin and expiry
+/// for the body.
+type CaOutcome = (String, Option<CaSummary>);
 
 /// `ca init`: creates the CA of a store from before M2; does nothing if there is one.
-fn ca_init(store: &Store) -> Result<String, Failure> {
+fn ca_init(store: &Store) -> Result<CaOutcome, Failure> {
     let found = ca::load_active(store);
     ca::remember(store, &found);
     if let Some(loaded) = found? {
-        return Ok(format!(
-            "a CA already exists (pin {}): nothing to do; show it with `serafd ca show`",
-            ca::summarize(&loaded.ca).pin
+        let summary = ca::summarize(&loaded.ca);
+        return Ok((
+            format!(
+                "a CA already exists (pin {}): nothing to do; show it with `serafd ca show`",
+                summary.pin
+            ),
+            Some(summary),
         ));
     }
     let (record, key, summary) = ca::generate(ca::next_id(store)?, ca::now())?;
     let put = store.put_ca(&record, &key);
     ca::refresh(store);
     match put {
-        Ok(()) => Ok(format!("CA created\n{}", summary.describe())),
+        Ok(()) => Ok((format!("CA created\n{}", summary.describe()), Some(summary))),
         // Another request created it in the meantime.
-        Err(AccessError::CaExists) => {
-            Ok("a CA already exists: nothing to do; show it with `serafd ca show`".into())
-        }
+        Err(AccessError::CaExists) => Ok((
+            "a CA already exists: nothing to do; show it with `serafd ca show`".into(),
+            None,
+        )),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// `ca show`: the CA's pin and expiry.
+fn ca_show(store: &Store) -> Result<CaOutcome, Failure> {
+    let found = ca::load_active(store);
+    ca::remember(store, &found);
+    let loaded = found?.ok_or(CaError::Missing)?;
+    let summary = ca::summarize(&loaded.ca);
+    Ok((summary.describe(), Some(summary)))
+}
+
+fn ca_reply(store: &Store, outcome: Result<CaOutcome, Failure>) -> Response {
+    match outcome {
+        Ok((message, summary)) => {
+            let response = Response::new(Status::Ok, store.state().into(), message);
+            match summary {
+                Some(summary) => response.with_body(access::ca_body(&summary)),
+                None => response,
+            }
+        }
+        Err(Failure::Store(err)) => error_response(&err, store.state()),
+        Err(Failure::Ca(err)) => ca_error_response(&err, store.state()),
     }
 }
 
 /// Passphrases are validated before recovery keys.
 fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure> {
     match req {
-        Request::Status => Ok(status_message(store)),
-        Request::CaInit => ca_init(store),
-        Request::CaShow => {
-            let found = ca::load_active(store);
-            ca::remember(store, &found);
-            let loaded = found?.ok_or(CaError::Missing)?;
-            Ok(ca::summarize(&loaded.ca).describe())
-        }
         Request::Init {
             passphrase,
             recovery_key,
@@ -405,10 +446,26 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
                 None => format!("recovery key {} created", rotation.current),
             })
         }
-        // Routed to `vars::handle` by `dispatch`.
-        Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
-            Err(StoreError::Integrity.into())
-        }
+        // Routed to `vars::handle`, `access::handle` and the `ca_*` functions by `dispatch`.
+        Request::VarList(_)
+        | Request::VarSet { .. }
+        | Request::VarDelete { .. }
+        | Request::Status
+        | Request::CaInit
+        | Request::CaShow
+        | Request::IdentityAdd { .. }
+        | Request::IdentityList
+        | Request::IdentityRevoke(_)
+        | Request::IdentityDelete(_)
+        | Request::RuleAdd { .. }
+        | Request::RuleDelete { .. }
+        | Request::RuleList(_)
+        | Request::TokenCreate { .. }
+        | Request::EnvProtect { .. }
+        | Request::EnvList
+        | Request::AccessVerify
+        | Request::AccessAccept { .. }
+        | Request::AccessReset { .. } => Err(StoreError::Integrity.into()),
     }
 }
 
@@ -417,6 +474,9 @@ fn ca_error_response(err: &CaError, seal: SealState) -> Response {
     match err {
         CaError::Access(AccessError::Sealed | AccessError::Store(StoreError::NotInitialized)) => {
             Response::new(Status::InvalidState, state, err.to_string())
+        }
+        CaError::Access(AccessError::AccessIntegrity) => {
+            Response::new(Status::AccessFailed, state, err.to_string())
         }
         CaError::Missing => Response::new(Status::NotFound, state, err.to_string()),
         _ => Response::new(Status::Error, state, err.to_string()),

@@ -238,7 +238,7 @@ fn variables_over_the_socket_including_the_largest_value() {
 
     // A set frame past the limit is refused from its header alone.
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"SRFC\x03\x09\x00\x02\x00\x00").unwrap();
+    raw.write_all(b"SRFC\x04\x09\x00\x02\x00\x00").unwrap();
     let resp = read_response(&mut raw).unwrap();
     assert_eq!(resp.status, Status::BadRequest);
     drop(raw);

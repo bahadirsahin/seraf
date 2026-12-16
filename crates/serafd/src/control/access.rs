@@ -1,0 +1,1655 @@
+//! The access requests: identities, rules, enrollment tokens, protected environments,
+//! the access data and the status record (ADR 0019, "Administration in M2").
+//!
+//! Every change goes through the store, which writes its audit entry with the new
+//! generation in the same transaction. Nothing here echoes a token: the one request
+//! that makes one, `token create`, answers with it in a zeroizing body and says only
+//! its id in the message.
+//!
+//! Errors reach the operator through `Display` of [`AccessError`] or through the
+//! messages written here, never through `{:?}`, and each one says what to do next.
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use seraf_core::{EnvironmentName, IdentityKind, IdentityName, RepositorySlug, format_utc};
+use seraf_pki::{EnrollmentToken, TokenMacKey};
+use seraf_store::{
+    AccessError, AccessStatus, IdentityInfo, IntegrityReport, Pattern, Rule, RuleChange, SealState,
+    Store, StoreError, Table,
+};
+use tracing::error;
+use zeroize::Zeroizing;
+
+use super::protocol::{MAX_BODY, Request, Response, Status, WireState};
+use super::records::{
+    AccessWire, CaInfo, CaWire, EnvEntry, IdentityEntry, Listener, ListenerReason, RuleEntry,
+    RuleReply, StatusInfo, TokenReply, encode_envs, encode_generation, encode_identities,
+    encode_rules,
+};
+use crate::ca::{self, CaState};
+
+/// What `--ttl` accepts, in the words an operator reads.
+pub const TTL_MESSAGE: &str = "--ttl must be between 1m and 24h: for example --ttl 30m";
+
+/// The most failed rows the verify report lists; the rest are counted.
+const MAX_REPORT_ROWS: usize = 200;
+
+/// Whether `req` is handled here.
+pub(crate) const fn handles(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Status
+            | Request::IdentityAdd { .. }
+            | Request::IdentityList
+            | Request::IdentityRevoke(_)
+            | Request::IdentityDelete(_)
+            | Request::RuleAdd { .. }
+            | Request::RuleDelete { .. }
+            | Request::RuleList(_)
+            | Request::TokenCreate { .. }
+            | Request::EnvProtect { .. }
+            | Request::EnvList
+            | Request::AccessVerify
+            | Request::AccessAccept { .. }
+            | Request::AccessReset { .. }
+    )
+}
+
+/// Applies an access request. `server_name` is the first `--server-name` of the daemon,
+/// if there is one. Any other request is a bad request.
+pub(crate) fn handle(store: &Store, server_name: Option<&str>, req: Request) -> Response {
+    let state = WireState::from(store.state());
+    let reply = match req {
+        Request::Status => Ok(status(store)),
+        Request::IdentityAdd { name, kind } => identity_add(store, &name, kind),
+        Request::IdentityList => identity_list(store),
+        Request::IdentityRevoke(name) => identity_revoke(store, &name),
+        Request::IdentityDelete(name) => identity_delete(store, &name),
+        Request::RuleAdd { identity, rule } => rule_add(store, &identity, &rule),
+        Request::RuleDelete { identity, rule } => rule_delete(store, &identity, &rule),
+        Request::RuleList(identity) => rule_list(store, identity.as_ref()),
+        Request::TokenCreate { identity, ttl_secs } => {
+            token_create(store, server_name, &identity, ttl_secs)
+        }
+        Request::EnvProtect {
+            protect,
+            repository,
+            environment,
+        } => env_protect(store, protect, &repository, &environment),
+        Request::EnvList => env_list(store),
+        Request::AccessVerify => access_verify(store),
+        Request::AccessAccept {
+            generation,
+            fingerprint,
+        } => access_accept(store, generation, &fingerprint),
+        Request::AccessReset { generation } => access_reset(store, generation),
+        _ => Err(Response::new(
+            Status::BadRequest,
+            state,
+            "not an access request",
+        )),
+    };
+    reply.unwrap_or_else(|refusal| refusal)
+}
+
+type Reply = Result<Response, Response>;
+
+fn ok(store: &Store, message: impl Into<String>) -> Response {
+    Response::new(Status::Ok, WireState::from(store.state()), message)
+}
+
+/// Maps a store refusal to a response, naming the identity the operator typed where the
+/// refusal is about it. The text is the error's `Display` or a fixed text that says what
+/// to do next; the store's details go to the log.
+fn refuse(store: &Store, err: &AccessError, identity: Option<&IdentityName>) -> Response {
+    let state = WireState::from(store.state());
+    match err {
+        AccessError::Sealed | AccessError::Store(StoreError::Sealed) => {
+            Response::new(Status::InvalidState, state, AccessError::Sealed.to_string())
+        }
+        AccessError::Store(StoreError::NotInitialized) => Response::new(
+            Status::InvalidState,
+            state,
+            "the store is not initialized: run `serafd init` first",
+        ),
+        AccessError::AccessIntegrity => Response::new(Status::AccessFailed, state, err.to_string()),
+        AccessError::NoSuchIdentity => Response::new(
+            Status::NotFound,
+            state,
+            match identity {
+                Some(name) => format!("no identity `{name}`: see `serafd identity ls`"),
+                None => err.to_string(),
+            },
+        ),
+        AccessError::IdentityExists => Response::new(
+            Status::Conflict,
+            state,
+            match identity {
+                Some(name) => format!(
+                    "identity `{name}` already exists: choose another name, or see `serafd identity ls`"
+                ),
+                None => err.to_string(),
+            },
+        ),
+        AccessError::InvalidFingerprint => {
+            Response::new(Status::BadRequest, state, err.to_string())
+        }
+        AccessError::FingerprintMismatch
+        | AccessError::NothingToAccept
+        | AccessError::GenerationMismatch { .. } => {
+            Response::new(Status::Conflict, state, err.to_string())
+        }
+        other => {
+            error!("access request failed: {other}");
+            Response::new(
+                Status::Error,
+                state,
+                "the request failed: see the serafd log, check free space on the volume, then try again",
+            )
+        }
+    }
+}
+
+fn refuse_store(store: &Store, err: StoreError) -> Response {
+    refuse(store, &AccessError::from(err), None)
+}
+
+/// The identity's record, or the refusal for a missing one.
+fn find_identity(store: &Store, name: &IdentityName) -> Result<IdentityInfo, Response> {
+    store
+        .list_identities()
+        .map_err(|e| refuse(store, &e, Some(name)))?
+        .into_iter()
+        .find(|i| &i.name == name)
+        .ok_or_else(|| refuse(store, &AccessError::NoSuchIdentity, Some(name)))
+}
+
+/// A list as a response; a body over the limit is an error, never a cut-off list.
+fn list_reply(store: &Store, body: Vec<u8>, count: usize, noun: &str, plural: &str) -> Reply {
+    if body.len() > MAX_BODY {
+        return Err(Response::new(
+            Status::Error,
+            WireState::from(store.state()),
+            format!("too many {plural} to list at once: remove the ones that are not needed"),
+        ));
+    }
+    let word = if count == 1 { noun } else { plural };
+    Ok(ok(store, format!("{count} {word}")).with_body(body))
+}
+
+fn encode_failure(store: &Store) -> Response {
+    Response::new(
+        Status::Error,
+        WireState::from(store.state()),
+        "cannot encode the answer: see the serafd log",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Identities
+// ---------------------------------------------------------------------------
+
+fn identity_add(store: &Store, name: &IdentityName, kind: IdentityKind) -> Reply {
+    store
+        .create_identity(name, kind)
+        .map_err(|e| refuse(store, &e, Some(name)))?;
+    Ok(ok(
+        store,
+        format!(
+            "identity `{name}` created ({kind}): create its enrollment token with \
+             `serafd token create {name}`"
+        ),
+    ))
+}
+
+fn identity_list(store: &Store) -> Reply {
+    let infos = store
+        .list_identities()
+        .map_err(|e| refuse(store, &e, None))?;
+    let entries: Vec<IdentityEntry> = infos
+        .iter()
+        .map(|i| IdentityEntry {
+            name: i.name.clone(),
+            kind: i.kind,
+            status: i.status,
+            verified: i.verified,
+            expires_at: i.expires_at,
+            enrolled_at: i.enrolled_at,
+            last_seen_at: i.last_seen_at,
+            certificate_not_after: i.certificate_not_after,
+        })
+        .collect();
+    let body = encode_identities(&entries).map_err(|_| encode_failure(store))?;
+    list_reply(store, body, entries.len(), "identity", "identities")
+}
+
+fn identity_revoke(store: &Store, name: &IdentityName) -> Reply {
+    store
+        .revoke_identity(name)
+        .map_err(|e| refuse(store, &e, Some(name)))?;
+    Ok(ok(
+        store,
+        format!(
+            "identity `{name}` revoked: its certificates and unused token stopped working \
+             and its rules stay; to bring it back, run `serafd token create {name}`"
+        ),
+    ))
+}
+
+fn identity_delete(store: &Store, name: &IdentityName) -> Reply {
+    store
+        .delete_identity(name)
+        .map_err(|e| refuse(store, &e, Some(name)))?;
+    Ok(ok(
+        store,
+        format!("identity `{name}` deleted with its rules, certificates and token"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+
+/// The exact environment a rule names without `--allow-protected`, if it is one.
+fn exact_environment(rule: &Rule) -> Option<(&RepositorySlug, &EnvironmentName)> {
+    match rule {
+        Rule::Environment {
+            repository: Pattern::Exact(repository),
+            environment: Pattern::Exact(environment),
+            allow_protected: false,
+        } => Some((repository, environment)),
+        _ => None,
+    }
+}
+
+/// Whether a personal identity was given an exact rule to a protected environment
+/// without `--allow-protected`: the rule exists but never matches (ADR 0019).
+fn personal_protected(store: &Store, identity: &IdentityName, rule: &Rule) -> Option<String> {
+    let (repository, environment) = exact_environment(rule)?;
+    if find_identity(store, identity).ok()?.kind != IdentityKind::Personal {
+        return None;
+    }
+    let protected = store.list_protected_environments().ok()?;
+    protected
+        .iter()
+        .any(|p| &p.repository == repository && &p.environment == environment)
+        .then(|| {
+            format!(
+                "rule added, but identity `{identity}` is personal and \
+                 `{repository}/{environment}` is protected: it reaches that environment \
+                 only with --allow-protected"
+            )
+        })
+}
+
+fn rule_add(store: &Store, identity: &IdentityName, rule: &Rule) -> Reply {
+    let change = store
+        .add_rule(identity, rule)
+        .map_err(|e| refuse(store, &e, Some(identity)))?;
+    let warning = match change {
+        RuleChange::Unchanged => None,
+        RuleChange::Added | RuleChange::Updated => personal_protected(store, identity, rule),
+    };
+    let message = match (&warning, change) {
+        (Some(text), _) => text.clone(),
+        (None, RuleChange::Added) => format!("rule added to identity `{identity}`: {rule}"),
+        (None, RuleChange::Updated) => format!("rule of identity `{identity}` updated: {rule}"),
+        (None, RuleChange::Unchanged) => {
+            format!("identity `{identity}` already has this rule: nothing to do")
+        }
+    };
+    let reply = RuleReply {
+        change,
+        warned: warning.is_some(),
+    };
+    Ok(ok(store, message).with_body(reply.encode()))
+}
+
+fn rule_delete(store: &Store, identity: &IdentityName, rule: &Rule) -> Reply {
+    let removed = store
+        .remove_rule(identity, rule)
+        .map_err(|e| refuse(store, &e, Some(identity)))?;
+    if removed {
+        Ok(ok(
+            store,
+            format!("rule removed from identity `{identity}`: {rule}"),
+        ))
+    } else {
+        Err(Response::new(
+            Status::NotFound,
+            WireState::from(store.state()),
+            format!("identity `{identity}` has no such rule: see `serafd rule ls {identity}`"),
+        ))
+    }
+}
+
+fn rule_list(store: &Store, identity: Option<&IdentityName>) -> Reply {
+    let infos = store
+        .list_rules(identity)
+        .map_err(|e| refuse(store, &e, identity))?;
+    let entries: Vec<RuleEntry> = infos
+        .into_iter()
+        .map(|r| RuleEntry {
+            identity: r.identity,
+            rule: r.rule,
+            verified: r.verified,
+        })
+        .collect();
+    let body = encode_rules(&entries).map_err(|_| encode_failure(store))?;
+    list_reply(store, body, entries.len(), "rule", "rules")
+}
+
+// ---------------------------------------------------------------------------
+// Protected environments
+// ---------------------------------------------------------------------------
+
+fn env_protect(
+    store: &Store,
+    protect: bool,
+    repository: &RepositorySlug,
+    environment: &EnvironmentName,
+) -> Reply {
+    let changed = store
+        .set_environment_protected(repository, environment, protect)
+        .map_err(|e| refuse(store, &e, None))?;
+    let name = format!("`{repository}/{environment}`");
+    Ok(ok(
+        store,
+        match (protect, changed) {
+            (true, true) => format!(
+                "environment {name} is now protected: runners and personal identities reach it \
+                 only with rules marked --allow-protected"
+            ),
+            (true, false) => format!("environment {name} is already protected: nothing to do"),
+            (false, true) => format!("environment {name} is no longer protected"),
+            (false, false) => {
+                format!("environment {name} is not protected: nothing to do; see `serafd env ls`")
+            }
+        },
+    ))
+}
+
+fn env_list(store: &Store) -> Reply {
+    let infos = store
+        .list_protected_environments()
+        .map_err(|e| refuse(store, &e, None))?;
+    let entries: Vec<EnvEntry> = infos
+        .into_iter()
+        .map(|p| EnvEntry {
+            repository: p.repository,
+            environment: p.environment,
+            verified: p.verified,
+        })
+        .collect();
+    let body = encode_envs(&entries).map_err(|_| encode_failure(store))?;
+    list_reply(
+        store,
+        body,
+        entries.len(),
+        "protected environment",
+        "protected environments",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------
+
+/// `token create`: a one-time token for an identity. The previous unused token of that
+/// identity stops working.
+///
+/// The token exists in memory only here: in the generator's zeroizing secret, in its
+/// written form and in the reply body, all zeroized on drop. The store keeps the
+/// verifier and the id, the audit log the id.
+fn token_create(
+    store: &Store,
+    server_name: Option<&str>,
+    name: &IdentityName,
+    ttl_secs: u32,
+) -> Reply {
+    let state = WireState::from(store.state());
+    let ttl = Duration::from_secs(u64::from(ttl_secs));
+    if !(EnrollmentToken::MIN_TTL..=EnrollmentToken::MAX_TTL).contains(&ttl) {
+        return Err(Response::new(Status::BadRequest, state, TTL_MESSAGE));
+    }
+    let identity = find_identity(store, name)?;
+    // The pin is what the machine checks the server against: no CA, no enrollment.
+    let ca_state = ca::cached(store).unwrap_or_else(|| ca::refresh(store));
+    let pin = match ca_state {
+        CaState::Ready(summary) => summary.pin.to_string(),
+        CaState::Missing => {
+            return Err(Response::new(
+                Status::NotFound,
+                state,
+                "no CA yet: run `serafd ca init`",
+            ));
+        }
+        CaState::Damaged(why) => return Err(Response::new(Status::Error, state, why)),
+    };
+    let key = store
+        .enrollment_token_key()
+        .map_err(|e| refuse(store, &e, Some(name)))?;
+    let mac_key = TokenMacKey::from_bytes(key.as_bytes());
+    let now = ca::now();
+    let new = EnrollmentToken::generate(&mac_key, identity.id, identity.kind, now, ttl)
+        .map_err(|_| {
+            Response::new(
+                Status::Error,
+                state,
+                "cannot create a token: the system has no random numbers; check the host, then try again",
+            )
+        })?;
+    let created_at = ca::now_secs();
+    let expires_at = i64::try_from(new.binding.expires_at.as_secs()).unwrap_or(i64::MAX);
+    let id = new.token.id();
+    // The reply is complete before anything is stored: a failure here leaves the
+    // identity's earlier unused token working.
+    let text = new.token.to_text();
+    let reply = TokenReply {
+        token: Zeroizing::new(text.expose_secret().to_owned()),
+        expires_at,
+        pin,
+        server_name: server_name.unwrap_or_default().to_owned(),
+    };
+    let body = reply.encode().map_err(|_| encode_failure(store))?;
+    // The store checks inside its transaction that the name still belongs to the identity
+    // the token was made for.
+    store
+        .put_enrollment_token_for(
+            name,
+            identity.id,
+            id.to_bytes(),
+            &new.verifier.to_bytes(),
+            identity.kind,
+            created_at,
+            expires_at,
+        )
+        .map_err(|e| refuse(store, &e, Some(name)))?;
+    Ok(ok(
+        store,
+        format!(
+            "token {id} created for identity `{name}`, valid until {} UTC",
+            format_utc(expires_at)
+        ),
+    )
+    .with_secret_body(body))
+}
+
+// ---------------------------------------------------------------------------
+// The access data
+// ---------------------------------------------------------------------------
+
+/// The text `access verify` prints: what the check found and, if it failed, the rows
+/// to review and the next step.
+fn report_text(report: &IntegrityReport) -> String {
+    let mut out = String::new();
+    let _ = match report.generation {
+        Some(g) => writeln!(out, "generation in the database: {g}"),
+        None => writeln!(out, "generation in the database: none"),
+    };
+    let counts: Vec<String> = Table::ALL
+        .iter()
+        .zip(report.counts)
+        .map(|(table, count)| format!("{} {count}", table.name()))
+        .collect();
+    let _ = writeln!(out, "rows: {}", counts.join(", "));
+    let _ = writeln!(
+        out,
+        "set MAC: {}",
+        if report.set_mac_ok {
+            "matches"
+        } else {
+            "does not match"
+        }
+    );
+    if !report.failed_rows.is_empty() {
+        let _ = writeln!(out, "rows that failed their check:");
+        for (i, (table, key)) in report.failed_rows.iter().enumerate().take(MAX_REPORT_ROWS) {
+            let _ = writeln!(out, "  {} {key}", table.name());
+            if let Some(detail) = report.failed_details.get(i) {
+                let _ = writeln!(out, "    {detail}");
+            }
+        }
+        if report.failed_rows.len() > MAX_REPORT_ROWS {
+            let _ = writeln!(
+                out,
+                "  and {} more",
+                report.failed_rows.len() - MAX_REPORT_ROWS
+            );
+        }
+    }
+    if let Some(differences) = report
+        .differences_from_memory
+        .as_ref()
+        .filter(|d| !d.is_empty())
+    {
+        let _ = writeln!(out, "differences from the data the server verified:");
+        for line in differences.iter().take(MAX_REPORT_ROWS) {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
+    if report.is_ok() {
+        let _ = writeln!(out, "everything verifies");
+    } else {
+        let _ = writeln!(out, "next step: {}", report.advice());
+        let _ = writeln!(out, "fingerprint: {}", report.fingerprint());
+    }
+    out
+}
+
+fn access_verify(store: &Store) -> Reply {
+    let report = store.verify_access().map_err(|e| refuse_store(store, e))?;
+    let body = report_text(&report).into_bytes();
+    if report.is_ok() {
+        let message = match report.generation {
+            Some(g) => format!("access data verified: generation {g}"),
+            None => "access data verified: empty, nothing stored yet".to_owned(),
+        };
+        return Ok(ok(store, message).with_body(body));
+    }
+    let failed = report.failed_rows.len();
+    Ok(Response::new(
+        Status::AccessFailed,
+        WireState::from(store.state()),
+        format!(
+            "access data failed its integrity check ({failed} rows, set MAC {}): {}",
+            if report.set_mac_ok {
+                "matches"
+            } else {
+                "does not match"
+            },
+            report.advice()
+        ),
+    )
+    .with_body(body))
+}
+
+fn access_accept(store: &Store, generation: u64, fingerprint: &str) -> Reply {
+    let new = store
+        .accept_access(generation, fingerprint)
+        .map_err(|e| match e {
+            AccessError::GenerationMismatch { current } => Response::new(
+                Status::Conflict,
+                WireState::from(store.state()),
+                format!(
+                    "generation {generation} is not the current one ({current}): run \
+                     `serafd access verify` again and review it"
+                ),
+            ),
+            other => refuse(store, &other, None),
+        })?;
+    ca::refresh(store);
+    Ok(ok(store, format!("access data accepted: generation {new}"))
+        .with_body(encode_generation(new)))
+}
+
+fn access_reset(store: &Store, generation: u64) -> Reply {
+    let current = match access_wire(&store.access_status()) {
+        AccessWire::Verified(g) | AccessWire::Failed(g) => g,
+        AccessWire::Empty | AccessWire::Sealed => 0,
+    };
+    if generation != current {
+        return Err(Response::new(
+            Status::Conflict,
+            WireState::from(store.state()),
+            format!(
+                "the access data is at generation {current}, not {generation}: run \
+                 `serafd access reset` again"
+            ),
+        ));
+    }
+    let outcome = store.reset_access().map_err(|e| refuse(store, &e, None))?;
+    ca::refresh(store);
+    let mut message = format!(
+        "access data reset: all identities, rules, protected environments, certificates and \
+         tokens were deleted, the variables were kept; generation {}",
+        outcome.generation
+    );
+    if let Some(notice) = outcome.notice() {
+        message.push('\n');
+        message.push_str(&notice);
+    }
+    Ok(ok(store, message).with_body(encode_generation(outcome.generation)))
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+fn access_wire(status: &AccessStatus) -> AccessWire {
+    match status {
+        AccessStatus::Sealed => AccessWire::Sealed,
+        AccessStatus::Empty => AccessWire::Empty,
+        AccessStatus::Verified { generation } => AccessWire::Verified(*generation),
+        AccessStatus::Failed(report) => AccessWire::Failed(report.generation.unwrap_or(0)),
+    }
+}
+
+fn ca_wire(store: &Store) -> CaWire {
+    if store.state() != SealState::Unsealed {
+        return CaWire::Unknown;
+    }
+    match ca::cached(store) {
+        None => CaWire::Unknown,
+        Some(CaState::Missing) => CaWire::Missing,
+        Some(CaState::Ready(summary)) => CaWire::Ready {
+            pin: summary.pin.to_string(),
+            not_after: summary.not_after,
+        },
+        Some(CaState::Damaged(why)) => CaWire::Damaged(why),
+    }
+}
+
+/// Whether the runner API listens, and if not why not. The runner API itself is a later
+/// change; until then it never listens, and the reason says which condition would also
+/// keep it closed.
+fn listener(store: &Store, access: AccessWire, ca: &CaWire) -> Listener {
+    Listener::Closed(if store.state() != SealState::Unsealed {
+        ListenerReason::Sealed
+    } else if matches!(access, AccessWire::Failed(_)) {
+        ListenerReason::AccessFailed
+    } else if matches!(ca, CaWire::Missing | CaWire::Unknown) {
+        ListenerReason::NoCa
+    } else if matches!(ca, CaWire::Damaged(_)) {
+        ListenerReason::CaDamaged
+    } else {
+        ListenerReason::NotStarted
+    })
+}
+
+/// The status answer: "ok", and the record of what `status` shows beyond the seal state.
+/// It reads what the store and the CA check keep in memory and decrypts nothing.
+pub(crate) fn status(store: &Store) -> Response {
+    let access = access_wire(&store.access_status());
+    let ca = ca_wire(store);
+    let listener = listener(store, access, &ca);
+    let info = StatusInfo {
+        access,
+        ca,
+        listener,
+    };
+    ok(store, "ok").with_body(info.encode())
+}
+
+/// The record for `ca init` and `ca show`.
+pub(crate) fn ca_body(summary: &ca::CaSummary) -> Vec<u8> {
+    CaInfo {
+        pin: summary.pin.to_string(),
+        not_after: summary.not_after,
+    }
+    .encode()
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_lines, clippy::assert_is_empty)]
+mod tests {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use seraf_core::{Context, EnvironmentName, RepositorySlug};
+    use seraf_pki::{StoredToken, TokenBinding, UnixTime};
+    use seraf_store::{
+        AuditEvent, DenyReason, KdfParams, NewCertificate, Passphrase, PresentedCertificate,
+        RecoveryKey,
+    };
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+    use crate::control::records::{
+        decode_envs, decode_generation, decode_identities, decode_rules,
+    };
+    use crate::control::server::dispatch;
+
+    const PW: &[u8] = b"a long enough test passphrase";
+    const DAY: i64 = 86_400;
+
+    fn kdf() -> KdfParams {
+        KdfParams::insecure_for_tests()
+    }
+
+    fn name(s: &str) -> IdentityName {
+        IdentityName::new(s).unwrap()
+    }
+
+    fn repo(s: &str) -> RepositorySlug {
+        RepositorySlug::new(s).unwrap()
+    }
+
+    fn envn(s: &str) -> EnvironmentName {
+        EnvironmentName::new(s).unwrap()
+    }
+
+    fn send(store: &Store, req: Request) -> Response {
+        dispatch(store, kdf(), req)
+    }
+
+    fn send_ok(store: &Store, req: Request) -> Response {
+        let resp = send(store, req);
+        assert_eq!(resp.status, Status::Ok, "{}", resp.message);
+        resp
+    }
+
+    /// An initialized, unsealed store with its CA.
+    fn ready() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        init(&store);
+        store
+    }
+
+    fn init(store: &Store) {
+        let key = RecoveryKey::generate().unwrap();
+        send_ok(
+            store,
+            Request::Init {
+                passphrase: Zeroizing::new(PW.to_vec()),
+                recovery_key: Zeroizing::new(key.to_text().expose_secret().as_bytes().to_vec()),
+            },
+        );
+    }
+
+    fn add(store: &Store, who: &str, personal: bool) -> Response {
+        send(
+            store,
+            Request::IdentityAdd {
+                name: name(who),
+                kind: if personal {
+                    IdentityKind::Personal
+                } else {
+                    IdentityKind::Runner
+                },
+            },
+        )
+    }
+
+    fn rule_for(r: Option<&str>, e: Option<&str>, allow_protected: bool) -> Rule {
+        Rule::Environment {
+            repository: r.map_or(Pattern::Any, |s| Pattern::Exact(repo(s))),
+            environment: e.map_or(Pattern::Any, |s| Pattern::Exact(envn(s))),
+            allow_protected,
+        }
+    }
+
+    fn generation(store: &Store) -> u64 {
+        match store.access_status() {
+            AccessStatus::Verified { generation } => generation,
+            other => panic!("the access data is not verified: {other:?}"),
+        }
+    }
+
+    fn status_info(store: &Store) -> StatusInfo {
+        let resp = send_ok(store, Request::Status);
+        StatusInfo::decode(&resp.body).unwrap()
+    }
+
+    fn last_audit(store: &Store) -> AuditEvent {
+        store.audit_events(1).unwrap().remove(0)
+    }
+
+    /// A file store with one identity, flipped in the file so its row no longer matches
+    /// its MAC, opened and unsealed again.
+    fn tampered(dir: &Path) -> Store {
+        let path = dir.join("seraf.db");
+        {
+            let store = Store::open(&path).unwrap();
+            init(&store);
+            add(&store, "ci-1", false);
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("UPDATE identities SET kind = 3 - kind", [])
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        send_ok(&store, Request::Unseal(Zeroizing::new(PW.to_vec())));
+        store
+    }
+
+    // ---- test 35: the commands ----
+
+    #[test]
+    fn identities_rules_and_environments_through_the_commands() {
+        let store = ready();
+        let r = add(&store, "ci-1", false);
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert!(r.message.contains("ci-1"), "{}", r.message);
+        let again = add(&store, "ci-1", false);
+        assert_eq!(again.status, Status::Conflict);
+        assert!(
+            again.message.contains("serafd identity ls"),
+            "{}",
+            again.message
+        );
+        assert_eq!(add(&store, "ayse", true).status, Status::Ok);
+
+        let list = send_ok(&store, Request::IdentityList);
+        let identities = decode_identities(&list.body).unwrap();
+        let rows: Vec<_> = identities
+            .iter()
+            .map(|e| (e.name.to_string(), e.kind, e.status, e.verified))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "ayse".to_owned(),
+                    IdentityKind::Personal,
+                    seraf_store::IdentityStatus::Pending,
+                    true
+                ),
+                (
+                    "ci-1".to_owned(),
+                    IdentityKind::Runner,
+                    seraf_store::IdentityStatus::Pending,
+                    true
+                ),
+            ]
+        );
+
+        let rule = rule_for(Some("web"), Some("prod"), false);
+        let added = send_ok(
+            &store,
+            Request::RuleAdd {
+                identity: name("ci-1"),
+                rule: rule.clone(),
+            },
+        );
+        assert!(!RuleReply::decode(&added.body).unwrap().warned);
+        let rules = decode_rules(&send_ok(&store, Request::RuleList(None)).body).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].identity, name("ci-1"));
+        assert_eq!(rules[0].rule, rule);
+        let one = send_ok(&store, Request::RuleList(Some(name("ayse"))));
+        assert!(decode_rules(&one.body).unwrap().is_empty());
+        let unknown = send(&store, Request::RuleList(Some(name("nobody"))));
+        assert_eq!(unknown.status, Status::NotFound);
+        assert!(
+            unknown.message.contains("serafd identity ls"),
+            "{}",
+            unknown.message
+        );
+        let removed = send_ok(
+            &store,
+            Request::RuleDelete {
+                identity: name("ci-1"),
+                rule: rule.clone(),
+            },
+        );
+        assert!(removed.message.contains("removed"), "{}", removed.message);
+        let gone = send(
+            &store,
+            Request::RuleDelete {
+                identity: name("ci-1"),
+                rule,
+            },
+        );
+        assert_eq!(gone.status, Status::NotFound);
+        assert!(gone.message.contains("serafd rule ls"), "{}", gone.message);
+
+        // Protecting works for names that do not exist, and says nothing about them.
+        let protect = |on| Request::EnvProtect {
+            protect: on,
+            repository: repo("web"),
+            environment: envn("prod"),
+        };
+        send_ok(&store, protect(true));
+        let envs = decode_envs(&send_ok(&store, Request::EnvList).body).unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(
+            (
+                envs[0].repository.to_string(),
+                envs[0].environment.to_string()
+            ),
+            ("web".to_owned(), "prod".to_owned())
+        );
+        let twice = send_ok(&store, protect(true));
+        assert!(twice.message.contains("already"), "{}", twice.message);
+        send_ok(&store, protect(false));
+        assert!(
+            decode_envs(&send_ok(&store, Request::EnvList).body)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Revoke, then delete.
+        send_ok(&store, Request::IdentityRevoke(name("ci-1")));
+        let listed = decode_identities(&send_ok(&store, Request::IdentityList).body).unwrap();
+        assert!(listed.iter().any(|e| e.name == name("ci-1")
+            && e.status == seraf_store::IdentityStatus::Revoked));
+        send_ok(&store, Request::IdentityDelete(name("ci-1")));
+        let missing = send(&store, Request::IdentityRevoke(name("ci-1")));
+        assert_eq!(missing.status, Status::NotFound);
+        assert!(
+            missing.message.contains("serafd identity ls"),
+            "{}",
+            missing.message
+        );
+    }
+
+    #[test]
+    fn a_sealed_or_uninitialized_store_refuses_every_access_command() {
+        let uninitialized = Store::open_in_memory().unwrap();
+        let sealed = ready();
+        sealed.seal();
+        for store in [&uninitialized, &sealed] {
+            for req in [
+                Request::IdentityList,
+                Request::RuleList(None),
+                Request::EnvList,
+                Request::AccessVerify,
+                Request::AccessReset { generation: 0 },
+                Request::IdentityAdd {
+                    name: name("a"),
+                    kind: IdentityKind::Runner,
+                },
+                Request::TokenCreate {
+                    identity: name("a"),
+                    ttl_secs: 900,
+                },
+            ] {
+                let resp = send(store, req);
+                assert_eq!(resp.status, Status::InvalidState, "{}", resp.message);
+                assert!(
+                    resp.message.contains("serafd unseal") || resp.message.contains("serafd init"),
+                    "{}",
+                    resp.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refusals_name_a_next_step_and_never_show_debug_text() {
+        let store = ready();
+        let bad_ttl = send(
+            &store,
+            Request::TokenCreate {
+                identity: name("x"),
+                ttl_secs: 1,
+            },
+        );
+        let mut messages = vec![bad_ttl.message];
+        for req in [
+            Request::IdentityRevoke(name("x")),
+            Request::IdentityDelete(name("x")),
+            Request::RuleList(Some(name("x"))),
+            Request::TokenCreate {
+                identity: name("x"),
+                ttl_secs: 900,
+            },
+            Request::AccessAccept {
+                generation: 1,
+                fingerprint: "ab".into(),
+            },
+        ] {
+            let resp = send(&store, req);
+            assert_ne!(resp.status, Status::Ok);
+            messages.push(resp.message);
+        }
+        for m in messages {
+            assert!(m.contains("serafd") || m.contains("--ttl"), "{m}");
+            for bad in ["Error(", "Store(", "Access(", "{ ", "Some("] {
+                assert!(!m.contains(bad), "{m}");
+            }
+        }
+    }
+
+    // ---- test 36: token create ----
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn unix(secs: i64) -> UnixTime {
+        UnixTime::since_unix_epoch(Duration::from_secs(u64::try_from(secs).unwrap()))
+    }
+
+    fn token_of(resp: &Response) -> TokenReply {
+        TokenReply::decode(&resp.body).unwrap()
+    }
+
+    #[test]
+    fn a_token_is_returned_once_and_only_its_id_and_verifier_are_stored() {
+        let log = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let store = ready();
+            add(&store, "ci-1", false);
+            let resp = send_ok(
+                &store,
+                Request::TokenCreate {
+                    identity: name("ci-1"),
+                    ttl_secs: 900,
+                },
+            );
+            let reply = token_of(&resp);
+            let text = reply.token.as_str();
+            assert!(text.starts_with("seraf_enr_"));
+            // Nowhere but the body.
+            assert!(!resp.message.contains(text));
+            assert!(!format!("{resp:?}").contains(text));
+            assert!(!format!("{reply:?}").contains(text));
+            assert!(resp.message.contains("ci-1"), "{}", resp.message);
+            let audit = last_audit(&store);
+            assert!(!audit.detail.contains(text) && !audit.action.contains(text));
+            // The store has the id and a verifier that this token satisfies, and nothing else of it.
+            let token = EnrollmentToken::parse(text.as_bytes()).unwrap();
+            let (stored, info) = store
+                .enrollment_token(token.id().to_bytes())
+                .unwrap()
+                .unwrap();
+            assert_eq!(info.name, name("ci-1"));
+            assert_eq!(stored.used_at, None);
+            let mac = TokenMacKey::from_bytes(store.enrollment_token_key().unwrap().as_bytes());
+            let binding = TokenBinding {
+                identity: stored.identity_id,
+                kind: stored.kind,
+                expires_at: unix(stored.expires_at),
+            };
+            let row = StoredToken {
+                verifier: seraf_pki::TokenVerifier::from_bytes(*stored.verifier.expose()),
+                binding,
+                used_at: None,
+            };
+            let now = unix(stored.created_at);
+            assert!(token.check(&mac, &row, now).is_ok());
+            assert_eq!(reply.expires_at, stored.expires_at);
+            assert_eq!(stored.expires_at - stored.created_at, 900);
+            assert!(reply.pin.starts_with("sha256:"));
+            assert!(reply.server_name.is_empty());
+
+            // A second token replaces the unused first one.
+            let second = token_of(&send_ok(
+                &store,
+                Request::TokenCreate {
+                    identity: name("ci-1"),
+                    ttl_secs: 3600,
+                },
+            ));
+            assert!(second.token.as_str().ne(text));
+            assert!(
+                store
+                    .enrollment_token(token.id().to_bytes())
+                    .unwrap()
+                    .is_none()
+            );
+            let new_id = EnrollmentToken::parse(second.token.as_bytes())
+                .unwrap()
+                .id();
+            assert!(store.enrollment_token(new_id.to_bytes()).unwrap().is_some());
+
+            // The daemon's server name travels with the token.
+            let named = handle(
+                &store,
+                Some("ci.example.org"),
+                Request::TokenCreate {
+                    identity: name("ci-1"),
+                    ttl_secs: 900,
+                },
+            );
+            assert_eq!(token_of(&named).server_name, "ci.example.org");
+            let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            for t in [text, second.token.as_str(), token_of(&named).token.as_str()] {
+                assert!(!logged.contains(t), "a token reached the log");
+                // Nor the secret part of it.
+                assert!(
+                    !logged.contains(&t["seraf_enr_".len()..]),
+                    "a token reached the log"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn the_token_lifetime_has_bounds() {
+        let store = ready();
+        add(&store, "ci-1", false);
+        for ttl in [0, 1, 59, 86_401, u32::MAX] {
+            let resp = send(
+                &store,
+                Request::TokenCreate {
+                    identity: name("ci-1"),
+                    ttl_secs: ttl,
+                },
+            );
+            assert_eq!(resp.status, Status::BadRequest, "{ttl}");
+            assert_eq!(resp.message, TTL_MESSAGE);
+            assert!(resp.body.is_empty());
+        }
+        for ttl in [60, 900, 86_400] {
+            let resp = send_ok(
+                &store,
+                Request::TokenCreate {
+                    identity: name("ci-1"),
+                    ttl_secs: ttl,
+                },
+            );
+            let reply = token_of(&resp);
+            assert!(reply.expires_at > 0);
+        }
+        // Nothing was stored for the refused ones: the last token is the 86400 s one.
+        let unknown = send(
+            &store,
+            Request::TokenCreate {
+                identity: name("nobody"),
+                ttl_secs: 900,
+            },
+        );
+        assert_eq!(unknown.status, Status::NotFound);
+        assert!(
+            unknown.message.contains("serafd identity"),
+            "{}",
+            unknown.message
+        );
+        assert!(unknown.body.is_empty());
+    }
+
+    #[test]
+    fn a_revoked_identity_can_get_a_token_and_a_missing_ca_says_how_to_make_one() {
+        let store = ready();
+        add(&store, "ci-1", false);
+        send_ok(&store, Request::IdentityRevoke(name("ci-1")));
+        // A revoked identity comes back by enrolling again with a new token.
+        let resp = send_ok(
+            &store,
+            Request::TokenCreate {
+                identity: name("ci-1"),
+                ttl_secs: 900,
+            },
+        );
+        assert!(!resp.body.is_empty());
+
+        // No CA: a store made before the CA existed.
+        let bare = Store::open_in_memory().unwrap();
+        bare.initialize(
+            &Passphrase::from_bytes(PW).unwrap(),
+            &RecoveryKey::generate().unwrap(),
+            kdf(),
+        )
+        .unwrap();
+        crate::ca::check_after_unseal(&bare);
+        add(&bare, "ci-1", false);
+        let resp = send(
+            &bare,
+            Request::TokenCreate {
+                identity: name("ci-1"),
+                ttl_secs: 900,
+            },
+        );
+        assert_eq!(resp.status, Status::NotFound);
+        assert!(resp.message.contains("serafd ca init"), "{}", resp.message);
+    }
+
+    // ---- test 37: personal identities and protected environments ----
+
+    fn peer() -> SocketAddr {
+        "127.0.0.1:4000".parse().unwrap()
+    }
+
+    #[test]
+    fn a_personal_identity_with_an_exact_rule_to_a_protected_environment_is_warned_and_denied() {
+        let store = ready();
+        add(&store, "ayse", true);
+        add(&store, "ci-1", false);
+        let protect = Request::EnvProtect {
+            protect: true,
+            repository: repo("web"),
+            environment: envn("prod"),
+        };
+        send_ok(&store, protect);
+        let exact = rule_for(Some("web"), Some("prod"), false);
+        let warned = |who: &str, rule: &Rule| {
+            let resp = send_ok(
+                &store,
+                Request::RuleAdd {
+                    identity: name(who),
+                    rule: rule.clone(),
+                },
+            );
+            (RuleReply::decode(&resp.body).unwrap().warned, resp.message)
+        };
+        let (flag, message) = warned("ayse", &exact);
+        assert!(flag);
+        assert_eq!(
+            message,
+            "rule added, but identity `ayse` is personal and `web/prod` is protected: it \
+             reaches that environment only with --allow-protected"
+        );
+        // Not for a runner, not for another environment, not for a wildcard, not with the allowance.
+        assert!(!warned("ci-1", &exact).0);
+        assert!(!warned("ayse", &rule_for(Some("web"), Some("dev"), false)).0);
+        assert!(!warned("ayse", &rule_for(Some("web"), None, false)).0);
+        assert!(!warned("ayse", &rule_for(Some("web"), Some("prod"), true)).0);
+        send_ok(
+            &store,
+            Request::RuleDelete {
+                identity: name("ayse"),
+                rule: rule_for(Some("web"), Some("prod"), true),
+            },
+        );
+
+        // And the store denies it when the identity asks.
+        let info = store
+            .list_identities()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.name == name("ayse"))
+            .unwrap();
+        let now = ca::now_secs();
+        store
+            .put_enrollment_token(
+                &name("ayse"),
+                [7; 10],
+                &[9; 32],
+                IdentityKind::Personal,
+                now,
+                now + 900,
+            )
+            .unwrap();
+        let cert = NewCertificate {
+            serial: [3; 16],
+            ca_id: ca::FIRST_CA_ID,
+            issued_at: now,
+            not_after: now + 30 * DAY,
+        };
+        store
+            .complete_enrollment([7; 10], &cert, now, peer())
+            .unwrap();
+        let presented = PresentedCertificate {
+            identity: info.id,
+            kind: IdentityKind::Personal,
+            serial: cert.serial,
+            not_after: cert.not_after,
+        };
+        let principal = store.authenticate(&presented, now + 1, peer()).unwrap();
+        let ctx = Context {
+            repository: repo("web"),
+            environment: Some(envn("prod")),
+        };
+        assert!(matches!(
+            store.read_variables(&principal, &ctx, true, &[], peer()),
+            Err(AccessError::ContextDenied(DenyReason::PersonalNeedsAllow))
+        ));
+    }
+
+    // ---- test 38: audit entries carry the generation ----
+
+    #[test]
+    fn every_change_is_audited_with_its_generation() {
+        let store = ready();
+        let changes = [
+            Request::IdentityAdd {
+                name: name("ci-1"),
+                kind: IdentityKind::Runner,
+            },
+            Request::RuleAdd {
+                identity: name("ci-1"),
+                rule: rule_for(Some("web"), None, false),
+            },
+            Request::EnvProtect {
+                protect: true,
+                repository: repo("web"),
+                environment: envn("prod"),
+            },
+            Request::TokenCreate {
+                identity: name("ci-1"),
+                ttl_secs: 900,
+            },
+            Request::EnvProtect {
+                protect: false,
+                repository: repo("web"),
+                environment: envn("prod"),
+            },
+            Request::RuleDelete {
+                identity: name("ci-1"),
+                rule: rule_for(Some("web"), None, false),
+            },
+            Request::IdentityRevoke(name("ci-1")),
+            Request::IdentityDelete(name("ci-1")),
+        ];
+        let mut seen = Vec::new();
+        for req in changes {
+            let before = generation(&store);
+            send_ok(&store, req);
+            let after = generation(&store);
+            assert!(after > before);
+            let event = last_audit(&store);
+            assert!(
+                event.detail.ends_with(&format!("; generation {after}")),
+                "{} {}",
+                event.action,
+                event.detail
+            );
+            seen.push(event.action);
+        }
+        // Each kind of change has its own action.
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "{seen:?}");
+        // Reading changes nothing and writes nothing.
+        let count = store.audit_events(1000).unwrap().len();
+        let g = generation(&store);
+        send_ok(&store, Request::IdentityList);
+        send_ok(&store, Request::RuleList(None));
+        send_ok(&store, Request::EnvList);
+        send_ok(&store, Request::Status);
+        assert_eq!(store.audit_events(1000).unwrap().len(), count);
+        assert_eq!(generation(&store), g);
+        // Reset and accept are audited with theirs too.
+        let reset = send_ok(
+            &store,
+            Request::AccessReset {
+                generation: generation(&store),
+            },
+        );
+        let g = decode_generation(&reset.body).unwrap();
+        assert!(
+            last_audit(&store)
+                .detail
+                .ends_with(&format!("generation {g}")),
+            "{}",
+            last_audit(&store).detail
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let broken = tampered(dir.path());
+        let (generation, fingerprint) = verify_numbers(&broken);
+        let accepted = send_ok(
+            &broken,
+            Request::AccessAccept {
+                generation,
+                fingerprint,
+            },
+        );
+        let g = decode_generation(&accepted.body).unwrap();
+        assert!(
+            last_audit(&broken)
+                .detail
+                .ends_with(&format!("generation {g}")),
+            "{}",
+            last_audit(&broken).detail
+        );
+    }
+
+    // ---- test 39: status ----
+
+    #[test]
+    fn status_shows_the_access_state_the_ca_and_the_listener() {
+        let store = Store::open_in_memory().unwrap();
+        let info = StatusInfo::decode(&send(&store, Request::Status).body).unwrap();
+        assert_eq!(info.access, AccessWire::Sealed);
+        assert_eq!(info.listener, Listener::Closed(ListenerReason::Sealed));
+        assert!(!info.access_failed());
+
+        init(&store);
+        let info = status_info(&store);
+        // The CA is the first thing in the access data.
+        assert_eq!(info.access, AccessWire::Verified(1));
+        assert!(matches!(info.ca, CaWire::Ready { .. }));
+        assert_eq!(info.listener, Listener::Closed(ListenerReason::NotStarted));
+        let lines = info.lines(ca::now_secs()).join("\n");
+        assert!(lines.contains("access:"), "{lines}");
+        assert!(lines.contains("ca: sha256:"), "{lines}");
+        assert!(lines.contains("runner API:"), "{lines}");
+
+        add(&store, "ci-1", false);
+        assert_eq!(
+            status_info(&store).access,
+            AccessWire::Verified(generation(&store))
+        );
+        assert!(
+            status_info(&store)
+                .lines(0)
+                .join("\n")
+                .contains(&format!("generation {}", generation(&store)))
+        );
+        store.seal();
+        let info = StatusInfo::decode(&send(&store, Request::Status).body).unwrap();
+        assert_eq!(info.access, AccessWire::Sealed);
+        assert_eq!(info.ca, CaWire::Unknown);
+    }
+
+    #[test]
+    fn a_failed_check_shows_in_the_status_and_keeps_the_listener_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tampered(dir.path());
+        let info = status_info(&store);
+        assert!(matches!(info.access, AccessWire::Failed(_)));
+        assert!(info.access_failed());
+        assert_eq!(
+            info.listener,
+            Listener::Closed(ListenerReason::AccessFailed)
+        );
+        let lines = info.lines(ca::now_secs()).join("\n");
+        assert!(lines.contains("serafd access verify"), "{lines}");
+        // A change is refused with the same advice; a list marks the rows as unverified.
+        let resp = add(&store, "ci-9", false);
+        assert_ne!(resp.status, Status::Ok);
+        assert!(
+            resp.message.contains("serafd access verify"),
+            "{}",
+            resp.message
+        );
+    }
+
+    // ---- test 40: access verify, accept and reset ----
+
+    /// The generation and fingerprint `access verify` prints for a failed check.
+    fn verify_numbers(store: &Store) -> (u64, String) {
+        let resp = send(store, Request::AccessVerify);
+        assert_eq!(resp.status, Status::AccessFailed, "{}", resp.message);
+        let text = String::from_utf8(resp.body.to_vec()).unwrap();
+        let find = |prefix: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(prefix))
+                .unwrap_or_else(|| panic!("no `{prefix}` line in {text}"))
+                .trim()
+                .to_owned()
+        };
+        (
+            find("generation in the database: ").parse().unwrap(),
+            find("fingerprint: "),
+        )
+    }
+
+    #[test]
+    fn verify_reports_a_good_and_a_bad_data_set() {
+        let store = ready();
+        let first = send_ok(&store, Request::AccessVerify);
+        assert!(first.message.contains("generation 1"), "{}", first.message);
+        add(&store, "ci-1", false);
+        let good = send_ok(&store, Request::AccessVerify);
+        let text = String::from_utf8(good.body.to_vec()).unwrap();
+        assert!(
+            good.message
+                .contains(&format!("generation {}", generation(&store)))
+        );
+        assert!(text.contains("everything verifies"), "{text}");
+        assert!(text.contains("identities 1"), "{text}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let broken = tampered(dir.path());
+        let bad = send(&broken, Request::AccessVerify);
+        assert_eq!(bad.status, Status::AccessFailed);
+        assert!(
+            bad.message.contains("serafd access accept"),
+            "{}",
+            bad.message
+        );
+        let text = String::from_utf8(bad.body.to_vec()).unwrap();
+        assert!(text.contains("rows that failed their check"), "{text}");
+        assert!(text.contains("identities"), "{text}");
+        assert!(text.contains("fingerprint: "), "{text}");
+    }
+
+    #[test]
+    fn accept_needs_the_generation_and_the_fingerprint_that_verify_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tampered(dir.path());
+        let (generation, fingerprint) = verify_numbers(&store);
+
+        let wrong_generation = send(
+            &store,
+            Request::AccessAccept {
+                generation: generation + 1,
+                fingerprint: fingerprint.clone(),
+            },
+        );
+        assert_eq!(wrong_generation.status, Status::Conflict);
+        assert!(
+            wrong_generation.message.contains("serafd access verify"),
+            "{}",
+            wrong_generation.message
+        );
+        let wrong_fingerprint = send(
+            &store,
+            Request::AccessAccept {
+                generation,
+                fingerprint: "00".repeat(16),
+            },
+        );
+        assert_ne!(wrong_fingerprint.status, Status::Ok);
+        assert!(
+            wrong_fingerprint.message.contains("serafd access verify"),
+            "{}",
+            wrong_fingerprint.message
+        );
+        assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
+
+        let done = send_ok(
+            &store,
+            Request::AccessAccept {
+                generation,
+                fingerprint,
+            },
+        );
+        let new = decode_generation(&done.body).unwrap();
+        assert!(new > generation);
+        assert_eq!(
+            store.access_status(),
+            AccessStatus::Verified { generation: new }
+        );
+        assert!(!status_info(&store).access_failed());
+
+        // Nothing to accept now.
+        let nothing = send(
+            &store,
+            Request::AccessAccept {
+                generation: new,
+                fingerprint: "00".repeat(16),
+            },
+        );
+        assert_ne!(nothing.status, Status::Ok);
+        assert!(nothing.message.contains("serafd"), "{}", nothing.message);
+    }
+
+    #[test]
+    fn reset_deletes_the_access_data_and_keeps_the_variables_and_the_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tampered(dir.path());
+        // A change is refused while the check fails.
+        assert_ne!(add(&store, "ci-2", false).status, Status::Ok);
+        // A reset for a generation the operator did not see is refused, and changes nothing.
+        let (shown, _) = verify_numbers(&store);
+        for stale in [shown + 1, 0] {
+            let refused = send(&store, Request::AccessReset { generation: stale });
+            assert_eq!(refused.status, Status::Conflict, "{}", refused.message);
+            assert!(
+                refused.message.contains("serafd access reset"),
+                "{}",
+                refused.message
+            );
+        }
+        assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
+        let reset = send_ok(&store, Request::AccessReset { generation: shown });
+        assert!(
+            reset.message.contains("variables were kept"),
+            "{}",
+            reset.message
+        );
+        let g = decode_generation(&reset.body).unwrap();
+        assert_eq!(
+            store.access_status(),
+            AccessStatus::Verified { generation: g }
+        );
+        assert!(
+            decode_identities(&send_ok(&store, Request::IdentityList).body)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            status_info(&store).ca,
+            CaWire::Ready { .. } | CaWire::Missing
+        ));
+        // The command works on good data too.
+        add(&store, "ci-3", false);
+        send_ok(
+            &store,
+            Request::AccessReset {
+                generation: generation(&store),
+            },
+        );
+        assert!(
+            decode_identities(&send_ok(&store, Request::IdentityList).body)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_token_is_refused_for_an_identity_that_was_recreated() {
+        let store = ready();
+        add(&store, "ci-1", false);
+        let old = store.list_identities().unwrap().remove(0);
+        send_ok(&store, Request::IdentityDelete(name("ci-1")));
+        add(&store, "ci-1", false);
+        let now = ca::now_secs();
+        let refused = store.put_enrollment_token_for(
+            &name("ci-1"),
+            old.id,
+            [5; 10],
+            &[1; 32],
+            IdentityKind::Runner,
+            now,
+            now + 900,
+        );
+        assert!(matches!(refused, Err(AccessError::NoSuchIdentity)));
+        assert!(store.enrollment_token([5; 10]).unwrap().is_none());
+        let new = store.list_identities().unwrap().remove(0);
+        assert!(
+            store
+                .put_enrollment_token_for(
+                    &name("ci-1"),
+                    new.id,
+                    [5; 10],
+                    &[1; 32],
+                    IdentityKind::Runner,
+                    now,
+                    now + 900,
+                )
+                .is_ok()
+        );
+    }
+}

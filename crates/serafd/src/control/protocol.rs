@@ -1,4 +1,4 @@
-//! The control socket framing (version 3).
+//! The control socket framing (version 4).
 //!
 //! Request: `"SRFC"`, version, opcode, payload length (u32 big-endian), payload.
 //! The payload limit is per opcode and checked before anything is allocated.
@@ -17,21 +17,30 @@
 //! message length (u32 big-endian), body length (u32 big-endian), message, body.
 //! The body is empty except for a successful `VAR_LIST`. It is never logged.
 //!
-//! - Opcodes 24 and 25 (`CA_INIT`, `CA_SHOW`) carry no payload. Their answer is in
-//!   the message: the CA's pin and expiry.
+//! - Opcodes 11 to 23 (identities, rules, tokens, protected environments and the
+//!   access data) use the same `lp8` names as the variable requests; see [`Request`]
+//!   for each payload. The rule encoding is kind (u8), flags (u8: 1 any repository,
+//!   2 any environment, 4 allow protected), then `lp8(repository)` and `lp8(environment)`.
+//! - Opcodes 24 and 25 (`CA_INIT`, `CA_SHOW`) carry no payload. Their answer is
+//!   the CA's pin and expiry in the body (see [`crate::control::records::CaInfo`]).
+//!
+//! Version 3 is no longer accepted: client and daemon are always the same binary.
+//! The answers of opcodes 12, 16, 18, 20 and the status request carry structured
+//! bodies, defined in [`crate::control::records`]. A body is held in zeroizing memory,
+//! because the answer to `TOKEN_CREATE` carries the token.
 
 use std::fmt;
 use std::io::{self, Read, Write};
 
 use seraf_core::{
-    EnvironmentName, MAX_ENVIRONMENT_LEN, MAX_NAME_LEN, MAX_SLUG_LEN, MAX_VALUE_LEN,
-    RepositorySlug, VariableName,
+    EnvironmentName, IdentityKind, IdentityName, MAX_ENVIRONMENT_LEN, MAX_NAME_LEN, MAX_SLUG_LEN,
+    MAX_VALUE_LEN, RepositorySlug, VariableName,
 };
-use seraf_store::{SealState, SecuredChoice};
+use seraf_store::{Pattern, Rule, SealState, SecuredChoice};
 use zeroize::Zeroizing;
 
 const MAGIC: [u8; 4] = *b"SRFC";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 /// Longest payload on the wire (the store enforces its own, lower limits).
 pub const MAX_PAYLOAD: usize = 4096;
 /// Longest single field of a payload.
@@ -49,7 +58,19 @@ const OP_ROTATE_RECOVERY: u8 = 7;
 const OP_VAR_LIST: u8 = 8;
 const OP_VAR_SET: u8 = 9;
 const OP_VAR_DELETE: u8 = 10;
-// Opcodes 11 to 23 are for the identity, rule, token, environment and access commands.
+const OP_IDENTITY_ADD: u8 = 11;
+const OP_IDENTITY_LIST: u8 = 12;
+const OP_IDENTITY_REVOKE: u8 = 13;
+const OP_IDENTITY_DELETE: u8 = 14;
+const OP_RULE_ADD: u8 = 15;
+const OP_RULE_LIST: u8 = 16;
+const OP_RULE_DELETE: u8 = 17;
+const OP_TOKEN_CREATE: u8 = 18;
+const OP_ENV_PROTECT: u8 = 19;
+const OP_ENV_LIST: u8 = 20;
+const OP_ACCESS_VERIFY: u8 = 21;
+const OP_ACCESS_ACCEPT: u8 = 22;
+const OP_ACCESS_RESET: u8 = 23;
 const OP_CA_INIT: u8 = 24;
 const OP_CA_SHOW: u8 = 25;
 
@@ -73,6 +94,41 @@ const MIN_SET_PAYLOAD: usize = MIN_SELECTOR + MIN_NAME_FIELD + 1;
 const MAX_SET_PAYLOAD: usize = MAX_SELECTOR + MAX_NAME_FIELD + 1 + MAX_VALUE_LEN;
 const MIN_DELETE_PAYLOAD: usize = MIN_SELECTOR + MIN_NAME_FIELD;
 const MAX_DELETE_PAYLOAD: usize = MAX_SELECTOR + MAX_NAME_FIELD;
+
+// An identity name is length-prefixed with one byte.
+const _: () = assert!(IdentityName::MAX_LEN <= 255);
+/// A name field of an access request: an identity name, or a repository or environment.
+const MIN_IDENTITY_FIELD: usize = 2;
+const MAX_IDENTITY_FIELD: usize = 1 + IdentityName::MAX_LEN;
+/// A rule: kind, flags, then the repository and the environment, each with a length byte.
+const MIN_RULE: usize = 4;
+const MAX_RULE: usize = 2 + (1 + MAX_SLUG_LEN) + (1 + MAX_ENVIRONMENT_LEN);
+/// The longest fingerprint field. The store accepts exactly 32 hex characters, so this
+/// leaves room for stray white space and no more.
+pub const MAX_FINGERPRINT: usize = 64;
+
+/// The rule flags: any repository, any environment, allow protected.
+const RULE_ANY_REPOSITORY: u8 = 1;
+const RULE_ANY_ENVIRONMENT: u8 = 2;
+const RULE_ALLOW_PROTECTED: u8 = 4;
+const RULE_FLAGS_MASK: u8 = 7;
+
+/// Per-opcode payload limits of the access requests (opcodes 11 to 23).
+const MIN_IDENTITY_ADD: usize = MIN_IDENTITY_FIELD + 1;
+const MAX_IDENTITY_ADD: usize = MAX_IDENTITY_FIELD + 1;
+const MIN_RULE_PAYLOAD: usize = MIN_IDENTITY_FIELD + MIN_RULE;
+const MAX_RULE_PAYLOAD: usize = MAX_IDENTITY_FIELD + MAX_RULE;
+/// An optional identity: an empty `lp8` means all.
+const MIN_RULE_LIST: usize = 1;
+const MAX_RULE_LIST: usize = MAX_IDENTITY_FIELD;
+const MIN_TOKEN_CREATE: usize = MIN_IDENTITY_FIELD + 4;
+const MAX_TOKEN_CREATE: usize = MAX_IDENTITY_FIELD + 4;
+const MIN_ENV_PROTECT: usize = 1 + MIN_NAME_FIELD + MIN_NAME_FIELD;
+const MAX_ENV_PROTECT: usize = 1 + (1 + MAX_SLUG_LEN) + (1 + MAX_ENVIRONMENT_LEN);
+const MIN_ACCESS_ACCEPT: usize = 8 + 2;
+const MAX_ACCESS_ACCEPT: usize = 8 + 1 + MAX_FINGERPRINT;
+const MIN_ACCESS_RESET: usize = 8;
+const MAX_ACCESS_RESET: usize = 8;
 
 const FLAG_SECURED: u8 = 1;
 const FLAG_PLAIN: u8 = 2;
@@ -191,6 +247,68 @@ pub enum Request {
     CaInit,
     /// Show the CA's pin and expiry.
     CaShow,
+    /// Create an identity (payload: `lp8(name)`, kind).
+    IdentityAdd {
+        /// Its name.
+        name: IdentityName,
+        /// Runner or personal.
+        kind: IdentityKind,
+    },
+    /// List the identities.
+    IdentityList,
+    /// Revoke an identity (payload: `lp8(name)`).
+    IdentityRevoke(IdentityName),
+    /// Delete an identity with its rules, certificates and token (payload: `lp8(name)`).
+    IdentityDelete(IdentityName),
+    /// Add a rule (payload: `lp8(identity)`, rule).
+    RuleAdd {
+        /// The identity the rule is for.
+        identity: IdentityName,
+        /// The rule.
+        rule: Rule,
+    },
+    /// Remove a rule; its `allow_protected` flag is not part of its identity.
+    RuleDelete {
+        /// The identity the rule belongs to.
+        identity: IdentityName,
+        /// The rule.
+        rule: Rule,
+    },
+    /// List the rules of one identity, or of all (payload: `lp8(identity)`, empty for all).
+    RuleList(Option<IdentityName>),
+    /// Create an enrollment token (payload: `lp8(identity)`, TTL in seconds as u32).
+    TokenCreate {
+        /// The identity the token enrolls.
+        identity: IdentityName,
+        /// How long it is valid, in seconds.
+        ttl_secs: u32,
+    },
+    /// Protect or unprotect an environment (payload: on/off, `lp8(repository)`, `lp8(environment)`).
+    EnvProtect {
+        /// `true` to protect, `false` to unprotect.
+        protect: bool,
+        /// The repository.
+        repository: RepositorySlug,
+        /// The environment.
+        environment: EnvironmentName,
+    },
+    /// List the protected environments.
+    EnvList,
+    /// Check the access data now and report.
+    AccessVerify,
+    /// Accept reviewed access data (payload: generation as u64, `lp8(fingerprint)`).
+    AccessAccept {
+        /// The generation that was reviewed.
+        generation: u64,
+        /// The fingerprint `access verify` printed.
+        fingerprint: String,
+    },
+    /// Delete all identities, rules, protections, certificates and tokens (payload: the
+    /// generation the operator saw, as u64; a stale one is refused).
+    AccessReset {
+        /// The generation the reset was confirmed for.
+        generation: u64,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -208,17 +326,95 @@ impl fmt::Debug for Request {
             Self::VarDelete { .. } => "Request::VarDelete",
             Self::CaInit => "Request::CaInit",
             Self::CaShow => "Request::CaShow",
+            Self::IdentityAdd { .. } => "Request::IdentityAdd",
+            Self::IdentityList => "Request::IdentityList",
+            Self::IdentityRevoke(_) => "Request::IdentityRevoke",
+            Self::IdentityDelete(_) => "Request::IdentityDelete",
+            Self::RuleAdd { .. } => "Request::RuleAdd",
+            Self::RuleDelete { .. } => "Request::RuleDelete",
+            Self::RuleList(_) => "Request::RuleList",
+            // Only the identity's name, never the token: a request carries no token.
+            Self::TokenCreate { .. } => "Request::TokenCreate",
+            Self::EnvProtect { .. } => "Request::EnvProtect",
+            Self::EnvList => "Request::EnvList",
+            Self::AccessVerify => "Request::AccessVerify",
+            Self::AccessAccept { .. } => "Request::AccessAccept",
+            Self::AccessReset { .. } => "Request::AccessReset",
         })
     }
 }
 
 impl PartialEq for Request {
+    #[allow(clippy::too_many_lines)] // one arm per request
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Status, Self::Status)
             | (Self::Seal, Self::Seal)
             | (Self::CaInit, Self::CaInit)
-            | (Self::CaShow, Self::CaShow) => true,
+            | (Self::CaShow, Self::CaShow)
+            | (Self::IdentityList, Self::IdentityList)
+            | (Self::EnvList, Self::EnvList)
+            | (Self::AccessVerify, Self::AccessVerify) => true,
+            (Self::AccessReset { generation: a }, Self::AccessReset { generation: b }) => a == b,
+            (
+                Self::IdentityAdd { name: n1, kind: k1 },
+                Self::IdentityAdd { name: n2, kind: k2 },
+            ) => n1 == n2 && k1 == k2,
+            (Self::IdentityRevoke(a), Self::IdentityRevoke(b))
+            | (Self::IdentityDelete(a), Self::IdentityDelete(b)) => a == b,
+            (
+                Self::RuleAdd {
+                    identity: i1,
+                    rule: r1,
+                },
+                Self::RuleAdd {
+                    identity: i2,
+                    rule: r2,
+                },
+            )
+            | (
+                Self::RuleDelete {
+                    identity: i1,
+                    rule: r1,
+                },
+                Self::RuleDelete {
+                    identity: i2,
+                    rule: r2,
+                },
+            ) => i1 == i2 && r1 == r2,
+            (Self::RuleList(a), Self::RuleList(b)) => a == b,
+            (
+                Self::TokenCreate {
+                    identity: i1,
+                    ttl_secs: t1,
+                },
+                Self::TokenCreate {
+                    identity: i2,
+                    ttl_secs: t2,
+                },
+            ) => i1 == i2 && t1 == t2,
+            (
+                Self::EnvProtect {
+                    protect: p1,
+                    repository: r1,
+                    environment: e1,
+                },
+                Self::EnvProtect {
+                    protect: p2,
+                    repository: r2,
+                    environment: e2,
+                },
+            ) => p1 == p2 && r1 == r2 && e1 == e2,
+            (
+                Self::AccessAccept {
+                    generation: g1,
+                    fingerprint: f1,
+                },
+                Self::AccessAccept {
+                    generation: g2,
+                    fingerprint: f2,
+                },
+            ) => g1 == g2 && f1 == f2,
             (Self::Unseal(a), Self::Unseal(b)) => a == b,
             (
                 Self::Init {
@@ -315,6 +511,8 @@ pub enum Status {
     NotFound,
     /// The request conflicts with what is stored (a secured variable made plain).
     Conflict,
+    /// The access data failed its integrity check; `access verify` shows what to do.
+    AccessFailed,
 }
 
 impl Status {
@@ -330,6 +528,7 @@ impl Status {
             Self::WrongRecoveryKey => 7,
             Self::NotFound => 8,
             Self::Conflict => 9,
+            Self::AccessFailed => 10,
         }
     }
 
@@ -345,6 +544,7 @@ impl Status {
             7 => Self::WrongRecoveryKey,
             8 => Self::NotFound,
             9 => Self::Conflict,
+            10 => Self::AccessFailed,
             _ => return None,
         })
     }
@@ -449,7 +649,10 @@ impl WireRecovery {
 }
 
 /// A response.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The body can carry an enrollment token, so it is zeroized on drop and `Debug`
+/// shows only its length.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     /// Outcome.
     pub status: Status,
@@ -459,8 +662,20 @@ pub struct Response {
     pub recovery: WireRecovery,
     /// Human-readable text (never secret).
     pub message: String,
-    /// Binary payload of a listing; empty otherwise. Never logged.
-    pub body: Vec<u8>,
+    /// Binary payload of a listing or a record; empty otherwise. Never logged.
+    pub body: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("state", &self.state)
+            .field("recovery", &self.recovery)
+            .field("message", &self.message)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl Response {
@@ -471,13 +686,20 @@ impl Response {
             state,
             recovery: WireRecovery::NotReported,
             message: message.into(),
-            body: Vec::new(),
+            body: Zeroizing::new(Vec::new()),
         }
     }
 
     /// The same response with a body.
     #[must_use]
     pub fn with_body(mut self, body: Vec<u8>) -> Self {
+        self.body = Zeroizing::new(body);
+        self
+    }
+
+    /// The same response with a body that is already in zeroizing memory.
+    #[must_use]
+    pub fn with_secret_body(mut self, body: Zeroizing<Vec<u8>>) -> Self {
         self.body = body;
         self
     }
@@ -584,6 +806,19 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
         Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
             return write_var_request(w, req);
         }
+        Request::IdentityAdd { .. }
+        | Request::IdentityList
+        | Request::IdentityRevoke(_)
+        | Request::IdentityDelete(_)
+        | Request::RuleAdd { .. }
+        | Request::RuleDelete { .. }
+        | Request::RuleList(_)
+        | Request::TokenCreate { .. }
+        | Request::EnvProtect { .. }
+        | Request::EnvList
+        | Request::AccessVerify
+        | Request::AccessAccept { .. }
+        | Request::AccessReset { .. } => return write_access_request(w, req),
     };
     let mut total = 0_usize;
     let mut lengths = Vec::with_capacity(fields.len());
@@ -666,6 +901,139 @@ fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
     Ok(())
 }
 
+/// Appends `bytes` with a one-byte length.
+pub(super) fn put_lp8(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ProtocolError> {
+    out.push(u8::try_from(bytes.len()).map_err(|_| ProtocolError::BadLength(bytes.len()))?);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn pattern_bytes<T: AsRef<str>>(pattern: &Pattern<T>) -> &[u8] {
+    match pattern {
+        Pattern::Any => b"",
+        Pattern::Exact(v) => v.as_ref().as_bytes(),
+    }
+}
+
+/// Appends a rule: kind (1 global, 2 repository, 3 environment), flags, then the
+/// repository and the environment, each with a one-byte length (empty for `*` and none).
+pub(super) fn put_rule(out: &mut Vec<u8>, rule: &Rule) -> Result<(), ProtocolError> {
+    let (kind, flags, repo, env): (u8, u8, &[u8], &[u8]) = match rule {
+        Rule::Global => (1, 0, b"", b""),
+        Rule::Repository(repo) => (
+            2,
+            if repo.is_exact() {
+                0
+            } else {
+                RULE_ANY_REPOSITORY
+            },
+            pattern_bytes(repo),
+            b"",
+        ),
+        Rule::Environment {
+            repository,
+            environment,
+            allow_protected,
+        } => (
+            3,
+            (if repository.is_exact() {
+                0
+            } else {
+                RULE_ANY_REPOSITORY
+            }) | (if environment.is_exact() {
+                0
+            } else {
+                RULE_ANY_ENVIRONMENT
+            }) | (if *allow_protected {
+                RULE_ALLOW_PROTECTED
+            } else {
+                0
+            }),
+            pattern_bytes(repository),
+            pattern_bytes(environment),
+        ),
+    };
+    out.push(kind);
+    out.push(flags);
+    put_lp8(out, repo)?;
+    put_lp8(out, env)
+}
+
+/// Writes an access request (opcodes 11 to 23). Nothing in them is secret.
+fn write_access_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolError> {
+    let mut payload = Vec::with_capacity(MAX_RULE_PAYLOAD);
+    let name = |n: &IdentityName| n.as_str().as_bytes().to_vec();
+    let op = match req {
+        Request::IdentityAdd { name: n, kind } => {
+            put_lp8(&mut payload, &name(n))?;
+            payload.push(kind.code());
+            OP_IDENTITY_ADD
+        }
+        Request::IdentityList => OP_IDENTITY_LIST,
+        Request::IdentityRevoke(n) => {
+            put_lp8(&mut payload, &name(n))?;
+            OP_IDENTITY_REVOKE
+        }
+        Request::IdentityDelete(n) => {
+            put_lp8(&mut payload, &name(n))?;
+            OP_IDENTITY_DELETE
+        }
+        Request::RuleAdd { identity, rule } | Request::RuleDelete { identity, rule } => {
+            put_lp8(&mut payload, &name(identity))?;
+            put_rule(&mut payload, rule)?;
+            if matches!(req, Request::RuleAdd { .. }) {
+                OP_RULE_ADD
+            } else {
+                OP_RULE_DELETE
+            }
+        }
+        Request::RuleList(identity) => {
+            put_lp8(
+                &mut payload,
+                &identity.as_ref().map(name).unwrap_or_default(),
+            )?;
+            OP_RULE_LIST
+        }
+        Request::TokenCreate { identity, ttl_secs } => {
+            put_lp8(&mut payload, &name(identity))?;
+            payload.extend_from_slice(&ttl_secs.to_be_bytes());
+            OP_TOKEN_CREATE
+        }
+        Request::EnvProtect {
+            protect,
+            repository,
+            environment,
+        } => {
+            payload.push(u8::from(*protect));
+            put_lp8(&mut payload, repository.as_str().as_bytes())?;
+            put_lp8(&mut payload, environment.as_str().as_bytes())?;
+            OP_ENV_PROTECT
+        }
+        Request::EnvList => OP_ENV_LIST,
+        Request::AccessVerify => OP_ACCESS_VERIFY,
+        Request::AccessAccept {
+            generation,
+            fingerprint,
+        } => {
+            if !(1..=MAX_FINGERPRINT).contains(&fingerprint.len()) {
+                return Err(ProtocolError::BadLength(fingerprint.len()));
+            }
+            payload.extend_from_slice(&generation.to_be_bytes());
+            put_lp8(&mut payload, fingerprint.as_bytes())?;
+            OP_ACCESS_ACCEPT
+        }
+        Request::AccessReset { generation } => {
+            payload.extend_from_slice(&generation.to_be_bytes());
+            OP_ACCESS_RESET
+        }
+        _ => return Err(ProtocolError::BadFields),
+    };
+    write_header(w, op, payload.len())?;
+    w.write_all(&payload)?;
+    w.flush()?;
+    Ok(())
+}
+
 /// Splits a payload into exactly `N` fields, each in its own zeroized buffer.
 fn split_fields<const N: usize>(payload: &[u8]) -> Result<[Secret; N], ProtocolError> {
     let mut fields: Vec<Secret> = Vec::with_capacity(N);
@@ -714,20 +1082,20 @@ fn utf8(bytes: &[u8]) -> Result<&str, ProtocolError> {
     std::str::from_utf8(bytes).map_err(|_| ProtocolError::BadFields)
 }
 
-/// A cursor over a variable payload.
-struct Cursor<'a> {
-    rest: &'a [u8],
+/// A cursor over a payload or a body.
+pub(super) struct Cursor<'a> {
+    pub(super) rest: &'a [u8],
 }
 
 impl<'a> Cursor<'a> {
-    fn u8(&mut self) -> Result<u8, ProtocolError> {
+    pub(super) fn u8(&mut self) -> Result<u8, ProtocolError> {
         let (first, rest) = self.rest.split_first().ok_or(ProtocolError::BadFields)?;
         self.rest = rest;
         Ok(*first)
     }
 
     /// A u8 length followed by that many bytes.
-    fn lp8(&mut self) -> Result<&'a [u8], ProtocolError> {
+    pub(super) fn lp8(&mut self) -> Result<&'a [u8], ProtocolError> {
         let len = usize::from(self.u8()?);
         if len > self.rest.len() {
             return Err(ProtocolError::BadFields);
@@ -737,7 +1105,7 @@ impl<'a> Cursor<'a> {
         Ok(bytes)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
+    pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
         let (head, rest) = self
             .rest
             .split_first_chunk::<N>()
@@ -746,11 +1114,62 @@ impl<'a> Cursor<'a> {
         Ok(*head)
     }
 
-    fn finish(&self) -> Result<(), ProtocolError> {
+    pub(super) fn finish(&self) -> Result<(), ProtocolError> {
         if self.rest.is_empty() {
             Ok(())
         } else {
             Err(ProtocolError::BadFields)
+        }
+    }
+
+    /// An identity name with a one-byte length.
+    pub(super) fn identity(&mut self) -> Result<IdentityName, ProtocolError> {
+        IdentityName::new(utf8(self.lp8()?)?).map_err(|_| ProtocolError::BadFields)
+    }
+
+    pub(super) fn repository(&mut self) -> Result<RepositorySlug, ProtocolError> {
+        RepositorySlug::new(utf8(self.lp8()?)?).map_err(|_| ProtocolError::BadFields)
+    }
+
+    pub(super) fn environment(&mut self) -> Result<EnvironmentName, ProtocolError> {
+        EnvironmentName::new(utf8(self.lp8()?)?).map_err(|_| ProtocolError::BadFields)
+    }
+
+    /// A rule, as [`put_rule`] writes it. The kind, the flags and the two names must
+    /// agree: a name where the flags say `*`, or no name where they do not, is refused.
+    pub(super) fn rule(&mut self) -> Result<Rule, ProtocolError> {
+        let kind = self.u8()?;
+        let flags = self.u8()?;
+        let repo = self.lp8()?;
+        let env = self.lp8()?;
+        if flags & !RULE_FLAGS_MASK != 0 {
+            return Err(ProtocolError::BadFields);
+        }
+        let repository = || match (flags & RULE_ANY_REPOSITORY != 0, repo.is_empty()) {
+            (true, true) => Ok(Pattern::Any),
+            (false, false) => RepositorySlug::new(utf8(repo)?)
+                .map(Pattern::Exact)
+                .map_err(|_| ProtocolError::BadFields),
+            _ => Err(ProtocolError::BadFields),
+        };
+        let environment = || match (flags & RULE_ANY_ENVIRONMENT != 0, env.is_empty()) {
+            (true, true) => Ok(Pattern::Any),
+            (false, false) => EnvironmentName::new(utf8(env)?)
+                .map(Pattern::Exact)
+                .map_err(|_| ProtocolError::BadFields),
+            _ => Err(ProtocolError::BadFields),
+        };
+        match kind {
+            1 if flags == 0 && repo.is_empty() && env.is_empty() => Ok(Rule::Global),
+            2 if flags & !RULE_ANY_REPOSITORY == 0 && env.is_empty() => {
+                Ok(Rule::Repository(repository()?))
+            }
+            3 => Ok(Rule::Environment {
+                repository: repository()?,
+                environment: environment()?,
+                allow_protected: flags & RULE_ALLOW_PROTECTED != 0,
+            }),
+            _ => Err(ProtocolError::BadFields),
         }
     }
 
@@ -823,6 +1242,74 @@ fn read_var_delete(r: &mut impl Read, len: usize) -> Result<Request, ProtocolErr
     Ok(Request::VarDelete { target, name })
 }
 
+/// Reads the payload of an access request (opcodes 11 to 23, except the ones without one).
+/// The limit of each opcode is checked before the buffer is allocated.
+fn read_access(r: &mut impl Read, op: u8, len: usize) -> Result<Request, ProtocolError> {
+    let limits = match op {
+        OP_IDENTITY_ADD => MIN_IDENTITY_ADD..=MAX_IDENTITY_ADD,
+        OP_IDENTITY_REVOKE | OP_IDENTITY_DELETE => MIN_IDENTITY_FIELD..=MAX_IDENTITY_FIELD,
+        OP_RULE_ADD | OP_RULE_DELETE => MIN_RULE_PAYLOAD..=MAX_RULE_PAYLOAD,
+        OP_RULE_LIST => MIN_RULE_LIST..=MAX_RULE_LIST,
+        OP_TOKEN_CREATE => MIN_TOKEN_CREATE..=MAX_TOKEN_CREATE,
+        OP_ENV_PROTECT => MIN_ENV_PROTECT..=MAX_ENV_PROTECT,
+        OP_ACCESS_ACCEPT => MIN_ACCESS_ACCEPT..=MAX_ACCESS_ACCEPT,
+        OP_ACCESS_RESET => MIN_ACCESS_RESET..=MAX_ACCESS_RESET,
+        other => return Err(ProtocolError::BadOpcode(other)),
+    };
+    let payload = read_payload(r, len, limits)?;
+    let mut cursor = Cursor { rest: &payload };
+    let request = match op {
+        OP_IDENTITY_ADD => Request::IdentityAdd {
+            name: cursor.identity()?,
+            kind: IdentityKind::from_code(cursor.u8()?).ok_or(ProtocolError::BadFields)?,
+        },
+        OP_IDENTITY_REVOKE => Request::IdentityRevoke(cursor.identity()?),
+        OP_IDENTITY_DELETE => Request::IdentityDelete(cursor.identity()?),
+        OP_RULE_ADD => Request::RuleAdd {
+            identity: cursor.identity()?,
+            rule: cursor.rule()?,
+        },
+        OP_RULE_DELETE => Request::RuleDelete {
+            identity: cursor.identity()?,
+            rule: cursor.rule()?,
+        },
+        OP_RULE_LIST => Request::RuleList(match cursor.lp8()? {
+            [] => None,
+            bytes => Some(IdentityName::new(utf8(bytes)?).map_err(|_| ProtocolError::BadFields)?),
+        }),
+        OP_TOKEN_CREATE => Request::TokenCreate {
+            identity: cursor.identity()?,
+            ttl_secs: u32::from_be_bytes(cursor.array().map_err(|_| ProtocolError::BadFields)?),
+        },
+        OP_ENV_PROTECT => Request::EnvProtect {
+            protect: match cursor.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(ProtocolError::BadFields),
+            },
+            repository: cursor.repository()?,
+            environment: cursor.environment()?,
+        },
+        OP_ACCESS_RESET => Request::AccessReset {
+            generation: u64::from_be_bytes(cursor.array().map_err(|_| ProtocolError::BadFields)?),
+        },
+        _ => {
+            let generation =
+                u64::from_be_bytes(cursor.array().map_err(|_| ProtocolError::BadFields)?);
+            let fingerprint = cursor.lp8()?;
+            if fingerprint.is_empty() {
+                return Err(ProtocolError::BadFields);
+            }
+            Request::AccessAccept {
+                generation,
+                fingerprint: utf8(fingerprint)?.to_owned(),
+            }
+        }
+    };
+    cursor.finish()?;
+    Ok(request)
+}
+
 /// Reads and validates a request.
 ///
 /// The payload buffer is allocated only after its length is validated against
@@ -846,7 +1333,8 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
     ]))
     .map_err(|_| ProtocolError::BadLength(usize::MAX))?;
     match op {
-        OP_STATUS | OP_SEAL | OP_CA_INIT | OP_CA_SHOW => {
+        OP_STATUS | OP_SEAL | OP_CA_INIT | OP_CA_SHOW | OP_IDENTITY_LIST | OP_ENV_LIST
+        | OP_ACCESS_VERIFY => {
             if len != 0 {
                 return Err(ProtocolError::BadLength(len));
             }
@@ -854,9 +1342,15 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
                 OP_STATUS => Request::Status,
                 OP_SEAL => Request::Seal,
                 OP_CA_INIT => Request::CaInit,
-                _ => Request::CaShow,
+                OP_CA_SHOW => Request::CaShow,
+                OP_IDENTITY_LIST => Request::IdentityList,
+                OP_ENV_LIST => Request::EnvList,
+                _ => Request::AccessVerify,
             })
         }
+        OP_IDENTITY_ADD | OP_IDENTITY_REVOKE | OP_IDENTITY_DELETE | OP_RULE_ADD | OP_RULE_LIST
+        | OP_RULE_DELETE | OP_TOKEN_CREATE | OP_ENV_PROTECT | OP_ACCESS_ACCEPT
+        | OP_ACCESS_RESET => read_access(r, op, len),
         OP_UNSEAL => {
             let [passphrase] = read_fields::<1>(r, len)?;
             Ok(Request::Unseal(passphrase))
@@ -910,7 +1404,10 @@ pub fn write_response(w: &mut impl Write, resp: &Response) -> Result<(), Protoco
     let len = u32::try_from(message.len()).map_err(|_| ProtocolError::BadLength(message.len()))?;
     let body_len =
         u32::try_from(resp.body.len()).map_err(|_| ProtocolError::BadLength(resp.body.len()))?;
-    let mut frame = Vec::with_capacity(RESPONSE_HEADER + message.len() + resp.body.len());
+    // The frame holds a copy of the body, which can carry a token: it is zeroized too.
+    let mut frame = Zeroizing::new(Vec::with_capacity(
+        RESPONSE_HEADER + message.len() + resp.body.len(),
+    ));
     frame.extend_from_slice(&MAGIC);
     frame.push(VERSION);
     frame.push(resp.status.code());
@@ -962,7 +1459,7 @@ pub fn read_response(r: &mut impl Read) -> Result<Response, ProtocolError> {
     let mut message = vec![0_u8; len];
     r.read_exact(&mut message)?;
     let message = String::from_utf8(message).map_err(|_| ProtocolError::BadMessage)?;
-    let mut body = vec![0_u8; body_len];
+    let mut body = Zeroizing::new(vec![0_u8; body_len]);
     r.read_exact(&mut body)?;
     Ok(Response {
         status,
@@ -1189,7 +1686,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x03\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
+        assert_eq!(wire, b"SRFC\x04\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
     }
 
     #[test]
@@ -1255,7 +1752,7 @@ mod tests {
     #[test]
     fn rejects_bad_magic_version_and_opcode() {
         assert!(matches!(
-            read(b"XRFC\x03\x01\0\0\0\0"),
+            read(b"XRFC\x04\x01\0\0\0\0"),
             Err(ProtocolError::BadMagic)
         ));
         assert!(matches!(
@@ -1266,11 +1763,14 @@ mod tests {
             read(&frame(2, 1, 0, b"")),
             Err(ProtocolError::BadVersion(2))
         ));
-        assert!(matches!(
-            read(&frame(4, 1, 0, b"")),
-            Err(ProtocolError::BadVersion(4))
-        ));
-        for op in [0, 11, 23, 26, 255] {
+        // Version 3 is no longer spoken, nor is one that does not exist yet.
+        for old in [3, 5] {
+            assert!(matches!(
+                read(&frame(old, 1, 0, b"")),
+                Err(ProtocolError::BadVersion(v)) if v == old
+            ));
+        }
+        for op in [0, 26, 255] {
             assert!(matches!(
                 read(&frame(VERSION, op, 0, b"")),
                 Err(ProtocolError::BadOpcode(o)) if o == op
@@ -1351,7 +1851,7 @@ mod tests {
     #[test]
     fn rejects_truncated_frames() {
         assert!(matches!(read(b""), Err(ProtocolError::Truncated)));
-        assert!(matches!(read(b"SRFC\x03"), Err(ProtocolError::Truncated)));
+        assert!(matches!(read(b"SRFC\x04"), Err(ProtocolError::Truncated)));
         assert!(matches!(
             read(&frame(VERSION, 3, 10, b"short")),
             Err(ProtocolError::Truncated)
@@ -1363,7 +1863,7 @@ mod tests {
     #[test]
     fn rejects_malformed_responses() {
         let build = |status: u8, state: u8, rec: u8, id: [u8; 4], len: u32, msg: &[u8]| {
-            let mut f = b"SRFC\x03".to_vec();
+            let mut f = b"SRFC\x04".to_vec();
             f.extend_from_slice(&[status, state, rec]);
             f.extend_from_slice(&id);
             f.extend_from_slice(&len.to_be_bytes());
@@ -1377,7 +1877,7 @@ mod tests {
         assert!(build(8, 2, 0, zero, 0, b"").is_ok());
         assert!(build(9, 2, 0, zero, 0, b"").is_ok());
         assert!(matches!(
-            build(10, 2, 0, zero, 0, b""),
+            build(11, 2, 0, zero, 0, b""),
             Err(ProtocolError::BadCode)
         ));
         assert!(matches!(
@@ -1421,7 +1921,7 @@ mod tests {
         assert_eq!(wire.len(), RESPONSE_HEADER + "2 variables".len() + 1000);
         let back = read_response(&mut &wire[..]).unwrap();
         assert_eq!(back, resp);
-        assert_eq!(back.body, body);
+        assert!(back.body.as_slice() == body.as_slice());
 
         // The largest body is fine; one byte more is refused when writing, and nothing is written.
         let max = Response::new(Status::Ok, WireState::Unsealed, "").with_body(vec![1; MAX_BODY]);
@@ -1438,14 +1938,14 @@ mod tests {
         assert!(sink.is_empty());
 
         // A header that claims too much is refused before anything is allocated or read.
-        let mut f = b"SRFC\x03\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
+        let mut f = b"SRFC\x04\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
         f.extend_from_slice(&u32::try_from(MAX_BODY + 1).unwrap().to_be_bytes());
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::BadLength(n)) if n == MAX_BODY + 1
         ));
         // A body shorter than it claims is a truncated frame.
-        let f = b"SRFC\x03\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
+        let f = b"SRFC\x04\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::Truncated)
@@ -1607,7 +2107,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut want = b"SRFC\x03\x09".to_vec();
+        let mut want = b"SRFC\x04\x09".to_vec();
         // kind 3, repo "app", env "prod", name "KEY", flags secured|create, value.
         let payload = b"\x03\x03app\x04prod\x03KEY\x05abc";
         want.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
@@ -1616,7 +2116,7 @@ mod tests {
 
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::VarList(Selector::All)).unwrap();
-        assert_eq!(wire, b"SRFC\x03\x08\x00\x00\x00\x03\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x04\x08\x00\x00\x00\x03\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -1626,7 +2126,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x03\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
+        assert_eq!(wire, b"SRFC\x04\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
     }
 
     #[test]
@@ -2025,6 +2525,398 @@ mod tests {
                 write_request(&mut wire, &req).unwrap();
                 prop_assert_eq!(read(&wire).unwrap(), req);
             }
+        }
+
+        // Test 34: v4 requests round-trip.
+        #[test]
+        fn access_requests_roundtrip(
+            name in "[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+            repo in "[A-Za-z0-9][A-Za-z0-9._-]{0,127}",
+            environment in "[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+            any_repo in any::<bool>(),
+            any_env in any::<bool>(),
+            allow in any::<bool>(),
+            ttl in any::<u32>(),
+            generation in any::<u64>(),
+            fingerprint in "[0-9a-f]{1,64}",
+            personal in any::<bool>(),
+            protect in any::<bool>(),
+        ) {
+            let id = IdentityName::new(&name).unwrap();
+            let pattern_repo = if any_repo { Pattern::Any } else { Pattern::Exact(slug(&repo)) };
+            let pattern_env = if any_env { Pattern::Any } else { Pattern::Exact(env(&environment)) };
+            let rule = Rule::Environment {
+                repository: pattern_repo.clone(),
+                environment: pattern_env,
+                allow_protected: allow,
+            };
+            for req in [
+                Request::IdentityAdd {
+                    name: id.clone(),
+                    kind: if personal { IdentityKind::Personal } else { IdentityKind::Runner },
+                },
+                Request::IdentityRevoke(id.clone()),
+                Request::IdentityDelete(id.clone()),
+                Request::RuleAdd { identity: id.clone(), rule: rule.clone() },
+                Request::RuleDelete { identity: id.clone(), rule },
+                Request::RuleAdd { identity: id.clone(), rule: Rule::Repository(pattern_repo) },
+                Request::RuleList(Some(id.clone())),
+                Request::TokenCreate { identity: id, ttl_secs: ttl },
+                Request::EnvProtect { protect, repository: slug(&repo), environment: env(&environment) },
+                Request::AccessAccept { generation, fingerprint },
+                Request::AccessReset { generation },
+            ] {
+                let mut wire = Vec::new();
+                write_request(&mut wire, &req).unwrap();
+                prop_assert_eq!(read(&wire).unwrap(), req);
+            }
+        }
+
+        // Test 34: the reader never panics on any v4 opcode, and what it accepts it writes back
+        // byte for byte.
+        #[test]
+        fn access_frames_never_panic_and_are_canonical(
+            op in 11_u8..=25,
+            payload in proptest::collection::vec(any::<u8>(), 0..300),
+        ) {
+            let wire = frame(VERSION, op, u32::try_from(payload.len()).unwrap(), &payload);
+            if let Ok(req) = read(&wire) {
+                let mut again = Vec::new();
+                write_request(&mut again, &req).unwrap();
+                prop_assert_eq!(again, wire);
+            }
+        }
+    }
+
+    fn identity(s: &str) -> IdentityName {
+        IdentityName::new(s).unwrap()
+    }
+
+    fn access_requests() -> Vec<Request> {
+        let env_rule = |repository, environment, allow_protected| Rule::Environment {
+            repository,
+            environment,
+            allow_protected,
+        };
+        vec![
+            Request::IdentityAdd {
+                name: identity("build-1"),
+                kind: IdentityKind::Runner,
+            },
+            Request::IdentityAdd {
+                name: identity("ayse.laptop"),
+                kind: IdentityKind::Personal,
+            },
+            Request::IdentityList,
+            Request::IdentityRevoke(identity("build-1")),
+            Request::IdentityDelete(identity("build-1")),
+            Request::RuleAdd {
+                identity: identity("build-1"),
+                rule: Rule::Global,
+            },
+            Request::RuleAdd {
+                identity: identity("build-1"),
+                rule: Rule::Repository(Pattern::Any),
+            },
+            Request::RuleAdd {
+                identity: identity("build-1"),
+                rule: Rule::Repository(Pattern::Exact(slug("web"))),
+            },
+            Request::RuleAdd {
+                identity: identity("build-1"),
+                rule: env_rule(
+                    Pattern::Exact(slug("web")),
+                    Pattern::Exact(env("prod")),
+                    true,
+                ),
+            },
+            Request::RuleDelete {
+                identity: identity("build-1"),
+                rule: env_rule(Pattern::Any, Pattern::Any, false),
+            },
+            Request::RuleList(None),
+            Request::RuleList(Some(identity("build-1"))),
+            Request::TokenCreate {
+                identity: identity("build-1"),
+                ttl_secs: 900,
+            },
+            Request::EnvProtect {
+                protect: true,
+                repository: slug("web"),
+                environment: env("production"),
+            },
+            Request::EnvProtect {
+                protect: false,
+                repository: slug("web"),
+                environment: env("production"),
+            },
+            Request::EnvList,
+            Request::AccessVerify,
+            Request::AccessAccept {
+                generation: 7,
+                fingerprint: "00112233445566778899aabbccddeeff".into(),
+            },
+            Request::AccessReset { generation: 7 },
+        ]
+    }
+
+    #[test]
+    fn access_requests_roundtrip_and_differ() {
+        let reqs = access_requests();
+        for req in &reqs {
+            assert_eq!(&roundtrip(req), req);
+        }
+        for (i, a) in reqs.iter().enumerate() {
+            for (j, b) in reqs.iter().enumerate() {
+                assert_eq!(a == b, i == j, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn access_frames_are_byte_exact() {
+        let wire = |req: &Request| {
+            let mut wire = Vec::new();
+            write_request(&mut wire, req).unwrap();
+            wire
+        };
+        assert_eq!(
+            wire(&Request::IdentityAdd {
+                name: identity("ci"),
+                kind: IdentityKind::Personal
+            }),
+            b"SRFC\x04\x0b\x00\x00\x00\x04\x02ci\x02"
+        );
+        assert_eq!(
+            wire(&Request::IdentityList),
+            b"SRFC\x04\x0c\x00\x00\x00\x00"
+        );
+        // The rule: kind 3, flags any env | allow protected, repository "web", no environment.
+        assert_eq!(
+            wire(&Request::RuleAdd {
+                identity: identity("ci"),
+                rule: Rule::Environment {
+                    repository: Pattern::Exact(slug("web")),
+                    environment: Pattern::Any,
+                    allow_protected: true,
+                }
+            }),
+            b"SRFC\x04\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
+        );
+        assert_eq!(
+            wire(&Request::RuleList(None)),
+            b"SRFC\x04\x10\x00\x00\x00\x01\x00"
+        );
+        assert_eq!(
+            wire(&Request::TokenCreate {
+                identity: identity("ci"),
+                ttl_secs: 900
+            }),
+            b"SRFC\x04\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
+        );
+        assert_eq!(
+            wire(&Request::EnvProtect {
+                protect: true,
+                repository: slug("w"),
+                environment: env("p")
+            }),
+            b"SRFC\x04\x13\x00\x00\x00\x05\x01\x01w\x01p"
+        );
+        assert_eq!(
+            wire(&Request::AccessAccept {
+                generation: 3,
+                fingerprint: "ab".into()
+            }),
+            b"SRFC\x04\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
+        );
+        assert_eq!(
+            wire(&Request::AccessReset { generation: 5 }),
+            b"SRFC\x04\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
+        );
+    }
+
+    /// Test 34: the payload limits of every v4 opcode, checked before anything is read.
+    #[test]
+    fn access_payload_limits_are_per_opcode_and_checked_before_reading() {
+        let limits = [
+            (OP_IDENTITY_ADD, MIN_IDENTITY_ADD, MAX_IDENTITY_ADD),
+            (OP_IDENTITY_REVOKE, MIN_IDENTITY_FIELD, MAX_IDENTITY_FIELD),
+            (OP_IDENTITY_DELETE, MIN_IDENTITY_FIELD, MAX_IDENTITY_FIELD),
+            (OP_RULE_ADD, MIN_RULE_PAYLOAD, MAX_RULE_PAYLOAD),
+            (OP_RULE_DELETE, MIN_RULE_PAYLOAD, MAX_RULE_PAYLOAD),
+            (OP_RULE_LIST, MIN_RULE_LIST, MAX_RULE_LIST),
+            (OP_TOKEN_CREATE, MIN_TOKEN_CREATE, MAX_TOKEN_CREATE),
+            (OP_ENV_PROTECT, MIN_ENV_PROTECT, MAX_ENV_PROTECT),
+            (OP_ACCESS_ACCEPT, MIN_ACCESS_ACCEPT, MAX_ACCESS_ACCEPT),
+            (OP_ACCESS_RESET, MIN_ACCESS_RESET, MAX_ACCESS_RESET),
+        ];
+        for (op, min, max) in limits {
+            for len in [min - 1, max + 1, MAX_PAYLOAD, MAX_PAYLOAD * 4] {
+                // Nothing follows the header: a length in range would say Truncated.
+                assert!(
+                    matches!(
+                        read(&frame(VERSION, op, u32::try_from(len).unwrap(), b"")),
+                        Err(ProtocolError::BadLength(n)) if n == len
+                    ),
+                    "op {op} len {len}"
+                );
+            }
+            for len in [min, max] {
+                assert!(
+                    matches!(
+                        read(&frame(VERSION, op, u32::try_from(len).unwrap(), b"")),
+                        Err(ProtocolError::Truncated)
+                    ),
+                    "op {op} len {len}"
+                );
+            }
+        }
+        assert_eq!(MAX_IDENTITY_ADD, 66);
+        assert_eq!(MAX_RULE_PAYLOAD, 65 + 2 + 129 + 65);
+        // Opcodes without a payload take none.
+        for op in [
+            OP_STATUS,
+            OP_SEAL,
+            OP_IDENTITY_LIST,
+            OP_ENV_LIST,
+            OP_ACCESS_VERIFY,
+            OP_CA_INIT,
+            OP_CA_SHOW,
+        ] {
+            assert!(read(&frame(VERSION, op, 0, b"")).is_ok(), "op {op}");
+            assert!(
+                matches!(
+                    read(&frame(VERSION, op, 1, b"x")),
+                    Err(ProtocolError::BadLength(1))
+                ),
+                "op {op}"
+            );
+        }
+        // The largest legal ones are accepted.
+        let big_rule = Request::RuleAdd {
+            identity: identity(&"i".repeat(IdentityName::MAX_LEN)),
+            rule: Rule::Environment {
+                repository: Pattern::Exact(slug(&"r".repeat(MAX_SLUG_LEN))),
+                environment: Pattern::Exact(env(&"e".repeat(MAX_ENVIRONMENT_LEN))),
+                allow_protected: true,
+            },
+        };
+        assert_eq!(roundtrip(&big_rule), big_rule);
+        let fingerprint = Request::AccessAccept {
+            generation: u64::MAX,
+            fingerprint: "f".repeat(MAX_FINGERPRINT),
+        };
+        assert_eq!(roundtrip(&fingerprint), fingerprint);
+        let mut wire = Vec::new();
+        for bad in ["", &"f".repeat(MAX_FINGERPRINT + 1)] {
+            let req = Request::AccessAccept {
+                generation: 1,
+                fingerprint: bad.to_owned(),
+            };
+            assert!(matches!(
+                write_request(&mut wire, &req),
+                Err(ProtocolError::BadLength(_))
+            ));
+        }
+        assert!(wire.is_empty(), "nothing is written for a bad request");
+    }
+
+    #[test]
+    fn malformed_access_payloads_are_refused() {
+        let send = |op: u8, payload: &[u8]| {
+            read(&frame(
+                VERSION,
+                op,
+                u32::try_from(payload.len()).unwrap(),
+                payload,
+            ))
+        };
+        let refused = |op: u8, payload: &[u8], what: &str| {
+            assert!(
+                matches!(send(op, payload), Err(ProtocolError::BadFields)),
+                "{what}"
+            );
+        };
+        assert!(send(OP_IDENTITY_ADD, b"\x02ci\x01").is_ok());
+        refused(OP_IDENTITY_ADD, b"\x02ci\x03", "unknown kind");
+        refused(OP_IDENTITY_ADD, b"\x02ci\x00", "kind zero");
+        refused(OP_IDENTITY_ADD, b"\x02ci\x01\x00", "trailing byte");
+        refused(OP_IDENTITY_ADD, b"\x03c i\x01", "a space in the name");
+        refused(
+            OP_IDENTITY_ADD,
+            b"\x03-ci\x01",
+            "a name that starts with a dash",
+        );
+        refused(
+            OP_IDENTITY_ADD,
+            b"\x05ci\x01\x00",
+            "a length past the payload",
+        );
+        refused(OP_IDENTITY_REVOKE, b"\x02\xff\xfe", "not UTF-8");
+        let rule = |bytes: &[u8]| [&b"\x02ci"[..], bytes].concat();
+        assert!(send(OP_RULE_ADD, &rule(b"\x01\x00\x00\x00")).is_ok());
+        for (what, bytes) in [
+            ("global with a flag", &b"\x01\x01\x00\x00"[..]),
+            ("global with a name", b"\x01\x00\x01a\x00"),
+            ("an unknown kind", b"\x04\x00\x00\x00"),
+            ("kind zero", b"\x00\x00\x00\x00"),
+            ("an unknown flag", b"\x03\x08\x01a\x01b"),
+            ("any repository with a name", b"\x03\x01\x01a\x01b"),
+            ("a repository without a name", b"\x03\x00\x00\x01b"),
+            ("any environment with a name", b"\x03\x02\x01a\x01b"),
+            ("an environment without a name", b"\x03\x00\x01a\x00"),
+            (
+                "a repository rule with an environment",
+                b"\x02\x00\x01a\x01b",
+            ),
+            (
+                "a repository rule that allows protected",
+                b"\x02\x04\x01a\x00",
+            ),
+            (
+                "a repository rule with any environment",
+                b"\x02\x02\x01a\x00",
+            ),
+            ("a bad slug", b"\x02\x00\x02a b\x00"),
+        ] {
+            refused(OP_RULE_ADD, &rule(bytes), what);
+        }
+        assert!(send(OP_RULE_LIST, b"\x00").is_ok());
+        refused(OP_RULE_LIST, b"\x02ci\x00", "trailing byte");
+        refused(OP_RULE_LIST, b"\x01 ", "a bad name");
+        refused(
+            OP_TOKEN_CREATE,
+            b"\x02ci\x00\x00\x00\x01\x00",
+            "trailing byte",
+        );
+        refused(OP_ENV_PROTECT, b"\x02\x01a\x01b", "protect is 0 or 1");
+        refused(OP_ENV_PROTECT, b"\x01\x00\x01b\x00", "a missing repository");
+        refused(OP_ENV_PROTECT, b"\x01\x01a\x00\x00", "no environment");
+        let accept = |fingerprint: &[u8]| {
+            [
+                &1_u64.to_be_bytes()[..],
+                &[u8::try_from(fingerprint.len()).unwrap()],
+                fingerprint,
+            ]
+            .concat()
+        };
+        assert!(send(OP_ACCESS_ACCEPT, &accept(b"ab")).is_ok());
+        assert!(
+            matches!(
+                send(OP_ACCESS_ACCEPT, &accept(b"")),
+                Err(ProtocolError::BadLength(9))
+            ),
+            "an empty fingerprint is below the minimum"
+        );
+        refused(OP_ACCESS_ACCEPT, &accept(b"\xff\xfe"), "not UTF-8");
+    }
+
+    #[test]
+    fn access_request_debug_shows_no_more_than_the_variant() {
+        for req in access_requests() {
+            let text = format!("{req:?}");
+            assert!(text.starts_with("Request::"), "{text}");
+            assert!(!text.contains("00112233"), "{text}");
         }
     }
 }

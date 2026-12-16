@@ -1002,8 +1002,54 @@ impl Store {
         created_at: i64,
         expires_at: i64,
     ) -> Result<IdentityInfo, AccessError> {
+        self.put_token(name, None, id, verifier, kind, created_at, expires_at)
+    }
+
+    /// As [`Store::put_enrollment_token`], for the identity `expected` only: if `name` now
+    /// belongs to another identity (it was deleted and created again), nothing is stored.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_enrollment_token`]; [`AccessError::NoSuchIdentity`] if `name` is not
+    /// `expected` any more.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_enrollment_token_for(
+        &self,
+        name: &IdentityName,
+        expected: IdentityId,
+        id: [u8; 10],
+        verifier: &[u8; 32],
+        kind: IdentityKind,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<IdentityInfo, AccessError> {
+        self.put_token(
+            name,
+            Some(expected),
+            id,
+            verifier,
+            kind,
+            created_at,
+            expires_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_token(
+        &self,
+        name: &IdentityName,
+        expected: Option<IdentityId>,
+        id: [u8; 10],
+        verifier: &[u8; 32],
+        kind: IdentityKind,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<IdentityInfo, AccessError> {
         self.container_change(|data, _| {
             let identity = find_identity(data, name)?.clone();
+            if expected.is_some_and(|e| e != identity.id) {
+                return Err(AccessError::NoSuchIdentity);
+            }
             if identity.kind != kind || data.tokens.contains_key(&id) || expires_at <= created_at {
                 return Err(AccessError::Store(StoreError::Integrity));
             }

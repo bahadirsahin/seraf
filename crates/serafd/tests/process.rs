@@ -1,5 +1,5 @@
 //! The real binary: `serve` as a child process, the client commands against it, and SIGTERM.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 
 use std::fs;
 use std::io::{Read, Write};
@@ -168,7 +168,7 @@ fn clients_report_a_missing_daemon() {
     let socket = dir.path().join("none.sock");
     let socket = socket.to_str().unwrap();
     // Everything but health: 4. health: 1. None of them prompts.
-    let commands: [(&[&str], i32); 16] = [
+    let commands: &[(&[&str], i32)] = &[
         (&["status"], 4),
         (&["seal"], 4),
         (&["unseal"], 4),
@@ -187,9 +187,38 @@ fn clients_report_a_missing_daemon() {
         ),
         (&["var", "rm", "--global", "--yes", "K"], 4),
         (&["var", "list", "--global"], 4),
+        (&["identity", "add", "ci-1"], 4),
+        (&["identity", "add", "--personal", "ayse"], 4),
+        (&["identity", "ls"], 4),
+        (&["identity", "revoke", "ci-1"], 4),
+        (&["identity", "rm", "ci-1"], 4),
+        (&["rule", "add", "ci-1", "--global"], 4),
+        (&["rule", "add", "ci-1", "--repo", "r", "--env", "e"], 4),
+        (&["rule", "add", "ci-1", "--any-repo", "--any-env"], 4),
+        (&["rule", "rm", "ci-1", "--global"], 4),
+        (&["rule", "ls"], 4),
+        (&["rule", "ls", "ci-1"], 4),
+        (&["token", "create", "ci-1"], 4),
+        (&["token", "create", "ci-1", "--ttl", "30m", "--quiet"], 4),
+        (&["env", "protect", "--repo", "r", "--env", "e"], 4),
+        (&["env", "unprotect", "--repo", "r", "--env", "e"], 4),
+        (&["env", "ls"], 4),
+        (&["access", "verify"], 4),
+        (
+            &[
+                "access",
+                "accept",
+                "--generation",
+                "3",
+                "--fingerprint",
+                "00112233445566778899aabbccddeeff",
+            ],
+            4,
+        ),
+        (&["access", "reset", "--yes"], 4),
         (&["health"], 1),
     ];
-    for (cmd, code) in commands {
+    for &(cmd, code) in commands {
         let mut args = cmd.to_vec();
         args.extend(["--socket", socket]);
         let out = run(&args);
@@ -609,5 +638,201 @@ fn the_var_commands_against_a_running_daemon_never_leak_a_value() {
                 file.display()
             );
         }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one long scenario against one daemon
+fn the_access_commands_against_a_running_daemon() {
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let db = dir.path().join("seraf.db");
+    let socket = dir.path().join("c.sock");
+    let (db_s, socket_s) = (db.to_str().unwrap(), socket.to_str().unwrap());
+    initialized_db(&db);
+
+    let mut daemon = Command::new(BIN)
+        .args([
+            "serve",
+            "--db",
+            db_s,
+            "--socket",
+            socket_s,
+            "--log-level",
+            "debug",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&socket);
+    let cmd = |args: &[&str]| -> (Option<i32>, String, String) {
+        let mut full = args.to_vec();
+        full.extend(["--socket", socket_s]);
+        let out = run(&full);
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    // Sealed: 4, and nothing else.
+    let (code, _, stderr) = cmd(&["identity", "ls"]);
+    assert_eq!(code, Some(4), "{stderr}");
+    assert!(stderr.contains("unseal"), "{stderr}");
+
+    let unseal = call(&socket, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
+    assert_eq!(unseal.status, Status::Ok);
+
+    // No CA yet: a token cannot be made, and the message says what to run.
+    let (code, _, stderr) = cmd(&["identity", "add", "ci-1"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stdout, stderr) = cmd(&["token", "create", "ci-1"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("serafd ca init"), "{stderr}");
+    let (code, _, stderr) = cmd(&["ca", "init"]);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    // Identities.
+    let (code, stdout, _) = cmd(&["identity", "add", "--personal", "ayse"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("ayse"), "{stdout}");
+    let (code, _, stderr) = cmd(&["identity", "add", "ci-1"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("serafd identity ls"), "{stderr}");
+    let (code, stdout, _) = cmd(&["identity", "ls"]);
+    assert_eq!(code, Some(0));
+    let header = stdout.lines().next().unwrap();
+    for column in ["NAME", "KIND", "STATUS", "ENROLLED", "EXPIRES", "LAST SEEN"] {
+        assert!(header.contains(column), "{header}");
+    }
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("ayse") && l.contains("personal"))
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("ci-1") && l.contains("pending"))
+    );
+
+    // Environments and rules, and the warning that is not an error.
+    let (code, _, stderr) = cmd(&["env", "protect", "--repo", "web", "--env", "prod"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stdout, _) = cmd(&["env", "ls"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("web") && l.contains("prod")),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = cmd(&["rule", "add", "ayse", "--repo", "web", "--env", "prod"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("serafd: warning: "), "{stderr}");
+    assert!(stderr.contains("--allow-protected"), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    let (code, _, stderr) = cmd(&["rule", "add", "ci-1", "--repo", "web", "--any-env"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+    let (code, stdout, _) = cmd(&["rule", "ls"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.lines().any(|l| l.starts_with("ayse")), "{stdout}");
+    let (code, _, stderr) = cmd(&["rule", "rm", "ci-1", "--repo", "web", "--any-env"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, _, stderr) = cmd(&["rule", "rm", "ci-1", "--repo", "web", "--any-env"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("serafd rule ls"), "{stderr}");
+
+    // A token: the full form and the quiet form.
+    let (code, stdout, stderr) = cmd(&["token", "create", "ci-1", "--ttl", "30m"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let token_line = stdout.lines().next().unwrap();
+    let token = token_line.strip_prefix("token: ").unwrap().to_owned();
+    assert!(
+        token.starts_with("seraf_enr_"),
+        "the first line is not the token"
+    );
+    assert!(stdout.contains("expires: "), "no expiry line");
+    assert!(stdout.contains("pin: sha256:"), "no pin line");
+    assert!(stdout.contains("seraf enroll --server"), "no enroll line");
+    assert!(stderr.contains("shown once"), "{stderr}");
+    assert!(!stderr.contains("--server-name"), "{stderr}");
+    assert!(stderr.contains("replace <server>"), "{stderr}");
+    assert!(!stderr.contains(&token), "the token is on standard error");
+    let (code, quiet, stderr) = cmd(&["token", "create", "ci-1", "--quiet"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        quiet.starts_with("seraf_enr_") && !quiet.contains(char::is_whitespace),
+        "the quiet output is not the token alone"
+    );
+    assert!(quiet.ne(&token), "a second token replaces the first");
+    assert!(stderr.is_empty(), "{stderr}");
+    let (code, _, stderr) = cmd(&["token", "create", "nobody"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("serafd identity ls"), "{stderr}");
+
+    // Status shows the access data, the CA and the runner API.
+    let (code, stdout, stderr) = cmd(&["status"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.starts_with("unsealed"), "{stdout}");
+    assert!(stdout.contains("access: verified, generation "), "{stdout}");
+    assert!(stdout.contains("ca: sha256:"), "{stdout}");
+    assert!(stdout.contains("runner API: "), "{stdout}");
+
+    // Verify, accept (nothing to accept) and reset.
+    let (code, stdout, _) = cmd(&["access", "verify"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("everything verifies"), "{stdout}");
+    let (code, _, stderr) = cmd(&[
+        "access",
+        "accept",
+        "--generation",
+        "1",
+        "--fingerprint",
+        "00112233445566778899aabbccddeeff",
+    ]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("serafd access verify"), "{stderr}");
+    assert!(stderr.contains("nothing to accept"), "{stderr}");
+    // Without --yes and without a terminal there is nobody to ask: nothing changes.
+    let (code, _, stderr) = cmd(&["access", "reset"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("pass --yes"), "{stderr}");
+    let (code, stdout, _) = cmd(&["identity", "ls"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("ci-1"), "{stdout}");
+    let (code, stdout, stderr) = cmd(&["access", "reset", "--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("variables were kept"), "{stdout}");
+    let (code, stdout, stderr) = cmd(&["identity", "ls"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.is_empty() && stderr.contains("no identities"),
+        "{stdout} {stderr}"
+    );
+
+    kill(
+        Pid::from_raw(i32::try_from(daemon.id()).unwrap()),
+        Signal::SIGTERM,
+    )
+    .unwrap();
+    assert_eq!(wait_exit(&mut daemon).code(), Some(0));
+    let mut daemon_stderr = String::new();
+    daemon
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut daemon_stderr)
+        .unwrap();
+    // The daemon's log, at debug level, never holds a token.
+    for t in [&token, &quiet] {
+        assert!(
+            !daemon_stderr.contains(t.as_str()),
+            "a token reached the log"
+        );
     }
 }

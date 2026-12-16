@@ -20,11 +20,10 @@ use seraf_store::{AccessError, CaKey, CaRecord, CaState as StoredState, Store, S
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
+use crate::control::records::ca_line;
+
 /// The number of the first CA.
 pub const FIRST_CA_ID: u32 = 1;
-
-/// `status` warns when less than this much of the CA's validity is left (ADR 0018).
-const EXPIRY_WARNING_SECS: i64 = 365 * 86_400;
 
 /// Why the CA cannot be used. Messages are for operators and never repeat the PKI
 /// crate's text, which is advice for a client.
@@ -46,7 +45,7 @@ pub enum CaError {
     Missing,
 }
 
-/// Only commands that exist are named: the `serafd access` commands come later.
+/// Only commands that exist are named.
 fn access_text(err: &AccessError) -> String {
     match err {
         AccessError::Store(StoreError::Integrity) => {
@@ -54,9 +53,6 @@ fn access_text(err: &AccessError) -> String {
         }
         AccessError::Store(StoreError::NotInitialized) => {
             "the store is not initialized: run `serafd init` first".into()
-        }
-        AccessError::AccessIntegrity => {
-            "access data failed its integrity check: the runner API stays closed; restore the database from a backup".into()
         }
         other => other.to_string(),
     }
@@ -107,17 +103,7 @@ impl CaSummary {
     /// One line for `status`; warns when less than a year of validity is left.
     #[must_use]
     pub fn one_line(&self, now: i64) -> String {
-        let mut line = format!(
-            "ca: {}, expires {} UTC",
-            self.pin,
-            format_utc(self.not_after)
-        );
-        if self.not_after.saturating_sub(now) < EXPIRY_WARNING_SECS {
-            line.push_str(
-                " (warning: less than a year left: plan a new CA and re-enrollment before then)",
-            );
-        }
-        line
+        ca_line(&self.pin.to_string(), self.not_after, now)
     }
 }
 
@@ -130,18 +116,6 @@ pub enum CaState {
     Ready(CaSummary),
     /// The CA cannot be used; the text says why and what to do.
     Damaged(String),
-}
-
-impl CaState {
-    /// What `status` prints for this state.
-    #[must_use]
-    pub fn status_line(&self, now: i64) -> String {
-        match self {
-            Self::Missing => "ca: none: run `serafd ca init`".to_owned(),
-            Self::Ready(summary) => summary.one_line(now),
-            Self::Damaged(why) => format!("ca: unavailable: {why}"),
-        }
-    }
 }
 
 /// The current time as the PKI crate wants it.
@@ -262,15 +236,6 @@ pub fn cached(store: &Store) -> Option<CaState> {
         .and_then(|note| note.downcast_ref::<CaState>().cloned())
 }
 
-/// What an operator sees of the CA in `serafd status`: the cached state only.
-#[must_use]
-pub fn status_line(store: &Store) -> String {
-    cached(store).map_or_else(
-        || "ca: not checked yet: run `serafd unseal`".to_owned(),
-        |state| state.status_line(now_secs()),
-    )
-}
-
 /// Checks the CA after the store was unsealed and logs the result once, so an operator
 /// sees it in the log.
 pub fn check_after_unseal(store: &Store) {
@@ -301,6 +266,7 @@ mod tests {
 
     use super::*;
     use crate::control::protocol::{Request, Status, WireState};
+    use crate::control::records::{CaInfo, CaWire, StatusInfo};
     use crate::control::server::dispatch;
 
     const PW: &[u8] = b"a long enough test passphrase";
@@ -335,6 +301,12 @@ mod tests {
             out
         });
         format!("sha256:{hex}")
+    }
+
+    /// The CA as `status` reports it.
+    fn status_ca(store: &Store) -> CaWire {
+        let status = dispatch(store, kdf(), Request::Status);
+        StatusInfo::decode(&status.body).unwrap().ca
     }
 
     fn pin_in(message: &str) -> &str {
@@ -376,11 +348,7 @@ mod tests {
         let before = dispatch(&store, kdf(), Request::CaShow);
         assert_eq!(before.status, Status::NotFound);
         assert!(before.message.contains("run `serafd ca init`"));
-        assert!(
-            dispatch(&store, kdf(), Request::Status)
-                .message
-                .contains("run `serafd ca init`")
-        );
+        assert_eq!(status_ca(&store), CaWire::Missing);
 
         let first = dispatch(&store, kdf(), Request::CaInit);
         assert_eq!(first.status, Status::Ok, "{}", first.message);
@@ -401,12 +369,20 @@ mod tests {
                 .message
                 .contains(&independent_pin(&cas[0].0.cert_der))
         );
-        let status = dispatch(&store, kdf(), Request::Status);
-        assert!(
-            status
-                .message
-                .starts_with(&format!("ca: {}", independent_pin(&cas[0].0.cert_der)))
-        );
+        let CaWire::Ready { pin, .. } = status_ca(&store) else {
+            panic!("the CA is not ready")
+        };
+        assert_eq!(pin, independent_pin(&cas[0].0.cert_der));
+        // The structured answers carry the same pin and expiry as the text.
+        for r in [&shown, &first] {
+            let info = CaInfo::decode(&r.body).unwrap();
+            assert_eq!(info.pin, independent_pin(&cas[0].0.cert_der));
+            assert!(
+                r.message
+                    .contains(&format!("expires: {} UTC", format_utc(info.not_after)))
+            );
+        }
+        assert!(second.body.is_empty() || CaInfo::decode(&second.body).is_ok());
     }
 
     #[test]
@@ -479,8 +455,7 @@ mod tests {
         assert_eq!(shown.status, Status::Error);
         assert!(shown.message.contains("runner API stays closed"));
         assert!(!shown.message.contains("pin:"));
-        let status = dispatch(&store, kdf(), Request::Status);
-        assert!(status.message.starts_with("ca: unavailable: "));
+        assert!(matches!(status_ca(&store), CaWire::Damaged(_)));
         // `ca init` does not paper over a damaged CA with a new one.
         let init = dispatch(&store, kdf(), Request::CaInit);
         assert_eq!(init.status, Status::Error);
@@ -505,6 +480,7 @@ mod tests {
             "`serafd init`",
             "`serafd ca init`",
             "`serafd ca show`",
+            "`serafd access verify`",
             "backup",
             "retry",
         ];
@@ -520,8 +496,7 @@ mod tests {
         ] {
             let text = e.to_string();
             assert!(known.iter().any(|k| text.contains(k)), "{text}");
-            // No command that does not exist yet, and no client-side advice.
-            assert!(!text.contains("access verify"), "{text}");
+            // No client-side advice.
             assert!(!text.contains("seraf enroll"), "{text}");
         }
         let text = CaError::Access(AccessError::Store(StoreError::Integrity)).to_string();
@@ -552,12 +527,12 @@ mod tests {
         // A state nobody computed from the store shows that `status` only reads it.
         let note: Arc<dyn Any + Send + Sync> = Arc::new(CaState::Damaged("test state".into()));
         store.set_note(Some(note));
-        let status = dispatch(&store, kdf(), Request::Status);
-        assert_eq!(status.message, "ca: unavailable: test state");
-        // Seal drops it; the message is plain again.
+        assert_eq!(status_ca(&store), CaWire::Damaged("test state".into()));
+        // Seal drops it; the status says nothing about the CA again.
         store.seal();
         assert_eq!(cached(&store), None);
         assert_eq!(dispatch(&store, kdf(), Request::Status).message, "ok");
+        assert_eq!(status_ca(&store), CaWire::Unknown);
         // Unseal computes it again.
         let r = dispatch(
             &store,

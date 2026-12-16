@@ -1,8 +1,10 @@
 //! The control socket: protocol, peer checks, server and client.
 
+mod access;
 pub mod client;
 pub mod peer;
 pub mod protocol;
+pub mod records;
 pub mod server;
 mod vars;
 
