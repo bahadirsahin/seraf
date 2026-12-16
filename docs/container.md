@@ -21,7 +21,7 @@ The base is `gcr.io/distroless/static-debian13:nonroot`. It provides CA certific
 - `EXPOSE 8443` only. Port 9443 (admin UI) is not exposed, so `docker run -P` can never publish it.
   Publishing it on the host's loopback (`-p 127.0.0.1:9443:9443`) is **not** enough on its own: inside the container serafd would have to listen on `0.0.0.0`, so other containers on the same Docker network could reach the UI without the SSH tunnel that ADR 0007 requires. How the UI is reached (for example a Unix socket forwarded with `ssh -L`, or a dedicated network with inter-container traffic disabled) is decided before the UI lands.
 - No `VOLUME` instruction. If you forget `-v`, `/data` is read-only and the server fails to start. Without this, Docker would create an anonymous volume that is lost at the next upgrade.
-- Health check: `["/serafd", "health"]`, in exec form because there is no shell. Interval 30 s, timeout 5 s, start period 30 s, 3 retries. Today serafd only implements `--version`, so the container reports unhealthy until the `health` subcommand lands in M1.
+- Health check: `["/serafd", "health"]`, in exec form because there is no shell. Interval 30 s, timeout 5 s, start period 30 s, 3 retries. `serafd health` exits 0 whenever the daemon answers, in any seal state, so a sealed container stays healthy and can be unsealed. Use `serafd status` to check for unsealed (exit 4 when sealed or uninitialized). The image runs `serafd serve`; `init`, `unseal`, `seal`, `status` and `health` are run with `docker exec -it`. See [operations](operations.md) for the commands and exit codes.
 - OCI labels: title, description, source, licenses, version, revision and created.
 
 ## 3. Running it
