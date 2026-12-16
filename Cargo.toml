@@ -39,7 +39,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form", "query", "matched-path"] }
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "time", "sync"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["http1", "server", "server-graceful", "service", "tokio"] }
 tower = { version = "0.5.3", features = ["limit", "timeout", "util"] }
 askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }

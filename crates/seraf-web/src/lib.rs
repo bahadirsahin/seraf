@@ -36,7 +36,7 @@ mod tests;
 #[cfg(feature = "ui")]
 pub use peer::PeerInfo;
 #[cfg(feature = "ui")]
-pub use server::{router, serve};
+pub use server::{ServeLimits, router, serve, serve_with};
 #[cfg(feature = "ui")]
 pub use state::AppState;
 #[cfg(feature = "test-util")]

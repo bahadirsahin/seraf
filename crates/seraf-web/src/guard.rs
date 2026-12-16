@@ -26,7 +26,11 @@ pub const BODY_LIMIT: usize = 256 * 1024;
 /// Concurrent requests.
 pub const CONCURRENCY: usize = 64;
 /// Time one request may take.
+#[cfg(not(test))]
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Short in tests, so that the timeout case can run.
+#[cfg(test)]
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Who may reach a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,10 +126,16 @@ pub const ACCESS: &[(&str, &str, Access)] = &[
     ("/runners", "GET", Access::Perm(Permission::RunnersRead)),
 ];
 
+/// HEAD is answered like GET.
 fn lookup(path: &str, method: &Method) -> Option<Access> {
+    let m = if *method == Method::HEAD {
+        "GET"
+    } else {
+        method.as_str()
+    };
     ACCESS
         .iter()
-        .find(|(p, m, _)| *p == path && *m == method.as_str())
+        .find(|(p, am, _)| *p == path && *am == m)
         .map(|(_, _, a)| *a)
 }
 
@@ -389,6 +399,16 @@ pub async fn audit_denied(st: &AppState, info: &ReqInfo, a: Option<&Authed>, rea
     let _ = pages::blocking(move || sink.record(&rec)).await;
 }
 
+fn form_content_type(h: &HeaderMap) -> bool {
+    h.get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|t| {
+            t.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+}
+
 fn origin_ok(h: &HeaderMap, host: &str) -> bool {
     h.get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
@@ -426,6 +446,14 @@ pub async fn post_guard(State(st): State<AppState>, req: Request, next: Next) ->
             reason = Some("csrf");
         }
     }
+    if reason.is_none() && !form_content_type(h) {
+        return pages::plain_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            h,
+            "Not supported",
+            "This page accepts only form submissions. Reload the page and submit its form again.",
+        );
+    }
     if let Some(reason) = reason {
         if sess.authed.is_some() {
             audit_denied(&st, &info, sess.authed.as_ref(), reason).await;
@@ -448,6 +476,18 @@ pub async fn authorize(State(st): State<AppState>, req: Request, next: Next) -> 
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
     let Some(access) = path.and_then(|p| lookup(p, req.method())) else {
+        // A known path with another method is a plain 405. Only a route that is in no
+        // table row at all is a bug.
+        if path.is_some_and(|p| ACCESS.iter().any(|(ap, _, _)| *ap == p)) {
+            let mut r = pages::plain_error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                req.headers(),
+                "Method not allowed",
+                "This page does not accept that request. Go back and use the page's own buttons.",
+            );
+            set_hv(r.headers_mut(), "allow", "GET, HEAD, POST");
+            return r;
+        }
         tracing::warn!(route = ?path, "route without an access entry");
         return pages::internal(&ErrCtx::new(info.htmx, sess.authed.as_ref()));
     };

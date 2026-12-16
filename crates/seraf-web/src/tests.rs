@@ -86,16 +86,32 @@ impl Env {
         }
     }
 
-    /// The same stores behind a router that sees another peer uid.
-    fn other_peer(&self, uid: u32) -> Router {
-        let state = AppState {
+    fn state(&self) -> AppState {
+        AppState {
             auth: self.auth.clone(),
             vars: self.vars.clone(),
             audit: self.audit.clone(),
             audit_reader: self.audit.clone(),
             clock: self.clock.clone(),
-        };
-        router(state).layer(axum::Extension(ConnectInfo(PeerInfo { uid: Some(uid) })))
+        }
+    }
+
+    /// The same stores behind a router that sees another peer uid.
+    fn other_peer(&self, uid: u32) -> Router {
+        router(self.state()).layer(axum::Extension(ConnectInfo(PeerInfo { uid: Some(uid) })))
+    }
+
+    /// A router with a route that never finishes in time.
+    fn slow_app(&self) -> Router {
+        let slow = Router::new().route(
+            "/__slow",
+            axum::routing::get(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                "late"
+            }),
+        );
+        crate::server::router_with(self.state(), slow)
+            .layer(axum::Extension(ConnectInfo(PeerInfo { uid: Some(1000) })))
     }
 
     async fn send(&self, req: Request<Body>) -> Resp {
@@ -192,13 +208,10 @@ fn post(path: &str, cookie: Option<&str>, csrf: Option<&str>, body: String) -> R
 
 /// The CSRF token of a page: the meta tag, or the `hx-headers` of a fragment.
 fn csrf_of(body: &str) -> String {
-    for marker in ["name=\"csrf-token\" content=\"", "\"X-CSRF-Token\":\""] {
-        if let Some(i) = body.find(marker) {
-            let rest = &body[i + marker.len()..];
-            return rest[..rest.find('"').unwrap()].to_owned();
-        }
-    }
-    panic!("no csrf token in page");
+    let marker = "\"X-CSRF-Token\":\"";
+    let i = body.find(marker).expect("no csrf token in page");
+    let rest = &body[i + marker.len()..];
+    rest[..rest.find('"').unwrap()].to_owned()
 }
 
 fn base32_decode(s: &str) -> Vec<u8> {
@@ -251,7 +264,7 @@ impl Client {
 
     async fn get(&mut self, env: &Env, path: &str) -> Resp {
         let r = env.send(get(path, self.cookie.as_deref())).await;
-        if r.status == StatusCode::OK && r.body.contains("name=\"csrf-token\"") {
+        if r.status == StatusCode::OK && r.body.contains("\"X-CSRF-Token\":\"") {
             self.csrf = Some(csrf_of(&r.body));
         }
         r
@@ -887,6 +900,10 @@ async fn security_headers_are_on_every_response() {
     ];
     env.vars.set_status(StoreStatus::Sealed);
     responses.push(("sealed", env.send(get("/login", None)).await));
+    env.vars.set_status(StoreStatus::Unsealed);
+    let r = Resp::from(env.slow_app().oneshot(get("/__slow", None)).await.unwrap()).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    responses.push(("timeout", r));
     for (what, r) in &responses {
         assert_eq!(r.header("content-security-policy"), Some(CSP), "{what}");
         assert_eq!(r.header("x-frame-options"), Some("DENY"), "{what}");
@@ -927,7 +944,7 @@ async fn security_headers_are_on_every_response() {
 #[tokio::test]
 async fn static_files_are_served_with_etag_and_nosniff() {
     let env = Env::new();
-    for f in ["htmx.min.js", "csrf.js", "seraf.css", "favicon.svg"] {
+    for f in ["htmx.min.js", "seraf.css", "favicon.svg"] {
         let r = env.send(get(&format!("/static/{f}"), None)).await;
         assert_eq!(r.status, StatusCode::OK, "{f}");
         assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
@@ -1595,4 +1612,216 @@ async fn error_fragments_use_the_layout_of_the_page_they_land_in() {
     // Not-found for a signed-in user keeps the shell.
     let r = c.get(&env, "/nope").await;
     assert!(r.body.contains("class=\"sidebar\""));
+}
+
+#[tokio::test]
+async fn the_rotated_csrf_token_is_the_one_the_next_request_carries() {
+    let env = Env::new();
+    let mut c = start_setup(&env, "rot", Role::Viewer).await;
+    c.post(
+        &env,
+        "/setup/password",
+        &[("new_password", PASSWORD), ("confirm_password", PASSWORD)],
+    )
+    .await;
+    let page = c.get(&env, "/setup/totp").await;
+    // No script and no meta tag can override the token of an htmx request.
+    assert!(!page.body.contains("csrf-token") && !page.body.contains("csrf.js"));
+    assert_eq!(
+        env.send(get("/static/csrf.js", None)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let old = c.csrf.clone().unwrap();
+    let code = totp::current_code(&secret_from_page(&page.body), env.clock.now_secs());
+    let r = c.post(&env, "/setup/totp", &[("totp", &code)]).await;
+    // The fragment that follows the rotation carries the new token on its own element,
+    // which htmx prefers over the one on <body>.
+    let new = csrf_of(&r.body);
+    assert_ne!(new, old);
+    assert!(r.body.contains(&format!(
+        "<main id=\"main\" class=\"center\" hx-headers='{{\"X-CSRF-Token\":\"{new}\"}}'"
+    )));
+    // The old token is refused with the new session, the new one is accepted.
+    let refused = env
+        .send(post(
+            "/setup/recovery-codes/confirm",
+            c.cookie.as_deref(),
+            Some(&old),
+            form(&[("saved", "on")]),
+        ))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(refused.body.contains(FORM_EXPIRED));
+    let ok = env
+        .send(post(
+            "/setup/recovery-codes/confirm",
+            c.cookie.as_deref(),
+            Some(&new),
+            form(&[("saved", "on")]),
+        ))
+        .await;
+    assert_eq!(ok.target(), Some("/variables"));
+}
+
+#[tokio::test]
+async fn head_and_wrong_methods_are_not_server_errors() {
+    let env = Env::new();
+    let mut c = onboard(&env, "hd", Role::Viewer).await;
+    let head = |p: &str, cookie: Option<&str>| {
+        let mut b = Request::builder()
+            .method(Method::HEAD)
+            .uri(p)
+            .header(header::HOST, HOST);
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, format!("seraf_session={c}"));
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    assert_eq!(env.send(head("/login", None)).await.status, StatusCode::OK);
+    assert_eq!(
+        env.send(head("/variables", c.cookie.as_deref()))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    // A known path with a method it does not have.
+    let r = c.post(&env, "/audit", &[]).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(r.header("allow"), Some("GET, HEAD, POST"));
+    let r = env.send(get("/logout", None)).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn posts_need_the_form_content_type() {
+    let env = Env::new();
+    let body = form(&[("username", "x"), ("password", "y"), ("totp", "")]);
+    for ct in [Some("text/plain"), Some("application/json"), None] {
+        let mut req = post("/login", None, None, body.clone());
+        req.headers_mut().remove(header::CONTENT_TYPE);
+        if let Some(ct) = ct {
+            req.headers_mut()
+                .insert(header::CONTENT_TYPE, ct.parse().unwrap());
+        }
+        assert_eq!(
+            env.send(req).await.status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{ct:?}"
+        );
+    }
+    let mut req = post("/login", None, None, body);
+    req.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded; charset=UTF-8"
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(env.send(req).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn variable_tabs_are_built_from_validated_values() {
+    let env = Env::new();
+    let mut c = onboard(&env, "tabs", Role::Viewer).await;
+    let r = c
+        .get(
+            &env,
+            "/variables?scope=repository&repo=a%26scope%3Dx%22%3E&env=b%26c",
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!r.body.contains("repo=a"), "{}", r.body);
+    assert!(r.body.contains("href=\"/variables?scope=environment\""));
+    // A valid repository does appear.
+    let r = c
+        .get(&env, "/variables?scope=repository&repo=ok-repo")
+        .await;
+    assert!(
+        r.body
+            .contains("href=\"/variables?scope=repository&#38;repo=ok-repo\"")
+    );
+}
+
+// ---- the listener ------------------------------------------------------------------
+
+fn spawn_server(
+    env: &Env,
+    limits: crate::ServeLimits,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let h = tokio::spawn(crate::serve_with(
+        listener,
+        env.state(),
+        async move {
+            let _ = rx.await;
+        },
+        limits,
+    ));
+    (dir, path, tx, h)
+}
+
+#[tokio::test]
+async fn the_number_of_connections_is_capped() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new();
+    let limits = crate::ServeLimits {
+        max_connections: 2,
+        header_timeout: Duration::from_secs(30),
+        shutdown_grace: Duration::from_millis(200),
+    };
+    let (_dir, path, tx, server) = spawn_server(&env, limits);
+    let c1 = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let c2 = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let mut c3 = tokio::net::UnixStream::connect(&path).await.unwrap();
+    c3.write_all(b"GET /login HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0_u8; 16];
+    // Two slots are held by idle connections: the third is not served.
+    let waited = tokio::time::timeout(Duration::from_millis(400), c3.read(&mut buf)).await;
+    assert!(waited.is_err(), "the third connection must wait");
+    drop(c1);
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), c3.read_to_end(&mut rest))
+        .await
+        .expect("served after a slot is free")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&rest).contains("200 OK"));
+    drop(c2);
+    let _ = tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_request_head_is_closed() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new();
+    let limits = crate::ServeLimits {
+        max_connections: 8,
+        header_timeout: Duration::from_millis(300),
+        shutdown_grace: Duration::from_millis(200),
+    };
+    let (_dir, path, tx, server) = spawn_server(&env, limits);
+    let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
+    s.write_all(b"GET /login HTTP/1.1\r\nHost: loc")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+        .await
+        .expect("the server closes a connection that never finishes its head")
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out).contains("200 OK"));
+    let _ = tx.send(());
+    server.await.unwrap().unwrap();
 }

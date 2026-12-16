@@ -5,11 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ chrome.title }} - seraf</title>
 <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0,"selfRequestsOnly":true,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"400|403|413|503","swap":true,"error":true},{"code":"[45]..","swap":false,"error":true}]}'>
-{% if let Some(t) = chrome.csrf %}<meta name="csrf-token" content="{{ t }}">
-{% endif %}<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/seraf.css">
 <script src="/static/htmx.min.js" defer></script>
-<script src="/static/csrf.js" defer></script>
 </head>
 {% if let Some(t) = chrome.csrf %}<body hx-headers='{"X-CSRF-Token":"{{ t }}"}'>{% else %}<body>{% endif %}
 <a class="skip" href="#main">Skip to content</a>

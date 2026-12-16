@@ -379,6 +379,15 @@ fn password_message(e: PasswordPolicyError) -> String {
     }
 }
 
+// Copies of secrets that are NOT zeroized, and cannot be from here:
+// - the request body bytes held by hyper/axum, and the decoded strings inside
+//   `serde_urlencoded`, before the fields reach `Zeroizing<String>`;
+// - the rendered HTML of the TOTP setup page (key and `otpauth://` URI), of the recovery-code
+//   page and of the account's new codes, and the template data (`String`s) behind them;
+// - the response body buffers in hyper, and the browser's own copies.
+// Secured variable values are never rendered. The ADR accepts that the server's memory is
+// out of scope (SECURITY.md); these copies are kept short-lived and never logged.
+
 /// Deserializes a secret form field straight into a zeroizing string.
 fn zs<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
     String::deserialize(d).map(Zeroizing::new)
@@ -989,6 +998,7 @@ fn var_row(t: &TargetRef, r: &VariableRow) -> VarRow {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn variables_get(
     State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
@@ -1042,14 +1052,19 @@ async fn variables_get(
             .map(|r| var_row(t, r))
             .collect();
     }
+    // Links are built from validated identifiers, never from the raw query.
+    let repo_safe = RepositorySlug::new(repo_name.as_str()).ok();
+    let env_safe = EnvironmentName::new(env_name.as_str()).ok();
     let tab = |label: &'static str, s: &'static str| Tab {
         selected: shown_scope == s,
-        href: if s == "global" || repo_name.is_empty() {
-            format!("/variables?scope={s}")
-        } else if s == "repository" {
-            format!("/variables?scope={s}&repo={repo_name}")
-        } else {
-            format!("/variables?scope={s}&repo={repo_name}&env={env_name}")
+        href: match (s, &repo_safe, &env_safe) {
+            ("repository", Some(r), _) | ("environment", Some(r), None) => {
+                format!("/variables?scope={s}&repo={r}")
+            }
+            ("environment", Some(r), Some(e)) => {
+                format!("/variables?scope={s}&repo={r}&env={e}")
+            }
+            _ => format!("/variables?scope={s}"),
         },
         label,
     };
@@ -1403,12 +1418,13 @@ async fn account_view(
     st: &AppState,
     a: &Authed,
     notice: Option<Notice>,
+    htmx: bool,
 ) -> Result<Account, Response> {
     let auth = st.auth.clone();
     let a2 = a.clone();
     let left = blocking(move || auth.codes_left(&a2))
         .await?
-        .map_err(|e| auth_failure(&e, &ErrCtx::new(false, Some(a))))?;
+        .map_err(|e| auth_failure(&e, &ErrCtx::new(htmx, Some(a))))?;
     Ok(Account {
         notice,
         username: a.user.username.to_string(),
@@ -1424,7 +1440,7 @@ async fn account_get(
     Ex(sess): Ex<Sess>,
 ) -> Result<Response, Response> {
     let a = need(&sess, &info)?;
-    let v = account_view(&st, &a, None).await?;
+    let v = account_view(&st, &a, None, false).await?;
     Ok(page(
         StatusCode::OK,
         app_chrome(&a, "Account", "account"),
@@ -1434,7 +1450,7 @@ async fn account_get(
 
 /// The account page again with a message, as a fragment.
 async fn account_again(st: &AppState, a: &Authed, msg: Notice) -> Result<Response, Response> {
-    let v = account_view(st, a, Some(msg)).await?;
+    let v = account_view(st, a, Some(msg), true).await?;
     Ok(fragment(StatusCode::OK, &v))
 }
 

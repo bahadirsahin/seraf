@@ -11,11 +11,6 @@ pub const FILES: &[(&str, &str, &[u8])] = &[
         include_bytes!("../assets/htmx.min.js"),
     ),
     (
-        "csrf.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../assets/csrf.js"),
-    ),
-    (
         "seraf.css",
         "text/css; charset=utf-8",
         include_bytes!("../assets/seraf.css"),

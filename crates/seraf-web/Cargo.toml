@@ -16,6 +16,8 @@ ui = [
     "dep:seraf-core",
     "dep:axum",
     "dep:tokio",
+    "dep:hyper",
+    "dep:hyper-util",
     "dep:tower",
     "dep:askama",
     "dep:qrcode",
@@ -33,6 +35,8 @@ seraf-auth = { workspace = true, optional = true }
 seraf-core = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 askama = { workspace = true, optional = true }
 qrcode = { workspace = true, optional = true }
@@ -43,7 +47,7 @@ zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 seraf-auth = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true, features = ["macros", "io-util"] }
+tokio = { workspace = true, features = ["io-util"] }
 tower = { workspace = true, features = ["util"] }
 sha2.workspace = true
 tempfile.workspace = true
