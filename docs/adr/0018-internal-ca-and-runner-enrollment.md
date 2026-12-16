@@ -31,7 +31,7 @@ The cost is binary size: about 1.4 MB more per binary (2.4 MB instead of 0.95 MB
 
 ### The CA
 
-- **Key:** ECDSA P-256 with SHA-256. Not Ed25519: browsers reject it for the admin UI, and TPMs and the Secure Enclave cannot hold it.
+- **Key:** ECDSA P-384 with SHA-384, for about 192-bit classical strength at no cost that matters at seraf's scale. Not Ed25519: browsers reject it for the admin UI, which uses a certificate from this CA.
 - **Subject and issuer:** `CN=seraf CA <first 8 hex digits of the pin>`. No organization name.
 - **Validity:** from 1 hour in the past to 3650 days from now. `status` warns when less than one year is left.
 - **Extensions:** basicConstraints critical, `CA:TRUE`, pathLen 0; keyUsage critical, `keyCertSign` and `cRLSign`; subject key identifier. No name constraints in v1.
@@ -43,13 +43,13 @@ One part is needed now so that rotation can be added without a protocol change: 
 
 ### Certificate profiles
 
-Every certificate has a serial of 16 random bytes whose first byte is forced into 0x40..=0x7f (126 random bits, always positive, always 16 bytes). `not_before` is 1 hour in the past, to absorb clock skew. Every certificate has an authority key identifier and a subject key identifier, and is signed with ecdsa-with-SHA256.
+Every certificate has a serial of 16 random bytes whose first byte is forced into 0x40..=0x7f (126 random bits, always positive, always 16 bytes). `not_before` is 1 hour in the past, to absorb clock skew. Every certificate has an authority key identifier and a subject key identifier, and is signed with ecdsa-with-SHA384.
 
 | | gRPC server (8443) | UI (9443) | runner | personal |
 |---|---|---|---|---|
 | Subject | `CN=seraf server` | `CN=seraf ui` | `CN=<name>` (display only) | same as runner |
 | SAN | configured DNS names and IPs, plus `localhost`, `127.0.0.1`, `::1` | `localhost`, `127.0.0.1`, `::1` | exactly one URI, `seraf://identity/runner/<uuid>` | `seraf://identity/personal/<uuid>` |
-| Key | fresh P-256, memory only | same | from the CSR, P-256 only | same |
+| Key | fresh P-384, memory only | same | from the CSR, P-384 only | same |
 | Lifetime | 30 days | 30 days | 30 days | 7 days |
 | keyUsage (critical) | digitalSignature | digitalSignature | digitalSignature | digitalSignature |
 | Extended key usage | serverAuth | serverAuth | clientAuth | clientAuth |
@@ -73,7 +73,7 @@ Parsing a client certificate is strict. Anything that does not match gives `Malf
 - the exact prefix `seraf://identity/`, a known kind, then a 36-character lowercase UUID v4 with nothing after it (so no percent-encoding, no uppercase);
 - extended key usage exactly `clientAuth`;
 - `CA:FALSE`;
-- a P-256 key;
+- a P-384 key, and a certificate signature of ecdsa-with-SHA384;
 - a 16-byte serial in the allowed range.
 
 **OIDC in v1.0.0** uses the same identity. A trust policy maps a job token to an identity. Authentication then produces a principal with the identity, its kind and the method: either a certificate with its serial, or an OIDC issuer and subject. Authorization looks only at the identity, never at the method. So rules are written once and work for both.
@@ -84,8 +84,8 @@ Until the owner of `seraf-core` decides otherwise, the identity types live in `s
 
 The server checks a CSR in this order. Any failure rejects it.
 1. At most 4096 bytes, parses with no trailing bytes, version 0.
-2. The public key is an EC key on prime256v1 as an uncompressed 65-byte point. Otherwise `UnsupportedKey`.
-3. The signature algorithm is exactly ecdsa-with-SHA256 with no parameters. Otherwise `UnsupportedKey`.
+2. The public key is an EC key on secp384r1 as an uncompressed 97-byte point. Otherwise `UnsupportedKey`.
+3. The signature algorithm is exactly ecdsa-with-SHA384 with no parameters. Otherwise `UnsupportedKey`. Other pairs (a P-384 key with SHA-256, P-256, P-521, Ed25519, RSA) are refused, so there is one key type to reason about.
 4. The signature over the request info verifies with aws-lc-rs. This also checks that the point is on the curve. Otherwise `CsrSignature`.
 5. Only the public key is kept.
 
@@ -150,7 +150,7 @@ The server records the first use of each serial. `seraf-pki` offers two function
 ### CA key storage
 
 There is no storage trait. The two crates split the work:
-- `seraf-pki` can export the CA key as PKCS#8 and rebuild a CA from a certificate and a key. Rebuilding checks that the key is P-256, that the certificate is a CA certificate with the expected profile, and that the key matches the certificate.
+- `seraf-pki` can export the CA key as PKCS#8 and rebuild a CA from a certificate and a key. Rebuilding checks that the key is P-384, that the certificate is a CA certificate with the expected profile, and that the key matches the certificate.
 - `seraf-store` keeps a CA table: `ca_id`, state, the certificate in plaintext, and the key as an ADR 0015 encrypted value, version 1, with this context:
 
         lp8("ca-key") | ca_id (u32)
@@ -163,7 +163,7 @@ The keys for ports 8443 and 9443 are made fresh at every unseal and again when o
 
 ### CA pin
 
-A runner that enrolls knows only the server address and the CA pin, which is the SHA-256 of the CA's SubjectPublicKeyInfo. It is written as:
+A runner that enrolls knows only the server address and the CA pin, which is the SHA-256 of the CA's SubjectPublicKeyInfo. SHA-256 is kept although the CA is P-384: a pin needs second-preimage resistance, and 256 bits is above P-384's strength. It is written as:
 
     sha256:<64 lowercase or uppercase hex digits>
 
@@ -187,6 +187,8 @@ The CLI verifies the server's chain, the server name and the pin before it sends
 - The enrollment token is a bearer secret until it is used. The short default lifetime and single use limit the damage. Operators should send it over a trusted channel.
 - A reused superseded certificate is audited but does not revoke the identity. An operator must read the audit log and revoke by hand.
 - The server's TLS keys are gone when the server is sealed or restarted. Runners cannot connect until an operator unseals.
+- Clients must generate P-384 keys. A Mac's Secure Enclave holds only P-256, and TPMs implement P-384 only optionally, so hardware-held client keys are not assumed. If they are added later, the CSR allow-list can be widened to P-256 with SHA-256 on the server alone: the CA stays P-384, and rustls and webpki accept a P-384 CA signing a P-256 certificate.
+- Neither curve resists a quantum computer. Recorded traffic is protected by the post-quantum key exchange, not by the certificates.
 - Binaries are about 1.4 MB larger. The backend has been built and tested on aarch64 only so far; x86_64 is not proven yet.
 - `rcgen`'s defaults must never be used for issuance. The explicit settings in `seraf-pki` are the single place where certificate contents are decided.
 - The identity types live in `seraf-pki` for now and may move to `seraf-core` later.
