@@ -12,9 +12,19 @@ publish.workspace = true
 seraf-core.workspace = true
 seraf-store.workspace = true
 seraf-pki.workspace = true
+seraf-proto.workspace = true
 clap.workspace = true
 nix.workspace = true
+getrandom.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tonic = { workspace = true, features = ["router", "server"] }
+tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
@@ -27,6 +37,16 @@ proptest.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 x509-parser.workspace = true
+hyper-util.workspace = true
+rcgen.workspace = true
+rustls = { workspace = true, features = ["tls12"] }
+tokio = { workspace = true, features = ["io-util"] }
+tonic = { workspace = true, features = ["channel", "router", "server"] }
+tonic-prost.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.cargo-machete]
+# The library target of rustls-webpki is named `webpki`, which machete does not map back.
+ignored = ["rustls-webpki"]

@@ -358,6 +358,8 @@ pub enum ListenerReason {
     CaDamaged,
     /// This version of serafd does not start the runner API.
     NotStarted,
+    /// The port could not be bound.
+    BindFailed,
 }
 
 impl ListenerReason {
@@ -368,6 +370,7 @@ impl ListenerReason {
             Self::AccessFailed => 3,
             Self::CaDamaged => 4,
             Self::NotStarted => 5,
+            Self::BindFailed => 6,
         }
     }
 
@@ -378,6 +381,7 @@ impl ListenerReason {
             3 => Some(Self::AccessFailed),
             4 => Some(Self::CaDamaged),
             5 => Some(Self::NotStarted),
+            6 => Some(Self::BindFailed),
             _ => None,
         }
     }
@@ -393,6 +397,9 @@ impl ListenerReason {
             }
             Self::CaDamaged => "the CA cannot be used: see `serafd ca show`",
             Self::NotStarted => "this serafd does not run the runner API yet",
+            Self::BindFailed => {
+                "cannot listen on the configured address: free the port or choose another address with `serafd serve --listen`, then check the serafd log"
+            }
         }
     }
 }
@@ -857,6 +864,7 @@ mod tests {
                     Listener::Closed(ListenerReason::AccessFailed),
                     Listener::Closed(ListenerReason::CaDamaged),
                     Listener::Closed(ListenerReason::NotStarted),
+                    Listener::Closed(ListenerReason::BindFailed),
                 ] {
                     out.push(StatusInfo {
                         access,

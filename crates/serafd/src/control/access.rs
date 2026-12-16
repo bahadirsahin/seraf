@@ -27,6 +27,7 @@ use super::records::{
     RuleReply, StatusInfo, TokenReply, encode_envs, encode_generation, encode_identities,
     encode_rules,
 };
+use crate::api::ListenerStatus;
 use crate::ca::{self, CaState};
 
 /// What `--ttl` accepts, in the words an operator reads.
@@ -58,10 +59,21 @@ pub(crate) const fn handles(req: &Request) -> bool {
 
 /// Applies an access request. `server_name` is the first `--server-name` of the daemon,
 /// if there is one. Any other request is a bad request.
+#[cfg(test)]
 pub(crate) fn handle(store: &Store, server_name: Option<&str>, req: Request) -> Response {
+    handle_with(store, server_name, None, req)
+}
+
+/// [`handle`], with the state of the runner API for `status`.
+pub(crate) fn handle_with(
+    store: &Store,
+    server_name: Option<&str>,
+    api: Option<&ListenerStatus>,
+    req: Request,
+) -> Response {
     let state = WireState::from(store.state());
     let reply = match req {
-        Request::Status => Ok(status(store)),
+        Request::Status => Ok(status_with(store, api)),
         Request::IdentityAdd { name, kind } => identity_add(store, &name, kind),
         Request::IdentityList => identity_list(store),
         Request::IdentityRevoke(name) => identity_revoke(store, &name),
@@ -641,10 +653,14 @@ fn ca_wire(store: &Store) -> CaWire {
     }
 }
 
-/// Whether the runner API listens, and if not why not. The runner API itself is a later
-/// change; until then it never listens, and the reason says which condition would also
-/// keep it closed.
-fn listener(store: &Store, access: AccessWire, ca: &CaWire) -> Listener {
+/// Whether the runner API listens, and if not why not. Without a running runner API (in
+/// tests) it never listens, and the reason says which condition would also keep it closed.
+fn listener(
+    store: &Store,
+    api: Option<&ListenerStatus>,
+    access: AccessWire,
+    ca: &CaWire,
+) -> Listener {
     Listener::Closed(if store.state() != SealState::Unsealed {
         ListenerReason::Sealed
     } else if matches!(access, AccessWire::Failed(_)) {
@@ -653,6 +669,8 @@ fn listener(store: &Store, access: AccessWire, ca: &CaWire) -> Listener {
         ListenerReason::NoCa
     } else if matches!(ca, CaWire::Damaged(_)) {
         ListenerReason::CaDamaged
+    } else if let Some(api) = api {
+        return api.get();
     } else {
         ListenerReason::NotStarted
     })
@@ -660,10 +678,11 @@ fn listener(store: &Store, access: AccessWire, ca: &CaWire) -> Listener {
 
 /// The status answer: "ok", and the record of what `status` shows beyond the seal state.
 /// It reads what the store and the CA check keep in memory and decrypts nothing.
-pub(crate) fn status(store: &Store) -> Response {
+/// [`status`] with the state of the runner API.
+pub(crate) fn status_with(store: &Store, api: Option<&ListenerStatus>) -> Response {
     let access = access_wire(&store.access_status());
     let ca = ca_wire(store);
-    let listener = listener(store, access, &ca);
+    let listener = listener(store, api, access, &ca);
     let info = StatusInfo {
         access,
         ca,

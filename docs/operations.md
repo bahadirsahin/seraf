@@ -142,7 +142,7 @@ docker exec -it serafd /serafd var rm --repo myapp --env production DB_PASSWORD
 
 ## 12. Access: identities, rules, tokens and the integrity check
 
-Machines and people that read variables are **identities**. An identity gets **rules** that say what it may read, and enrolls once with a **token** that you create here. All of these commands need an unsealed store; they talk to the daemon over the control socket like `var`. The runner API itself is a later change: until then `status` reports it as not started.
+Machines and people that read variables are **identities**. An identity gets **rules** that say what it may read, and enrolls once with a **token** that you create here. All of these commands need an unsealed store; they talk to the daemon over the control socket like `var`. The runner API that serves the variables to them is described in the last part of this section.
 
 ### Identities
 
@@ -190,7 +190,7 @@ TOKEN=$(docker exec serafd /serafd token create ci-1 --quiet)
 
 - The lifetime is `Ns`, `Nm` or `Nh`, from 1 minute to 24 hours.
 - **The token is printed once.** The server keeps only its public id and a MAC (the verifier), not the token, so it cannot show it again. If it is lost, create another: a new token replaces the identity's unused one.
-- The output also has the expiry, the CA pin and the `seraf enroll --server HOST:8443 --ca-pin PIN` line to run on the machine. Replace `<server>` with the address the machine uses to reach this server (the daemon does not know its own name yet). `--quiet` prints the token alone.
+- The output also has the expiry, the CA pin and the `seraf enroll --server HOST:8443 --ca-pin PIN` line to run on the machine. The server name is the first `--server-name` that `serafd serve` was started with; without one the line has `<server>`, which you replace with the address the machine uses to reach this server. `--quiet` prints the token alone.
 - A token is a secret until it is used or expires: do not paste it into a ticket or a chat, and do not put `--quiet` output in a shell history or a CI log. The token never reaches the daemon's log or the audit log; both show its id only.
 - A CA must exist: run `serafd ca init` first on a store made before M2.
 
@@ -222,7 +222,25 @@ docker exec -it serafd /serafd access reset
 
 - `access: empty (nothing stored yet)`, `access: verified, generation N`, or `access: failed its integrity check ...: run serafd access verify`;
 - `ca: sha256:... (expires ...)`, or what is wrong with the CA;
-- `runner API: closed: <reason>` (the runner API is a later change; the reason says whether the store is sealed, there is no CA, the CA is damaged or the access data failed its check).
+- `runner API: listening`, or `runner API: closed: <reason>`: the store is sealed, there is no CA, the CA is damaged, the access data failed its check, or the address could not be bound (see the next part).
+
+### The runner API
+
+`serafd serve` also runs the runner API: gRPC over mutual TLS, which `seraf` uses to read variables (ADR 0019). Two options of `serve` set it up; in the image they go after the command, for example `serve --server-name ci.example.org`.
+
+| Option | What it does |
+|---|---|
+| `--listen ADDR` | The address to listen on. Default `0.0.0.0:8443` |
+| `--server-name NAME` | A DNS name or IP address that runners use to reach the server. Repeatable. The certificate covers these names plus `localhost`, `127.0.0.1` and `::1`; runners refuse a name that is not in it. The first one appears in the `seraf enroll` line of `token create`. Without any, the daemon logs a warning and only clients on the same host can connect |
+
+- **The port is open only while the store is unsealed**, the access data passed its check and a CA exists. At `seal` it closes and the server key is dropped; at the next unseal there is a new key. A runner cannot tell a sealed server from a stopped one: both refuse the connection. The server key and certificate exist only in memory and are never written to the volume.
+- **The certificate** is valid for 30 days and replaced by the daemon when a third of its life is left; running connections are not cut.
+- If `status` shows `runner API: closed: cannot listen ...`, another program holds the port: free it or choose another `--listen`, then run any command (for example `status`) so the daemon tries again. The daemon's log has the system's reason.
+- Limits: TLS 1.3 only, 5 seconds for the TLS handshake and 30 for a request, requests up to 64 KiB, at most 256 names in one request and 4 MiB in one answer (names and a small overhead per variable count toward it, as well as values). Connections are asked to reconnect after one hour.
+- Connections: at most 128 with a verified client certificate. Handshakes in progress have their own pool of 256, with no limit per source address, so many runners behind one NAT address can start together. Established connections without a client certificate (they can only enroll) have a separate small pool of 16, at most 4 from one source (an IPv4 address or an IPv6 /56), and are closed after 30 seconds. A connection that finds no free place is dropped and leaves a (rate-limited) log line. When the server is sealed, connections that are still open are cut after a 5 second grace period.
+- Calls in progress: at most 64 from runners with a certificate, and at most 4 `Enroll` calls, counted separately.
+- Log lines about failed handshakes and refused certificates are limited to 20 a minute; the next minute's first line says how many were left out.
+- Enrollment (`Enroll`, `Renew`, `Unenroll`) answers "not supported yet" until a later release; identities cannot enroll through this API yet.
 
 ### Audit
 

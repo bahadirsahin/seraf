@@ -1531,6 +1531,7 @@ impl Store {
                 id: identity.id,
                 kind: identity.kind,
                 status: identity.status,
+                enrolled_at: identity.enrolled_at,
                 expires_at: identity.expires_at,
                 serial: cert.serial,
                 certificate_state: cert.state,

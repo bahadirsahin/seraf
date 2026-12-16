@@ -15,6 +15,7 @@ seraf-core = { path = "crates/seraf-core" }
 seraf-store = { path = "crates/seraf-store" }
 seraf-pki = { path = "crates/seraf-pki" }
 seraf-auth = { path = "crates/seraf-auth" }
+seraf-proto = { path = "crates/seraf-proto" }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
@@ -43,6 +44,9 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "time", "syn
 hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["http1", "server", "server-graceful", "service", "tokio"] }
 tower = { version = "0.5.3", features = ["limit", "timeout", "util"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tokio-stream = { version = "0.1.19", default-features = false, features = ["sync"] }
 askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 serde = { version = "1.0.230", features = ["derive"] }

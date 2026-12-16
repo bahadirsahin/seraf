@@ -1,4 +1,5 @@
-//! `serafd serve`: open the store, listen on the control socket, shut down on SIGTERM.
+//! `serafd serve`: open the store, listen on the control socket, run the runner API
+//! beside it, shut down on SIGTERM.
 
 use std::io;
 use std::path::Path;
@@ -6,9 +7,11 @@ use std::sync::Arc;
 use std::thread;
 
 use nix::sys::signal::{SigSet, Signal};
+use rustls_pki_types::ServerName;
 use seraf_store::{KdfParams, RecoveryStatus, SealState, Store};
 use tracing::{error, info, warn};
 
+use crate::api::{self, ApiConfig};
 use crate::cli::ServeArgs;
 use crate::control::{ControlServer, ServeError};
 
@@ -16,7 +19,9 @@ use crate::control::{ControlServer, ServeError};
 ///
 /// The signals are blocked on this thread before any other thread exists, so
 /// every thread inherits the mask and only the signal thread (in `sigwait`)
-/// ever sees them. There is no async runtime and no signal handler.
+/// ever sees them. There is no signal handler. The control socket is served by the
+/// main thread without an async runtime; the runner API has its own thread and runtime
+/// (see [`crate::api`]).
 ///
 /// # Errors
 ///
@@ -30,6 +35,25 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
     init_tracing(args);
     let store = Arc::new(Store::open(&args.db)?);
     let server = ControlServer::bind(&args.socket, Arc::clone(&store), KdfParams::RECOMMENDED)?;
+    let server = if let Some(first) = args.server_name.first() {
+        server.with_server_name(first.as_str())
+    } else {
+        warn!(
+            "no --server-name given: the runner API's certificate names only localhost; add --server-name with the DNS name or IP address runners use"
+        );
+        server
+    };
+    let names = args
+        .server_name
+        .iter()
+        .map(|n| {
+            ServerName::try_from(n.as_str())
+                .map(|name| name.to_owned())
+                .map_err(|_| io::Error::other(format!("`{n}` is not a DNS name or an IP address")))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let runner_api = api::start(Arc::clone(&store), ApiConfig::new(args.listen, names))?;
+    let server = server.with_runner_api(runner_api.control());
     spawn_signal_thread(signals, Arc::clone(&store), args.socket.clone())?;
 
     info!(
@@ -37,13 +61,17 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
         state = %store.state(),
         db = %args.db.display(),
         socket = %args.socket.display(),
+        listen = %args.listen,
         "serafd started"
     );
     if store.state() == SealState::Uninitialized {
         info!("not initialized: run `docker exec -it serafd /serafd init`");
     }
     warn_about_recovery_key(&store);
-    server.serve()
+    // The runner API opens after the first unseal; nothing to poke before then.
+    let result = server.serve();
+    drop(runner_api);
+    result
 }
 
 /// Tells the operator at start if the store cannot be recovered from a lost passphrase.

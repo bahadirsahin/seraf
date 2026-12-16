@@ -20,6 +20,7 @@ use super::protocol::{
     Request, Response, Status, WireRecovery, WireState, read_request, write_response,
 };
 use super::{access, vars};
+use crate::api::{ApiControl, ListenerStatus};
 use crate::ca::{self, CaError, CaSummary};
 
 /// The whole time a connection has to deliver its request, counted from accept.
@@ -56,6 +57,8 @@ pub struct ControlServer {
     io_timeout: Duration,
     /// The first `--server-name` of `serve`, for the example line of `token create`.
     server_name: Option<String>,
+    /// The runner API: told after every request, and asked by `status`.
+    api: Option<ApiControl>,
 }
 
 /// A socket whose reads and writes all share one deadline.
@@ -133,7 +136,16 @@ impl ControlServer {
             socket: socket.to_owned(),
             io_timeout: IO_TIMEOUT,
             server_name: None,
+            api: None,
         })
+    }
+
+    /// Connects the control server to the runner API: the API is told after every
+    /// request, so it opens and closes with the store, and `status` reports its state.
+    #[must_use]
+    pub fn with_runner_api(mut self, api: ApiControl) -> Self {
+        self.api = Some(api);
+        self
     }
 
     /// Sets the name `token create` puts in its `seraf enroll` example: the first
@@ -200,8 +212,25 @@ impl ControlServer {
         }
         let response = match read_request(&mut io) {
             Ok(req) => {
-                let response =
-                    dispatch_with(&self.store, self.kdf, self.server_name.as_deref(), req);
+                // These requests can change the master key: the runner API then starts a
+                // new cycle, with a new server key.
+                let key_change = matches!(
+                    req,
+                    Request::Init { .. }
+                        | Request::Unseal(_)
+                        | Request::Seal
+                        | Request::Recover { .. }
+                );
+                let response = dispatch_with(
+                    &self.store,
+                    self.kdf,
+                    self.server_name.as_deref(),
+                    self.api.as_ref().map(|api| api.status.as_ref()),
+                    req,
+                );
+                if let Some(api) = &self.api {
+                    api.notifier.poke(key_change);
+                }
                 log_outcome(&response, peer);
                 response
             }
@@ -252,21 +281,23 @@ fn log_outcome(response: &Response, peer: PeerCred) {
 /// The response always carries the store's recovery state after the request.
 #[cfg(test)]
 pub(crate) fn dispatch(store: &Store, kdf: KdfParams, req: Request) -> Response {
-    dispatch_with(store, kdf, None, req)
+    dispatch_with(store, kdf, None, None, req)
 }
 
-/// [`dispatch`] with the daemon's first `--server-name`, which `token create` reports.
+/// [`dispatch`] with the daemon's first `--server-name`, which `token create` reports,
+/// and the state of the runner API, which `status` reports.
 pub(crate) fn dispatch_with(
     store: &Store,
     kdf: KdfParams,
     server_name: Option<&str>,
+    api: Option<&ListenerStatus>,
     req: Request,
 ) -> Response {
     let response = match req {
         Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
             vars::handle(store, req)
         }
-        req if access::handles(&req) => access::handle(store, server_name, req),
+        req if access::handles(&req) => access::handle_with(store, server_name, api, req),
         Request::CaInit => ca_reply(store, ca_init(store)),
         Request::CaShow => ca_reply(store, ca_show(store)),
         req => match apply(store, kdf, req) {

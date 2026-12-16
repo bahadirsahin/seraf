@@ -16,6 +16,8 @@ use serafd::control::{Request, Status, call};
 use zeroize::Zeroizing;
 
 const BIN: &str = env!("CARGO_BIN_EXE_serafd");
+/// Any free port on loopback: tests must not fight over 8443.
+const LISTEN: &str = "127.0.0.1:0";
 
 fn run(args: &[&str]) -> Output {
     Command::new(BIN).args(args).output().unwrap()
@@ -240,7 +242,9 @@ fn serve_status_health_and_sigterm() {
     let (db_s, socket_s) = (db.to_str().unwrap(), socket.to_str().unwrap());
 
     let mut child = Command::new(BIN)
-        .args(["serve", "--db", db_s, "--socket", socket_s])
+        .args([
+            "serve", "--db", db_s, "--socket", socket_s, "--listen", LISTEN,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -277,7 +281,9 @@ fn serve_status_health_and_sigterm() {
 
     // A second daemon on the same socket and database must not start.
     let second = Command::new(BIN)
-        .args(["serve", "--db", db_s, "--socket", socket_s])
+        .args([
+            "serve", "--db", db_s, "--socket", socket_s, "--listen", LISTEN,
+        ])
         .output()
         .unwrap();
     assert_eq!(second.status.code(), Some(1));
@@ -321,6 +327,8 @@ fn sigint_also_stops_the_daemon_cleanly() {
             db.to_str().unwrap(),
             "--socket",
             socket.to_str().unwrap(),
+            "--listen",
+            LISTEN,
         ])
         .stderr(Stdio::null())
         .spawn()
@@ -391,6 +399,8 @@ fn the_var_commands_against_a_running_daemon_never_leak_a_value() {
             db_s,
             "--socket",
             socket_s,
+            "--listen",
+            LISTEN,
             "--log-level",
             "debug",
         ])
@@ -661,6 +671,8 @@ fn the_access_commands_against_a_running_daemon() {
             db_s,
             "--socket",
             socket_s,
+            "--listen",
+            LISTEN,
             "--log-level",
             "debug",
         ])
@@ -834,5 +846,105 @@ fn the_access_commands_against_a_running_daemon() {
             !daemon_stderr.contains(t.as_str()),
             "a token reached the log"
         );
+    }
+}
+
+#[test]
+fn the_runner_api_opens_after_unseal_and_the_server_name_reaches_token_create() {
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let db = dir.path().join("seraf.db");
+    let socket = dir.path().join("c.sock");
+    let (db_s, socket_s) = (db.to_str().unwrap(), socket.to_str().unwrap());
+    initialized_db(&db);
+
+    let mut daemon = Command::new(BIN)
+        .args([
+            "serve",
+            "--db",
+            db_s,
+            "--socket",
+            socket_s,
+            "--listen",
+            LISTEN,
+            "--server-name",
+            "ci.example.org",
+            "--server-name",
+            "10.0.0.7",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&socket);
+    let cmd = |args: &[&str]| -> (Option<i32>, String, String) {
+        let mut full = args.to_vec();
+        full.extend(["--socket", socket_s]);
+        let out = run(&full);
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    // Sealed: the port is closed.
+    let (code, stdout, _) = cmd(&["status"]);
+    assert_eq!(code, Some(4));
+    assert!(stdout.starts_with("sealed"), "{stdout}");
+
+    let unseal = call(&socket, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
+    assert_eq!(unseal.status, Status::Ok);
+    // No CA in a store made without one.
+    let (_, stdout, _) = cmd(&["status"]);
+    assert!(stdout.contains("runner API: closed"), "{stdout}");
+    assert!(stdout.contains("serafd ca init"), "{stdout}");
+    let (code, _, stderr) = cmd(&["ca", "init"]);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    // With a CA the API listens. The control request pokes it, so give it a moment.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, stdout, _) = cmd(&["status"]);
+        if stdout.contains("runner API: listening") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the runner API never listened");
+        sleep(Duration::from_millis(50));
+    }
+
+    let (code, _, stderr) = cmd(&["identity", "add", "ci-1"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stdout, stderr) = cmd(&["token", "create", "ci-1"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("seraf enroll --server ci.example.org:8443 --ca-pin sha256:"),
+        "the first --server-name is not in the example line"
+    );
+    assert!(!stderr.contains("replace <server>"), "{stderr}");
+
+    // Seal closes it again.
+    let (code, _, stderr) = cmd(&["seal"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stdout, _) = cmd(&["status"]);
+    assert_eq!(code, Some(4));
+    assert!(stdout.starts_with("sealed"), "{stdout}");
+
+    kill(
+        Pid::from_raw(i32::try_from(daemon.id()).unwrap()),
+        Signal::SIGTERM,
+    )
+    .unwrap();
+    assert_eq!(wait_exit(&mut daemon).code(), Some(0));
+}
+
+#[test]
+fn a_bad_server_name_or_listen_address_is_a_usage_error() {
+    for args in [
+        &["serve", "--server-name", "not a name"][..],
+        &["serve", "--listen", "not-an-address"],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2));
     }
 }
