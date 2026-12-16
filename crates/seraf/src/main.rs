@@ -1,16 +1,24 @@
-//! `seraf`: the Seraf CLI used on CI runners.
-//!
-//! Not implemented yet. This binary currently only reports its version.
+//! `seraf`: the Seraf CLI used on CI runners. See the library for the commands.
 
 use std::process::ExitCode;
 
+use seraf::{Env, Options, Stdout, harden_process, run};
+
 fn main() -> ExitCode {
-    let version = env!("CARGO_PKG_VERSION");
-    if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
-        println!("seraf {version}");
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("seraf {version}: not implemented yet");
-        ExitCode::from(2)
+    // Before anything is read, parsed or connected: a process that cannot harden itself
+    // must not handle secrets.
+    if let Err(e) = harden_process() {
+        eprintln!(
+            "seraf: cannot harden the process: {e}: check that this user may set resource limits, then try again"
+        );
+        return ExitCode::from(seraf::exit::ERROR);
     }
+    let code = run(
+        std::env::args_os(),
+        &Env::from_process(),
+        &mut Stdout,
+        &mut std::io::stderr(),
+        &Options::default(),
+    );
+    ExitCode::from(code)
 }

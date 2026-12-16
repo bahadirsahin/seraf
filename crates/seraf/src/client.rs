@@ -1,0 +1,873 @@
+//! The connection to `serafd` and the calls over it (ADR 0019, "TLS" and B5).
+//!
+//! `seraf` makes the TCP connection and the TLS handshake itself, before gRPC starts, so
+//! that every way a connection can fail is classified here and gets its own message
+//! (C8 to C13) and exit code. gRPC then runs over the finished stream.
+//!
+//! Only failures to connect are retried: twice, after one second and after two. An answer
+//! from the server, even an error, is never retried.
+
+use std::error::Error as StdError;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use hyper_util::rt::TokioIo;
+use rustls::{AlertDescription, CertificateError, ClientConfig};
+use seraf_core::Context;
+use seraf_proto::v1::identity_service_client::IdentityServiceClient;
+use seraf_proto::v1::variable_service_client::VariableServiceClient;
+use seraf_proto::v1::{
+    Context as WireContext, GetStatusRequest, GetStatusResponse, GetVariableRequest,
+    ListVariableNamesRequest, Variable, VariableInfo,
+};
+use seraf_proto::{
+    API_REVISION, HEADER_API_REVISION, HEADER_CLIENT_VERSION, HEADER_SERVER_VERSION,
+    MAX_RESPONSE_BYTES, MIN_SERVER_API_REVISION,
+};
+use tokio::net::{TcpStream, lookup_host};
+use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsConnector;
+use tonic::metadata::MetadataMap;
+use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Request, Status};
+use tower::service_fn;
+
+use crate::config::ServerAddr;
+use crate::exit::Failure;
+use crate::messages::{self, CallInfo};
+
+/// How long the TCP connection and, separately, the TLS handshake may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one request may take.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a failed connection is tried again, and after how long each time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// The pauses before the second, third, ... attempt.
+    pub delays: Vec<Duration>,
+}
+
+impl Default for RetryPolicy {
+    /// Twice: after one second, then after two.
+    fn default() -> Self {
+        Self {
+            delays: vec![Duration::from_secs(1), Duration::from_secs(2)],
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// No retries.
+    #[must_use]
+    pub fn none() -> Self {
+        Self { delays: Vec::new() }
+    }
+}
+
+/// A failure, and whether it was a failure to connect (and so may be tried again).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientError {
+    /// What to tell the person.
+    pub failure: Failure,
+    /// True only for a connection that could not be made.
+    pub retryable: bool,
+}
+
+impl ClientError {
+    fn retry(failure: Failure) -> Self {
+        Self {
+            failure,
+            retryable: true,
+        }
+    }
+
+    fn fatal(failure: Failure) -> Self {
+        Self {
+            failure,
+            retryable: false,
+        }
+    }
+}
+
+/// Runs `attempt` until it succeeds, fails with an error that is not retryable, or the
+/// policy runs out. Returns the result and how many attempts were made.
+pub async fn retry<T, F, Fut>(
+    policy: &RetryPolicy,
+    mut attempt: F,
+) -> (Result<T, ClientError>, usize)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ClientError>>,
+{
+    let mut made = 0;
+    loop {
+        made += 1;
+        match attempt().await {
+            Ok(v) => return (Ok(v), made),
+            Err(e) if e.retryable && made <= policy.delays.len() => {
+                sleep(policy.delays[made - 1]).await;
+            }
+            Err(e) => return (Err(e), made),
+        }
+    }
+}
+
+/// Where `seraf` connects, and the files to blame when it cannot.
+#[derive(Clone, Debug)]
+pub struct Target {
+    /// The server.
+    pub server: ServerAddr,
+    /// `client.toml`, for messages.
+    pub config_path: PathBuf,
+    /// `ca.pem`, for messages.
+    pub ca_path: PathBuf,
+}
+
+/// Connects, with retries for failures to connect.
+///
+/// # Errors
+///
+/// The failure of the last attempt.
+pub async fn connect(
+    target: &Target,
+    tls: &Arc<ClientConfig>,
+    policy: &RetryPolicy,
+) -> Result<Channel, Failure> {
+    let (result, _) = retry(policy, || connect_once(target, Arc::clone(tls))).await;
+    result.map_err(|e| e.failure)
+}
+
+/// One attempt: resolve, connect, handshake, then gRPC over the stream.
+///
+/// # Errors
+///
+/// A [`ClientError`] that says whether trying again could help.
+pub async fn connect_once(target: &Target, tls: Arc<ClientConfig>) -> Result<Channel, ClientError> {
+    let addr = target.server.display();
+    let tcp = tcp_connect(target).await?;
+    let mut stream = match timeout(
+        CONNECT_TIMEOUT,
+        TlsConnector::from(tls).connect(target.server.server_name(), tcp),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(classify_handshake(&e, target)),
+        Err(_) => {
+            return Err(ClientError::retry(messages::timeout(
+                &addr,
+                CONNECT_TIMEOUT.as_secs(),
+            )));
+        }
+    };
+
+    // In TLS 1.3 the client is done before the server has judged its certificate.
+    if let Err(e) = early_alert(&mut stream).await {
+        return Err(classify_handshake(&e, target));
+    }
+
+    // The stream is ready: hand it to tonic, once.
+    let slot = Arc::new(Mutex::new(Some(TokioIo::new(stream))));
+    let lost = || ClientError::retry(messages::connection_lost(&addr));
+    let endpoint = Endpoint::from_shared(format!("http://{addr}"))
+        .map_err(|_| lost())?
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT);
+    endpoint
+        .connect_with_connector(service_fn(move |_uri: tonic::codegen::http::Uri| {
+            let slot = Arc::clone(&slot);
+            async move {
+                slot.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .ok_or_else(|| io::Error::other("the connection was used up"))
+            }
+        }))
+        .await
+        .map_err(|_| lost())
+}
+
+/// How long to wait for the server's verdict on this machine's certificate.
+const VERDICT_WAIT: Duration = Duration::from_millis(250);
+
+/// A synchronous view of a socket that never blocks: `WouldBlock` when nothing is there.
+struct NoWait<'a>(&'a TcpStream);
+
+impl io::Read for NoWait<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.try_read(buf)
+    }
+}
+
+/// Looks for a TLS alert that the server sent after the handshake.
+///
+/// With TLS 1.3 the client finishes its handshake before the server checks the client's
+/// certificate, so a refusal arrives as an alert after `connect` has returned, and a
+/// request written at once would only see a broken pipe. A server that accepts speaks
+/// first (HTTP/2 settings), so the wait ends as soon as it does. What is read here stays
+/// inside the TLS session for the request that follows.
+async fn early_alert(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> io::Result<()> {
+    let (tcp, session) = stream.get_mut();
+    if timeout(VERDICT_WAIT, tcp.readable()).await.is_err() {
+        // Silence: nothing was refused.
+        return Ok(());
+    }
+    loop {
+        match session.read_tls(&mut NoWait(tcp)) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(_) => {
+                session.process_new_packets().map_err(io::Error::other)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn tcp_connect(target: &Target) -> Result<TcpStream, ClientError> {
+    let host = target.server.host.as_str();
+    let port = target.server.port;
+    let addr = target.server.display();
+    let work = async {
+        let addrs: Vec<SocketAddr> = lookup_host((host, port))
+            .await
+            .map_err(|_| ClientError::retry(messages::cannot_resolve(host, &target.config_path)))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(ClientError::retry(messages::cannot_resolve(
+                host,
+                &target.config_path,
+            )));
+        }
+        let mut last = None;
+        for candidate in addrs {
+            match TcpStream::connect(candidate).await {
+                Ok(stream) => {
+                    // A failure to set it only costs a little latency.
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(classify_tcp(
+            &last.unwrap_or_else(|| io::Error::other("no address")),
+            &addr,
+            &target.config_path,
+        ))
+    };
+    match timeout(CONNECT_TIMEOUT, work).await {
+        Ok(result) => result,
+        Err(_) => Err(ClientError::retry(messages::timeout(
+            &addr,
+            CONNECT_TIMEOUT.as_secs(),
+        ))),
+    }
+}
+
+fn classify_tcp(error: &io::Error, addr: &str, config_path: &Path) -> ClientError {
+    ClientError::retry(match error.kind() {
+        io::ErrorKind::ConnectionRefused => messages::connection_refused(addr, config_path),
+        io::ErrorKind::TimedOut => messages::timeout(addr, CONNECT_TIMEOUT.as_secs()),
+        _ => messages::connection_lost(addr),
+    })
+}
+
+/// Sorts a failed handshake into the messages of ADR 0019 (C8 to C13, C27, C30, C31).
+fn classify_handshake(error: &io::Error, target: &Target) -> ClientError {
+    let addr = target.server.display();
+    if let Some(tls) = rustls_cause(error) {
+        return ClientError::fatal(classify_tls(tls, target));
+    }
+    match error.kind() {
+        // Closed, reset or cut off during the handshake: the same as not connecting.
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => ClientError::retry(messages::connection_lost(&addr)),
+        io::ErrorKind::TimedOut => {
+            ClientError::retry(messages::timeout(&addr, CONNECT_TIMEOUT.as_secs()))
+        }
+        _ => ClientError::fatal(messages::tls_failed(&addr, "the handshake did not finish")),
+    }
+}
+
+/// The TLS error somewhere in an error's chain of causes, if there is one.
+fn rustls_cause<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a rustls::Error> {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(error);
+    while let Some(e) = current {
+        if let Some(tls) = e.downcast_ref::<rustls::Error>() {
+            return Some(tls);
+        }
+        if let Some(io) = e.downcast_ref::<io::Error>()
+            && let Some(inner) = io.get_ref()
+            && let Some(tls) = inner.downcast_ref::<rustls::Error>()
+        {
+            return Some(tls);
+        }
+        current = e.source();
+    }
+    None
+}
+
+/// Whether a TLS alert from the server is about this machine's certificate.
+const fn alert_is_about_our_certificate(alert: AlertDescription) -> bool {
+    matches!(
+        alert,
+        AlertDescription::BadCertificate
+            | AlertDescription::UnsupportedCertificate
+            | AlertDescription::CertificateRevoked
+            | AlertDescription::CertificateExpired
+            | AlertDescription::CertificateUnknown
+            | AlertDescription::UnknownCA
+            | AlertDescription::AccessDenied
+            | AlertDescription::CertificateRequired
+    )
+}
+
+fn classify_tls(error: &rustls::Error, target: &Target) -> Failure {
+    let addr = target.server.display();
+    match error {
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForName) => {
+            messages::wrong_server_name(&target.server.host, &[], &target.config_path)
+        }
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+            presented,
+            ..
+        }) => {
+            let names: Vec<String> = presented.iter().map(|n| plain_name(n)).collect();
+            messages::wrong_server_name(&target.server.host, &names, &target.config_path)
+        }
+        rustls::Error::InvalidCertificate(
+            CertificateError::Expired
+            | CertificateError::ExpiredContext { .. }
+            | CertificateError::NotValidYet
+            | CertificateError::NotValidYetContext { .. },
+        ) => messages::server_certificate_not_valid_now(&addr),
+        rustls::Error::InvalidCertificate(_) => {
+            messages::untrusted_server(&addr, &target.ca_path, &target.config_path)
+        }
+        rustls::Error::AlertReceived(alert) if alert_is_about_our_certificate(*alert) => {
+            messages::certificate_refused(&format!("{alert:?}"))
+        }
+        other => messages::tls_failed(&addr, &describe(other)),
+    }
+}
+
+/// A name from a certificate as plain text. rustls lists them as `DnsName("x")` or
+/// `IpAddress(V4(1.2.3.4))`.
+fn plain_name(listed: &str) -> String {
+    if let Some(inner) = listed
+        .strip_prefix("DnsName(\"")
+        .and_then(|r| r.strip_suffix("\")"))
+    {
+        return inner.to_owned();
+    }
+    if let Some(inner) = listed
+        .strip_prefix("IpAddress(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let ip = inner
+            .strip_prefix("V4(")
+            .or_else(|| inner.strip_prefix("V6("))
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or(inner);
+        return ip.to_owned();
+    }
+    listed.to_owned()
+}
+
+/// A short, fixed description of a TLS error: the variant, not its details.
+fn describe(error: &rustls::Error) -> String {
+    match error {
+        rustls::Error::AlertReceived(a) => format!("the server sent the alert {a:?}"),
+        rustls::Error::PeerIncompatible(_) => {
+            "the server is not compatible with this client".to_owned()
+        }
+        rustls::Error::PeerMisbehaved(_) => "the server broke the protocol".to_owned(),
+        rustls::Error::NoCertificatesPresented => "the server showed no certificate".to_owned(),
+        _ => "the handshake did not finish".to_owned(),
+    }
+}
+
+/// Adds the version headers to every request.
+#[derive(Clone, Debug)]
+pub struct Headers;
+
+impl Interceptor for Headers {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        let meta = request.metadata_mut();
+        meta.insert(
+            HEADER_CLIENT_VERSION,
+            tonic::metadata::MetadataValue::from_static(env!("CARGO_PKG_VERSION")),
+        );
+        meta.insert(HEADER_API_REVISION, API_REVISION.into());
+        Ok(request)
+    }
+}
+
+type Intercepted = InterceptedService<Channel, Headers>;
+
+/// A connection that is ready for calls.
+#[derive(Clone)]
+pub struct Session {
+    channel: Channel,
+    call: CallInfo,
+    addr: String,
+}
+
+/// The server's API revision in a response, checked against what this client needs (C24).
+///
+/// A response without the header is accepted: answers made before the layer ran (a
+/// refused TLS connection) have none, and the check is for servers that are too old.
+///
+/// # Errors
+///
+/// C24 when the revision is lower than [`MIN_SERVER_API_REVISION`].
+pub fn check_server_revision(meta: &MetadataMap) -> Result<(), Failure> {
+    let revision = meta
+        .get(HEADER_API_REVISION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u32>().ok());
+    match revision {
+        Some(r) if r < MIN_SERVER_API_REVISION => {
+            Err(messages::server_too_old(r, MIN_SERVER_API_REVISION))
+        }
+        _ => Ok(()),
+    }
+}
+
+impl Session {
+    /// A session over `channel`. `call` holds the facts that messages quote.
+    #[must_use]
+    pub fn new(channel: Channel, call: CallInfo, addr: String) -> Self {
+        Self {
+            channel,
+            call,
+            addr,
+        }
+    }
+
+    fn variables(&self) -> VariableServiceClient<Intercepted> {
+        VariableServiceClient::with_interceptor(self.channel.clone(), Headers)
+            .max_decoding_message_size(MAX_RESPONSE_BYTES)
+    }
+
+    fn identities(&self) -> IdentityServiceClient<Intercepted> {
+        IdentityServiceClient::with_interceptor(self.channel.clone(), Headers)
+            .max_decoding_message_size(MAX_RESPONSE_BYTES)
+    }
+
+    /// The failure for a gRPC error, with what the response headers say about the server.
+    fn fail(&self, status: &Status, call: &CallInfo) -> Failure {
+        if let Err(too_old) = check_server_revision(status.metadata()) {
+            return too_old;
+        }
+        let mut call = call.clone();
+        call.server_version = status
+            .metadata()
+            .get(HEADER_SERVER_VERSION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if status.metadata().get(seraf_proto::HEADER_REASON).is_none()
+            && let Some(transport) = transport_failure(status, &self.addr)
+        {
+            return transport;
+        }
+        messages::from_status(status, &call)
+    }
+
+    /// `GetVariable`.
+    ///
+    /// # Errors
+    ///
+    /// The failure to show, with its exit code.
+    pub async fn get_variable(
+        &self,
+        context: &Context,
+        name: &str,
+        version: Option<u32>,
+    ) -> Result<Variable, Failure> {
+        let call = CallInfo {
+            context: Some(context.to_string()),
+            name: Some(name.to_owned()),
+            version,
+            ..self.call.clone()
+        };
+        let request = GetVariableRequest {
+            context: Some(wire_context(context)),
+            name: name.to_owned(),
+            version,
+        };
+        let response = self
+            .variables()
+            .get_variable(request)
+            .await
+            .map_err(|s| self.fail(&s, &call))?;
+        check_server_revision(response.metadata())?;
+        response
+            .into_inner()
+            .variable
+            .take()
+            .ok_or_else(|| messages::unknown_reason(Code::Internal, "the answer holds no variable"))
+    }
+
+    /// `ListVariableNames`: names, scopes, versions, never values.
+    ///
+    /// # Errors
+    ///
+    /// The failure to show, with its exit code.
+    pub async fn list_names(&self, context: &Context) -> Result<Vec<VariableInfo>, Failure> {
+        let call = CallInfo {
+            context: Some(context.to_string()),
+            ..self.call.clone()
+        };
+        let response = self
+            .variables()
+            .list_variable_names(ListVariableNamesRequest {
+                context: Some(wire_context(context)),
+            })
+            .await
+            .map_err(|s| self.fail(&s, &call))?;
+        check_server_revision(response.metadata())?;
+        Ok(response.into_inner().variables)
+    }
+
+    /// `GetStatus`.
+    ///
+    /// # Errors
+    ///
+    /// The failure to show, with its exit code.
+    pub async fn status(&self) -> Result<(GetStatusResponse, Option<String>), Failure> {
+        let response = self
+            .identities()
+            .get_status(GetStatusRequest {})
+            .await
+            .map_err(|s| self.fail(&s, &self.call))?;
+        check_server_revision(response.metadata())?;
+        let server_version = response
+            .metadata()
+            .get(HEADER_SERVER_VERSION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok((response.into_inner(), server_version))
+    }
+}
+
+fn wire_context(context: &Context) -> WireContext {
+    WireContext {
+        repository: context.repository.to_string(),
+        environment: context
+            .environment
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+    }
+}
+
+/// A gRPC error that came from the connection, not from the server's catalogue: an alert
+/// about this machine's certificate (TLS 1.3 sends it after the client's handshake is
+/// done), a broken connection or a timeout.
+fn transport_failure(status: &Status, addr: &str) -> Option<Failure> {
+    if let Some(tls) = rustls_cause(status) {
+        return Some(match tls {
+            rustls::Error::AlertReceived(alert) if alert_is_about_our_certificate(*alert) => {
+                messages::certificate_refused(&format!("{alert:?}"))
+            }
+            _ => messages::connection_lost(addr),
+        });
+    }
+    match status.code() {
+        Code::DeadlineExceeded => Some(messages::timeout(addr, REQUEST_TIMEOUT.as_secs())),
+        Code::Cancelled if status.message().to_ascii_lowercase().contains("timeout") => {
+            Some(messages::timeout(addr, REQUEST_TIMEOUT.as_secs()))
+        }
+        Code::Unavailable | Code::Unknown | Code::Cancelled if status.source().is_some() => {
+            Some(messages::connection_lost(addr))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use rustls_pki_types::ServerName;
+    use tonic::metadata::MetadataValue;
+
+    use super::*;
+
+    fn name(host: &str) -> ServerName<'static> {
+        ServerName::try_from(host.to_owned()).unwrap()
+    }
+    use crate::exit;
+
+    fn target(server: &str) -> Target {
+        Target {
+            server: ServerAddr::parse(server).unwrap(),
+            config_path: PathBuf::from("/c/client.toml"),
+            ca_path: PathBuf::from("/c/ca.pem"),
+        }
+    }
+
+    fn quick() -> RetryPolicy {
+        RetryPolicy {
+            delays: vec![Duration::ZERO, Duration::ZERO],
+        }
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    // Test 65.
+    #[test]
+    fn connection_failures_are_retried_twice() {
+        let attempts = AtomicUsize::new(0);
+        let (result, made) = rt().block_on(retry(&quick(), || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(ClientError::retry(Failure::new(4, "no"))) }
+        }));
+        assert!(result.is_err());
+        assert!(made == 3 && attempts.load(Ordering::SeqCst) == 3);
+    }
+
+    #[test]
+    fn nothing_else_is_retried() {
+        let attempts = AtomicUsize::new(0);
+        let (result, made) = rt().block_on(retry(&quick(), || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(ClientError::fatal(Failure::new(1, "no"))) }
+        }));
+        assert!(result.is_err());
+        assert!(made == 1 && attempts.load(Ordering::SeqCst) == 1);
+        // No policy, no retry.
+        let (_, made) = rt().block_on(retry(&RetryPolicy::none(), || async {
+            Err::<(), _>(ClientError::retry(Failure::new(4, "no")))
+        }));
+        assert!(made == 1);
+    }
+
+    #[test]
+    fn a_retry_that_works_stops() {
+        let attempts = AtomicUsize::new(0);
+        let (result, made) = rt().block_on(retry(&quick(), || {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err(ClientError::retry(Failure::new(4, "no")))
+                } else {
+                    Ok(7)
+                }
+            }
+        }));
+        assert!(result.unwrap() == 7 && made == 2);
+    }
+
+    #[test]
+    fn the_default_policy_is_one_second_then_two() {
+        assert!(RetryPolicy::default().delays == [Duration::from_secs(1), Duration::from_secs(2)]);
+    }
+
+    #[test]
+    fn the_pauses_are_taken() {
+        let policy = RetryPolicy {
+            delays: vec![Duration::from_millis(40), Duration::from_millis(40)],
+        };
+        let start = Instant::now();
+        let _ = rt().block_on(retry(&policy, || async {
+            Err::<(), _>(ClientError::retry(Failure::new(4, "no")))
+        }));
+        assert!(start.elapsed() >= Duration::from_millis(80));
+    }
+
+    // Test 62: every transport error has its code, and the retryable ones are the
+    // failures to connect.
+    #[test]
+    fn handshake_errors_are_sorted() {
+        let t = target("ci.example.org:8443");
+        let io_kind = |k: io::ErrorKind| classify_handshake(&io::Error::from(k), &t);
+        for k in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::TimedOut,
+        ] {
+            let e = io_kind(k);
+            assert!(
+                e.retryable,
+                "a connection cut during the handshake is retried"
+            );
+            assert!(e.failure.code == exit::UNAVAILABLE);
+        }
+        let e = io_kind(io::ErrorKind::InvalidData);
+        assert!(!e.retryable && e.failure.code == exit::ERROR);
+
+        let tls = |e: rustls::Error| classify_handshake(&io::Error::other(e), &t);
+        let cases = [
+            (
+                CertificateError::UnknownIssuer,
+                1,
+                "is not signed by a CA in /c/ca.pem",
+            ),
+            (CertificateError::BadSignature, 1, "is not signed by a CA"),
+            (
+                CertificateError::NotValidForName,
+                1,
+                "is not valid for `ci.example.org`",
+            ),
+            (CertificateError::Expired, 1, "expired or not yet valid"),
+            (CertificateError::NotValidYet, 1, "expired or not yet valid"),
+        ];
+        for (cause, code, text) in cases {
+            let e = tls(rustls::Error::InvalidCertificate(cause));
+            assert!(!e.retryable, "a certificate problem is not retried");
+            assert!(e.failure.code == code);
+            assert!(e.failure.message.contains(text));
+        }
+        let e = tls(rustls::Error::InvalidCertificate(
+            CertificateError::NotValidForNameContext {
+                expected: name("ci.example.org"),
+                presented: vec![
+                    "DnsName(\"a.example.org\")".into(),
+                    "IpAddress(V4(10.0.0.1))".into(),
+                ],
+            },
+        ));
+        assert!(
+            e.failure
+                .message
+                .contains("it lists a.example.org, 10.0.0.1")
+        );
+
+        // Alerts about this machine's certificate exit 3; other alerts exit 1.
+        for alert in [
+            AlertDescription::BadCertificate,
+            AlertDescription::CertificateExpired,
+            AlertDescription::UnknownCA,
+            AlertDescription::CertificateRevoked,
+            AlertDescription::AccessDenied,
+            AlertDescription::CertificateRequired,
+        ] {
+            let e = tls(rustls::Error::AlertReceived(alert));
+            assert!(e.failure.code == exit::DENIED && !e.retryable);
+            assert!(
+                e.failure
+                    .message
+                    .contains("refused this machine's certificate")
+            );
+        }
+        let e = tls(rustls::Error::AlertReceived(
+            AlertDescription::HandshakeFailure,
+        ));
+        assert!(e.failure.code == exit::ERROR && !e.failure.message.contains("refused this"));
+    }
+
+    #[test]
+    fn tcp_errors_are_sorted() {
+        let cfg = Path::new("/c/client.toml");
+        let e = classify_tcp(
+            &io::Error::from(io::ErrorKind::ConnectionRefused),
+            "h:1",
+            cfg,
+        );
+        assert!(e.retryable && e.failure.code == exit::UNAVAILABLE);
+        assert!(e.failure.message.contains("connection refused"));
+        let e = classify_tcp(&io::Error::from(io::ErrorKind::TimedOut), "h:1", cfg);
+        assert!(e.retryable && e.failure.message.starts_with("no answer from h:1 within"));
+        let e = classify_tcp(&io::Error::from(io::ErrorKind::HostUnreachable), "h:1", cfg);
+        assert!(e.retryable && e.failure.code == exit::UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_name_that_does_not_resolve_is_c9() {
+        // `.invalid` never resolves (RFC 6761).
+        let t = target("nowhere.invalid:8443");
+        let (result, made) = rt().block_on(retry(&quick(), || tcp_connect_for_test(&t)));
+        let e = result.unwrap_err();
+        assert!(made == 3);
+        assert!(e.failure.code == exit::UNAVAILABLE);
+        assert!(
+            e.failure
+                .message
+                .starts_with("cannot resolve nowhere.invalid")
+        );
+    }
+
+    async fn tcp_connect_for_test(t: &Target) -> Result<(), ClientError> {
+        tcp_connect(t).await.map(|_| ())
+    }
+
+    #[test]
+    fn a_refused_port_is_c8_and_is_tried_three_times() {
+        // Bind, note the port, close: nothing listens there any more.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let t = target(&format!("127.0.0.1:{port}"));
+        let (result, made) = rt().block_on(retry(&quick(), || tcp_connect_for_test(&t)));
+        let e = result.unwrap_err();
+        assert!(made == 3);
+        assert!(e.failure.code == exit::UNAVAILABLE);
+        assert!(e.failure.message.contains("connection refused"));
+        assert!(e.failure.message.contains("serafd status"));
+    }
+
+    #[test]
+    fn statuses_from_the_connection_are_told_apart() {
+        let alert = Status::from_error(Box::new(io::Error::other(rustls::Error::AlertReceived(
+            AlertDescription::UnknownCA,
+        ))));
+        let f = transport_failure(&alert, "h:1").unwrap();
+        assert!(f.code == exit::DENIED && f.message.contains("UnknownCA"));
+
+        let broken = Status::from_error(Box::new(io::Error::from(io::ErrorKind::BrokenPipe)));
+        let f = transport_failure(&broken, "h:1").unwrap();
+        assert!(f.code == exit::UNAVAILABLE && f.message.contains("connection to h:1 was lost"));
+
+        let late = Status::deadline_exceeded("took too long");
+        let f = transport_failure(&late, "h:1").unwrap();
+        assert!(f.code == exit::UNAVAILABLE && f.message.contains("within 30 s"));
+
+        // A plain answer from the server is not a transport problem.
+        assert!(transport_failure(&Status::not_found("x"), "h:1").is_none());
+        assert!(transport_failure(&Status::unavailable("sealed"), "h:1").is_none());
+    }
+
+    #[test]
+    fn an_old_server_is_refused() {
+        let mut meta = MetadataMap::new();
+        assert!(check_server_revision(&meta).is_ok());
+        meta.insert(HEADER_API_REVISION, MetadataValue::from_static("1"));
+        assert!(check_server_revision(&meta).is_ok());
+        meta.insert(HEADER_API_REVISION, MetadataValue::from_static("0"));
+        let f = check_server_revision(&meta).unwrap_err();
+        assert!(f.code == exit::INCOMPATIBLE);
+        assert!(f.message.contains("API revision 0"));
+        meta.insert(HEADER_API_REVISION, MetadataValue::from_static("junk"));
+        assert!(check_server_revision(&meta).is_ok());
+    }
+
+    #[test]
+    fn the_interceptor_adds_both_headers() {
+        let request = Headers.call(Request::new(())).unwrap();
+        assert!(request.metadata().get(HEADER_API_REVISION).unwrap() == "1");
+        assert!(
+            request.metadata().get(HEADER_CLIENT_VERSION).unwrap() == env!("CARGO_PKG_VERSION")
+        );
+    }
+}
