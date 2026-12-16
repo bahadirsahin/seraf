@@ -1,6 +1,6 @@
 # 7. Admin UI with askama and htmx, reachable only through an SSH tunnel
 
-- Status: Accepted
+- Status: Accepted (amended by [ADR 0020](0020-admin-ui-and-operator-authentication.md))
 - Date: 2026-12-15
 
 ## Context
