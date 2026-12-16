@@ -280,10 +280,13 @@ fn bind_listeners(wanted: u16) -> Result<(TcpListener, Option<TcpListener>), Str
 }
 
 /// The failure for an ssh that ended: its own exit code, or 1 when a signal ended it.
+/// A failure carrying ssh's own exit code. Always non-zero: ssh ending with 0 before the
+/// tunnel was ready, or ending by a signal, is reported as `exit::ERROR`.
 fn ssh_failure(status: ExitStatus, message: String) -> Failure {
     let code = status
         .code()
         .and_then(|c| u8::try_from(c).ok())
+        .filter(|&c| c != 0)
         .unwrap_or(exit::ERROR);
     Failure::new(code, message)
 }
@@ -471,6 +474,26 @@ pub fn run(args: &UiArgs, out: &mut dyn Output, err: &mut dyn Write) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_status(raw: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(raw)
+    }
+
+    #[test]
+    fn ssh_failure_passes_through_ssh_exit_codes() {
+        // Wait statuses: exit code in the high byte.
+        assert_eq!(ssh_failure(wait_status(255 << 8), String::new()).code, 255);
+        assert_eq!(ssh_failure(wait_status(1 << 8), String::new()).code, 1);
+    }
+
+    #[test]
+    fn ssh_failure_is_never_success() {
+        // ssh exiting 0 before the tunnel was ready is still a failure.
+        assert_eq!(ssh_failure(wait_status(0), String::new()).code, exit::ERROR);
+        // Killed by a signal (SIGKILL): no exit code.
+        assert_eq!(ssh_failure(wait_status(9), String::new()).code, exit::ERROR);
+    }
 
     #[test]
     fn host_accepts_common_forms() {
