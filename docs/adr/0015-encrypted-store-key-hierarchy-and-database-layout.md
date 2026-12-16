@@ -1,6 +1,6 @@
 # 15. Encrypted store: key hierarchy, sealing and database layout
 
-- Status: Accepted (amends ADR 0005); recovery key added by [ADR 0016](0016-recovery-key-for-the-encrypted-store.md)
+- Status: Accepted (amends ADR 0005); recovery key added by [ADR 0016](0016-recovery-key-for-the-encrypted-store.md); scope names updated by [ADR 0017](0017-ci-neutral-variables-scopes-and-platform-presets.md)
 - Date: 2026-12-16
 
 ## Context
@@ -58,7 +58,7 @@ Encrypted value, version 1 (93 + n bytes for an n-byte value):
 
 Context of a variable value:
 
-    lp8("variable") | scope (u8: 1 workspace, 2 repository, 3 deployment)
+    lp8("variable") | scope (u8: 1 global, 2 repository, 3 environment)
     | repository_id (u64, 0 if none) | environment_id (u64, 0 if none)
     | lp8(repository_slug, empty if none) | lp8(environment_name, empty if none)
     | secured (u8: 0 or 1) | version (u32) | lp8(name)

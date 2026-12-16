@@ -63,39 +63,39 @@ impl EnvironmentId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// Visible to every repository and environment.
-    Workspace,
+    Global,
     /// Visible to one repository.
     Repository(RepositoryId),
     /// Visible to one repository in one environment.
-    Deployment(EnvironmentId),
+    Environment(EnvironmentId),
 }
 
 impl Target {
     fn scope(&self) -> Scope {
         match self {
-            Self::Workspace => Scope::Workspace,
+            Self::Global => Scope::Global,
             Self::Repository(_) => Scope::Repository,
-            Self::Deployment(_) => Scope::Deployment,
+            Self::Environment(_) => Scope::Environment,
         }
     }
 
     fn repository_id(&self) -> Option<i64> {
         match self {
-            Self::Workspace => None,
+            Self::Global => None,
             Self::Repository(r) => Some(r.id),
-            Self::Deployment(e) => Some(e.repository.id),
+            Self::Environment(e) => Some(e.repository.id),
         }
     }
 
     /// The names the caller addressed this target by; bound into the context.
     fn names(&self) -> Names {
         match self {
-            Self::Workspace => Names::none(),
+            Self::Global => Names::none(),
             Self::Repository(r) => Names {
                 repository: r.slug.as_str().to_owned(),
                 environment: String::new(),
             },
-            Self::Deployment(e) => Names {
+            Self::Environment(e) => Names {
                 repository: e.repository.slug.as_str().to_owned(),
                 environment: e.name.as_str().to_owned(),
             },
@@ -104,7 +104,7 @@ impl Target {
 
     fn environment_id(&self) -> Option<i64> {
         match self {
-            Self::Deployment(e) => Some(e.id),
+            Self::Environment(e) => Some(e.id),
             _ => None,
         }
     }
@@ -150,9 +150,9 @@ fn now() -> Result<i64, StoreError> {
 
 fn scope_from_tag(tag: i64) -> Result<Scope, StoreError> {
     match tag {
-        1 => Ok(Scope::Workspace),
+        1 => Ok(Scope::Global),
         2 => Ok(Scope::Repository),
-        3 => Ok(Scope::Deployment),
+        3 => Ok(Scope::Environment),
         _ => Err(StoreError::Integrity),
     }
 }
@@ -224,12 +224,12 @@ impl Names {
     /// The names the caller looked a winner of `scope` up by.
     fn for_lookup(scope: Scope, repo: &RepositorySlug, env: Option<&EnvironmentName>) -> Self {
         match scope {
-            Scope::Workspace => Self::none(),
+            Scope::Global => Self::none(),
             Scope::Repository => Self {
                 repository: repo.as_str().to_owned(),
                 environment: String::new(),
             },
-            Scope::Deployment => Self {
+            Scope::Environment => Self {
                 repository: repo.as_str().to_owned(),
                 environment: env.map_or_else(String::new, |e| e.as_str().to_owned()),
             },
@@ -255,12 +255,12 @@ fn verified_names(conn: &Connection, target: &Target) -> Result<Option<Names>, S
             .optional()?)
     };
     let stored = match target {
-        Target::Workspace => Some(Names::none()),
+        Target::Global => Some(Names::none()),
         Target::Repository(r) => slug(r)?.map(|repository| Names {
             repository,
             environment: String::new(),
         }),
-        Target::Deployment(e) => {
+        Target::Environment(e) => {
             let environment: Option<String> = conn
                 .query_row(
                     "SELECT name FROM environments WHERE id = ?1 AND repository_id = ?2",
@@ -668,10 +668,10 @@ impl Store {
     }
 
     /// Finds the variable `name` as seen from a repository and environment:
-    /// deployment beats repository beats workspace.
+    /// environment beats repository beats global.
     ///
-    /// An unknown repository sees only workspace variables; no environment
-    /// means no deployment variables. A secured winner is returned as is
+    /// An unknown repository sees only global variables; no environment
+    /// means no environment variables. A secured winner is returned as is
     /// (with `secured = true`).
     ///
     /// # Errors

@@ -13,8 +13,8 @@ use common::{edit, env, name, new_db, pass, query_i64, reopen, slug, val};
 use rusqlite::Connection;
 use seraf_store::{Store, StoreError, Target};
 
-/// Workspace `A`/`B` (plain), repository `web` with `R` and `S` (plain), and a
-/// secured deployment variable `D` (two versions). Returns the db path.
+/// Global `A`/`B` (plain), repository `web` with `R` and `S` (plain), and a
+/// secured environment variable `D` (two versions). Returns the db path.
 fn populated() -> (tempfile::TempDir, std::path::PathBuf) {
     let (dir, path) = new_db();
     let store = Store::open(&path).unwrap();
@@ -22,10 +22,10 @@ fn populated() -> (tempfile::TempDir, std::path::PathBuf) {
         .initialize(&pass(), &common::recovery(), common::params())
         .unwrap();
     store
-        .set_variable(&Target::Workspace, &name("A"), &val("value-a"), false)
+        .set_variable(&Target::Global, &name("A"), &val("value-a"), false)
         .unwrap();
     store
-        .set_variable(&Target::Workspace, &name("B"), &val("value-b"), false)
+        .set_variable(&Target::Global, &name("B"), &val("value-b"), false)
         .unwrap();
     let web = store.ensure_repository(&slug("web")).unwrap();
     store.ensure_repository(&slug("other")).unwrap();
@@ -46,7 +46,7 @@ fn populated() -> (tempfile::TempDir, std::path::PathBuf) {
         )
         .unwrap();
     let prod = store.ensure_environment(&web, &env("prod")).unwrap();
-    let dep = Target::Deployment(prod.clone());
+    let dep = Target::Environment(prod.clone());
     store
         .set_variable(&dep, &name("D"), &val("old-secret"), true)
         .unwrap();
@@ -94,7 +94,7 @@ fn web_targets(store: &Store) -> (Target, Target) {
     let prod = store.find_environment(&web, &env("prod")).unwrap().unwrap();
     (
         Target::Repository(web.clone()),
-        Target::Deployment(prod.clone()),
+        Target::Environment(prod.clone()),
     )
 }
 
@@ -132,12 +132,12 @@ fn swapping_blobs_between_two_variables_is_detected() {
     set_blob(&path, b, 1, &blob_a);
     let store = reopen(&path);
     assert!(is_integrity(store.get_variable(
-        &Target::Workspace,
+        &Target::Global,
         &name("A"),
         None
     )));
     assert!(is_integrity(store.get_variable(
-        &Target::Workspace,
+        &Target::Global,
         &name("B"),
         None
     )));
@@ -192,14 +192,14 @@ fn moving_a_row_to_another_repository_is_detected() {
 #[test]
 fn moving_a_row_to_another_scope_is_detected() {
     let (_dir, path) = populated();
-    // Repository variable becomes a workspace variable.
+    // Repository variable becomes a global variable.
     edit(
         &path,
         "UPDATE variables SET scope = 1, repository_id = NULL WHERE name = 'R'",
     );
     let store = reopen(&path);
     assert!(is_integrity(store.get_variable(
-        &Target::Workspace,
+        &Target::Global,
         &name("R"),
         None
     )));
@@ -232,7 +232,7 @@ fn setting_the_secured_flag_is_detected_too() {
     edit(&path, "UPDATE variables SET secured = 1 WHERE name = 'A'");
     let store = reopen(&path);
     assert!(is_integrity(store.get_variable(
-        &Target::Workspace,
+        &Target::Global,
         &name("A"),
         None
     )));
@@ -247,7 +247,7 @@ fn renaming_a_variable_is_detected() {
     );
     let store = reopen(&path);
     assert!(is_integrity(store.get_variable(
-        &Target::Workspace,
+        &Target::Global,
         &name("RENAMED"),
         None
     )));
@@ -261,7 +261,7 @@ fn an_invalid_name_in_the_database_is_an_integrity_error() {
         "UPDATE variables SET name = 'not-a-name' WHERE name = 'A'",
     );
     let store = reopen(&path);
-    assert!(is_integrity(store.list_variables(&Target::Workspace)));
+    assert!(is_integrity(store.list_variables(&Target::Global)));
     assert!(is_integrity(store.resolve_all(&slug("web"), None, true)));
 }
 
@@ -275,12 +275,12 @@ fn a_truncated_or_garbage_blob_is_an_integrity_error() {
     set_blob(&path, b, 1, b"short");
     let store = reopen(&path);
     assert!(is_integrity(store.get_variable(
-        &Target::Workspace,
+        &Target::Global,
         &name("A"),
         None
     )));
     assert!(is_integrity(store.get_variable(
-        &Target::Workspace,
+        &Target::Global,
         &name("B"),
         None
     )));
@@ -296,7 +296,7 @@ fn flipping_any_byte_of_a_stored_blob_is_detected() {
         bad[i] ^= 0x01;
         set_blob(&path, a, 1, &bad);
         let store = reopen(&path);
-        let r = store.get_variable(&Target::Workspace, &name("A"), None);
+        let r = store.get_variable(&Target::Global, &name("A"), None);
         assert!(
             matches!(
                 r,
@@ -333,7 +333,7 @@ fn deleting_rows_is_not_detected_either() {
     let store = reopen(&path);
     assert!(
         store
-            .get_variable(&Target::Workspace, &name("B"), None)
+            .get_variable(&Target::Global, &name("B"), None)
             .unwrap()
             .is_none()
     );
@@ -363,7 +363,7 @@ fn two_of_each() -> (tempfile::TempDir, std::path::PathBuf) {
     }
     for env_name in ["prod", "staging"] {
         let e = store.ensure_environment(&web, &env(env_name)).unwrap();
-        let dep = Target::Deployment(e);
+        let dep = Target::Environment(e);
         store
             .set_variable(&dep, &name("E"), &val(&format!("e-{env_name}")), false)
             .unwrap();
@@ -399,7 +399,7 @@ fn swapping_two_environment_names_is_detected() {
     assert!(is_integrity(store.resolve_all(&web, Some(&prod), false)));
     // A target obtained by name after the swap points at the other row.
     let repo = store.find_repository(&web).unwrap().unwrap();
-    let target = Target::Deployment(store.find_environment(&repo, &prod).unwrap().unwrap());
+    let target = Target::Environment(store.find_environment(&repo, &prod).unwrap().unwrap());
     assert!(is_integrity(store.get_variable(&target, &name("D"), None)));
     assert!(is_integrity(store.get_variable(&target, &name("E"), None)));
 }
@@ -437,16 +437,16 @@ fn a_missing_current_version_of_a_secured_winner_fails_closed() {
             )
             .unwrap();
         store
-            .set_variable(&Target::Deployment(prod), &name("D"), &val("secret"), true)
+            .set_variable(&Target::Environment(prod), &name("D"), &val("secret"), true)
             .unwrap();
     }
-    let deployment_d = query_i64(
+    let environment_d = query_i64(
         &path,
         "SELECT id FROM variables WHERE name = 'D' AND scope = 3",
     );
     edit(
         &path,
-        &format!("DELETE FROM variable_versions WHERE variable_id = {deployment_d}"),
+        &format!("DELETE FROM variable_versions WHERE variable_id = {environment_d}"),
     );
     let store = reopen(&path);
     let (web, prod, d) = (slug("web"), env("prod"), name("D"));
@@ -533,7 +533,7 @@ fn targets_whose_names_disagree_with_the_database_are_integrity_errors() {
         let store = reopen(&path);
         let web = store.find_repository(&slug("web")).unwrap().unwrap();
         let prod = store.find_environment(&web, &env("prod")).unwrap().unwrap();
-        (Target::Repository(web), Target::Deployment(prod))
+        (Target::Repository(web), Target::Environment(prod))
     };
     // Schema intact: only the names change.
     edit(

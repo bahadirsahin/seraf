@@ -25,7 +25,7 @@ seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh
 
 - **`serafd`**: one container with the database, the gRPC API for runners and the admin UI. Values are encrypted at rest (AES-256-GCM, envelope encryption) and the server starts **sealed** until an operator unseals it.
 - **`seraf`**: a static CLI for runners. Each runner authenticates with its own client certificate.
-- **Variables** work like Bitbucket Pipelines variables: flat names such as `CRED_1`, workspace, repository and deployment scopes, and a *secured* flag for credentials. Plain configuration values live next to secrets.
+- **Variables** have flat names such as `CRED_1`, global, repository and environment scopes, and a *secured* flag for credentials. Plain configuration values live next to secrets.
 - **Admin UI** is reachable only through an SSH tunnel. Admin users are created from inside the container, never from the UI, and must use TOTP.
 
 ## Project layout

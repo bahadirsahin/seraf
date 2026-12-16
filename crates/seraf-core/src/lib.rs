@@ -145,16 +145,16 @@ impl std::error::Error for NameError {}
 /// Where a variable is defined, from least to most specific.
 ///
 /// When the same name exists in several scopes, the most specific one wins:
-/// [`Scope::Deployment`] > [`Scope::Repository`] > [`Scope::Workspace`].
+/// [`Scope::Environment`] > [`Scope::Repository`] > [`Scope::Global`].
 /// The derived ordering follows this precedence, so `max()` picks the winner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Scope {
     /// Visible to every repository and environment.
-    Workspace,
+    Global,
     /// Visible to one repository, in all of its environments.
     Repository,
-    /// Visible to one repository in one deployment environment.
-    Deployment,
+    /// Visible to one repository in one environment.
+    Environment,
 }
 
 /// Maximum length of a repository slug, in bytes.
@@ -305,7 +305,7 @@ identifier! {
 }
 
 identifier! {
-    /// A validated deployment environment name, such as `production`.
+    /// A validated environment name, such as `production`.
     ///
     /// Same character rules as [`RepositorySlug`], at most
     /// [`MAX_ENVIRONMENT_LEN`] bytes.
@@ -485,9 +485,9 @@ mod tests {
 
     #[test]
     fn most_specific_scope_wins() {
-        let scopes = [Scope::Repository, Scope::Deployment, Scope::Workspace];
-        assert_eq!(scopes.into_iter().max(), Some(Scope::Deployment));
-        assert!(Scope::Repository > Scope::Workspace);
+        let scopes = [Scope::Repository, Scope::Environment, Scope::Global];
+        assert_eq!(scopes.into_iter().max(), Some(Scope::Environment));
+        assert!(Scope::Repository > Scope::Global);
     }
 
     #[test]
