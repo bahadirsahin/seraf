@@ -1,6 +1,6 @@
 # 10. A CLI for runners; secrets stay out of argv and files
 
-- Status: Accepted
+- Status: Accepted (amended by [ADR 0019](0019-runner-api-and-identities.md))
 - Date: 2026-12-15
 
 ## Context
