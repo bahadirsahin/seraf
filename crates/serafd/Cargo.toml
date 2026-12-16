@@ -8,5 +8,20 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+seraf-store.workspace = true
+clap.workspace = true
+nix.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# Tests need the weak KDF parameters.
+seraf-store = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -22,6 +22,10 @@ subtle = "2.6.1"
 thiserror = "2.0.21"
 unicode-normalization = "0.1.26"
 zeroize = "1.9.2"
+nix = { version = "0.32.0", default-features = false, features = ["fs", "process", "resource", "signal", "socket", "term", "user"] }
+clap = { version = "4.6.10", features = ["derive"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
 proptest = "1.12.0"
 tempfile = "3.27.0"
 

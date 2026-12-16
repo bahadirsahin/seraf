@@ -39,6 +39,7 @@ seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh
 | `crates/seraf-proto` | gRPC API (`proto/seraf/v1`) |
 | `docker` | Container image (`Dockerfile`), see [docs/container.md](docs/container.md) |
 | `scripts` | Helper scripts (image build, commit check) |
+| `docs/operations.md` | Running `serafd`: init, unseal, status, exit codes |
 | `docs/adr` | Architecture decision records |
 
 ## Development
