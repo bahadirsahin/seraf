@@ -214,6 +214,7 @@ cmd_deploy() {
     local env_names="${SERAF_SERVER_NAMES:-}" part
     if [ -n "$env_names" ]; then
         case "$env_names" in
+            *[[:cntrl:]]*) die "SERAF_SERVER_NAMES contains a newline or another control character" ;;
             ,* | *, | *,,*) die "SERAF_SERVER_NAMES has an empty element: '$env_names'" ;;
         esac
         local -a parts

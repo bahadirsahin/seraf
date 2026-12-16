@@ -99,6 +99,10 @@ for bad in 'a b' '*.example.org' '-bad.example' 'x;rm -rf /' '$(id)' "$long_labe
 done
 if SERAF_SERVER_NAMES='a,,b' PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy >/dev/null 2>&1; then fail "empty element in SERAF_SERVER_NAMES accepted"; fi
 if PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example --privileged >/dev/null 2>&1; then fail "deploy accepted an unknown option"; fi
+if SERAF_SERVER_NAMES=$'a.example\nb.example' PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy >/dev/null 2>&1; then fail "newline in SERAF_SERVER_NAMES accepted"; fi
+if PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name >/dev/null 2>&1; then fail "deploy accepted --server-name without a value"; fi
+if PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name= >/dev/null 2>&1; then fail "deploy accepted an empty --server-name="; fi
+[ ! -e "$work/fd-ok/calls" ] || fail "docker ran for an invalid server-name input"
 
 # install-cli with a fake curl that serves FILES_DIR.
 fake() { # fake DIR SOURCE_DIR
