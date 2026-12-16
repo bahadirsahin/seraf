@@ -118,7 +118,16 @@ CI jobs: "Dockerfile lint (hadolint)", "Container image (ubuntu-26.04)" and "Con
 
 - **Base images:** Dependabot (docker ecosystem, `/docker`).
 - **Rust builder:** change it together with `rust-toolchain.toml`, in the same pull request. The build fails if they differ.
-- **BuildKit:** pinned in `scripts/image.sh`.
+- **BuildKit:** pinned in `scripts/image.sh` (`mirror.gcr.io/moby/buildkit`).
+- **cargo-deny:** official release binary, pinned with a SHA-256 (from the release's `.sha256` file) in the `deny` jobs of `ci.yml`, `scheduled.yml` and (once it exists) `release.yml`. Dependabot does not bump it: change the version and checksum in all three together.
 - **hadolint and trivy:** pinned in `.github/workflows/ci.yml` with a SHA-256. Take the checksum from the release's checksums file. For trivy, also run `cosign verify-blob` on the checksums file with its Sigstore bundle.
 - **cargo-auditable:** an `ARG` in the Dockerfile.
-- **Docker Hub 429 errors:** use a mirror with the same digest, for example `public.ecr.aws/docker/library/rust`.
+- **Docker Hub 429 errors:** CI does not pull from Docker Hub. The builder and BuildKit images come from `mirror.gcr.io` (Google's pull-through cache of Docker Hub) with the same digests.
+
+## 8. Bumping the builder images
+
+Dependabot's docker ecosystem cannot bump `mirror.gcr.io/library/rust`: the mirror has no tag listing. Do it by hand:
+
+1. Find the new tag and its index digest on Docker Hub (`docker buildx imagetools inspect docker.io/library/rust:<tag>`).
+2. Check that the mirror serves the same digest: `docker buildx imagetools inspect mirror.gcr.io/library/rust:<tag>@sha256:<digest>`.
+3. Update `FROM` in `docker/Dockerfile` (with `rust-toolchain.toml`) and, for BuildKit, `BUILDKIT_IMAGE` in `scripts/image.sh`. Keep the tag and the digest.

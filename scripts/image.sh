@@ -12,7 +12,7 @@
 set -euo pipefail
 
 # BuildKit for every build, pinned by multi-arch index digest. Update both lines together.
-BUILDKIT_IMAGE="docker.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
+BUILDKIT_IMAGE="mirror.gcr.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
 BUILDER="serafd-buildkit-v0.35.2"
 
 fail() { echo "image.sh: $*" >&2; exit 1; }
