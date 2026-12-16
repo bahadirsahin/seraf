@@ -20,9 +20,9 @@ mod variables;
 
 pub use access::{
     AccessError, AccessStatus, AuthFailure, CaKey, CaRecord, CaState, CertificateState, DenyReason,
-    IdentityInfo, IdentityStatus, IntegrityReport, NewCertificate, Pattern, PresentedCertificate,
-    Principal, PrincipalStatus, ProtectedEnvironmentInfo, ResetOutcome, Rule, RuleChange, RuleInfo,
-    StoredTokenRecord, Table, TokenKey, TokenRefusal, TokenVerifier,
+    IdentityInfo, IdentityStatus, IntegrityReport, NewCertificate, PERSONAL_LIFETIME_SECS, Pattern,
+    PresentedCertificate, Principal, PrincipalStatus, ProtectedEnvironmentInfo, ResetOutcome, Rule,
+    RuleChange, RuleInfo, StoredTokenRecord, Table, TokenKey, TokenRefusal, TokenVerifier,
 };
 pub use audit::{AuditEvent, AuditOutcome};
 pub use auth::AuthStore;

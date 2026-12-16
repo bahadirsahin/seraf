@@ -517,8 +517,8 @@ fn report_text(report: &IntegrityReport) -> String {
     );
     if !report.failed_rows.is_empty() {
         let _ = writeln!(out, "rows that failed their check:");
-        for (i, (table, key)) in report.failed_rows.iter().enumerate().take(MAX_REPORT_ROWS) {
-            let _ = writeln!(out, "  {} {key}", table.name());
+        for (i, (table, row_id)) in report.failed_rows.iter().enumerate().take(MAX_REPORT_ROWS) {
+            let _ = writeln!(out, "  {} {row_id}", table.name());
             if let Some(detail) = report.failed_details.get(i) {
                 let _ = writeln!(out, "    {detail}");
             }

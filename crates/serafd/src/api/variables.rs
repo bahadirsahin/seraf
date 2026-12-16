@@ -103,7 +103,7 @@ fn wire_variable(found: &seraf_store::Variable) -> Variable {
     }
 }
 
-fn peer_addr<T>(request: &Request<T>) -> Result<std::net::SocketAddr, ApiError> {
+pub(super) fn peer_addr<T>(request: &Request<T>) -> Result<std::net::SocketAddr, ApiError> {
     request
         .extensions()
         .get::<PeerInfo>()

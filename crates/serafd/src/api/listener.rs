@@ -70,7 +70,7 @@ pub struct BudgetSlot {
 
 /// The address that a source is counted under: IPv4-mapped addresses as IPv4, and an
 /// IPv6 address as its /56, the smallest block that a site is usually given.
-fn source_of(ip: IpAddr) -> IpAddr {
+pub(super) fn source_of(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let mut octets = v6.octets();

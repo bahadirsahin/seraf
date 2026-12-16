@@ -1,6 +1,7 @@
-//! `IdentityService`: the caller's own identity. `GetStatus` reports it; `Renew` and
-//! `Unenroll` arrive with a later change and answer "not supported yet" until then.
+//! `IdentityService`: the caller's own identity. `GetStatus` reports it, `Renew` replaces
+//! its certificate and `Unenroll` revokes it (ADR 0018 and 0019).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use seraf_core::IdentityKind;
@@ -10,11 +11,16 @@ use seraf_proto::v1::{
     UnenrollRequest, UnenrollResponse,
 };
 use seraf_proto::{API_REVISION, v1};
-use seraf_store::{CertificateState as StoredState, Pattern, Principal, Rule};
+use seraf_store::{CertificateState as StoredState, Pattern, Principal, Rule, Store};
 use tonic::{Request, Response, Status};
+use tracing::{info, warn};
 
 use super::Shared;
 use super::errors::ApiError;
+use super::listener::PeerInfo;
+use super::pki::{self, CaSet};
+use super::variables::peer_addr;
+use crate::ca;
 
 /// The service.
 pub struct Identities {
@@ -36,6 +42,14 @@ pub(super) fn principal_of<T>(request: &Request<T>) -> Result<Principal, ApiErro
         .get::<Principal>()
         .cloned()
         .ok_or_else(|| ApiError::internal("handler", &"a request without a principal"))
+}
+
+/// The wire form of an identity kind.
+pub(super) const fn wire_kind(kind: IdentityKind) -> v1::IdentityKind {
+    match kind {
+        IdentityKind::Runner => v1::IdentityKind::Runner,
+        IdentityKind::Personal => v1::IdentityKind::Personal,
+    }
 }
 
 fn pattern<T: AsRef<str>>(p: &Pattern<T>) -> &str {
@@ -84,10 +98,7 @@ impl IdentityService for Identities {
             .await
             .map_err(|e| e.to_status())?
             .map_err(|e| ApiError::from_access(&e, "GetStatus", &who, None).to_status())?;
-        let kind = match status.kind {
-            IdentityKind::Runner => v1::IdentityKind::Runner,
-            IdentityKind::Personal => v1::IdentityKind::Personal,
-        };
+        let kind = wire_kind(status.kind);
         let state = match status.certificate_state {
             StoredState::Current => CertificateState::Current,
             StoredState::Previous => CertificateState::Previous,
@@ -112,15 +123,121 @@ impl IdentityService for Identities {
 
     async fn renew(
         &self,
-        _request: Request<RenewRequest>,
+        request: Request<RenewRequest>,
     ) -> Result<Response<RenewResponse>, Status> {
-        Err(ApiError::NotAvailable.to_status())
+        self.renew_call(request).await.map_err(|e| e.to_status())
     }
 
     async fn unenroll(
         &self,
-        _request: Request<UnenrollRequest>,
+        request: Request<UnenrollRequest>,
     ) -> Result<Response<UnenrollResponse>, Status> {
-        Err(ApiError::NotAvailable.to_status())
+        self.unenroll_call(request).await.map_err(|e| e.to_status())
     }
+}
+
+impl Identities {
+    async fn renew_call(
+        &self,
+        request: Request<RenewRequest>,
+    ) -> Result<Response<RenewResponse>, ApiError> {
+        let principal = principal_of(&request)?;
+        let peer = peer_addr(&request)?;
+        // The limit comes before anything is checked or signed: a retry loop from the
+        // previous certificate would otherwise sign and record a certificate per call.
+        let now = std::time::Instant::now();
+        if !self.shared.renew_rate.take(principal.identity(), now) {
+            if self.shared.rate_log.check(now).is_some() {
+                warn!(
+                    "identity {} asked from {peer} to renew too often ({} an hour, at most {} at once): if this machine is not meant to renew this often, its credentials may be copied; revoke it with `serafd identity revoke {}`",
+                    principal.name(),
+                    super::ratelimit::RENEWS_PER_HOUR,
+                    super::ratelimit::RENEW_BURST,
+                    principal.name()
+                );
+            }
+            return Err(ApiError::RenewRateLimited);
+        }
+        // The certificate that was presented, to compare its key with the new one.
+        let presented = request
+            .extensions()
+            .get::<PeerInfo>()
+            .and_then(|p| p.client_cert.clone())
+            .ok_or_else(|| ApiError::internal("Renew", &"a request without a certificate"))?;
+        let csr = request.into_inner().csr;
+        let ca = self
+            .shared
+            .ca
+            .clone()
+            .ok_or_else(|| ApiError::internal("Renew", &"no CA is loaded"))?;
+        let store = Arc::clone(&self.shared.store);
+        let response = self
+            .shared
+            .blocking(move || renew_now(&store, &ca, &principal, &presented, &csr, peer))
+            .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn unenroll_call(
+        &self,
+        request: Request<UnenrollRequest>,
+    ) -> Result<Response<UnenrollResponse>, ApiError> {
+        let principal = principal_of(&request)?;
+        let peer = peer_addr(&request)?;
+        let store = Arc::clone(&self.shared.store);
+        let who = principal.name().to_string();
+        self.shared
+            .blocking(move || store.unenroll(&principal, ca::now_secs(), peer))
+            .await?
+            .map_err(|e| ApiError::from_access(&e, "Unenroll", &who, None))?;
+        info!("identity {who} unenrolled itself from {peer}: its certificates are revoked");
+        Ok(Response::new(UnenrollResponse {}))
+    }
+}
+
+/// A renewal, on a blocking thread: the request, the same-key check, the cap, the new
+/// certificate and its record. The store decides whether the presented certificate may
+/// renew (current, or previous within its grace period).
+fn renew_now(
+    store: &Store,
+    ca: &CaSet,
+    principal: &Principal,
+    presented: &rustls_pki_types::CertificateDer<'_>,
+    csr_der: &[u8],
+    peer: SocketAddr,
+) -> Result<RenewResponse, ApiError> {
+    let now = ca::now_secs();
+    let who = principal.name().to_string();
+    let csr = pki::verify_csr(csr_der)?;
+    match csr.has_same_key(presented) {
+        Ok(false) => {}
+        Ok(true) => {
+            warn!(
+                "identity {who} asked from {peer} to renew with the key of its current certificate: the client must make a new key; update seraf on that machine"
+            );
+            return Err(ApiError::SameKey);
+        }
+        Err(e) => return Err(ApiError::internal("Renew", &e)),
+    }
+    let cap = store
+        .renewal_cap(principal, now)
+        .map_err(|e| ApiError::from_access(&e, "Renew", &who, None))?;
+    let issued = pki::issue_client(
+        ca,
+        &csr,
+        (principal.identity(), principal.kind(), principal.name()),
+        cap,
+        now,
+    )?;
+    store
+        .record_renewal(principal, &issued.record, now, peer)
+        .map_err(|e| ApiError::from_access(&e, "Renew", &who, None))?;
+    info!(
+        "identity {who} renewed its certificate from {peer}: new certificate {} valid until {} UTC",
+        issued.certificate.serial,
+        seraf_core::format_utc(issued.record.not_after)
+    );
+    Ok(RenewResponse {
+        certificate: Some(pki::wire_certificate(ca, &issued)),
+    })
 }

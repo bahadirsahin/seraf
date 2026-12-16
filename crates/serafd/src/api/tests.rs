@@ -194,6 +194,8 @@ fn launch(
     );
     config.refresh_interval = Duration::from_millis(50);
     config.shutdown_grace = Duration::from_millis(500);
+    // Every test client comes from one address; the per-source limit has its own tests.
+    config.enroll_per_source = 1000;
     let ahead = Arc::clone(&skew);
     config.clock = Arc::new(move || {
         UnixTime::since_unix_epoch(Duration::from_secs(
@@ -2359,19 +2361,11 @@ async fn logs_and_messages_never_hold_a_value_or_a_token() {
         .await
         .unwrap_err();
     messages.push(status.message().to_owned());
-    // The other identity methods, for their messages.
+    // Renew, for its message (Unenroll succeeds, so it has no message).
     let mut identities = fx.identities(fx.channel(Some(&client)).await);
     messages.push(
         identities
             .renew(RenewRequest { csr: vec![] })
-            .await
-            .unwrap_err()
-            .message()
-            .to_owned(),
-    );
-    messages.push(
-        identities
-            .unenroll(UnenrollRequest {})
             .await
             .unwrap_err()
             .message()
@@ -2438,27 +2432,6 @@ async fn get_status_reports_rules_and_the_certificate() {
     assert!(status.api_revision == API_REVISION);
 }
 
-#[tokio::test]
-async fn renew_and_unenroll_are_not_available_yet() {
-    let fx = fixture();
-    let client = fx.runner("ci-1", &web_rules());
-    let mut identities = fx.identities(fx.channel(Some(&client)).await);
-    let status = identities
-        .renew(RenewRequest { csr: vec![] })
-        .await
-        .unwrap_err();
-    assert!(status.code() == Code::Unimplemented);
-    assert!(status.message() == ApiError::NotAvailable.message());
-    assert!(
-        identities
-            .unenroll(UnenrollRequest {})
-            .await
-            .unwrap_err()
-            .code()
-            == Code::Unimplemented
-    );
-}
-
 // ---------------------------------------------------------------------------
 // The TLS configuration itself
 // ---------------------------------------------------------------------------
@@ -2484,3 +2457,6 @@ fn the_logging_verifier_wraps_the_real_one_and_accepts_no_certificate() {
         super::verifier::LoggingClientVerifier::new(Arc::new(rustls::server::NoClientAuth), log);
     assert!(!verifier.offer_client_auth());
 }
+
+// Tests 54 to 59: enrollment, renewal and unenrolling.
+mod enroll;

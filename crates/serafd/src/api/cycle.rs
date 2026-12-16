@@ -252,10 +252,12 @@ async fn run(
     let (accepting, incoming) = spawn_accept(listener, acceptor, limits, &cut_rx, log);
     drop(cut_rx);
     let (stop_server, stop_signal) = oneshot::channel();
-    let shared = Arc::new(Shared::new(
-        Arc::clone(store),
-        Some(control.notifier.clone()),
-    ));
+    let ca = Arc::new(ca);
+    let shared = Arc::new(
+        Shared::new(Arc::clone(store), Some(control.notifier.clone()))
+            .with_ca(Arc::clone(&ca))
+            .with_enroll_per_source(config.enroll_per_source),
+    );
     let mut server = tokio::spawn(serve(shared, incoming, stop_signal));
     let mut refresh = interval_at(
         tokio::time::Instant::now() + config.refresh_interval,
