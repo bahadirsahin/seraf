@@ -41,8 +41,10 @@ docker run -d \
   --ulimit core=0 \
   -p 8443:8443 \
   -v serafd-data:/data \
-  "$IMAGE"
+  "$IMAGE" serve --server-name ci.example.org --server-name 10.0.0.7
 ```
+
+Runners check the server certificate against the name they connect to, so pass every DNS name and IP address they use as `--server-name NAME` (repeatable; a DNS name or an IP address). The image's default command is `serve`; adding the flags means writing `serve` out. `bash run.sh deploy` takes the same names from `--server-name` or `SERAF_SERVER_NAMES=name1,name2` (see [release](release.md)).
 
 | Flag | Why |
 |---|---|

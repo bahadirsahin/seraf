@@ -6,13 +6,16 @@
 # a "curl | sh" installer: download it together with SHA256SUMS and SHA256SUMS.sigstore.json, check it
 # with `cosign verify-blob` (see the release notes), read it, then run it.
 #
-#   run.sh deploy                 verify the image, pull it by digest, replace the container
+#   run.sh deploy [--server-name NAME]...  verify the image, pull it by digest, replace the container;
+#                                 NAME is a DNS name or IP address runners connect to (repeatable),
+#                                 or set SERAF_SERVER_NAMES=name1,name2 (both are merged)
 #   run.sh install-cli [--dest D] download the seraf CLI for this host, check its hash, install it
 #   run.sh verify                 do all the checks and change nothing
 #   run.sh version                print what this script is bound to
 #
 # Settings (all optional, validated): SERAF_REGISTRY (docker.io | ghcr.io), SERAF_CONTAINER_NAME,
-# SERAF_VOLUME, SERAF_PORT, SERAF_BIND (IPv4 address to publish on), SERAF_DEST (install-cli).
+# SERAF_VOLUME, SERAF_PORT, SERAF_BIND (IPv4 address to publish on), SERAF_DEST (install-cli),
+# SERAF_SERVER_NAMES (deploy: comma-separated server names, required unless --server-name is given).
 # Nothing here can skip a check, select another release or change the expected signer.
 set -euo pipefail
 
@@ -145,7 +148,93 @@ download_archive() {
     echo "$file"
 }
 
+# valid_ipv4 ADDR: dotted quad, octets 0-255, no leading zeros.
+valid_ipv4() {
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+    local o
+    for o in "${BASH_REMATCH[@]:1}"; do [ "$o" -le 255 ] || return 1; done
+}
+
+# valid_ipv6 ADDR: hex groups of 1-4 digits and colons, at most one "::", optionally ending in an
+# IPv4 quad. No brackets, no zone id.
+valid_ipv6() {
+    local a="$1" groups=0 g
+    [[ "$a" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
+    [[ "$a" != *:::* && "$a" != :[!:]* && "$a" != *[!:]: ]] || return 1
+    local tail="${a#*::}"
+    if [[ "$a" == *::* && "$tail" == *::* ]]; then return 1; fi
+    if [[ "$a" == *.* ]]; then
+        valid_ipv4 "${a##*:}" || return 1
+        groups=2
+        a="${a%"${a##*:}"}"   # keep the text up to and including the last ':'
+        [[ "$a" == *:: || "$a" != *: ]] || a="${a%:}"
+    fi
+    [[ "$a" != *.* ]] || return 1
+    local IFS=:
+    set -f
+    # shellcheck disable=SC2086 # intentional split of an allow-listed string on ':'
+    for g in $a; do
+        [ -n "$g" ] || continue
+        [[ "$g" =~ ^[0-9A-Fa-f]{1,4}$ ]] || { set +f; return 1; }
+        groups=$((groups + 1))
+    done
+    set +f
+    if [[ "$1" == *::* ]]; then [ "$groups" -le 7 ] || return 1; else [ "$groups" -eq 8 ] || return 1; fi
+}
+
+# valid_server_name NAME: allow-list that approximates rustls ServerName (an IP address or a DNS
+# name). Rejects wildcards, whitespace, brackets, zone ids, a trailing dot and anything else odd.
+valid_server_name() {
+    local n="$1" last
+    [ -n "$n" ] && [ "${#n}" -le 253 ] || return 1
+    if [[ "$n" == *:* ]]; then valid_ipv6 "$n"; return; fi
+    if [[ "$n" =~ ^[0-9.]+$ ]] && valid_ipv4 "$n"; then return 0; fi
+    # DNS name: labels of 1-63 [A-Za-z0-9-], not starting or ending with '-'. No trailing dot
+    # (rustls accepts one and strips it; we refuse it so the name is exactly what the certificate gets).
+    [[ "$n" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]] || return 1
+    # rustls refuses a final label that is all digits or a hex number (looks like an IP address).
+    last="${n##*.}"
+    [[ "$last" =~ ^[0-9]+$ ]] && return 1
+    [[ "$last" =~ ^0[xX][0-9A-Fa-f]*$ ]] && return 1
+    return 0
+}
+
+# add_server_name NAME: validate, then append to server_names unless already present.
+add_server_name() {
+    local n="$1" have
+    valid_server_name "$n" || die "invalid server name '$n': use a DNS name (letters, digits, '-', '.') or an IP address; no wildcards, spaces, brackets or trailing dot"
+    for have in ${server_names[@]+"${server_names[@]}"}; do
+        [ "$have" = "$n" ] && return 0
+    done
+    server_names+=("$n")
+}
+
 cmd_deploy() {
+    local -a server_names=()
+    local env_names="${SERAF_SERVER_NAMES:-}" part
+    if [ -n "$env_names" ]; then
+        case "$env_names" in
+            *[[:cntrl:]]*) die "SERAF_SERVER_NAMES contains a newline or another control character" ;;
+            ,* | *, | *,,*) die "SERAF_SERVER_NAMES has an empty element: '$env_names'" ;;
+        esac
+        local -a parts
+        IFS=, read -r -a parts <<<"$env_names"
+        for part in "${parts[@]}"; do add_server_name "$part"; done
+    fi
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --server-name) [ $# -ge 2 ] || die "--server-name needs a name"; add_server_name "$2"; shift 2 ;;
+            --server-name=*) add_server_name "${1#--server-name=}"; shift ;;
+            *) die "unknown option '$1' (deploy takes --server-name NAME)" ;;
+        esac
+    done
+    if [ "${#server_names[@]}" -eq 0 ]; then
+        die "deploy needs at least one server name: runners check the server certificate against the name they connect to. List every DNS name and IP address they use, for example:
+  SERAF_SERVER_NAMES=ci.example.org,10.0.0.7 ./run.sh deploy
+  ./run.sh deploy --server-name ci.example.org"
+    fi
+    local -a name_args=()
+    for part in "${server_names[@]}"; do name_args+=(--server-name "$part"); done
     need docker "Install Docker Engine."
     need curl "Install curl."
     check_cosign
@@ -171,7 +260,7 @@ cmd_deploy() {
         --ulimit core=0 \
         -p "$bind$port:8443" \
         -v "$volume:/data" \
-        "$image_ref" >/dev/null
+        "$image_ref" serve "${name_args[@]}" >/dev/null
     echo "started $container from $image_ref"
     echo "next: docker exec -it $container /serafd unseal"
 }
@@ -215,9 +304,9 @@ cmd_verify() {
 }
 
 case "${1:-}" in
-    deploy) [ $# -eq 1 ] || die "deploy takes no arguments"; cmd_deploy ;;
+    deploy) shift; cmd_deploy "$@" ;;
     install-cli) shift; cmd_install_cli "$@" ;;
     verify) [ $# -eq 1 ] || die "verify takes no arguments"; cmd_verify ;;
     version) echo "seraf $RELEASE_VERSION commit $RELEASE_COMMIT image $IMAGE_DIGEST" ;;
-    *) echo "usage: run.sh deploy | install-cli [--dest DIR] | verify | version" >&2; exit 2 ;;
+    *) echo "usage: run.sh deploy [--server-name NAME]... | install-cli [--dest DIR] | verify | version" >&2; exit 2 ;;
 esac
