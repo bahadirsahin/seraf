@@ -29,7 +29,7 @@ fn setup(key: &RecoveryKey) -> (tempfile::TempDir, std::path::PathBuf) {
     store.initialize(&pass(), key, params()).unwrap();
     store
         .set_variable(
-            &Target::Workspace,
+            &Target::Global,
             &name("LOG_LEVEL"),
             &common::val("info"),
             false,
@@ -47,7 +47,7 @@ fn sealed(path: &Path) -> Store {
 
 fn level(store: &Store) -> String {
     store
-        .get_variable(&Target::Workspace, &name("LOG_LEVEL"), None)
+        .get_variable(&Target::Global, &name("LOG_LEVEL"), None)
         .unwrap()
         .unwrap()
         .value
@@ -522,7 +522,7 @@ fn an_m1_database_migrates_and_gets_its_first_recovery_key_by_rotation() {
         RecoveryOutcome::Unsealed
     );
     let value = store
-        .get_variable(&Target::Workspace, &name("LOG_LEVEL"), None)
+        .get_variable(&Target::Global, &name("LOG_LEVEL"), None)
         .unwrap()
         .unwrap();
     assert_eq!(value.value.expose_secret(), "info");

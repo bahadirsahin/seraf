@@ -7,7 +7,7 @@ package seraf.v1;
 // grants on the server, not by the repository/environment it asks for.
 service VariableService {
   // Returns one variable, after applying scope precedence
-  // (deployment > repository > workspace).
+  // (environment > repository > global).
   rpc GetVariable(GetVariableRequest) returns (GetVariableResponse);
 
   // Returns every variable visible for a repository and environment,
@@ -18,9 +18,9 @@ service VariableService {
 // Where a variable is defined.
 enum Scope {
   SCOPE_UNSPECIFIED = 0;
-  SCOPE_WORKSPACE = 1;
+  SCOPE_GLOBAL = 1;
   SCOPE_REPOSITORY = 2;
-  SCOPE_DEPLOYMENT = 3;
+  SCOPE_ENVIRONMENT = 3;
 }
 
 message Variable {
@@ -38,8 +38,8 @@ message Variable {
 
 message GetVariableRequest {
   string repository = 1;
-  // Deployment environment, e.g. "Production". Empty means no environment:
-  // only repository and workspace variables are visible.
+  // Environment, e.g. "Production". Empty means no environment:
+  // only repository and global variables are visible.
   string environment = 2;
   string name = 3;
   // Specific version to read; unset means the current version.

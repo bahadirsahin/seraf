@@ -364,7 +364,7 @@ mod tests {
     fn ctx_bytes(secured: bool, version: u32, name: &str) -> Vec<u8> {
         let n = VariableName::new(name).unwrap();
         variable_context(&VariableContext {
-            scope: Scope::Deployment,
+            scope: Scope::Environment,
             repository_id: 5,
             environment_id: 9,
             repository_slug: "web",
@@ -635,7 +635,7 @@ mod tests {
         let name = VariableName::new("TOKEN").unwrap();
         let other_name = VariableName::new("TOKEN2").unwrap();
         let base = VariableContext {
-            scope: Scope::Deployment,
+            scope: Scope::Environment,
             repository_id: 5,
             environment_id: 9,
             repository_slug: "web",
@@ -656,7 +656,7 @@ mod tests {
             ..base
         }));
         assert!(!opens(&VariableContext {
-            scope: Scope::Workspace,
+            scope: Scope::Global,
             ..base
         }));
         assert!(!opens(&VariableContext {
@@ -746,7 +746,7 @@ mod tests {
             version in any::<u32>(),
             name in "[A-Za-z_][A-Za-z0-9_]{0,127}",
         ) {
-            let scope = match scope { 0 => Scope::Workspace, 1 => Scope::Repository, _ => Scope::Deployment };
+            let scope = match scope { 0 => Scope::Global, 1 => Scope::Repository, _ => Scope::Environment };
             let name = VariableName::new(name).unwrap();
             let ctx = variable_context(&VariableContext {
                 scope, repository_id: repo, environment_id: env, repository_slug: "web", environment_name: "prod", secured, version, name: &name,

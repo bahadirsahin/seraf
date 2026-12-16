@@ -101,9 +101,9 @@ fn populate(store: &Store) {
             )
             .unwrap();
     };
-    set(&Target::Workspace, "LOG_LEVEL", "info", false);
+    set(&Target::Global, "LOG_LEVEL", "info", false);
     set(&Target::Repository(web.clone()), "DB_USER", "app", false);
-    let dep = Target::Deployment(production.clone());
+    let dep = Target::Environment(production.clone());
     set(&dep, "DB_PASSWORD", "old-secret", true);
     set(&dep, "DB_PASSWORD", "s3cr3t-ş", true);
 }
@@ -206,13 +206,13 @@ fn the_v1_fixture_opens_unseals_and_decrypts() {
         .unwrap();
 
     let level = store
-        .get_variable(&Target::Workspace, &name("LOG_LEVEL"), None)
+        .get_variable(&Target::Global, &name("LOG_LEVEL"), None)
         .unwrap()
         .unwrap();
     assert_eq!(level.value.expose_secret(), "info");
     assert_eq!(
         (level.scope, level.secured, level.version),
-        (Scope::Workspace, false, 1)
+        (Scope::Global, false, 1)
     );
 
     let user = store
@@ -222,7 +222,7 @@ fn the_v1_fixture_opens_unseals_and_decrypts() {
     assert_eq!(user.value.expose_secret(), "app");
     assert_eq!(user.scope, Scope::Repository);
 
-    let dep = Target::Deployment(production.clone());
+    let dep = Target::Environment(production.clone());
     for (version, expected) in [(1, "old-secret"), (2, "s3cr3t-ş")] {
         let got = store
             .get_variable(&dep, &name("DB_PASSWORD"), Some(version))
@@ -231,7 +231,7 @@ fn the_v1_fixture_opens_unseals_and_decrypts() {
         assert_eq!(got.value.expose_secret(), expected);
         assert_eq!(
             (got.scope, got.secured, got.version),
-            (Scope::Deployment, true, version)
+            (Scope::Environment, true, version)
         );
     }
     let current = store
@@ -281,9 +281,9 @@ fn check_sample_data(store: &Store) {
         .find_environment(&web, &env("production"))
         .unwrap()
         .unwrap();
-    let dep = Target::Deployment(production);
+    let dep = Target::Environment(production);
     let level = store
-        .get_variable(&Target::Workspace, &name("LOG_LEVEL"), None)
+        .get_variable(&Target::Global, &name("LOG_LEVEL"), None)
         .unwrap()
         .unwrap();
     assert_eq!(level.value.expose_secret(), "info");

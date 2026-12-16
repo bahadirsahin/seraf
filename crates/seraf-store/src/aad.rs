@@ -26,12 +26,12 @@ fn put_lp8(out: &mut Vec<u8>, x: &[u8]) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Scope tag: 1 workspace, 2 repository, 3 deployment. Explicit, never `as u8`.
+/// Scope tag: 1 global, 2 repository, 3 environment. Explicit, never `as u8`.
 pub(crate) const fn scope_tag(scope: Scope) -> u8 {
     match scope {
-        Scope::Workspace => 1,
+        Scope::Global => 1,
         Scope::Repository => 2,
-        Scope::Deployment => 3,
+        Scope::Environment => 3,
     }
 }
 
@@ -132,7 +132,7 @@ mod tests {
     fn variable_context_bytes_are_exact() {
         let n = name("DB_PASSWORD");
         let ctx = variable_context(&VariableContext {
-            scope: Scope::Deployment,
+            scope: Scope::Environment,
             repository_id: 0x0102_0304_0506_0708,
             environment_id: 0x1112_1314_1516_1718,
             repository_slug: "acme/api",
@@ -162,7 +162,7 @@ mod tests {
     fn empty_slug_and_environment_are_a_zero_length_byte() {
         let n = name("A");
         let ctx = variable_context(&VariableContext {
-            scope: Scope::Workspace,
+            scope: Scope::Global,
             repository_id: 0,
             environment_id: 0,
             repository_slug: "",
@@ -185,9 +185,9 @@ mod tests {
 
     #[test]
     fn scope_tags_are_fixed() {
-        assert_eq!(scope_tag(Scope::Workspace), 1);
+        assert_eq!(scope_tag(Scope::Global), 1);
         assert_eq!(scope_tag(Scope::Repository), 2);
-        assert_eq!(scope_tag(Scope::Deployment), 3);
+        assert_eq!(scope_tag(Scope::Environment), 3);
     }
 
     #[test]

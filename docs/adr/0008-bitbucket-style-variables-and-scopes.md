@@ -1,6 +1,6 @@
 # 8. Bitbucket-style variables and scopes
 
-- Status: Accepted
+- Status: Superseded by [ADR 0017](0017-ci-neutral-variables-scopes-and-platform-presets.md)
 - Date: 2026-12-15
 
 ## Context

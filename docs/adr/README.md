@@ -11,12 +11,13 @@ Each file records one decision: the context, what was decided and what follows f
 | [0005](0005-envelope-encryption-sealed-on-start-unsealed-from-the-container.md) | Envelope encryption; sealed on start, unsealed from the container | Accepted (amended by 0015) |
 | [0006](0006-admin-users-are-created-only-from-inside-the-container.md) | Admin users are created only from inside the container | Accepted |
 | [0007](0007-admin-ui-with-askama-and-htmx-reachable-only-through-an-ssh-tunnel.md) | Admin UI with askama and htmx, reachable only through an SSH tunnel | Accepted |
-| [0008](0008-bitbucket-style-variables-and-scopes.md) | Bitbucket-style variables and scopes | Accepted |
+| [0008](0008-bitbucket-style-variables-and-scopes.md) | Bitbucket-style variables and scopes | Superseded by 0017 |
 | [0009](0009-runner-enrollment-with-one-time-tokens.md) | Runner enrollment with one-time tokens | Accepted |
 | [0010](0010-a-cli-for-runners-secrets-stay-out-of-argv-and-files.md) | A CLI for runners; secrets stay out of argv and files | Accepted |
 | [0011](0011-distribution-and-signing.md) | Distribution and signing | Accepted |
 | [0012](0012-repository-practices.md) | Repository practices | Accepted |
 | [0013](0013-release-tags-are-created-locally-and-signed.md) | Release tags are created locally and signed | Accepted |
 | [0014](0014-container-image-build.md) | Container image build: native per-architecture builds on Alpine | Accepted |
-| [0015](0015-encrypted-store-key-hierarchy-and-database-layout.md) | Encrypted store: key hierarchy, sealing and database layout | Accepted (amended by 0016) |
+| [0015](0015-encrypted-store-key-hierarchy-and-database-layout.md) | Encrypted store: key hierarchy, sealing and database layout | Accepted (amended by 0016 and 0017) |
 | [0016](0016-recovery-key-for-the-encrypted-store.md) | Recovery key for the encrypted store | Accepted |
+| [0017](0017-ci-neutral-variables-scopes-and-platform-presets.md) | CI-neutral variables, scopes and platform presets | Accepted |

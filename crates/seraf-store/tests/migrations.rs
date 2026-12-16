@@ -147,7 +147,7 @@ fn schema_enforces_scope_shape_and_foreign_keys() {
     drop(Store::open(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
     conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-    // Workspace variable with a repository is invalid.
+    // Global variable with a repository is invalid.
     conn.execute(
         "INSERT INTO repositories (id, slug, created_at) VALUES (1, 'r', 0)",
         [],
