@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn unreachable_daemon_is_4_except_for_health() {
         let down = ClientError::NotRunning("x".into());
-        let other = ClientError::ServerUidMismatch(1);
+        let other = ClientError::ServerUidMismatch;
         assert_eq!(exit_code_for_error(Kind::Status, &down), 4);
         assert_eq!(exit_code_for_error(Kind::Unseal, &down), 4);
         assert_eq!(exit_code_for_error(Kind::Health, &down), 1);

@@ -37,8 +37,8 @@ pub enum ClientError {
     #[error("serafd is not running (no answer on {0})")]
     NotRunning(String),
     /// The socket's owner is not our user, so nothing is sent to it.
-    #[error("the control socket is served by another user (uid {0}); refusing to talk to it")]
-    ServerUidMismatch(u32),
+    #[error("the control socket is served by another user; refusing to talk to it")]
+    ServerUidMismatch,
     /// The answer was malformed.
     #[error("bad answer from serafd: {0}")]
     Protocol(#[from] ProtocolError),
@@ -77,7 +77,7 @@ pub fn call_with(
     })?;
     let server = peer_cred(&stream).map_err(ClientError::Io)?;
     if !is_authorized(&server, own_euid()) {
-        return Err(ClientError::ServerUidMismatch(server.uid));
+        return Err(ClientError::ServerUidMismatch);
     }
     stream
         .set_write_timeout(Some(timeouts.write))
