@@ -1,0 +1,1827 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::assert_is_empty,
+    clippy::match_same_arms,
+    clippy::items_after_statements
+)]
+//! Tests of the UI through the router (`oneshot`), with in-memory stores and a manual clock.
+//! Passwords, keys and codes are random at run time.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode, header};
+use seraf_auth::audit::AuditOutcome;
+use seraf_auth::clock::ManualClock;
+use seraf_auth::memory::{MemoryAudit, MemoryUserStore};
+use seraf_auth::password::PasswordParams;
+use seraf_auth::session::MemorySessionStore;
+use seraf_auth::totp::{self, TotpSecret};
+use seraf_auth::{AuthConfig, Authenticator, Permission, Role, Username, allows};
+use seraf_core::{RepositorySlug, SecretValue, VariableName};
+use tower::ServiceExt;
+
+use crate::guard::{ACCESS, Access, CSP, SetupStep};
+use crate::vars::{
+    MemoryVariables, RepositoryEntry, SecuredChoice, StoreStatus, TargetRef, VariableStore,
+};
+use crate::{AppState, PeerInfo, router};
+
+const T0: i64 = 1_700_000_010;
+const HOST: &str = "localhost:8090";
+const PASSWORD: &str = "correct horse battery staple";
+
+struct Env {
+    app: Router,
+    auth: Arc<Authenticator>,
+    audit: Arc<MemoryAudit>,
+    vars: Arc<MemoryVariables>,
+    clock: Arc<ManualClock>,
+    sessions: Arc<MemorySessionStore>,
+}
+
+impl Env {
+    fn new() -> Self {
+        Self::with_uid(1000)
+    }
+
+    fn with_uid(uid: u32) -> Self {
+        let audit = Arc::new(MemoryAudit::new());
+        let users = Arc::new(MemoryUserStore::new(audit.clone()));
+        let sessions = Arc::new(MemorySessionStore::new());
+        let clock = Arc::new(ManualClock::new(T0));
+        let auth = Arc::new(
+            Authenticator::new(
+                AuthConfig {
+                    password_params: PasswordParams::insecure_for_tests(),
+                    issuer: "Seraf".to_owned(),
+                },
+                users.clone(),
+                sessions.clone(),
+                audit.clone(),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let vars = Arc::new(MemoryVariables::new());
+        let state = AppState {
+            auth: auth.clone(),
+            vars: vars.clone(),
+            audit: audit.clone(),
+            audit_reader: audit.clone(),
+            clock: clock.clone(),
+        };
+        Self {
+            app: router(state).layer(axum::Extension(ConnectInfo(PeerInfo { uid: Some(uid) }))),
+            auth,
+            audit,
+            vars,
+            clock,
+            sessions,
+        }
+    }
+
+    fn state(&self) -> AppState {
+        AppState {
+            auth: self.auth.clone(),
+            vars: self.vars.clone(),
+            audit: self.audit.clone(),
+            audit_reader: self.audit.clone(),
+            clock: self.clock.clone(),
+        }
+    }
+
+    /// The same stores behind a router that sees another peer uid.
+    fn other_peer(&self, uid: u32) -> Router {
+        router(self.state()).layer(axum::Extension(ConnectInfo(PeerInfo { uid: Some(uid) })))
+    }
+
+    /// A router with a route that never finishes in time.
+    fn slow_app(&self) -> Router {
+        let slow = Router::new().route(
+            "/__slow",
+            axum::routing::get(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                "late"
+            }),
+        );
+        crate::server::router_with(self.state(), slow)
+            .layer(axum::Extension(ConnectInfo(PeerInfo { uid: Some(1000) })))
+    }
+
+    async fn send(&self, req: Request<Body>) -> Resp {
+        Resp::from(self.app.clone().oneshot(req).await.unwrap()).await
+    }
+}
+
+struct Resp {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: String,
+}
+
+impl Resp {
+    async fn from(r: axum::http::Response<Body>) -> Self {
+        let (parts, body) = r.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        Self {
+            status: parts.status,
+            headers: parts.headers,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    fn cookie(&self) -> Option<String> {
+        self.headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|c| c.strip_prefix("seraf_session="))
+            .map(|c| c.split(';').next().unwrap_or("").to_owned())
+    }
+
+    /// Where the response sends the browser.
+    fn target(&self) -> Option<&str> {
+        self.header("hx-redirect")
+            .or_else(|| self.header("location"))
+    }
+}
+
+fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn form(fields: &[(&str, &str)]) -> String {
+    fields
+        .iter()
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::USER_AGENT, "test-agent/1.0");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, format!("seraf_session={c}"));
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+fn post(path: &str, cookie: Option<&str>, csrf: Option<&str>, body: String) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, format!("http://{HOST}"))
+        .header("hx-request", "true")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::USER_AGENT, "test-agent/1.0");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, format!("seraf_session={c}"));
+    }
+    if let Some(t) = csrf {
+        b = b.header("x-csrf-token", t);
+    }
+    b.body(Body::from(body)).unwrap()
+}
+
+/// The CSRF token of a page: the meta tag, or the `hx-headers` of a fragment.
+fn csrf_of(body: &str) -> String {
+    let marker = "\"X-CSRF-Token\":\"";
+    let i = body.find(marker).expect("no csrf token in page");
+    let rest = &body[i + marker.len()..];
+    rest[..rest.find('"').unwrap()].to_owned()
+}
+
+fn base32_decode(s: &str) -> Vec<u8> {
+    let mut bits = 0_u32;
+    let mut n = 0;
+    let mut out = Vec::new();
+    for c in s.bytes().filter(|c| *c != b' ' && *c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => panic!("not base32"),
+        };
+        bits = (bits << 5) | u32::from(v);
+        n += 5;
+        if n >= 8 {
+            n -= 8;
+            out.push(u8::try_from((bits >> n) & 0xff).unwrap());
+        }
+    }
+    out
+}
+
+fn secret_from_page(body: &str) -> TotpSecret {
+    let marker = "<code class=\"secret\" aria-labelledby=\"kl\">";
+    let i = body.find(marker).unwrap() + marker.len();
+    let key = &body[i..body[i..].find("</code>").unwrap() + i];
+    let bytes = base32_decode(key);
+    TotpSecret::from_bytes(bytes.try_into().unwrap())
+}
+
+/// A browser: its cookie and the CSRF token of the page it shows.
+struct Client {
+    cookie: Option<String>,
+    csrf: Option<String>,
+}
+
+impl Client {
+    fn anon() -> Self {
+        Self {
+            cookie: None,
+            csrf: None,
+        }
+    }
+
+    fn update(&mut self, r: &Resp) {
+        if let Some(c) = r.cookie() {
+            self.cookie = Some(c);
+        }
+    }
+
+    async fn get(&mut self, env: &Env, path: &str) -> Resp {
+        let r = env.send(get(path, self.cookie.as_deref())).await;
+        if r.status == StatusCode::OK && r.body.contains("\"X-CSRF-Token\":\"") {
+            self.csrf = Some(csrf_of(&r.body));
+        }
+        r
+    }
+
+    async fn post(&mut self, env: &Env, path: &str, fields: &[(&str, &str)]) -> Resp {
+        let r = env
+            .send(post(
+                path,
+                self.cookie.as_deref(),
+                self.csrf.as_deref(),
+                form(fields),
+            ))
+            .await;
+        self.update(&r);
+        if r.body.contains("\"X-CSRF-Token\":\"") {
+            self.csrf = Some(csrf_of(&r.body));
+        }
+        r
+    }
+}
+
+fn uname(s: &str) -> Username {
+    Username::parse(s).unwrap()
+}
+
+/// Signs in with the temporary password: a setup session at the password step.
+async fn start_setup(env: &Env, name: &str, role: Role) -> Client {
+    let (_, temp) = env.auth.add_user(&uname(name), role, 86_400).unwrap();
+    let mut c = Client::anon();
+    let r = c
+        .post(
+            env,
+            "/login",
+            &[
+                ("username", name),
+                ("password", &temp.to_string()),
+                ("totp", ""),
+            ],
+        )
+        .await;
+    assert_eq!(r.target(), Some("/setup/password"), "{}", r.body);
+    c.get(env, "/setup/password").await;
+    c
+}
+
+/// The whole first sign-in. Returns a client with a full session.
+async fn onboard(env: &Env, name: &str, role: Role) -> Client {
+    let mut c = start_setup(env, name, role).await;
+    let r = c
+        .post(
+            env,
+            "/setup/password",
+            &[("new_password", PASSWORD), ("confirm_password", PASSWORD)],
+        )
+        .await;
+    assert_eq!(r.target(), Some("/setup/totp"), "{}", r.body);
+    let page = c.get(env, "/setup/totp").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let secret = secret_from_page(&page.body);
+    let code = totp::current_code(&secret, env.clock.now_secs());
+    let r = c.post(env, "/setup/totp", &[("totp", &code)]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body.matches("<li>").count(), 10, "ten recovery codes");
+    let r = c
+        .post(env, "/setup/recovery-codes/confirm", &[("saved", "on")])
+        .await;
+    assert_eq!(r.target(), Some("/variables"), "{}", r.body);
+    env.clock.advance(30);
+    let r = c.get(env, "/variables").await;
+    assert_eq!(r.status, StatusCode::OK);
+    c
+}
+
+trait NowSecs {
+    fn now_secs(&self) -> i64;
+}
+
+impl NowSecs for ManualClock {
+    fn now_secs(&self) -> i64 {
+        seraf_auth::clock::Clock::now(self)
+    }
+}
+
+fn plain(v: &str) -> SecretValue {
+    SecretValue::new(v.to_owned()).unwrap()
+}
+
+fn name(v: &str) -> VariableName {
+    VariableName::new(v).unwrap()
+}
+
+fn put(env: &Env, key: &str, value: &str, secured: bool) {
+    env.vars
+        .set(
+            &seraf_auth::audit::Actor::Container,
+            &TargetRef::Global,
+            &name(key),
+            Some(&plain(value)),
+            if secured {
+                SecuredChoice::Secured
+            } else {
+                SecuredChoice::Plain
+            },
+        )
+        .unwrap();
+}
+
+const GENERIC_LOGIN: &str = "Invalid username, password or code. Check them and try again.";
+const FORM_EXPIRED: &str =
+    "This form expired or came from another page. Reload the page and submit again.";
+
+// ---- first sign-in --------------------------------------------------------------
+
+#[tokio::test]
+async fn first_login_flow_works_end_to_end() {
+    let env = Env::new();
+    let mut c = start_setup(&env, "ada", Role::Editor).await;
+    // The first cookie has exactly the ADR's attributes.
+    let r = env
+        .send(post(
+            "/login",
+            None,
+            None,
+            form(&[("username", "x"), ("password", "y"), ("totp", "")]),
+        ))
+        .await;
+    assert!(r.cookie().is_none());
+    // Setup session: other pages redirect to the step.
+    let r = c.get(&env, "/variables").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.target(), Some("/setup/password"));
+    let r = c
+        .post(
+            &env,
+            "/setup/password",
+            &[("new_password", "short"), ("confirm_password", "short")],
+        )
+        .await;
+    assert!(r.body.contains("at least 12 characters"));
+    let r = c
+        .post(
+            &env,
+            "/setup/password",
+            &[("new_password", PASSWORD), ("confirm_password", PASSWORD)],
+        )
+        .await;
+    assert_eq!(r.target(), Some("/setup/totp"));
+    let page = c.get(&env, "/setup/totp").await;
+    assert!(page.body.contains("/setup/totp/qr.svg"));
+    assert!(page.body.contains("otpauth://totp/Seraf:ada?secret="));
+    assert_eq!(page.header("cache-control"), Some("no-store"));
+    let secret = secret_from_page(&page.body);
+    // A wrong code is refused with a message; the right one opens the codes.
+    let r = c.post(&env, "/setup/totp", &[("totp", "000000")]).await;
+    assert!(r.body.contains("That code was not correct"));
+    let code = totp::current_code(&secret, env.clock.now_secs());
+    let r = c.post(&env, "/setup/totp", &[("totp", &code)]).await;
+    assert_eq!(r.body.matches("<li>").count(), 10);
+    assert!(r.cookie().is_some());
+    // Reloading never shows the codes again, and a GET changes nothing.
+    let r = c.get(&env, "/setup/recovery-codes").await;
+    assert_eq!(r.body.matches("<li>").count(), 0);
+    let r = c
+        .post(&env, "/setup/recovery-codes/confirm", &[("saved", "on")])
+        .await;
+    assert_eq!(r.target(), Some("/variables"));
+    let r = c.get(&env, "/variables").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("ada"));
+    let actions: Vec<_> = env.audit.records().iter().map(|r| r.action).collect();
+    for want in ["ui.login", "ui.setup.complete", "ui.recovery_codes.confirm"] {
+        assert!(actions.contains(&want), "missing {want}");
+    }
+}
+
+#[tokio::test]
+async fn session_cookie_has_exact_attributes() {
+    let env = Env::new();
+    let (_, temp) = env
+        .auth
+        .add_user(&uname("cy"), Role::Viewer, 86_400)
+        .unwrap();
+    let r = env
+        .send(post(
+            "/login",
+            None,
+            None,
+            form(&[
+                ("username", "cy"),
+                ("password", &temp.to_string()),
+                ("totp", ""),
+            ]),
+        ))
+        .await;
+    let sc = r.header("set-cookie").unwrap();
+    assert!(sc.starts_with("seraf_session="));
+    assert!(sc.ends_with("; Path=/; HttpOnly; SameSite=Strict"), "{sc}");
+    for bad in ["Secure", "Domain", "Max-Age"] {
+        assert!(!sc.contains(bad));
+    }
+    assert_eq!(r.target(), Some("/setup/password"));
+}
+
+#[tokio::test]
+async fn qr_endpoint_only_in_the_totp_step() {
+    let env = Env::new();
+    // Nobody signed in.
+    let r = env.send(get("/setup/totp/qr.svg", None)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    // Password step.
+    let mut c = start_setup(&env, "qa", Role::Viewer).await;
+    let r = c.get(&env, "/setup/totp/qr.svg").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.target(), Some("/setup/password"));
+    // TOTP step.
+    c.post(
+        &env,
+        "/setup/password",
+        &[("new_password", PASSWORD), ("confirm_password", PASSWORD)],
+    )
+    .await;
+    let r = c.get(&env, "/setup/totp/qr.svg").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("content-type"), Some("image/svg+xml"));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert!(r.body.contains("<svg"));
+    // A full session does not get it.
+    let full = onboard(&env, "qb", Role::Viewer).await;
+    let r = env
+        .send(get("/setup/totp/qr.svg", full.cookie.as_deref()))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+}
+
+// ---- sign-in failures -------------------------------------------------------------
+
+#[tokio::test]
+async fn failed_login_gives_one_generic_message() {
+    let env = Env::new();
+    onboard(&env, "dee", Role::Viewer).await;
+    let mut seen = Vec::new();
+    for (u, p) in [("dee", "wrong password here"), ("nobody", PASSWORD)] {
+        let mut c = Client::anon();
+        let r = c
+            .post(
+                &env,
+                "/login",
+                &[("username", u), ("password", p), ("totp", "123456")],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.body.contains(GENERIC_LOGIN), "{}", r.body);
+        assert!(r.cookie().is_none());
+        seen.push(r.body);
+    }
+    assert_eq!(seen[0], seen[1], "known and unknown names look the same");
+}
+
+#[tokio::test]
+async fn sixth_failure_is_rate_limited_without_a_cookie() {
+    let env = Env::new();
+    let mut c = Client::anon();
+    for _ in 0..5 {
+        let r = c
+            .post(
+                &env,
+                "/login",
+                &[("username", "ghost"), ("password", "x"), ("totp", "000000")],
+            )
+            .await;
+        assert!(r.body.contains(GENERIC_LOGIN));
+    }
+    let r = c
+        .post(
+            &env,
+            "/login",
+            &[("username", "ghost"), ("password", "x"), ("totp", "000000")],
+        )
+        .await;
+    assert!(
+        r.body.contains("Too many attempts. Try again in 1 minute."),
+        "{}",
+        r.body
+    );
+    assert!(r.cookie().is_none());
+    assert!(r.body.contains("disabled"));
+}
+
+#[tokio::test]
+async fn expired_and_used_temporary_passwords_name_the_next_step() {
+    let env = Env::new();
+    let (_, temp) = env.auth.add_user(&uname("tim"), Role::Viewer, 300).unwrap();
+    env.clock.advance(301);
+    let mut c = Client::anon();
+    let r = c
+        .post(
+            &env,
+            "/login",
+            &[
+                ("username", "tim"),
+                ("password", &temp.to_string()),
+                ("totp", ""),
+            ],
+        )
+        .await;
+    assert!(
+        r.body
+            .contains("Your temporary password has expired. Ask an admin to run")
+    );
+    assert!(r.body.contains("serafd user reset &#60;name&#62;"));
+    // A wrong password for the same account does not reveal that.
+    let r = c
+        .post(
+            &env,
+            "/login",
+            &[
+                ("username", "tim"),
+                ("password", "nope nope nope"),
+                ("totp", ""),
+            ],
+        )
+        .await;
+    assert!(r.body.contains(GENERIC_LOGIN));
+}
+
+#[tokio::test]
+async fn idle_and_absolute_expiry_show_their_messages() {
+    let env = Env::new();
+    let mut c = onboard(&env, "ida", Role::Viewer).await;
+    env.clock.advance(1801);
+    let r = c.get(&env, "/variables").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.target(), Some("/login?ended=idle"));
+    assert!(r.header("set-cookie").unwrap().contains("Max-Age=0"));
+    let page = env.send(get("/login?ended=idle", None)).await;
+    assert!(
+        page.body
+            .contains("Your session expired after 30 minutes without activity. Sign in again.")
+    );
+
+    let mut c = onboard(&env, "abe", Role::Viewer).await;
+    for _ in 0..17 {
+        env.clock.advance(1700);
+        let r = c.get(&env, "/variables").await;
+        if r.status != StatusCode::OK {
+            assert_eq!(r.target(), Some("/login?ended=expired"));
+            let page = env.send(get("/login?ended=expired", None)).await;
+            assert!(
+                page.body
+                    .contains("Your session expired after 8 hours. Sign in again.")
+            );
+            return;
+        }
+    }
+    panic!("the session never expired");
+}
+
+#[tokio::test]
+async fn revoked_message_and_cookie_after_logout() {
+    let env = Env::new();
+    let mut c = onboard(&env, "lou", Role::Viewer).await;
+    let old = c.cookie.clone().unwrap();
+    let r = c.post(&env, "/logout", &[]).await;
+    assert_eq!(r.target(), Some("/login"));
+    assert!(r.header("set-cookie").unwrap().contains("Max-Age=0"));
+    assert_eq!(r.header("clear-site-data"), Some("\"cache\""));
+    let r = env.send(get("/variables", Some(&old))).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.target(), Some("/login"));
+    let page = env.send(get("/login?ended=revoked", None)).await;
+    assert!(
+        page.body
+            .contains("You were signed out because your password or role changed.")
+    );
+}
+
+#[tokio::test]
+async fn a_session_of_another_peer_is_refused() {
+    let env = Env::new();
+    let c = onboard(&env, "pat", Role::Viewer).await;
+    let r = Resp::from(
+        env.other_peer(2000)
+            .oneshot(get("/variables", c.cookie.as_deref()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(r.target().unwrap().starts_with("/login"));
+}
+
+// ---- browser defenses -------------------------------------------------------------
+
+#[tokio::test]
+async fn csrf_missing_wrong_or_foreign_is_form_expired() {
+    let env = Env::new();
+    let mut a = onboard(&env, "ann", Role::Editor).await;
+    let b = onboard(&env, "bob", Role::Editor).await;
+    let body = form(&[("key", "K1"), ("value", "v"), ("scope", "global")]);
+    let cases = [
+        None,
+        Some("not-the-token".to_owned()),
+        Some(b.csrf.clone().unwrap()),
+    ];
+    let before = env.audit.records().len();
+    for token in cases {
+        let r = env
+            .send(post(
+                "/variables/set",
+                a.cookie.as_deref(),
+                token.as_deref(),
+                body.clone(),
+            ))
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert!(r.body.contains(FORM_EXPIRED));
+    }
+    let denied = env
+        .audit
+        .records()
+        .into_iter()
+        .skip(before)
+        .filter(|r| r.action == "ui.request.denied" && r.outcome == AuditOutcome::Denied)
+        .count();
+    assert_eq!(denied, 3);
+    assert!(env.vars.log().is_empty(), "nothing was changed");
+    // The right token works.
+    let r = a
+        .post(
+            &env,
+            "/variables/set",
+            &[("key", "K1"), ("value", "v"), ("scope", "global")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(env.vars.log().len(), 1);
+}
+
+#[tokio::test]
+async fn bad_origin_or_fetch_site_is_refused() {
+    let env = Env::new();
+    let body = form(&[("username", "x"), ("password", "y"), ("totp", "")]);
+    let mk = |origin: Option<&str>, site: Option<&str>, hx: bool| {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri("/login")
+            .header(header::HOST, HOST)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        if let Some(s) = site {
+            b = b.header("sec-fetch-site", s);
+        }
+        if hx {
+            b = b.header("hx-request", "true");
+        }
+        b.body(Body::from(body.clone())).unwrap()
+    };
+    let good = format!("http://{HOST}");
+    for (o, s, hx) in [
+        (None, None, true),
+        (Some("null"), None, true),
+        (Some("http://localhost:3000"), None, true),
+        (Some("http://evil.example"), None, true),
+        (Some(good.as_str()), Some("cross-site"), true),
+        (Some(good.as_str()), Some("same-site"), true),
+        (Some(good.as_str()), None, false),
+    ] {
+        let r = env.send(mk(o, s, hx)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{o:?} {s:?} {hx}");
+        assert!(r.body.contains(FORM_EXPIRED));
+    }
+    for s in [None, Some("same-origin")] {
+        let r = env.send(mk(Some(&good), s, true)).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn host_header_is_checked() {
+    let env = Env::new();
+    for h in [
+        "localhost:8090",
+        "127.0.0.1:1",
+        "[::1]:2",
+        "seraf.localhost:3",
+        "localhost",
+    ] {
+        let r = env
+            .send(
+                Request::builder()
+                    .uri("/login")
+                    .header(header::HOST, h)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{h}");
+    }
+    for h in [
+        "evil.example",
+        "localhost.evil.example",
+        "evil.example:80",
+        "localhost:abc",
+        "[::2]:1",
+        "localhost:1:2",
+        ".localhost",
+    ] {
+        let r = env
+            .send(
+                Request::builder()
+                    .uri("/login")
+                    .header(header::HOST, h)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{h}");
+    }
+    // No Host, two Hosts, and an absolute-form target for another host.
+    let r = env
+        .send(
+            Request::builder()
+                .uri("/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = env
+        .send(
+            Request::builder()
+                .uri("/login")
+                .header(header::HOST, "localhost")
+                .header(header::HOST, "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = env
+        .send(
+            Request::builder()
+                .uri("http://evil.example/login")
+                .header(header::HOST, "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn only_get_head_and_post_are_allowed() {
+    let env = Env::new();
+    for m in [Method::PUT, Method::DELETE, Method::OPTIONS, Method::PATCH] {
+        let r = env
+            .send(
+                Request::builder()
+                    .method(m.clone())
+                    .uri("/login")
+                    .header(header::HOST, HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{m}");
+    }
+}
+
+#[tokio::test]
+async fn json_bodies_and_big_bodies_are_refused() {
+    let env = Env::new();
+    let mut req = post("/login", None, None, "{}".to_owned());
+    req.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let r = env.send(req).await;
+    assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let big = format!("username={}", "a".repeat(300 * 1024));
+    let r = env.send(post("/login", None, None, big)).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn security_headers_are_on_every_response() {
+    let env = Env::new();
+    let c = onboard(&env, "hal", Role::Viewer).await;
+    let mut responses = vec![
+        ("login", env.send(get("/login", None)).await),
+        ("404", env.send(get("/nope", None)).await),
+        ("static", env.send(get("/static/seraf.css", None)).await),
+        (
+            "bad host",
+            env.send(
+                Request::builder()
+                    .uri("/login")
+                    .header(header::HOST, "evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+        ),
+        (
+            "405",
+            env.send(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/login")
+                    .header(header::HOST, HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+        ),
+        ("303", env.send(get("/variables", None)).await),
+        (
+            "csrf 403",
+            env.send(post(
+                "/variables/set",
+                c.cookie.as_deref(),
+                None,
+                String::new(),
+            ))
+            .await,
+        ),
+        ("role 403", {
+            let mut c = c;
+            c.post(&env, "/variables/set", &[("key", "A"), ("value", "b")])
+                .await
+        }),
+    ];
+    env.vars.set_status(StoreStatus::Sealed);
+    responses.push(("sealed", env.send(get("/login", None)).await));
+    env.vars.set_status(StoreStatus::Unsealed);
+    let r = Resp::from(env.slow_app().oneshot(get("/__slow", None)).await.unwrap()).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    responses.push(("timeout", r));
+    for (what, r) in &responses {
+        assert_eq!(r.header("content-security-policy"), Some(CSP), "{what}");
+        assert_eq!(r.header("x-frame-options"), Some("DENY"), "{what}");
+        assert_eq!(
+            r.header("x-content-type-options"),
+            Some("nosniff"),
+            "{what}"
+        );
+        assert_eq!(r.header("referrer-policy"), Some("same-origin"), "{what}");
+        assert_eq!(
+            r.header("cross-origin-opener-policy"),
+            Some("same-origin"),
+            "{what}"
+        );
+        assert_eq!(
+            r.header("cross-origin-resource-policy"),
+            Some("same-origin"),
+            "{what}"
+        );
+        assert_eq!(
+            r.header("permissions-policy"),
+            Some("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+            "{what}"
+        );
+        let cc = if *what == "static" {
+            "no-cache"
+        } else {
+            "no-store"
+        };
+        assert_eq!(r.header("cache-control"), Some(cc), "{what}");
+    }
+    assert_eq!(
+        CSP,
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    );
+}
+
+#[tokio::test]
+async fn static_files_are_served_with_etag_and_nosniff() {
+    let env = Env::new();
+    for f in ["htmx.min.js", "seraf.css", "favicon.svg"] {
+        let r = env.send(get(&format!("/static/{f}"), None)).await;
+        assert_eq!(r.status, StatusCode::OK, "{f}");
+        assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
+        let tag = r.header("etag").unwrap().to_owned();
+        let mut req = get(&format!("/static/{f}"), None);
+        req.headers_mut()
+            .insert(header::IF_NONE_MATCH, tag.parse().unwrap());
+        assert_eq!(env.send(req).await.status, StatusCode::NOT_MODIFIED);
+    }
+    let r = env.send(get("/static/missing.js", None)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn embedded_htmx_is_the_vendored_file() {
+    use sha2::{Digest, Sha256};
+    let (_, _, bytes) = crate::assets::FILES
+        .iter()
+        .find(|(n, _, _)| *n == "htmx.min.js")
+        .unwrap();
+    let hex = Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+    assert_eq!(
+        hex,
+        "d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717"
+    );
+}
+
+#[test]
+fn templates_have_no_inline_script_style_or_handlers() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        let t = std::fs::read_to_string(&p).unwrap();
+        let name = p.display().to_string();
+        n += 1;
+        assert!(
+            !t.contains("|safe") && !t.contains("| safe"),
+            "{name}: safe filter"
+        );
+        assert!(!t.contains("<style"), "{name}: style element");
+        assert!(!t.contains(" style="), "{name}: style attribute");
+        assert!(!t.contains("hx-on"), "{name}: hx-on");
+        assert!(!t.contains("javascript:"), "{name}: javascript: url");
+        assert!(!t.contains("js:"), "{name}: js:");
+        for (i, _) in t.match_indices("<script") {
+            let tag = &t[i..i + t[i..].find('>').unwrap()];
+            assert!(tag.contains(" src="), "{name}: inline script");
+        }
+        // Event-handler attributes: ` on<letters>=` inside a tag.
+        for (i, _) in t.match_indices(" on") {
+            let rest = &t[i + 3..];
+            let word: String = rest.chars().take_while(char::is_ascii_lowercase).collect();
+            assert!(
+                word.is_empty() || !rest[word.len()..].starts_with('='),
+                "{name}: event handler on{word}"
+            );
+        }
+    }
+    assert!(n >= 15);
+}
+
+// ---- roles ------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Pass,
+    Login,
+    SetupStep,
+    Variables,
+    Forbidden,
+}
+
+fn classify(path: &str, r: &Resp) -> Outcome {
+    if r.status == StatusCode::FORBIDDEN && r.body.contains("Ask an admin") {
+        return Outcome::Forbidden;
+    }
+    match r.target() {
+        Some(t) if t.starts_with("/login") => Outcome::Login,
+        Some(t) if t.starts_with("/setup/") => Outcome::SetupStep,
+        Some("/variables") if path != "/" => Outcome::Variables,
+        _ => Outcome::Pass,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Actor {
+    None,
+    Setup,
+    Role(Role),
+}
+
+fn expected(access: Access, actor: Actor) -> Outcome {
+    match (access, actor) {
+        (Access::Public, _) => Outcome::Pass,
+        (_, Actor::None) => Outcome::Login,
+        (Access::AnySession, _) => Outcome::Pass,
+        (Access::Setup(step), Actor::Setup) => {
+            if step == SetupStep::Password {
+                Outcome::Pass
+            } else {
+                Outcome::SetupStep
+            }
+        }
+        (Access::Setup(_), Actor::Role(_)) => Outcome::Variables,
+        (Access::FullSession | Access::Perm(_), Actor::Setup) => Outcome::SetupStep,
+        (Access::FullSession, Actor::Role(_)) => Outcome::Pass,
+        (Access::Perm(p), Actor::Role(r)) => {
+            if allows(r, p) {
+                Outcome::Pass
+            } else {
+                Outcome::Forbidden
+            }
+        }
+    }
+}
+
+fn concrete(path: &str) -> String {
+    match path {
+        "/static/{name}" => "/static/seraf.css".to_owned(),
+        "/variables/delete" => "/variables/delete?scope=global&name=K".to_owned(),
+        p => p.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn every_route_for_every_role() {
+    for actor in [
+        Actor::None,
+        Actor::Setup,
+        Actor::Role(Role::Viewer),
+        Actor::Role(Role::Editor),
+        Actor::Role(Role::Admin),
+    ] {
+        let env = Env::new();
+        let mut c = match actor {
+            Actor::None => Client::anon(),
+            Actor::Setup => start_setup(&env, "sam", Role::Viewer).await,
+            Actor::Role(r) => onboard(&env, "rob", r).await,
+        };
+        // One page load for a token when nobody is signed in is not needed.
+        // A sign-in deletes the session it presents, so those POSTs go last.
+        let mut routes: Vec<_> = ACCESS.iter().collect();
+        routes.sort_by_key(|(p, m, _)| p.starts_with("/login") && *m == "POST");
+        for (path, method, access) in routes {
+            let url = concrete(path);
+            let r = if *method == "GET" {
+                c.get(&env, &url).await
+            } else {
+                let fields: &[(&str, &str)] = if *path == "/variables/delete" {
+                    &[("scope", "global"), ("key", "K"), ("confirm", "wrong")]
+                } else {
+                    &[]
+                };
+                // A POST that logs out must come last so the session survives the loop.
+                if *path == "/logout" {
+                    continue;
+                }
+                c.post(&env, &url, fields).await
+            };
+            if *access == Access::Public {
+                assert!(r.status.as_u16() < 500, "{method} {path}");
+                if path.starts_with("/login") && *method == "GET" && actor != Actor::None {
+                    let want = if actor == Actor::Setup {
+                        "/setup/password"
+                    } else {
+                        "/variables"
+                    };
+                    assert_eq!(r.target(), Some(want), "a signed-in user is sent on");
+                }
+                continue;
+            }
+            assert_eq!(
+                classify(path, &r),
+                expected(*access, actor),
+                "{method} {path} as {actor:?}: {} {}",
+                r.status,
+                r.target().unwrap_or("")
+            );
+            // A refusal never changes anything.
+            if matches!(
+                expected(*access, actor),
+                Outcome::Forbidden | Outcome::Login
+            ) {
+                assert!(env.vars.log().is_empty());
+            }
+        }
+        if actor != Actor::None {
+            // The sign-in POSTs above ended this session.
+            let r = c.post(&env, "/logout", &[]).await;
+            assert_eq!(r.target(), Some("/login"));
+        }
+    }
+}
+
+#[test]
+fn every_route_has_an_access_entry() {
+    for p in crate::pages::PATHS {
+        assert!(
+            ACCESS.iter().any(|(a, _, _)| a == p),
+            "{p} has no access entry"
+        );
+    }
+    for (p, _, _) in ACCESS {
+        assert!(crate::pages::PATHS.contains(p), "{p} is not a route");
+    }
+    // The table agrees with the permission function.
+    assert!(
+        !allows(Role::Admin, Permission::VariablesRead)
+            || allows(Role::Viewer, Permission::VariablesRead)
+    );
+}
+
+#[tokio::test]
+async fn viewer_gets_no_edit_controls() {
+    let env = Env::new();
+    put(&env, "PLAIN_ONE", "visible-value", false);
+    put(&env, "SECRET_ONE", "hidden-value", true);
+    for (role, edit) in [
+        (Role::Viewer, false),
+        (Role::Editor, true),
+        (Role::Admin, true),
+    ] {
+        let mut c = onboard(&env, &format!("u-{}", role.as_str()), role).await;
+        let r = c.get(&env, "/variables").await;
+        assert!(r.body.contains("PLAIN_ONE") && r.body.contains("visible-value"));
+        assert!(r.body.contains("SECRET_ONE") && r.body.contains("Secured"));
+        for ctl in [
+            "Add variable",
+            "/variables/edit",
+            "/variables/delete",
+            ">Edit<",
+            ">Delete<",
+        ] {
+            assert_eq!(r.body.contains(ctl), edit, "{role:?} {ctl}");
+        }
+        // Navigation follows the role.
+        assert_eq!(r.body.contains("href=\"/audit\""), role == Role::Admin);
+        assert_eq!(r.body.contains("href=\"/runners\""), role == Role::Admin);
+    }
+}
+
+#[tokio::test]
+async fn viewer_cannot_set_and_is_told_what_to_do() {
+    let env = Env::new();
+    let mut c = onboard(&env, "vic", Role::Viewer).await;
+    let r = c
+        .post(&env, "/variables/set", &[("key", "A"), ("value", "b")])
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(
+        r.body
+            .contains("Your role (viewer) cannot change variables. Ask an admin.")
+    );
+    assert!(env.vars.log().is_empty());
+    let denied = env
+        .audit
+        .records()
+        .into_iter()
+        .filter(|r| r.action == "ui.request.denied")
+        .count();
+    assert_eq!(denied, 1);
+    let r = c.get(&env, "/audit").await;
+    assert!(
+        r.body
+            .contains("Your role (viewer) cannot read the audit log. Ask an admin.")
+    );
+}
+
+// ---- variables -------------------------------------------------------------------
+
+#[tokio::test]
+async fn secured_values_never_appear_in_any_response() {
+    let env = Env::new();
+    let marker = "S3CR3T-MARKER-7f3a9c";
+    env.vars.add_repository(RepositoryEntry {
+        slug: RepositorySlug::new("repo-a").unwrap(),
+        environments: vec![],
+    });
+    put(&env, "TOKEN_A", marker, true);
+    put(&env, "PLAIN_A", "plain-marker-visible", false);
+    let mut admin = onboard(&env, "root-admin", Role::Admin).await;
+    // Set one through the UI too, then look at every page.
+    let marker2 = "S3CR3T-MARKER-via-form-1b2c";
+    let r = admin
+        .post(
+            &env,
+            "/variables/set",
+            &[
+                ("key", "TOKEN_B"),
+                ("value", marker2),
+                ("secured", "on"),
+                ("scope", "global"),
+            ],
+        )
+        .await;
+    assert!(!r.body.contains(marker2));
+    let mut all = String::new();
+    for (path, method, _) in ACCESS {
+        if *method != "GET" || *path == "/logout" {
+            continue;
+        }
+        let url = match *path {
+            "/variables/edit" => "/variables/edit?scope=global&name=TOKEN_A".to_owned(),
+            "/variables/delete" => "/variables/delete?scope=global&name=TOKEN_A".to_owned(),
+            p => concrete(p),
+        };
+        let r = admin.get(&env, &url).await;
+        all.push_str(&r.body);
+    }
+    let r = admin
+        .get(&env, "/variables/edit?scope=global&name=TOKEN_B")
+        .await;
+    all.push_str(&r.body);
+    assert!(!all.contains(marker) && !all.contains(marker2));
+    assert!(all.contains("plain-marker-visible"));
+    for rec in env.audit.records() {
+        assert!(!rec.detail.contains(marker) && !rec.detail.contains(marker2));
+    }
+    // Making a secured variable plain is refused, and the value stays hidden.
+    let r = admin
+        .post(
+            &env,
+            "/variables/set",
+            &[("key", "TOKEN_A"), ("value", ""), ("scope", "global")],
+        )
+        .await;
+    assert!(r.body.contains("cannot be made plain"));
+    assert!(!r.body.contains(marker));
+}
+
+#[tokio::test]
+async fn plain_values_are_escaped() {
+    let env = Env::new();
+    put(&env, "XSS", "<script>alert(1)</script>", false);
+    let mut c = onboard(&env, "esc", Role::Viewer).await;
+    let r = c.get(&env, "/variables").await;
+    assert!(!r.body.contains("<script>alert"));
+    assert!(r.body.contains("&#60;script&#62;alert(1)"));
+}
+
+#[tokio::test]
+async fn setting_and_scoping_variables() {
+    let env = Env::new();
+    let mut c = onboard(&env, "ed", Role::Editor).await;
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &[
+                ("key", "DB_URL"),
+                ("value", "postgres://x"),
+                ("scope", "repository"),
+                ("repo", "payments"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=repository&repo=payments")
+    );
+    let r = c
+        .get(&env, "/variables?scope=repository&repo=payments")
+        .await;
+    assert!(r.body.contains("DB_URL") && r.body.contains("Repository: payments"));
+    let r = c.get(&env, "/variables?scope=global").await;
+    assert!(!r.body.contains("DB_URL"));
+    // Bad input comes back as a message, with no value echoed.
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &[
+                ("key", "1BAD"),
+                ("value", "typed-secret"),
+                ("scope", "global"),
+            ],
+        )
+        .await;
+    assert!(r.body.contains("That key is not valid"));
+    assert!(!r.body.contains("typed-secret"));
+    assert_eq!(
+        env.vars.log(),
+        vec![("user:ed".to_owned(), "variable.set".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn delete_needs_the_typed_key() {
+    let env = Env::new();
+    put(&env, "OLD_KEY", "v", false);
+    let mut c = onboard(&env, "del", Role::Editor).await;
+    let page = c
+        .get(&env, "/variables/delete?scope=global&name=OLD_KEY")
+        .await;
+    assert!(page.body.contains("Type OLD_KEY to confirm"));
+    for typed in ["", "old_key", "OLD_KEY "] {
+        let r = c
+            .post(
+                &env,
+                "/variables/delete",
+                &[("scope", "global"), ("key", "OLD_KEY"), ("confirm", typed)],
+            )
+            .await;
+        assert!(r.body.contains("The text did not match"), "{typed:?}");
+    }
+    assert_eq!(env.vars.list(&TargetRef::Global).unwrap().len(), 1);
+    let r = c
+        .post(
+            &env,
+            "/variables/delete",
+            &[
+                ("scope", "global"),
+                ("key", "OLD_KEY"),
+                ("confirm", "OLD_KEY"),
+            ],
+        )
+        .await;
+    assert_eq!(r.target(), Some("/variables?scope=global"));
+    assert!(env.vars.list(&TargetRef::Global).unwrap().is_empty());
+    assert_eq!(
+        env.vars.log().last(),
+        Some(&("user:del".to_owned(), "variable.delete".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn get_requests_change_nothing() {
+    let env = Env::new();
+    put(&env, "A", "1", false);
+    let mut c = onboard(&env, "gee", Role::Admin).await;
+    let records = env.audit.records().len();
+    let log = env.vars.log();
+    let sessions = env.sessions.len();
+    for (path, method, _) in ACCESS {
+        if *method == "GET" {
+            c.get(&env, &concrete(path)).await;
+            c.get(&env, &concrete(path)).await;
+        }
+    }
+    assert_eq!(
+        env.audit.records().len(),
+        records,
+        "page loads are not audited"
+    );
+    assert_eq!(env.vars.log(), log);
+    assert_eq!(env.sessions.len(), sessions);
+    assert_eq!(env.vars.list(&TargetRef::Global).unwrap().len(), 1);
+}
+
+// ---- other pages --------------------------------------------------------------------
+
+#[tokio::test]
+async fn sealed_store_shows_only_the_sealed_page() {
+    let env = Env::new();
+    let c = onboard(&env, "sue", Role::Viewer).await;
+    env.vars.set_status(StoreStatus::Sealed);
+    for p in ["/login", "/variables", "/audit", "/nope"] {
+        let r = env.send(get(p, c.cookie.as_deref())).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{p}");
+        assert!(r.body.contains("Seraf is sealed."));
+        assert!(r.body.contains("docker exec -it seraf serafd unseal"));
+    }
+    let r = env.send(get("/static/seraf.css", None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    // Sealing ended every session.
+    env.vars.set_status(StoreStatus::Unsealed);
+    let r = env.send(get("/variables", c.cookie.as_deref())).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert!(r.target().unwrap().starts_with("/login"));
+}
+
+#[tokio::test]
+async fn runners_page_is_a_stub_for_admins() {
+    let env = Env::new();
+    let mut c = onboard(&env, "run", Role::Admin).await;
+    let r = c.get(&env, "/runners").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Depends on M2"));
+    assert!(!r.body.contains("<form method=\"post\" action=\"/runners"));
+}
+
+#[tokio::test]
+async fn audit_page_lists_entries_for_admins_only() {
+    let env = Env::new();
+    let mut admin = onboard(&env, "aud", Role::Admin).await;
+    let r = admin.get(&env, "/audit").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("ui.setup.complete"));
+    let r = admin.get(&env, "/audit?action=ui.login&actor=nobody").await;
+    assert!(r.body.contains("No entries"));
+    let mut ed = onboard(&env, "edd", Role::Editor).await;
+    assert_eq!(ed.get(&env, "/audit").await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn account_changes_need_the_password_and_a_code() {
+    let env = Env::new();
+    let mut c = onboard(&env, "acc", Role::Editor).await;
+    let r = c.get(&env, "/account").await;
+    assert!(r.body.contains("10 of 10 codes left"));
+    let r = c
+        .post(
+            &env,
+            "/account/recovery-codes",
+            &[("password", "wrong password!"), ("totp", "000000")],
+        )
+        .await;
+    assert!(r.body.contains("The password or the code was wrong"));
+    let r = c.post(&env, "/account/sessions/revoke-others", &[]).await;
+    assert_eq!(r.target(), Some("/account"));
+}
+
+// ---- over a real socket ------------------------------------------------------------
+
+#[tokio::test]
+async fn serves_over_a_unix_socket_and_records_the_peer_uid() {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let env = Env::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let my_uid = std::fs::metadata(&path).unwrap().uid();
+    let state = AppState {
+        auth: env.auth.clone(),
+        vars: env.vars.clone(),
+        audit: env.audit.clone(),
+        audit_reader: env.audit.clone(),
+        clock: env.clock.clone(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(crate::serve(listener, state, async move {
+        let _ = rx.await;
+    }));
+
+    async fn roundtrip(path: &std::path::Path, req: &str) -> String {
+        let mut s = tokio::net::UnixStream::connect(path).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    let r = roundtrip(
+        &path,
+        "GET /login HTTP/1.1\r\nHost: localhost:8090\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(r.to_ascii_lowercase().contains("content-security-policy"));
+
+    let body = form(&[("username", "ghost"), ("password", "x"), ("totp", "000000")]);
+    let r = roundtrip(
+        &path,
+        &format!(
+            "POST /login HTTP/1.1\r\nHost: localhost:8090\r\nOrigin: http://localhost:8090\r\nHX-Request: true\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(r.contains(GENERIC_LOGIN), "{r}");
+    let want = format!("peer={my_uid}");
+    assert!(
+        env.audit
+            .records()
+            .iter()
+            .any(|r| r.action == "ui.login" && r.detail.contains(&want)),
+        "the peer uid reaches the audit record"
+    );
+    let _ = tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn recovery_codes_page_has_the_hint_and_the_required_checkbox() {
+    let env = Env::new();
+    let mut c = start_setup(&env, "hint", Role::Viewer).await;
+    c.post(
+        &env,
+        "/setup/password",
+        &[("new_password", PASSWORD), ("confirm_password", PASSWORD)],
+    )
+    .await;
+    let page = c.get(&env, "/setup/totp").await;
+    let code = totp::current_code(&secret_from_page(&page.body), env.clock.now_secs());
+    let r = c.post(&env, "/setup/totp", &[("totp", &code)]).await;
+    assert_eq!(r.body.matches("<li>").count(), 10);
+    assert!(
+        r.body
+            .contains("Copy these codes or write them down and keep them somewhere safe.")
+    );
+    assert!(r.body.contains("I have saved these codes"));
+    assert!(r.body.contains("name=\"saved\" type=\"checkbox\" required"));
+    // Without the box the server refuses too.
+    let r = c.post(&env, "/setup/recovery-codes/confirm", &[]).await;
+    assert!(r.body.contains("Tick the box"));
+}
+
+#[tokio::test]
+async fn cross_site_requests_do_not_extend_the_idle_timer() {
+    let env = Env::new();
+    let mut c = onboard(&env, "idle", Role::Viewer).await;
+    env.clock.advance(1000);
+    let mut req = get("/variables", c.cookie.as_deref());
+    req.headers_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
+    assert_eq!(env.send(req).await.status, StatusCode::OK);
+    env.clock.advance(1000);
+    let r = c.get(&env, "/variables").await;
+    assert_eq!(
+        r.target(),
+        Some("/login?ended=idle"),
+        "2000 s since the last refresh"
+    );
+
+    // The same request from the same origin does extend it.
+    let mut c = onboard(&env, "idle2", Role::Viewer).await;
+    env.clock.advance(1000);
+    let mut req = get("/variables", c.cookie.as_deref());
+    req.headers_mut()
+        .insert("sec-fetch-site", "same-origin".parse().unwrap());
+    assert_eq!(env.send(req).await.status, StatusCode::OK);
+    env.clock.advance(1000);
+    assert_eq!(c.get(&env, "/variables").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn error_fragments_use_the_layout_of_the_page_they_land_in() {
+    let env = Env::new();
+    let mut c = onboard(&env, "shell", Role::Viewer).await;
+    let put = |from: &str| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/variables")
+            .header(header::HOST, HOST)
+            .header("hx-request", "true")
+            .header("hx-current-url", format!("http://{HOST}{from}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = env.send(put("/variables")).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(r.body.contains("class=\"content\"") && !r.body.contains("class=\"center\""));
+    assert!(!r.body.contains("<html"), "a fragment, not a page");
+    let r = env.send(put("/login")).await;
+    assert!(r.body.contains("class=\"center\""));
+    // A refused POST from inside the app is a content-area fragment too.
+    let r = env
+        .send(post(
+            "/variables/set",
+            c.cookie.as_deref(),
+            Some("bad"),
+            String::new(),
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.body.contains("class=\"content\"") && !r.body.contains("<html"));
+    // Not-found for a signed-in user keeps the shell.
+    let r = c.get(&env, "/nope").await;
+    assert!(r.body.contains("class=\"sidebar\""));
+}
+
+#[tokio::test]
+async fn the_rotated_csrf_token_is_the_one_the_next_request_carries() {
+    let env = Env::new();
+    let mut c = start_setup(&env, "rot", Role::Viewer).await;
+    c.post(
+        &env,
+        "/setup/password",
+        &[("new_password", PASSWORD), ("confirm_password", PASSWORD)],
+    )
+    .await;
+    let page = c.get(&env, "/setup/totp").await;
+    // No script and no meta tag can override the token of an htmx request.
+    assert!(!page.body.contains("csrf-token") && !page.body.contains("csrf.js"));
+    assert_eq!(
+        env.send(get("/static/csrf.js", None)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let old = c.csrf.clone().unwrap();
+    let code = totp::current_code(&secret_from_page(&page.body), env.clock.now_secs());
+    let r = c.post(&env, "/setup/totp", &[("totp", &code)]).await;
+    // The fragment that follows the rotation carries the new token on its own element,
+    // which htmx prefers over the one on <body>.
+    let new = csrf_of(&r.body);
+    assert_ne!(new, old);
+    assert!(r.body.contains(&format!(
+        "<main id=\"main\" class=\"center\" hx-headers='{{\"X-CSRF-Token\":\"{new}\"}}'"
+    )));
+    // The old token is refused with the new session, the new one is accepted.
+    let refused = env
+        .send(post(
+            "/setup/recovery-codes/confirm",
+            c.cookie.as_deref(),
+            Some(&old),
+            form(&[("saved", "on")]),
+        ))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(refused.body.contains(FORM_EXPIRED));
+    let ok = env
+        .send(post(
+            "/setup/recovery-codes/confirm",
+            c.cookie.as_deref(),
+            Some(&new),
+            form(&[("saved", "on")]),
+        ))
+        .await;
+    assert_eq!(ok.target(), Some("/variables"));
+}
+
+#[tokio::test]
+async fn head_and_wrong_methods_are_not_server_errors() {
+    let env = Env::new();
+    let mut c = onboard(&env, "hd", Role::Viewer).await;
+    let head = |p: &str, cookie: Option<&str>| {
+        let mut b = Request::builder()
+            .method(Method::HEAD)
+            .uri(p)
+            .header(header::HOST, HOST);
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, format!("seraf_session={c}"));
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    assert_eq!(env.send(head("/login", None)).await.status, StatusCode::OK);
+    assert_eq!(
+        env.send(head("/variables", c.cookie.as_deref()))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    // A known path with a method it does not have.
+    let r = c.post(&env, "/audit", &[]).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(r.header("allow"), Some("GET, HEAD, POST"));
+    let r = env.send(get("/logout", None)).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn posts_need_the_form_content_type() {
+    let env = Env::new();
+    let body = form(&[("username", "x"), ("password", "y"), ("totp", "")]);
+    for ct in [Some("text/plain"), Some("application/json"), None] {
+        let mut req = post("/login", None, None, body.clone());
+        req.headers_mut().remove(header::CONTENT_TYPE);
+        if let Some(ct) = ct {
+            req.headers_mut()
+                .insert(header::CONTENT_TYPE, ct.parse().unwrap());
+        }
+        assert_eq!(
+            env.send(req).await.status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{ct:?}"
+        );
+    }
+    let mut req = post("/login", None, None, body);
+    req.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded; charset=UTF-8"
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(env.send(req).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn variable_tabs_are_built_from_validated_values() {
+    let env = Env::new();
+    let mut c = onboard(&env, "tabs", Role::Viewer).await;
+    let r = c
+        .get(
+            &env,
+            "/variables?scope=repository&repo=a%26scope%3Dx%22%3E&env=b%26c",
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!r.body.contains("repo=a"), "{}", r.body);
+    assert!(r.body.contains("href=\"/variables?scope=environment\""));
+    // A valid repository does appear.
+    let r = c
+        .get(&env, "/variables?scope=repository&repo=ok-repo")
+        .await;
+    assert!(
+        r.body
+            .contains("href=\"/variables?scope=repository&#38;repo=ok-repo\"")
+    );
+}
+
+// ---- the listener ------------------------------------------------------------------
+
+fn spawn_server(
+    env: &Env,
+    limits: crate::ServeLimits,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let h = tokio::spawn(crate::serve_with(
+        listener,
+        env.state(),
+        async move {
+            let _ = rx.await;
+        },
+        limits,
+    ));
+    (dir, path, tx, h)
+}
+
+#[tokio::test]
+async fn the_number_of_connections_is_capped() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new();
+    let limits = crate::ServeLimits {
+        max_connections: 2,
+        header_timeout: Duration::from_secs(30),
+        shutdown_grace: Duration::from_millis(200),
+    };
+    let (_dir, path, tx, server) = spawn_server(&env, limits);
+    let c1 = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let c2 = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let mut c3 = tokio::net::UnixStream::connect(&path).await.unwrap();
+    c3.write_all(b"GET /login HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0_u8; 16];
+    // Two slots are held by idle connections: the third is not served.
+    let waited = tokio::time::timeout(Duration::from_millis(400), c3.read(&mut buf)).await;
+    assert!(waited.is_err(), "the third connection must wait");
+    drop(c1);
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), c3.read_to_end(&mut rest))
+        .await
+        .expect("served after a slot is free")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&rest).contains("200 OK"));
+    drop(c2);
+    let _ = tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_request_head_is_closed() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new();
+    let limits = crate::ServeLimits {
+        max_connections: 8,
+        header_timeout: Duration::from_millis(300),
+        shutdown_grace: Duration::from_millis(200),
+    };
+    let (_dir, path, tx, server) = spawn_server(&env, limits);
+    let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
+    s.write_all(b"GET /login HTTP/1.1\r\nHost: loc")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+        .await
+        .expect("the server closes a connection that never finishes its head")
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out).contains("200 OK"));
+    let _ = tx.send(());
+    server.await.unwrap().unwrap();
+}

@@ -1,0 +1,6 @@
+{% if centered %}<main id="main" class="center">{% include "logo.html" %}<section class="card" aria-labelledby="h"><h1 id="h">{{ heading }}</h1>
+{% include "notice.html" %}{% if let Some(l) = link %}<a class="btn primary" href="{{ l.href }}">{{ l.label }}</a>{% endif %}</section></main>
+{% else %}<main id="main" class="content">
+<div class="head"><div><h1>{{ heading }}</h1></div></div>{% include "notice.html" %}{% if let Some(l) = link %}<p><a class="btn" href="{{ l.href }}">{{ l.label }}</a></p>{% endif %}
+</main>
+{% endif %}

@@ -1,0 +1,25 @@
+<main id="main" class="content">
+<div class="head"><div><h1>Account</h1><p class="muted">{{ username }}, role {{ role }}</p></div></div>{% include "notice.html" %}
+{% if low_codes %}<div class="notice warn" role="note">Only {{ codes_left }} recovery codes are left. Make a new set below.</div>{% endif %}
+<h2>Change password</h2>
+<form class="form-narrow gap" method="post" action="/account/password" hx-post="/account/password" hx-target="main" hx-swap="outerHTML">
+<div class="field"><label for="cp">Current password</label><input id="cp" name="current_password" type="password" autocomplete="current-password" required></div>
+<div class="field"><label for="cc">6-digit code</label><input id="cc" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></div>
+<div class="field"><label for="np">New password</label><input id="np" name="new_password" type="password" autocomplete="new-password" minlength="12" required><div class="hint">At least 12 characters. You are signed out everywhere else.</div></div>
+<div class="field"><label for="nc">Confirm new password</label><input id="nc" name="confirm_password" type="password" autocomplete="new-password" minlength="12" required></div>
+<button class="btn primary" type="submit">Change password</button></form>
+<h2 class="gap">Recovery codes</h2>
+<p class="muted">{{ codes_left }} of 10 codes left. Making a new set replaces all old codes. Asks for your password and a fresh code.</p>
+<form class="form-narrow" method="post" action="/account/recovery-codes" hx-post="/account/recovery-codes" hx-target="main" hx-swap="outerHTML">
+<div class="field"><label for="rp">Password</label><input id="rp" name="password" type="password" autocomplete="current-password" required></div>
+<div class="field"><label for="rc">6-digit code</label><input id="rc" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></div>
+<button class="btn outline" type="submit">Make new recovery codes</button></form>
+<h2 class="gap">Authenticator</h2>
+<p class="muted">Set up a new two-factor key, for example for a new phone. Asks for your password and a fresh code.</p>
+<form class="form-narrow" method="post" action="/account/totp" hx-post="/account/totp" hx-target="main" hx-swap="outerHTML">
+<div class="field"><label for="tp">Password</label><input id="tp" name="password" type="password" autocomplete="current-password" required></div>
+<div class="field"><label for="tc">6-digit code</label><input id="tc" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></div>
+<button class="btn outline" type="submit">Set up a new key</button></form>
+<h2 class="gap">Sessions</h2>
+<form method="post" action="/account/sessions/revoke-others" hx-post="/account/sessions/revoke-others" hx-target="main" hx-swap="outerHTML"><button class="btn outline" type="submit">Sign out my other sessions</button></form>
+</main>

@@ -1,6 +1,6 @@
 # typos: https://github.com/crate-ci/typos
 [files]
-extend-exclude = ["LICENSE", "Cargo.lock"]
+extend-exclude = ["LICENSE", "Cargo.lock", "crates/seraf-web/assets/htmx.min.js"]
 
 [default.extend-words]
 # Project name (short Turkish-style form of "seraph"), not a typo.

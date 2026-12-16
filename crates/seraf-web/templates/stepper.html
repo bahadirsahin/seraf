@@ -1,0 +1,1 @@
+<ol class="stepper" aria-label="First login progress"><li{% if step == 1 %} aria-current="step"{% else %} class="done"{% endif %}>1. Password</li><li{% if step == 2 %} aria-current="step"{% else if step > 2 %} class="done"{% endif %}>2. Two-factor</li><li{% if step == 3 %} aria-current="step"{% endif %}>3. Recovery codes</li></ol>

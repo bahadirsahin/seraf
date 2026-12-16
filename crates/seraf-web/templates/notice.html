@@ -1,0 +1,2 @@
+{% if let Some(n) = notice %}<div class="notice warn" role="alert">{{ n.lead }}{% if let Some(c) = n.cmd %} <code>{{ c }}</code>{{ n.tail }}{% endif %}</div>
+{% endif %}

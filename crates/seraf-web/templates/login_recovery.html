@@ -1,0 +1,7 @@
+<main id="main" class="center">{% include "logo.html" %}<section class="card" aria-labelledby="h"><h1 id="h">Sign in with a recovery code</h1>
+{% include "notice.html" %}<form method="post" action="/login/recovery" hx-post="/login/recovery" hx-target="main" hx-swap="outerHTML">
+<div class="field"><label for="u">Username</label><input id="u" name="username" type="text" autocomplete="username" required></div>
+<div class="field"><label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required></div>
+<div class="field"><label for="r">Recovery code</label><input id="r" class="mono" name="recovery_code" type="text" autocomplete="off" spellcheck="false" required><div class="hint">The code is used up. You then set up a new authenticator and get new codes. <a href="/login">Use an authenticator code instead</a></div></div>
+<button class="btn primary" type="submit"{% if disabled %} disabled{% endif %}>Sign in</button></form></section>
+<p class="foot">Reached through an SSH tunnel only.</p></main>

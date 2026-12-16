@@ -1,0 +1,15 @@
+<main id="main" class="content">
+<div class="head"><div><h1>Variables</h1></div>{% if can_write %}<a class="btn primary" href="{{ add_href }}">Add variable</a>{% endif %}</div>{% include "notice.html" %}<div class="tabs" role="tablist" aria-label="Scope">
+{% for t in tabs %}<a role="tab" aria-selected="{{ t.selected }}" href="{{ t.href }}">{{ t.label }}</a>
+{% endfor %}</div>
+<form class="filters" method="get" action="/variables" role="search"><input type="hidden" name="scope" value="{{ scope }}">
+{% if show_repo %}<div class="field"><label for="repo">Repository</label><select id="repo" name="repo">{% for r in repos %}<option{% if r.selected %} selected{% endif %}>{{ r.name }}</option>{% endfor %}</select></div>
+{% endif %}{% if show_env %}<div class="field"><label for="env">Environment</label><select id="env" name="env">{% for e in envs %}<option{% if e.selected %} selected{% endif %}>{{ e.name }}</option>{% endfor %}</select></div>
+{% endif %}<div class="field grow"><label for="q">Search</label><input id="q" name="q" type="search" value="{{ q }}" autocomplete="off" spellcheck="false"></div>
+<button class="btn outline" type="submit">Show</button></form>{% if rows.is_empty() %}<div class="empty" id="vars"><h2>No variables yet</h2><p class="muted">Variables you add appear here and are served to runners.</p></div>
+{% else %}<div id="vars"><table><caption class="sr-only">Variables</caption>
+<thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col"><span class="sr-only">Secured</span></th><th scope="col">Scope</th><th scope="col">Updated</th><th class="act" scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+<tbody>{% for r in rows %}<tr><td class="key">{{ r.name }}</td><td>{% if let Some(v) = r.value %}<span class="num">{{ v }}</span>{% else %}<span class="masked" aria-label="Masked">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</span>{% endif %}</td><td>{% if r.secured %}<span class="tag">Secured</span>{% endif %}</td><td>{{ r.scope_label }}</td><td class="num">{{ r.updated }}</td><td class="act">{% if can_write %}<a class="btn sm" href="{{ r.edit_href }}">Edit</a><a class="btn sm danger" href="{{ r.delete_href }}">Delete</a>{% endif %}</td></tr>
+{% endfor %}</tbody></table></div>
+{% endif %}<p class="hint">Secured values can be replaced, never read back.</p>
+</main>
