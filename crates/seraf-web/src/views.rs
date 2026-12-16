@@ -50,6 +50,72 @@ pub struct Link {
     pub label: &'static str,
 }
 
+/// One failing field: `field` is the id of its input, the target of the summary link.
+pub struct FieldError {
+    pub field: &'static str,
+    pub message: String,
+}
+
+/// The failing fields of one form. Shown as an error summary at the top of the form and as an
+/// inline message at each field (GOV.UK error summary and error message patterns).
+#[derive(Default)]
+pub struct Errors {
+    pub list: Vec<FieldError>,
+}
+
+impl Errors {
+    pub fn one(field: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            list: vec![FieldError {
+                field,
+                message: message.into(),
+            }],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// The message of the field with this id.
+    pub fn message(&self, field: &str) -> Option<&str> {
+        self.list
+            .iter()
+            .find(|e| e.field == field)
+            .map(|e| e.message.as_str())
+    }
+
+    /// The `aria-invalid` and `aria-describedby` attributes of an input. `hint` is the id of its
+    /// hint text, or empty. Ids come from templates, never from requests.
+    pub fn attrs(&self, field: &str, hint: &str) -> Safe<String> {
+        let failing = self.message(field).is_some();
+        let mut ids = Vec::new();
+        if !hint.is_empty() {
+            ids.push(hint.to_owned());
+        }
+        if failing {
+            ids.push(format!("{field}-error"));
+        }
+        let mut out = String::new();
+        if failing {
+            out.push_str(" aria-invalid=\"true\"");
+        }
+        if !ids.is_empty() {
+            out.push_str(" aria-describedby=\"");
+            out.push_str(&ids.join(" "));
+            out.push('"');
+        }
+        Safe(out)
+    }
+}
+
+/// A confirmation panel after an action: what happened, and the next step.
+pub struct Confirmation {
+    pub title: String,
+    pub body: &'static str,
+    pub link: Option<Link>,
+}
+
 #[derive(Template)]
 #[template(path = "base.html")]
 pub struct Base {
@@ -61,6 +127,7 @@ pub struct Base {
 #[template(path = "login.html")]
 pub struct Login {
     pub notice: Option<Notice>,
+    pub errors: Errors,
     pub disabled: bool,
 }
 
@@ -68,6 +135,7 @@ pub struct Login {
 #[template(path = "login_recovery.html")]
 pub struct LoginRecovery {
     pub notice: Option<Notice>,
+    pub errors: Errors,
     pub disabled: bool,
 }
 
@@ -75,12 +143,14 @@ pub struct LoginRecovery {
 #[template(path = "setup_password.html")]
 pub struct SetupPassword {
     pub notice: Option<Notice>,
+    pub errors: Errors,
 }
 
 #[derive(Template)]
 #[template(path = "setup_totp.html")]
 pub struct SetupTotp {
     pub notice: Option<Notice>,
+    pub errors: Errors,
     pub key: String,
     pub uri: String,
     pub can_cancel: bool,
@@ -91,6 +161,8 @@ pub struct SetupTotp {
 #[template(path = "setup_codes.html")]
 pub struct SetupCodes {
     pub notice: Option<Notice>,
+    pub errors: Errors,
+    pub done: Option<Confirmation>,
     pub codes: Vec<String>,
     pub csrf: String,
 }
@@ -126,6 +198,7 @@ pub struct VarRow {
 #[template(path = "variables.html")]
 pub struct Variables {
     pub notice: Option<Notice>,
+    pub done: Option<Confirmation>,
     pub can_write: bool,
     pub add_href: String,
     pub scope: &'static str,
@@ -147,7 +220,7 @@ pub struct ScopeOpt {
 #[derive(Template)]
 #[template(path = "variable_edit.html")]
 pub struct VariableEdit {
-    pub notice: Option<Notice>,
+    pub errors: Errors,
     pub existing: bool,
     pub key: String,
     pub value: String,
@@ -162,7 +235,7 @@ pub struct VariableEdit {
 #[derive(Template)]
 #[template(path = "delete_confirm.html")]
 pub struct DeleteConfirm {
-    pub notice: Option<Notice>,
+    pub errors: Errors,
     pub scope: &'static str,
     pub scope_label: String,
     pub repo: String,
@@ -175,6 +248,10 @@ pub struct DeleteConfirm {
 #[template(path = "account.html")]
 pub struct Account {
     pub notice: Option<Notice>,
+    pub done: Option<Confirmation>,
+    pub pw_errors: Errors,
+    pub codes_errors: Errors,
+    pub totp_errors: Errors,
     pub username: String,
     pub role: &'static str,
     pub codes_left: u8,

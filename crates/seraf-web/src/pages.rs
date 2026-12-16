@@ -27,9 +27,9 @@ use crate::state::AppState;
 use crate::time::{fmt_date, fmt_ts, parse_date};
 use crate::vars::{SecuredChoice, StoreStatus, TargetRef, VarStoreError, VariableRow};
 use crate::views::{
-    Account, AccountCodes, Audit, AuditRow, Base, Chrome, DeleteConfirm, ErrorPage, Link, Login,
-    LoginRecovery, Notice, Opt, Runners, ScopeOpt, Sealed, SetupCodes, SetupPassword, SetupTotp,
-    Tab, UserBar, VarRow, VariableEdit, Variables,
+    Account, AccountCodes, Audit, AuditRow, Base, Chrome, Confirmation, DeleteConfirm, ErrorPage,
+    Errors, Link, Login, LoginRecovery, Notice, Opt, Runners, ScopeOpt, Sealed, SetupCodes,
+    SetupPassword, SetupTotp, Tab, UserBar, VarRow, VariableEdit, Variables,
 };
 
 // ---- response helpers -------------------------------------------------------
@@ -379,6 +379,20 @@ fn password_message(e: PasswordPolicyError) -> String {
     }
 }
 
+/// The field a password refusal belongs to: the confirmation when the two differ, else the
+/// new password. `new` and `confirm` are the ids of the two inputs.
+fn password_field(
+    e: PasswordPolicyError,
+    new: &'static str,
+    confirm: &'static str,
+) -> &'static str {
+    if matches!(e, PasswordPolicyError::Mismatch) {
+        confirm
+    } else {
+        new
+    }
+}
+
 // Copies of secrets that are NOT zeroized, and cannot be from here:
 // - the request body bytes held by hyper/axum, and the decoded strings inside
 //   `serde_urlencoded`, before the fields reach `Zeroizing<String>`;
@@ -510,6 +524,7 @@ async fn login_get(
         bare_chrome(None, "Sign in"),
         &Login {
             notice: end.and_then(ended_notice),
+            errors: Errors::default(),
             disabled: false,
         },
     )
@@ -525,16 +540,33 @@ struct LoginBody {
     totp: String,
 }
 
-/// The message of a refused sign-in, shared by both sign-in forms.
-fn login_refusal(e: &AuthError) -> Option<(Notice, bool)> {
+/// A refused sign-in, shared by both sign-in forms: a message for the page, or the generic
+/// field error (ADR 0020: it never says which of username, password or code was wrong, so the
+/// summary links to the username field only).
+struct LoginRefusal {
+    notice: Option<Notice>,
+    errors: Errors,
+    disabled: bool,
+}
+
+fn login_refusal(e: &AuthError) -> Option<LoginRefusal> {
+    let notice = |n: Notice, disabled: bool| LoginRefusal {
+        notice: Some(n),
+        errors: Errors::default(),
+        disabled,
+    };
     Some(match e {
-        AuthError::InvalidCredentials => (Notice::text(MSG_LOGIN), false),
-        AuthError::RetryAfter(s) => (retry_notice(*s), true),
-        AuthError::Busy => (
+        AuthError::InvalidCredentials => LoginRefusal {
+            notice: None,
+            errors: Errors::one("u", MSG_LOGIN),
+            disabled: false,
+        },
+        AuthError::RetryAfter(s) => notice(retry_notice(*s), true),
+        AuthError::Busy => notice(
             Notice::text("The server is busy. Try again shortly."),
             false,
         ),
-        AuthError::AccountDisabled => (
+        AuthError::AccountDisabled => notice(
             Notice::with_cmd(
                 "This account is disabled. Ask an admin to run",
                 "serafd user enable <name>",
@@ -542,7 +574,7 @@ fn login_refusal(e: &AuthError) -> Option<(Notice, bool)> {
             ),
             false,
         ),
-        AuthError::TemporaryPasswordExpired => (
+        AuthError::TemporaryPasswordExpired => notice(
             Notice::with_cmd(
                 "Your temporary password has expired. Ask an admin to run",
                 "serafd user reset <name>",
@@ -550,7 +582,7 @@ fn login_refusal(e: &AuthError) -> Option<(Notice, bool)> {
             ),
             false,
         ),
-        AuthError::TemporaryPasswordUsed => (
+        AuthError::TemporaryPasswordUsed => notice(
             Notice::with_cmd(
                 "This temporary password was already used. Ask an admin to run",
                 "serafd user reset <name>",
@@ -558,7 +590,9 @@ fn login_refusal(e: &AuthError) -> Option<(Notice, bool)> {
             ),
             false,
         ),
-        AuthError::SessionInvalid(_) => (Notice::text("Your session ended. Sign in again."), false),
+        AuthError::SessionInvalid(_) => {
+            notice(Notice::text("Your session ended. Sign in again."), false)
+        }
         _ => return None,
     })
 }
@@ -580,12 +614,13 @@ async fn login_post(
     match r {
         Ok(issued) => Ok(issued_redirect(&issued, None)),
         Err(e) => {
-            if let Some((notice, disabled)) = login_refusal(&e) {
+            if let Some(r) = login_refusal(&e) {
                 Ok(fragment(
                     StatusCode::OK,
                     &Login {
-                        notice: Some(notice),
-                        disabled,
+                        notice: r.notice,
+                        errors: r.errors,
+                        disabled: r.disabled,
                     },
                 ))
             } else {
@@ -604,6 +639,7 @@ async fn recovery_get(Ex(sess): Ex<Sess>, Ex(info): Ex<ReqInfo>) -> Response {
         bare_chrome(None, "Recovery code"),
         &LoginRecovery {
             notice: None,
+            errors: Errors::default(),
             disabled: false,
         },
     )
@@ -636,12 +672,13 @@ async fn recovery_post(
     match r {
         Ok(issued) => Ok(issued_redirect(&issued, None)),
         Err(e) => {
-            if let Some((notice, disabled)) = login_refusal(&e) {
+            if let Some(r) = login_refusal(&e) {
                 Ok(fragment(
                     StatusCode::OK,
                     &LoginRecovery {
-                        notice: Some(notice),
-                        disabled,
+                        notice: r.notice,
+                        errors: r.errors,
+                        disabled: r.disabled,
                     },
                 ))
             } else {
@@ -678,7 +715,10 @@ async fn setup_password_get(
     Ok(page(
         StatusCode::OK,
         bare_chrome(Some(&a), "Set password"),
-        &SetupPassword { notice: None },
+        &SetupPassword {
+            notice: None,
+            errors: Errors::default(),
+        },
     ))
 }
 
@@ -706,7 +746,8 @@ async fn setup_password_post(
         Err(AuthError::Password(e)) => Ok(fragment(
             StatusCode::OK,
             &SetupPassword {
-                notice: Some(Notice::text(password_message(e))),
+                notice: None,
+                errors: Errors::one(password_field(e, "b", "c"), password_message(e)),
             },
         )),
         Err(e) => Err(auth_failure(&e, &cx_of(&info, &sess))),
@@ -716,7 +757,7 @@ async fn setup_password_post(
 async fn totp_page(
     st: &AppState,
     a: &Authed,
-    notice: Option<Notice>,
+    errors: Errors,
     as_fragment: bool,
 ) -> Result<Response, Response> {
     let auth = st.auth.clone();
@@ -725,7 +766,8 @@ async fn totp_page(
         .await?
         .map_err(|e| auth_failure(&e, &ErrCtx::new(as_fragment, Some(a))))?;
     let view = SetupTotp {
-        notice,
+        notice: None,
+        errors,
         key: e.key_grouped.to_string(),
         uri: e.uri.to_string(),
         can_cancel: a.session.stage == (Stage::ReenrollTotp { forced: false }),
@@ -744,7 +786,7 @@ async fn setup_totp_get(
     Ex(info): Ex<ReqInfo>,
 ) -> Result<Response, Response> {
     let a = need(&sess, &info)?;
-    totp_page(&st, &a, None, false).await
+    totp_page(&st, &a, Errors::default(), false).await
 }
 
 #[derive(Deserialize)]
@@ -768,6 +810,12 @@ async fn setup_totp_post(
         Ok((issued, codes)) => {
             let view = SetupCodes {
                 notice: None,
+                errors: Errors::default(),
+                done: Some(Confirmation {
+                    title: "Two-factor key saved".to_owned(),
+                    body: "Next, save the new recovery codes below.",
+                    link: None,
+                }),
                 codes: codes.iter().map(|c| c.to_string()).collect(),
                 csrf: issued.session.csrf.encode(),
             };
@@ -780,9 +828,10 @@ async fn setup_totp_post(
             totp_page(
                 &st,
                 &a,
-                Some(Notice::text(
+                Errors::one(
+                    "c",
                     "That code was not correct. Enter the current code from your app.",
-                )),
+                ),
                 true,
             )
             .await
@@ -839,6 +888,8 @@ async fn codes_get(Ex(sess): Ex<Sess>, Ex(info): Ex<ReqInfo>) -> Result<Response
         bare_chrome(Some(&a), "Recovery codes"),
         &SetupCodes {
             notice: None,
+            errors: Errors::default(),
+            done: None,
             codes: Vec::new(),
             csrf: a.session.csrf.encode(),
         },
@@ -861,6 +912,8 @@ async fn codes_generate(
         StatusCode::OK,
         &SetupCodes {
             notice: None,
+            errors: Errors::default(),
+            done: None,
             codes: codes.iter().map(|c| c.to_string()).collect(),
             csrf: a.session.csrf.encode(),
         },
@@ -883,9 +936,12 @@ async fn codes_confirm(
         return Ok(fragment(
             StatusCode::OK,
             &SetupCodes {
-                notice: Some(Notice::text(
+                notice: None,
+                errors: Errors::one(
+                    "s",
                     "Tick the box to confirm that you saved the codes. If you did not, make a new set first.",
-                )),
+                ),
+                done: None,
                 codes: Vec::new(),
                 csrf: a.session.csrf.encode(),
             },
@@ -941,25 +997,32 @@ fn target_qs(t: &TargetRef) -> String {
     s
 }
 
-fn parse_target(scope: &str, repo: &str, env: &str) -> Result<TargetRef, &'static str> {
+const MSG_REPO: &str = "Enter a valid repository name: letters, digits, dot, underscore or dash.";
+const MSG_ENV: &str = "Enter a valid environment name: letters, digits, dot, underscore or dash.";
+
+/// The target of a scope, repository and environment. A refusal names the input to blame
+/// (the ids of the edit form) and the message.
+fn parse_target_field(
+    scope: &str,
+    repo: &str,
+    env: &str,
+) -> Result<TargetRef, (&'static str, &'static str)> {
     match scope {
         "" | "global" => Ok(TargetRef::Global),
         "repository" => RepositorySlug::new(repo.trim())
             .map(TargetRef::Repository)
-            .map_err(
-                |_| "Enter a valid repository name: letters, digits, dot, underscore or dash.",
-            ),
+            .map_err(|_| ("r", MSG_REPO)),
         "environment" => {
-            let r = RepositorySlug::new(repo.trim()).map_err(
-                |_| "Enter a valid repository name: letters, digits, dot, underscore or dash.",
-            )?;
-            let e = EnvironmentName::new(env.trim()).map_err(
-                |_| "Enter a valid environment name: letters, digits, dot, underscore or dash.",
-            )?;
+            let r = RepositorySlug::new(repo.trim()).map_err(|_| ("r", MSG_REPO))?;
+            let e = EnvironmentName::new(env.trim()).map_err(|_| ("e", MSG_ENV))?;
             Ok(TargetRef::Environment(r, e))
         }
-        _ => Err("Choose a scope: global, repository or environment."),
+        _ => Err(("sc", "Choose a scope: global, repository or environment.")),
     }
+}
+
+fn parse_target(scope: &str, repo: &str, env: &str) -> Result<TargetRef, &'static str> {
+    parse_target_field(scope, repo, env).map_err(|(_, m)| m)
 }
 
 fn store_error(e: VarStoreError, cx: &ErrCtx) -> Response {
@@ -979,6 +1042,35 @@ struct VarsQuery {
     repo: Option<String>,
     env: Option<String>,
     q: Option<String>,
+    /// `saved` or `deleted`, with `name`: set by the redirect after a change.
+    done: Option<String>,
+    name: Option<String>,
+}
+
+/// The confirmation panel after a change. The name is checked, never shown raw.
+fn var_confirmation(q: &VarsQuery, add_href: &str) -> Option<Confirmation> {
+    let name = VariableName::new(q.name.as_deref()?).ok()?;
+    let (verb, body, label) = match q.done.as_deref()? {
+        "saved" => (
+            "saved",
+            "Runners get it on their next request.",
+            "Add another variable",
+        ),
+        "deleted" => (
+            "deleted",
+            "Runners can no longer read it.",
+            "Add a variable",
+        ),
+        _ => return None,
+    };
+    Some(Confirmation {
+        title: format!("Variable {} {verb}", name.as_str()),
+        body,
+        link: Some(Link {
+            href: add_href.to_owned(),
+            label,
+        }),
+    })
 }
 
 fn var_row(t: &TargetRef, r: &VariableRow) -> VarRow {
@@ -1074,6 +1166,7 @@ async fn variables_get(
     );
     let view = Variables {
         notice: None,
+        done: var_confirmation(&q, &add_href),
         can_write: allows(a.user.role, Permission::VariablesWrite),
         add_href,
         scope: shown_scope,
@@ -1140,7 +1233,7 @@ async fn edit_view(
     repo: &str,
     env: &str,
     name: Option<&str>,
-    notice: Option<Notice>,
+    errors: Errors,
     secured_default: bool,
 ) -> Result<VariableEdit, Response> {
     let target = parse_target(scope, repo, env).ok();
@@ -1183,7 +1276,7 @@ async fn edit_view(
         })
         .flatten();
     Ok(VariableEdit {
-        notice,
+        errors,
         existing,
         key: name.unwrap_or("").to_owned(),
         value,
@@ -1211,7 +1304,7 @@ async fn variable_edit_get(
         q.repo.as_deref().unwrap_or(""),
         q.env.as_deref().unwrap_or(""),
         q.name.as_deref(),
-        None,
+        Errors::default(),
         false,
     )
     .await?;
@@ -1247,7 +1340,7 @@ async fn variable_set(
     let cx = cx_of(&info, &sess);
     let secured = f.secured.is_some();
     // Never echo a typed value back: the form is shown again with an empty value field.
-    let again = |notice: &str| {
+    let again = |field: &'static str, message: &str| {
         let st = st.clone();
         let (scope, repo, env, key) = (
             f.scope.clone(),
@@ -1260,7 +1353,7 @@ async fn variable_set(
             authed: cx.authed.clone(),
             in_shell: cx.in_shell,
         };
-        let notice = notice.to_owned();
+        let message = message.to_owned();
         async move {
             let v = edit_view(
                 &st,
@@ -1269,7 +1362,7 @@ async fn variable_set(
                 &repo,
                 &env,
                 Some(&key),
-                Some(Notice::text(notice)),
+                Errors::one(field, message),
                 secured,
             )
             .await?;
@@ -1278,18 +1371,18 @@ async fn variable_set(
     };
     let name = match VariableName::new(f.key.clone()) {
         Ok(n) => n,
-        Err(e) => return again(&format!("That key is not valid. {e}.")).await,
+        Err(e) => return again("k", &format!("That key is not valid. {e}.")).await,
     };
-    let target = match parse_target(&f.scope, &f.repo, &f.env) {
+    let target = match parse_target_field(&f.scope, &f.repo, &f.env) {
         Ok(t) => t,
-        Err(m) => return again(m).await,
+        Err((field, m)) => return again(field, m).await,
     };
     let value = if f.value.is_empty() {
         None
     } else {
         match SecretValue::new(f.value.to_string()) {
             Ok(v) => Some(v),
-            Err(e) => return again(&format!("That value is not valid. {e}.")).await,
+            Err(e) => return again("v", &format!("That value is not valid. {e}.")).await,
         }
     };
     let choice = if secured {
@@ -1300,19 +1393,28 @@ async fn variable_set(
     let actor = seraf_auth::audit::Actor::User(a.user.username.clone());
     let vars = st.vars.clone();
     let t2 = target.clone();
+    let saved = name.as_str().to_owned();
     let r = blocking(move || vars.set(&actor, &t2, &name, value.as_ref(), choice)).await?;
     match r {
         Ok(_) => Ok(redirect(
             true,
-            &format!("/variables?{}", target_qs(&target)),
+            &format!("/variables?{}&done=saved&name={saved}", target_qs(&target)),
         )),
         Err(VarStoreError::NotFound) => {
-            again("A new variable needs a value. Enter one and save again.").await
+            again(
+                "v",
+                "A new variable needs a value. Enter one and save again.",
+            )
+            .await
         }
         Err(VarStoreError::CannotUnsecure) => {
-            again("A secured variable cannot be made plain. Delete it and create it again.").await
+            again(
+                "s",
+                "A secured variable cannot be made plain. Delete it and create it again.",
+            )
+            .await
         }
-        Err(VarStoreError::Invalid(m)) => again(m).await,
+        Err(VarStoreError::Invalid(m)) => again("k", m).await,
         Err(e) => Err(store_error(e, &cx)),
     }
 }
@@ -1325,10 +1427,10 @@ struct DeleteQuery {
     name: Option<String>,
 }
 
-fn delete_view(t: &TargetRef, key: &str, notice: Option<Notice>) -> DeleteConfirm {
+fn delete_view(t: &TargetRef, key: &str, errors: Errors) -> DeleteConfirm {
     let (repo, env) = target_parts(t);
     DeleteConfirm {
-        notice,
+        errors,
         scope: scope_name(t),
         scope_label: scope_label(t),
         repo,
@@ -1354,7 +1456,7 @@ async fn delete_get(
         (Ok(t), Ok(n)) => Ok(page(
             StatusCode::OK,
             app_chrome(&a, "Delete variable", "variables"),
-            &delete_view(&t, n.as_str(), None),
+            &delete_view(&t, n.as_str(), Errors::default()),
         )),
         _ => Ok(redirect(info.htmx, "/variables")),
     }
@@ -1394,30 +1496,51 @@ async fn delete_post(
             &delete_view(
                 &target,
                 name.as_str(),
-                Some(Notice::text(
+                Errors::one(
+                    "d",
                     "The text did not match. Type the key exactly as shown to delete it.",
-                )),
+                ),
             ),
         ));
     }
     let actor = seraf_auth::audit::Actor::User(a.user.username.clone());
     let vars = st.vars.clone();
     let t2 = target.clone();
+    let deleted = name.as_str().to_owned();
     blocking(move || vars.delete(&actor, &t2, &name))
         .await?
         .map_err(|e| store_error(e, &cx))?;
     Ok(redirect(
         true,
-        &format!("/variables?{}", target_qs(&target)),
+        &format!(
+            "/variables?{}&done=deleted&name={deleted}",
+            target_qs(&target)
+        ),
     ))
 }
 
 // ---- account ---------------------------------------------------------------
 
+/// Which account form a refusal belongs to.
+#[derive(Clone, Copy)]
+enum AccountForm {
+    Password,
+    Codes,
+    Totp,
+}
+
+/// What an account page shows besides its forms.
+#[derive(Default)]
+struct AccountExtras {
+    notice: Option<Notice>,
+    done: Option<Confirmation>,
+    errors: Option<(AccountForm, Errors)>,
+}
+
 async fn account_view(
     st: &AppState,
     a: &Authed,
-    notice: Option<Notice>,
+    extras: AccountExtras,
     htmx: bool,
 ) -> Result<Account, Response> {
     let auth = st.auth.clone();
@@ -1425,22 +1548,55 @@ async fn account_view(
     let left = blocking(move || auth.codes_left(&a2))
         .await?
         .map_err(|e| auth_failure(&e, &ErrCtx::new(htmx, Some(a))))?;
-    Ok(Account {
-        notice,
+    let mut view = Account {
+        notice: extras.notice,
+        done: extras.done,
+        pw_errors: Errors::default(),
+        codes_errors: Errors::default(),
+        totp_errors: Errors::default(),
         username: a.user.username.to_string(),
         role: a.user.role.as_str(),
         codes_left: left,
         low_codes: left <= seraf_auth::consts::RECOVERY_WARN_AT,
-    })
+    };
+    match extras.errors {
+        Some((AccountForm::Password, e)) => view.pw_errors = e,
+        Some((AccountForm::Codes, e)) => view.codes_errors = e,
+        Some((AccountForm::Totp, e)) => view.totp_errors = e,
+        None => {}
+    }
+    Ok(view)
+}
+
+/// The panel after a change, from `?done=` (set by the redirect after the change).
+fn account_confirmation(done: Option<&str>) -> Option<Confirmation> {
+    match done? {
+        "password" => Some(Confirmation {
+            title: "Password changed".to_owned(),
+            body: "You are signed in here only; every other session was signed out. Use the new password next time.",
+            link: None,
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct AccountQuery {
+    done: Option<String>,
 }
 
 async fn account_get(
     State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
     Ex(sess): Ex<Sess>,
+    Query(q): Query<AccountQuery>,
 ) -> Result<Response, Response> {
     let a = need(&sess, &info)?;
-    let v = account_view(&st, &a, None, false).await?;
+    let extras = AccountExtras {
+        done: account_confirmation(q.done.as_deref()),
+        ..AccountExtras::default()
+    };
+    let v = account_view(&st, &a, extras, false).await?;
     Ok(page(
         StatusCode::OK,
         app_chrome(&a, "Account", "account"),
@@ -1448,19 +1604,40 @@ async fn account_get(
     ))
 }
 
-/// The account page again with a message, as a fragment.
-async fn account_again(st: &AppState, a: &Authed, msg: Notice) -> Result<Response, Response> {
-    let v = account_view(st, a, Some(msg), true).await?;
+/// The account page again with a refusal, as a fragment.
+async fn account_again(
+    st: &AppState,
+    a: &Authed,
+    extras: AccountExtras,
+) -> Result<Response, Response> {
+    let v = account_view(st, a, extras, true).await?;
     Ok(fragment(StatusCode::OK, &v))
 }
 
-fn stepup_refusal(e: &AuthError) -> Option<Notice> {
+/// A refusal of one of the account forms. A wrong password or code links to the password
+/// field only, like sign-in does. `ids` are the inputs of the form: password, new, confirm.
+fn stepup_refusal(
+    e: &AuthError,
+    form: AccountForm,
+    ids: (&'static str, &'static str, &'static str),
+) -> Option<AccountExtras> {
+    let field = |id: &'static str, msg: String| AccountExtras {
+        errors: Some((form, Errors::one(id, msg))),
+        ..AccountExtras::default()
+    };
     match e {
-        AuthError::InvalidCredentials => Some(Notice::text(
-            "The password or the code was wrong. Check them and try again.",
+        AuthError::InvalidCredentials => Some(field(
+            ids.0,
+            "The password or the code was wrong. Check them and try again.".to_owned(),
         )),
-        AuthError::RetryAfter(s) => Some(retry_notice(*s)),
-        AuthError::Password(p) => Some(Notice::text(password_message(*p))),
+        AuthError::RetryAfter(s) => Some(AccountExtras {
+            notice: Some(retry_notice(*s)),
+            ..AccountExtras::default()
+        }),
+        AuthError::Password(p) => Some(field(
+            password_field(*p, ids.1, ids.2),
+            password_message(*p),
+        )),
         _ => None,
     }
 }
@@ -1490,9 +1667,9 @@ async fn account_password(
     let (cur, new, conf) = (f.current_password, f.new_password, f.confirm_password);
     let r = blocking(move || auth.change_password(&ctx, &a2, &cur, &f.totp, &new, &conf)).await?;
     match r {
-        Ok(issued) => Ok(issued_redirect(&issued, Some("/account"))),
-        Err(e) => match stepup_refusal(&e) {
-            Some(n) => account_again(&st, &a, n).await,
+        Ok(issued) => Ok(issued_redirect(&issued, Some("/account?done=password"))),
+        Err(e) => match stepup_refusal(&e, AccountForm::Password, ("cp", "np", "nc")) {
+            Some(x) => account_again(&st, &a, x).await,
             None => Err(auth_failure(&e, &cx_of(&info, &sess))),
         },
     }
@@ -1525,8 +1702,8 @@ async fn account_codes(
                 codes: codes.iter().map(|c| c.to_string()).collect(),
             },
         )),
-        Err(e) => match stepup_refusal(&e) {
-            Some(n) => account_again(&st, &a, n).await,
+        Err(e) => match stepup_refusal(&e, AccountForm::Codes, ("rp", "rp", "rp")) {
+            Some(x) => account_again(&st, &a, x).await,
             None => Err(auth_failure(&e, &cx_of(&info, &sess))),
         },
     }
@@ -1546,8 +1723,8 @@ async fn account_totp(
     let r = blocking(move || auth.start_reenrollment(&ctx, &a2, &pw, &f.totp)).await?;
     match r {
         Ok(issued) => Ok(issued_redirect(&issued, None)),
-        Err(e) => match stepup_refusal(&e) {
-            Some(n) => account_again(&st, &a, n).await,
+        Err(e) => match stepup_refusal(&e, AccountForm::Totp, ("tp", "tp", "tp")) {
+            Some(x) => account_again(&st, &a, x).await,
             None => Err(auth_failure(&e, &cx_of(&info, &sess))),
         },
     }

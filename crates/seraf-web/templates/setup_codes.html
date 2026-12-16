@@ -1,9 +1,9 @@
 <main id="main" class="center" hx-headers='{"X-CSRF-Token":"{{ csrf }}"}'>{% include "logo.html" %}<section class="card wide" aria-labelledby="h">{% let step = 3 %}{% include "stepper.html" %}<h1 id="h">Save your recovery codes</h1>
-{% include "notice.html" %}{% if codes.is_empty() %}<div class="notice warn" role="note">Recovery codes are shown once, right after the two-factor step. If you did not save them, make a new set. The old set stops working.</div>
+{% include "notice.html" %}{% include "confirmation.html" %}{% if codes.is_empty() %}<div class="notice warn" role="note">Recovery codes are shown once, right after the two-factor step. If you did not save them, make a new set. The old set stops working.</div>
 <form method="post" action="/setup/recovery-codes/generate" hx-post="/setup/recovery-codes/generate" hx-target="main" hx-swap="outerHTML"><button class="btn outline" type="submit">Make new recovery codes</button></form>
 {% else %}<div class="notice warn" role="note">Shown once. Each code works one time.</div>
 <ul class="codes" aria-label="Recovery codes">{% for c in codes %}<li>{{ c }}</li>{% endfor %}</ul>
 <p class="hint">Copy these codes or write them down and keep them somewhere safe.</p>{% endif %}
-<form method="post" action="/setup/recovery-codes/confirm" hx-post="/setup/recovery-codes/confirm" hx-target="main" hx-swap="outerHTML">
-<div class="check gap"><input id="s" name="saved" type="checkbox" required><label for="s">I have saved these codes</label></div>
+<form method="post" action="/setup/recovery-codes/confirm" hx-post="/setup/recovery-codes/confirm" hx-target="main" hx-swap="outerHTML">{% include "error_summary.html" %}
+<div class="check gap"><input id="s" name="saved" type="checkbox" required{{ errors.attrs("s", "") }}><div><label for="s">I have saved these codes</label>{% if let Some(m) = errors.message("s") %}<p class="error-message" id="s-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}</div></div>
 <div class="actions"><button class="btn primary" type="submit">Continue</button></div></form></section></main>

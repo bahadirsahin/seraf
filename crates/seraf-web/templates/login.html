@@ -1,7 +1,7 @@
 <main id="main" class="center">{% include "logo.html" %}<section class="card" aria-labelledby="h"><h1 id="h">Sign in</h1>
-{% include "notice.html" %}<form method="post" action="/login" hx-post="/login" hx-target="main" hx-swap="outerHTML">
-<div class="field"><label for="u">Username</label><input id="u" name="username" type="text" autocomplete="username" required></div>
+{% include "notice.html" %}<form method="post" action="/login" hx-post="/login" hx-target="main" hx-swap="outerHTML">{% include "error_summary.html" %}
+<div class="field"><label for="u">Username</label>{% if let Some(m) = errors.message("u") %}<p class="error-message" id="u-error"><span class="sr-only">Error:</span> {{ m }}</p>{% endif %}<input id="u" name="username" type="text" autocomplete="username" required{{ errors.attrs("u", "") }}></div>
 <div class="field"><label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required></div>
-<div class="field"><label for="c">6-digit code</label><input id="c" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"><div class="hint">Not needed with a temporary password. <a href="/login/recovery">Use a recovery code instead</a></div></div>
+<div class="field"><label for="c">6-digit code</label><input id="c" class="code" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" aria-describedby="ch"><div class="hint" id="ch">Not needed with a temporary password. <a href="/login/recovery">Use a recovery code instead</a></div></div>
 <button class="btn primary" type="submit"{% if disabled %} disabled{% endif %}>Sign in</button></form></section>
 <p class="foot">Reached through an SSH tunnel only.</p></main>

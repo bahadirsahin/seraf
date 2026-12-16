@@ -1,0 +1,61 @@
+/* Seraf design tokens. The only file that holds raw colour and size values; seraf.css uses var(--token) only.
+   Colours: light by default, dark via prefers-color-scheme (or an explicit .dark / .light class on <html>).
+   Space: 8px grid (with a 4px half step and 12px). Type: 13/15/20/28. Radii 6/8. No shadows, no gradients. */
+
+/* Values that do not change with the colour scheme. */
+:root{
+  /* space */
+  --space-0:0;
+  --space-4:4px; --space-8:8px; --space-12:12px; --space-16:16px; --space-24:24px;
+  --space-32:32px; --space-40:40px; --space-48:48px; --space-64:64px;
+  --space-offscreen:-999px;
+
+  /* type: scale 13/15/20/28 with line heights; 14px is the monospace input size, kept as it was */
+  --font-sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --text-13:13px; --leading-13:20px;
+  --text-14:14px;
+  --text-15:15px; --leading-15:24px;
+  --text-20:20px; --leading-20:24px;
+  --text-28:28px; --leading-28:32px;
+  --weight-medium:500; --weight-semibold:600; --weight-bold:700;
+  --tracking-code:.3em; --tracking-mask:.15em; --word-gap-key:.5em;
+
+  /* radii, borders, focus ring */
+  --radius-focus:4px; --radius-sm:6px; --radius-lg:8px;
+  --border-width:1px; --border-width-thick:2px;
+  --focus-width:2px; --focus-offset:2px;
+  --underline-offset:3px;
+
+  /* component sizes */
+  --sidebar-width:224px; --content-max:960px; --form-max:520px; --card-max:400px;
+  --brand-height:28px; --logo-height:48px;
+  --qr-size:160px; --code-input-max:200px; --filter-min:150px; --check-size:16px;
+  --z-skip:9;
+
+  /* states */
+  --hover-brightness:1.06; --disabled-opacity:.5;
+
+  /* colours that are the same in both schemes */
+  --ink:#22201A; --white:#FFFFFF;
+}
+
+/* Colours, light. */
+:root{
+  --bg:#FAF7F0; --surface:var(--white); --subtle:#F3EEE1; --text:var(--ink); --muted:#5E594C; --border:#DDD6C4;
+  --gold:#B7791F; --primary-bg:#BC7D22; --primary-text:var(--ink); --focus:#B7791F;
+  --danger:#9C2F25; --danger-bg:#FBF1EF; --on-danger:var(--white);
+  --qr-bg:var(--white); --qr-fg:var(--ink);
+}
+
+/* Colours, dark: by the system setting, unless the page is forced light. */
+@media (prefers-color-scheme:dark){:root:not(.light){
+  --bg:#14120E; --surface:#1A1812; --subtle:var(--ink); --text:#F5F1E6; --muted:#B9B2A0; --border:#3A3528;
+  --gold:#F2C14E; --primary-bg:#F2C14E; --primary-text:#14120E; --focus:#F2C14E;
+  --danger:#FF9A8D; --danger-bg:#2A1B18; --on-danger:#14120E;}}
+
+/* Colours, dark: forced. */
+:root.dark{
+  --bg:#14120E; --surface:#1A1812; --subtle:var(--ink); --text:#F5F1E6; --muted:#B9B2A0; --border:#3A3528;
+  --gold:#F2C14E; --primary-bg:#F2C14E; --primary-text:#14120E; --focus:#F2C14E;
+  --danger:#FF9A8D; --danger-bg:#2A1B18; --on-danger:#14120E;}
