@@ -15,7 +15,7 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/serafd/control.sock";
 
 /// Seraf server daemon.
 ///
-/// `init`, `unseal`, `seal`, `status`, `health`, `passphrase`, `recovery` and `var`
+/// `init`, `unseal`, `seal`, `status`, `health`, `passphrase`, `recovery`, `ca` and `var`
 /// talk to a running `serafd serve` over its control socket. Run them with
 /// `docker exec -it` as the image's own user (`docker exec -i` for `var set --stdin`).
 /// No option ever takes a secret.
@@ -91,12 +91,27 @@ pub enum Command {
         #[command(subcommand)]
         command: RecoveryCommand,
     },
+    /// Create or show the internal CA; needs an unsealed store.
+    Ca {
+        /// What to do.
+        #[command(subcommand)]
+        command: CaCommand,
+    },
     /// Set, list or delete variables; needs an unsealed store.
     Var {
         /// What to do.
         #[command(subcommand)]
         command: VarCommand,
     },
+}
+
+/// The `ca` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum CaCommand {
+    /// Create the CA of a store from before M2; does nothing if there already is one.
+    Init(SocketArgs),
+    /// Print the CA's pin (SHA-256 of its public key) and expiry.
+    Show(SocketArgs),
 }
 
 /// The `var` subcommands.

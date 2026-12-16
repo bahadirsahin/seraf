@@ -32,7 +32,7 @@ docker exec -it serafd /serafd unseal
 
 | Command | What it does |
 |---|---|
-| `docker exec serafd /serafd status` | Prints `uninitialized`, `sealed` or `unsealed` |
+| `docker exec serafd /serafd status` | Prints `uninitialized`, `sealed` or `unsealed`; once unsealed, a second line shows the CA pin and expiry, or says what is wrong with the CA |
 | `docker exec serafd /serafd health` | Exits 0 if the daemon answers, in any seal state. The image's health check runs this |
 | `docker exec serafd /serafd seal` | Forgets the master key; the server is sealed until the next `unseal` |
 | `docker exec -it serafd /serafd init` | First start only (see above) |
@@ -42,6 +42,8 @@ docker exec -it serafd /serafd unseal
 | `docker exec -it serafd /serafd passphrase reset` | Like `unseal --recovery`, but also works while the store is unsealed |
 | `docker exec -it serafd /serafd recovery rotate` | Creates or replaces the recovery key; needs an unsealed store and the passphrase |
 | `docker exec serafd /serafd recovery status` | Prints the recovery key's ID, `none`, `uninitialized` or `damaged` |
+| `docker exec serafd /serafd ca init` | Creates the internal CA of a store made before M2 (`serafd init` creates it for new stores); does nothing if there is one. Needs an unsealed store |
+| `docker exec serafd /serafd ca show` | Prints the CA's pin (`sha256:` and 64 hex digits, the SHA-256 of its public key as `openssl` computes it) and its expiry |
 | `docker exec -it serafd /serafd var set (--global \| --repo SLUG [--env NAME]) NAME` | Sets a variable; asks for the value twice (section 11). `docker exec -i ... --stdin` reads it from standard input |
 | `docker exec serafd /serafd var ls [--global \| --repo SLUG [--env NAME]]` | Lists variables (names and metadata, never values); alias `var list` |
 | `docker exec -it serafd /serafd var rm (--global \| --repo SLUG [--env NAME]) NAME` | Deletes a variable with all its versions; asks first unless `--yes`; alias `var delete` |

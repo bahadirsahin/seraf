@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use seraf_core::{
     Context, EnvironmentName, IdentityId, IdentityKind, IdentityName, RepositorySlug, VariableName,
 };
@@ -77,6 +77,47 @@ fn ca_key_context(ca_id: u32) -> Vec<u8> {
     ctx.extend_from_slice(b"ca-key");
     ctx.extend_from_slice(&ca_id.to_be_bytes());
     ctx
+}
+
+/// Writes the first CA and access generation 1 inside the transaction that creates the
+/// keystore. The CA must be active; nothing is written if it is not valid.
+pub(crate) fn write_initial_ca(
+    tx: &Transaction<'_>,
+    mk: &MasterKey,
+    record: &CaRecord,
+    key: &CaKey,
+) -> Result<(), StoreError> {
+    if record.ca_id == 0
+        || record.state != CaState::Active
+        || record.cert_der.is_empty()
+        || record.cert_der.len() > 16_384
+        || key.as_bytes().is_empty()
+    {
+        return Err(StoreError::Integrity);
+    }
+    let access_key = AccessKey::derive(mk)?;
+    let mut data = AccessData::default();
+    data.cas.insert(
+        record.ca_id,
+        CaRow {
+            ca_id: record.ca_id,
+            state: record.state,
+            cert_der: record.cert_der.clone(),
+            key_blob: seal_value(mk, &ca_key_context(record.ca_id), key.as_bytes())?,
+            created_at: record.created_at,
+        },
+    );
+    let set = set_mac(&access_key, 1, &data.macs(&access_key)?)?;
+    write_diff(tx, &AccessData::default(), &data, &access_key)?;
+    write_integrity(tx, 1, &set, wall_clock())?;
+    audit::record_as(
+        tx,
+        CONTAINER,
+        action::CA_CREATE,
+        AuditOutcome::Success,
+        &format!("ca {}; generation 1", record.ca_id),
+    )?;
+    Ok(())
 }
 
 /// Deletes certificate and token records long after they expired.
@@ -437,6 +478,28 @@ impl Store {
                     ))
                 })
                 .collect()
+        })
+    }
+
+    /// Every stored CA without its key: nothing is decrypted.
+    ///
+    /// # Errors
+    ///
+    /// The usual refusals while sealed or after a failed integrity check.
+    pub fn ca_records(&self) -> Result<Vec<CaRecord>, AccessError> {
+        self.with_unsealed_as(|_mk, _conn| {
+            let snap = self.ready()?;
+            Ok(snap
+                .data
+                .cas
+                .values()
+                .map(|row| CaRecord {
+                    ca_id: row.ca_id,
+                    state: row.state,
+                    cert_der: row.cert_der.clone(),
+                    created_at: row.created_at,
+                })
+                .collect())
         })
     }
 

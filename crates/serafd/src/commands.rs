@@ -48,6 +48,10 @@ pub enum Kind {
     RecoveryRotate,
     /// `recovery status`
     RecoveryStatus,
+    /// `ca init`
+    CaInit,
+    /// `ca show`
+    CaShow,
     /// `var set`
     VarSet,
     /// `var ls`
@@ -90,15 +94,17 @@ pub fn exit_code_for_response(kind: Kind, resp: &Response) -> u8 {
         },
         // Like `status`, a sealed or uninitialized store is 4; not found and
         // conflict are 1.
-        Kind::VarSet | Kind::VarList | Kind::VarDelete => match resp.status {
-            Status::Ok => EXIT_OK,
-            Status::InvalidState
-                if matches!(resp.state, WireState::Sealed | WireState::Uninitialized) =>
-            {
-                EXIT_DOWN
+        Kind::VarSet | Kind::VarList | Kind::VarDelete | Kind::CaInit | Kind::CaShow => {
+            match resp.status {
+                Status::Ok => EXIT_OK,
+                Status::InvalidState
+                    if matches!(resp.state, WireState::Sealed | WireState::Uninitialized) =>
+                {
+                    EXIT_DOWN
+                }
+                other => denied_or_error(other),
             }
-            other => denied_or_error(other),
-        },
+        }
         Kind::Init
         | Kind::Unseal
         | Kind::UnsealRecovery
@@ -142,6 +148,8 @@ pub fn run_client(kind: Kind, socket: &Path) -> u8 {
             simple(kind, socket, &Request::Status, Timeouts::HEALTH)
         }
         Kind::Seal => simple(kind, socket, &Request::Seal, Timeouts::INTERACTIVE),
+        Kind::CaInit => simple(kind, socket, &Request::CaInit, Timeouts::INTERACTIVE),
+        Kind::CaShow => simple(kind, socket, &Request::CaShow, Timeouts::INTERACTIVE),
         Kind::Init => init(socket),
         Kind::Unseal => unseal(socket),
         Kind::UnsealRecovery => recover(kind, socket, false).unwrap_or_else(|code| code),
@@ -180,6 +188,10 @@ fn report(kind: Kind, resp: &Response) {
     let mut err = io::stderr();
     // A closed stdout must not turn into a panic or a different exit code.
     let _ = match (kind, resp.status) {
+        // The state, then the CA line the daemon adds once the store is unsealed.
+        (Kind::Status, Status::Ok) if resp.message != "ok" => {
+            writeln!(io::stdout(), "{}\n{}", resp.state.as_str(), resp.message)
+        }
         (Kind::Status | Kind::Health, Status::Ok) => {
             writeln!(io::stdout(), "{}", resp.state.as_str())
         }

@@ -16,6 +16,9 @@
 //! Response: `"SRFC"`, version, status, state, recovery, recovery id (4 bytes),
 //! message length (u32 big-endian), body length (u32 big-endian), message, body.
 //! The body is empty except for a successful `VAR_LIST`. It is never logged.
+//!
+//! - Opcodes 24 and 25 (`CA_INIT`, `CA_SHOW`) carry no payload. Their answer is in
+//!   the message: the CA's pin and expiry.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -46,6 +49,9 @@ const OP_ROTATE_RECOVERY: u8 = 7;
 const OP_VAR_LIST: u8 = 8;
 const OP_VAR_SET: u8 = 9;
 const OP_VAR_DELETE: u8 = 10;
+// Opcodes 11 to 23 are for the identity, rule, token, environment and access commands.
+const OP_CA_INIT: u8 = 24;
+const OP_CA_SHOW: u8 = 25;
 
 const REQUEST_HEADER: usize = 10;
 const RESPONSE_HEADER: usize = 20;
@@ -181,6 +187,10 @@ pub enum Request {
         /// Its name.
         name: VariableName,
     },
+    /// Create the CA of a store from before M2; does nothing if there is one.
+    CaInit,
+    /// Show the CA's pin and expiry.
+    CaShow,
 }
 
 impl fmt::Debug for Request {
@@ -196,6 +206,8 @@ impl fmt::Debug for Request {
             Self::VarList(_) => "Request::VarList",
             Self::VarSet { .. } => "Request::VarSet([REDACTED])",
             Self::VarDelete { .. } => "Request::VarDelete",
+            Self::CaInit => "Request::CaInit",
+            Self::CaShow => "Request::CaShow",
         })
     }
 }
@@ -203,7 +215,10 @@ impl fmt::Debug for Request {
 impl PartialEq for Request {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Status, Self::Status) | (Self::Seal, Self::Seal) => true,
+            (Self::Status, Self::Status)
+            | (Self::Seal, Self::Seal)
+            | (Self::CaInit, Self::CaInit)
+            | (Self::CaShow, Self::CaShow) => true,
             (Self::Unseal(a), Self::Unseal(b)) => a == b,
             (
                 Self::Init {
@@ -538,6 +553,8 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
     let (op, fields): (u8, Vec<&[u8]>) = match req {
         Request::Status => (OP_STATUS, vec![]),
         Request::Seal => (OP_SEAL, vec![]),
+        Request::CaInit => (OP_CA_INIT, vec![]),
+        Request::CaShow => (OP_CA_SHOW, vec![]),
         Request::Unseal(p) => (OP_UNSEAL, vec![p.as_slice()]),
         Request::Init {
             passphrase,
@@ -829,14 +846,15 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
     ]))
     .map_err(|_| ProtocolError::BadLength(usize::MAX))?;
     match op {
-        OP_STATUS | OP_SEAL => {
+        OP_STATUS | OP_SEAL | OP_CA_INIT | OP_CA_SHOW => {
             if len != 0 {
                 return Err(ProtocolError::BadLength(len));
             }
-            Ok(if op == OP_STATUS {
-                Request::Status
-            } else {
-                Request::Seal
+            Ok(match op {
+                OP_STATUS => Request::Status,
+                OP_SEAL => Request::Seal,
+                OP_CA_INIT => Request::CaInit,
+                _ => Request::CaShow,
             })
         }
         OP_UNSEAL => {
@@ -1092,6 +1110,8 @@ mod tests {
         vec![
             Request::Status,
             Request::Seal,
+            Request::CaInit,
+            Request::CaShow,
             Request::Unseal(secret("şifre".as_bytes())),
             Request::Unseal(secret(&vec![b'a'; MAX_FIELD])),
             Request::Init {
@@ -1250,7 +1270,7 @@ mod tests {
             read(&frame(4, 1, 0, b"")),
             Err(ProtocolError::BadVersion(4))
         ));
-        for op in [0, 11, 255] {
+        for op in [0, 11, 23, 26, 255] {
             assert!(matches!(
                 read(&frame(VERSION, op, 0, b"")),
                 Err(ProtocolError::BadOpcode(o)) if o == op
@@ -1272,8 +1292,8 @@ mod tests {
 
     #[test]
     fn rejects_bad_lengths_without_reading_the_payload() {
-        // STATUS and SEAL take no payload.
-        for op in [1, 4] {
+        // STATUS, SEAL, CA_INIT and CA_SHOW take no payload.
+        for op in [1, 4, 24, 25] {
             assert!(matches!(
                 read(&frame(VERSION, op, 1, b"x")),
                 Err(ProtocolError::BadLength(1))
@@ -1451,7 +1471,12 @@ mod tests {
             assert!(!text.contains("104"), "{text}");
             if !matches!(
                 req,
-                Request::Status | Request::Seal | Request::VarList(_) | Request::VarDelete { .. }
+                Request::Status
+                    | Request::Seal
+                    | Request::CaInit
+                    | Request::CaShow
+                    | Request::VarList(_)
+                    | Request::VarDelete { .. }
             ) {
                 assert!(text.contains("REDACTED"), "{text}");
             }
