@@ -106,7 +106,7 @@ The image is also written as a tarball to `target/image/`.
 - **Pinned BuildKit.** One BuildKit version, set in `scripts/image.sh`, for every build.
 - **Reproducibility.** The inputs are fixed (pinned bases, `SOURCE_DATE_EPOCH`, `rewrite-timestamp`; CI and release builders start with no cache). Locally the cargo cache mounts persist inside the `serafd-buildkit-*` builder and `--no-cache` does not clear them; a reproduction check must use a fresh builder. Bit-for-bit reproduction is not verified yet.
 
-CI jobs: "Dockerfile lint (hadolint)", "Container image (ubuntu-24.04)" and "Container image (ubuntu-24.04-arm)". All are part of CI OK.
+CI jobs: "Dockerfile lint (hadolint)", "Container image (ubuntu-26.04)" and "Container image (ubuntu-26.04-arm)". All are part of CI OK.
 
 ## 6. Vulnerability policy
 
