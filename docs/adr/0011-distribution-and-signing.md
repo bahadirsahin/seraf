@@ -1,6 +1,6 @@
 # 11. Distribution and signing
 
-- Status: Accepted
+- Status: Accepted (amended by [ADR 0021](0021-release-and-supply-chain.md))
 - Date: 2026-12-15
 
 ## Context
