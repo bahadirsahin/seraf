@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::audit::{AuditEntry, AuditRecord};
 use crate::password::PasswordHash;
-use crate::recovery::RecoveryCodeHash;
+use zeroize::Zeroizing;
+
+use crate::recovery::{self, RecoveryCodeHash, RecoveryCodes};
 use crate::store::{AuditReader, AuditSink, StorageError, UserStore};
 use crate::types::{
     CredentialUpdate, Credentials, NewUser, Role, TempCredential, TotpUpdate, User, UserId,
@@ -86,6 +88,8 @@ pub struct MemoryUserStore {
     state: Mutex<State>,
     audit: Arc<MemoryAudit>,
     sealed: AtomicBool,
+    /// Random per store, like the real store's subkey: hashes from elsewhere do not match.
+    code_key: Zeroizing<[u8; 32]>,
 }
 
 impl MemoryUserStore {
@@ -101,6 +105,9 @@ impl MemoryUserStore {
             }),
             audit,
             sealed: AtomicBool::new(false),
+            code_key: Zeroizing::new(
+                *crate::rand::bytes::<32>().unwrap_or_else(|_| unreachable!("random bytes")),
+            ),
         }
     }
 
@@ -114,6 +121,13 @@ impl MemoryUserStore {
     /// Makes every method fail with `Sealed` (or lets them work again).
     pub fn set_sealed(&self, sealed: bool) {
         self.sealed.store(sealed, Ordering::SeqCst);
+    }
+
+    fn hashes(&self, id: UserId, codes: &RecoveryCodes) -> Vec<RecoveryCodeHash> {
+        codes
+            .canonical()
+            .map(|c| recovery::keyed_hash(&self.code_key, id, c))
+            .collect()
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>, StorageError> {
@@ -199,7 +213,12 @@ impl UserStore for MemoryUserStore {
         Ok(self.lock()?.rows.get(&id).map(|r| r.creds.clone()))
     }
 
-    fn consume_temp_password(&self, id: UserId, now: i64) -> Result<bool, StorageError> {
+    fn consume_temp_password(
+        &self,
+        id: UserId,
+        now: i64,
+        audit: &AuditRecord,
+    ) -> Result<bool, StorageError> {
         let mut s = self.lock()?;
         let r = row(&mut s, id)?;
         let ok = r.user.state == UserState::PendingSetup
@@ -207,6 +226,7 @@ impl UserStore for MemoryUserStore {
             && r.user.temp_expires_at.is_some_and(|e| now < e);
         if ok {
             r.user.temp_used_at = Some(now);
+            self.audit.push(audit);
         }
         Ok(ok)
     }
@@ -239,7 +259,7 @@ impl UserStore for MemoryUserStore {
             totp: Some(u.totp_secret.clone()),
             totp_last_step: Some(u.totp_step),
         };
-        r.codes = u.recovery_codes.to_vec();
+        r.codes = self.hashes(id, u.recovery_codes);
         r.user.state = UserState::RecoveryCodesPending;
         r.user.temp_expires_at = None;
         r.user.temp_used_at = None;
@@ -267,7 +287,7 @@ impl UserStore for MemoryUserStore {
             .map_or(u.totp_step, |l| l.max(u.totp_step));
         r.creds.totp = Some(u.totp_secret.clone());
         r.creds.totp_last_step = Some(last);
-        r.codes = u.recovery_codes.to_vec();
+        r.codes = self.hashes(id, u.recovery_codes);
         r.user.state = UserState::RecoveryCodesPending;
         let e = bump(r);
         self.audit.push(audit);
@@ -319,7 +339,7 @@ impl UserStore for MemoryUserStore {
         &self,
         id: UserId,
         epoch: u32,
-        codes: &[RecoveryCodeHash; 10],
+        codes: &RecoveryCodes,
         audit: &AuditRecord,
     ) -> Result<(), StorageError> {
         let mut s = self.lock()?;
@@ -328,18 +348,23 @@ impl UserStore for MemoryUserStore {
         if r.user.state == UserState::PendingSetup {
             return Err(StorageError::Conflict);
         }
-        r.codes = codes.to_vec();
+        r.codes = self.hashes(id, codes);
         self.audit.push(audit);
         Ok(())
     }
 
-    fn has_recovery_code(&self, id: UserId, code: &RecoveryCodeHash) -> Result<bool, StorageError> {
+    fn has_recovery_code(
+        &self,
+        id: UserId,
+        code: &Zeroizing<String>,
+    ) -> Result<bool, StorageError> {
         let mut s = self.lock()?;
         s.has_calls += 1;
+        let code = recovery::keyed_hash(&self.code_key, id, code);
         let mut found = false;
         if let Some(r) = s.rows.get(&id) {
             for c in &r.codes {
-                found |= c.ct_matches(code);
+                found |= c.ct_matches(&code);
             }
         }
         Ok(found)
@@ -348,21 +373,27 @@ impl UserStore for MemoryUserStore {
     fn consume_recovery_code(
         &self,
         id: UserId,
-        code: &RecoveryCodeHash,
+        code: &Zeroizing<String>,
+        audit: &AuditRecord,
     ) -> Result<Option<u8>, StorageError> {
         let mut s = self.lock()?;
         s.consume_calls += 1;
+        let code = recovery::keyed_hash(&self.code_key, id, code);
         let r = row(&mut s, id)?;
         let mut found = None;
         for (i, c) in r.codes.iter().enumerate() {
-            if c.ct_matches(code) {
+            if c.ct_matches(&code) {
                 found = Some(i);
             }
         }
-        Ok(found.map(|i| {
+        let left = found.map(|i| {
             r.codes.remove(i);
             u8::try_from(r.codes.len()).unwrap_or(u8::MAX)
-        }))
+        });
+        if left.is_some() {
+            self.audit.push(audit);
+        }
+        Ok(left)
     }
 
     fn recovery_codes_left(&self, id: UserId) -> Result<u8, StorageError> {

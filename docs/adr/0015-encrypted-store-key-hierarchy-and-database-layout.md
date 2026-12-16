@@ -123,3 +123,11 @@ The minimum supported Rust version rises to 1.89, because `rusqlite` 0.41 and la
 - Only one process can open the database. Until a backup command exists, take backups with the container stopped.
 - The container needs a tmpfs at `/run/serafd`, `--ulimit core=0`, room for 128 MiB more memory while unsealing, and `docker exec` as the image's own user.
 - Every restart still needs the operator, as ADR 0005 accepted.
+
+## Amendments
+
+### Amendment 2026-12-16: operator credentials and recovery codes (ADR 0020)
+
+- **Operator-credential context.** The accounts of ADR 0020 are encrypted with the value format above. Their context bytes are `lp8("operator-credential") | user id (u64, big-endian) | lp8(username) | lp8(role) | lp8(field)`, with `field` one of `password`, `temp-password` or `totp`.
+- **Recovery-code subkey.** Recovery-code hashes are keyed with a subkey of the master key, derived with the PRF above and the info string `seraf/ui-recovery-code`. The old subkey is not kept.
+- **Rotation.** A master-key rotation must re-wrap `operator_users.password_blob` and `totp_blob` under the new key. It must also regenerate the recovery codes, because a keyed hash cannot be re-keyed without the plaintext code: rotation deletes the `operator_recovery_codes` rows and sets every affected active user to the state `recovery_codes_pending`, so each gets a new set of codes at their next sign-in.

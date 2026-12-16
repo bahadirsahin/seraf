@@ -20,7 +20,7 @@ use seraf_auth::audit::{Actor, AuditOutcome, AuditRecord, action};
 use seraf_auth::clock::{Clock, ManualClock};
 use seraf_auth::consts::{TEMP_DEFAULT, TOTP_PERIOD};
 use seraf_auth::password::{Hasher, PasswordParams};
-use seraf_auth::recovery::{self, RecoveryCodeHash};
+use seraf_auth::recovery::{self, RecoveryCodes};
 use seraf_auth::service::{
     AuthConfig, Authed, Authenticator, Freshness, Issued, LoginForm, RecoveryLoginForm,
     RequestContext,
@@ -72,6 +72,14 @@ fn temp_cred(expires_at: i64) -> TempCredential {
         hash: hasher().hash(&rand_pw()).unwrap(),
         expires_at,
     }
+}
+
+fn code_at(codes: &RecoveryCodes, i: usize) -> Zeroizing<String> {
+    Zeroizing::new(codes.canonical().nth(i).unwrap().to_owned())
+}
+
+fn probe() -> AuditRecord {
+    rec(action::LOGIN, "probe")
 }
 
 fn rec(action: &'static str, detail: &str) -> AuditRecord {
@@ -583,13 +591,13 @@ fn create(users: &AuthStore, name: &str) -> UserId {
 
 struct Active {
     id: UserId,
-    codes: [RecoveryCodeHash; 10],
+    codes: RecoveryCodes,
     hash: seraf_auth::password::PasswordHash,
 }
 
 fn activate(users: &AuthStore, name: &str, step: u64) -> Active {
     let id = create(users, name);
-    let (_, codes) = recovery::generate(id).unwrap();
+    let codes = recovery::generate().unwrap();
     let secret = TotpSecret::generate().unwrap();
     let hash = hasher().hash(&rand_pw()).unwrap();
     let epoch = users
@@ -690,7 +698,7 @@ fn create_and_reads_round_trip_the_temporary_state() {
 fn state_changes_check_the_epoch_and_roll_back_on_conflict() {
     let (_dir, _store, users) = new_store();
     let id = create(&users, "quin");
-    let (_, codes) = recovery::generate(id).unwrap();
+    let codes = recovery::generate().unwrap();
     let update = |epoch: u32| {
         let hash = hasher().hash(&rand_pw()).unwrap();
         let secret = TotpSecret::generate().unwrap();
@@ -757,7 +765,7 @@ fn state_changes_check_the_epoch_and_roll_back_on_conflict() {
     assert_eq!(users.get(id).unwrap().unwrap().auth_epoch, 2);
 
     // replace_recovery_codes needs the epoch too.
-    let (_, fresh) = recovery::generate(id).unwrap();
+    let fresh = recovery::generate().unwrap();
     assert!(matches!(
         users.replace_recovery_codes(id, 1, &fresh, &rec(action::RECOVERY_ISSUE, "user=quin")),
         Err(StorageError::Conflict)
@@ -765,8 +773,8 @@ fn state_changes_check_the_epoch_and_roll_back_on_conflict() {
     users
         .replace_recovery_codes(id, 2, &fresh, &rec(action::RECOVERY_ISSUE, "user=quin"))
         .unwrap();
-    assert!(users.has_recovery_code(id, &fresh[0]).unwrap());
-    assert!(!users.has_recovery_code(id, &codes[0]).unwrap());
+    assert!(users.has_recovery_code(id, &code_at(&fresh, 0)).unwrap());
+    assert!(!users.has_recovery_code(id, &code_at(&codes, 0)).unwrap());
 }
 
 #[test]
@@ -774,7 +782,7 @@ fn replace_totp_keeps_the_larger_step_and_reset_clears_everything() {
     let (_dir, _store, users) = new_store();
     let a = activate(&users, "rae", 500);
     let new_secret = TotpSecret::generate().unwrap();
-    let (_, new_codes) = recovery::generate(a.id).unwrap();
+    let new_codes = recovery::generate().unwrap();
     // A new key confirmed with an older step keeps the old (larger) step.
     let epoch = users
         .replace_totp(
@@ -797,8 +805,16 @@ fn replace_totp_keeps_the_larger_step_and_reset_clears_everything() {
         users.get(a.id).unwrap().unwrap().state,
         UserState::RecoveryCodesPending
     );
-    assert!(!users.has_recovery_code(a.id, &a.codes[0]).unwrap());
-    assert!(users.has_recovery_code(a.id, &new_codes[0]).unwrap());
+    assert!(
+        !users
+            .has_recovery_code(a.id, &code_at(&a.codes, 0))
+            .unwrap()
+    );
+    assert!(
+        users
+            .has_recovery_code(a.id, &code_at(&new_codes, 0))
+            .unwrap()
+    );
     // Not allowed any more from RecoveryCodesPending.
     assert!(matches!(
         users.replace_totp(
@@ -865,7 +881,7 @@ fn set_disabled_remove_and_unknown_users() {
         Err(StorageError::NotFound)
     ));
     assert!(matches!(
-        users.consume_temp_password(ghost, T0),
+        users.consume_temp_password(ghost, T0, &probe()),
         Err(StorageError::NotFound)
     ));
     assert!(matches!(
@@ -873,10 +889,14 @@ fn set_disabled_remove_and_unknown_users() {
         Err(StorageError::NotFound)
     ));
     assert!(matches!(
-        users.consume_recovery_code(ghost, &a.codes[0]),
+        users.consume_recovery_code(ghost, &code_at(&a.codes, 0), &probe()),
         Err(StorageError::NotFound)
     ));
-    assert!(!users.has_recovery_code(ghost, &a.codes[0]).unwrap());
+    assert!(
+        !users
+            .has_recovery_code(ghost, &code_at(&a.codes, 0))
+            .unwrap()
+    );
 
     // Removing a user removes their codes.
     assert!(
@@ -885,7 +905,11 @@ fn set_disabled_remove_and_unknown_users() {
             .unwrap()
     );
     assert!(users.get(a.id).unwrap().is_none());
-    assert!(!users.has_recovery_code(a.id, &a.codes[0]).unwrap());
+    assert!(
+        !users
+            .has_recovery_code(a.id, &code_at(&a.codes, 0))
+            .unwrap()
+    );
 }
 
 #[test]
@@ -893,14 +917,18 @@ fn temp_password_consumption_respects_expiry_state_and_single_use() {
     let (_dir, _store, users) = new_store();
     let id = create(&users, "tess");
     // At or after the expiry it is refused (and stays unused).
-    assert!(!users.consume_temp_password(id, T0 + 3600).unwrap());
+    assert!(
+        !users
+            .consume_temp_password(id, T0 + 3600, &probe())
+            .unwrap()
+    );
     assert!(users.get(id).unwrap().unwrap().temp_used_at.is_none());
-    assert!(users.consume_temp_password(id, T0 + 10).unwrap());
-    assert!(!users.consume_temp_password(id, T0 + 11).unwrap());
+    assert!(users.consume_temp_password(id, T0 + 10, &probe()).unwrap());
+    assert!(!users.consume_temp_password(id, T0 + 11, &probe()).unwrap());
     assert_eq!(users.get(id).unwrap().unwrap().temp_used_at, Some(T0 + 10));
     // An active user has no pending temporary password.
     let a = activate(&users, "ula", 1);
-    assert!(!users.consume_temp_password(a.id, T0).unwrap());
+    assert!(!users.consume_temp_password(a.id, T0, &probe()).unwrap());
 }
 
 #[test]
@@ -922,26 +950,195 @@ fn recovery_codes_are_matched_consumed_and_counted() {
     let (_dir, _store, users) = new_store();
     let a = activate(&users, "wes", 1);
     let other = activate(&users, "xan", 1);
-    assert!(users.has_recovery_code(a.id, &a.codes[0]).unwrap());
+    assert!(
+        users
+            .has_recovery_code(a.id, &code_at(&a.codes, 0))
+            .unwrap()
+    );
     // has is read-only.
     assert_eq!(users.recovery_codes_left(a.id).unwrap(), 10);
     // Codes are bound to their user: another user's id never matches.
-    assert!(!users.has_recovery_code(a.id, &other.codes[0]).unwrap());
+    assert!(
+        !users
+            .has_recovery_code(a.id, &code_at(&other.codes, 0))
+            .unwrap()
+    );
     assert_eq!(
-        users.consume_recovery_code(a.id, &other.codes[0]).unwrap(),
+        users
+            .consume_recovery_code(a.id, &code_at(&other.codes, 0), &probe())
+            .unwrap(),
         None
     );
     assert_eq!(
-        users.consume_recovery_code(a.id, &a.codes[0]).unwrap(),
+        users
+            .consume_recovery_code(a.id, &code_at(&a.codes, 0), &probe())
+            .unwrap(),
         Some(9)
     );
     assert_eq!(
-        users.consume_recovery_code(a.id, &a.codes[0]).unwrap(),
+        users
+            .consume_recovery_code(a.id, &code_at(&a.codes, 0), &probe())
+            .unwrap(),
         None
     );
-    assert!(!users.has_recovery_code(a.id, &a.codes[0]).unwrap());
+    assert!(
+        !users
+            .has_recovery_code(a.id, &code_at(&a.codes, 0))
+            .unwrap()
+    );
     assert_eq!(users.recovery_codes_left(a.id).unwrap(), 9);
     assert_eq!(users.recovery_codes_left(other.id).unwrap(), 10);
+}
+
+// ---- keyed recovery-code hashes and audit in the same transaction ----------------
+
+/// The unkeyed hash an earlier design stored: `BLAKE2b-256(lp8(label) | 0x01 | user id |
+/// code)`. A planted row of this kind must not work.
+fn old_unkeyed_hash(id: UserId, canonical: &str) -> [u8; 32] {
+    use blake2::Blake2b;
+    use blake2::digest::Digest;
+    use blake2::digest::typenum::U32;
+    let label = b"seraf/ui-recovery-code";
+    let mut h = Blake2b::<U32>::new();
+    h.update([u8::try_from(label.len()).unwrap()]);
+    h.update(label);
+    h.update([0x01]);
+    h.update(u64::try_from(id.0).unwrap().to_be_bytes());
+    h.update(canonical.as_bytes());
+    h.finalize().into()
+}
+
+fn plant(conn: &Connection, id: UserId, hash: &[u8; 32]) {
+    conn.execute(
+        "DELETE FROM operator_recovery_codes WHERE user_id = ?1",
+        [id.0],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO operator_recovery_codes (user_id, code_hash) VALUES (?1, ?2)",
+        rusqlite::params![id.0, hash.as_slice()],
+    )
+    .unwrap();
+}
+
+fn recovery_login(e: &Env, name: &str, acct: &Acct, code: &str) -> Result<Issued, AuthError> {
+    e.auth.login_recovery(
+        &ctx(),
+        &RecoveryLoginForm {
+            username: name.to_owned(),
+            password: Zeroizing::new(acct.password.clone()),
+            recovery_code: Zeroizing::new(code.to_owned()),
+        },
+    )
+}
+
+#[test]
+fn planted_recovery_code_rows_are_refused_at_sign_in() {
+    for planted_with_old_unkeyed in [true, false] {
+        let e = Env::new();
+        let acct = e.onboard("pia", Role::Viewer);
+        let id = e.user("pia").id;
+        let code = acct.codes[0].clone();
+        let canonical = code.replace('-', "");
+        let hash = if planted_with_old_unkeyed {
+            // (a) the old unkeyed hash of a known code
+            old_unkeyed_hash(id, &canonical)
+        } else {
+            // (b) a keyed hash under a different key
+            recovery::keyed_hash(&[9_u8; 32], id, &canonical).0
+        };
+        let e = e.restart_with(|conn| plant(conn, id, &hash));
+        assert_eq!(e.users.recovery_codes_left(id).unwrap(), 1);
+        assert!(
+            !e.users
+                .has_recovery_code(id, &Zeroizing::new(canonical.clone()))
+                .unwrap()
+        );
+        assert!(matches!(
+            recovery_login(&e, "pia", &acct, &code),
+            Err(AuthError::InvalidCredentials)
+        ));
+        // The planted row is still there, and no recovery sign-in was recorded as a success.
+        assert_eq!(e.users.recovery_codes_left(id).unwrap(), 1);
+        assert!(
+            e.users
+                .recent(1000)
+                .unwrap()
+                .iter()
+                .all(|r| !(r.action == action::LOGIN
+                    && r.outcome == AuditOutcome::Success
+                    && r.detail.contains("method=recovery_code")))
+        );
+    }
+}
+
+#[test]
+fn recovery_codes_work_after_a_seal_and_unseal_and_a_reopen() {
+    let (_dir, store, users) = new_store();
+    let a = activate(&users, "ren", 1);
+    let code = code_at(&a.codes, 2);
+    assert!(users.has_recovery_code(a.id, &code).unwrap());
+    assert_eq!(store.seal(), SealState::Sealed);
+    assert!(matches!(
+        users.has_recovery_code(a.id, &code),
+        Err(StorageError::Sealed)
+    ));
+    store.unseal(&pass()).unwrap();
+    assert!(users.has_recovery_code(a.id, &code).unwrap());
+
+    // A full restart: the subkey derives from the same master key.
+    let e = Env::new();
+    let acct = e.onboard("rob", Role::Viewer);
+    let e = e.restart();
+    assert!(recovery_login(&e, "rob", &acct, &acct.codes[1]).is_ok());
+}
+
+#[test]
+fn the_audit_entry_of_a_spent_credential_is_written_with_it() {
+    let (_dir, _store, users) = new_store();
+    let count = || users.recent(1000).unwrap().len();
+    let a = activate(&users, "ada", 1);
+    let other = activate(&users, "ali", 1);
+
+    // Recovery code: refused use writes nothing, a successful use writes its entry.
+    let before = count();
+    assert_eq!(
+        users
+            .consume_recovery_code(a.id, &code_at(&other.codes, 0), &probe())
+            .unwrap(),
+        None
+    );
+    assert_eq!(count(), before);
+    assert_eq!(
+        users
+            .consume_recovery_code(a.id, &code_at(&a.codes, 0), &probe())
+            .unwrap(),
+        Some(9)
+    );
+    assert_eq!(count(), before + 1);
+    assert_eq!(users.recent(1).unwrap()[0].detail, "probe");
+    // The same code again is refused and writes nothing more.
+    assert_eq!(
+        users
+            .consume_recovery_code(a.id, &code_at(&a.codes, 0), &probe())
+            .unwrap(),
+        None
+    );
+    assert_eq!(count(), before + 1);
+
+    // Temporary password: same.
+    let id = create(&users, "amy");
+    let before = count();
+    assert!(
+        !users
+            .consume_temp_password(id, T0 + 3600, &probe())
+            .unwrap()
+    );
+    assert_eq!(count(), before);
+    assert!(users.consume_temp_password(id, T0 + 10, &probe()).unwrap());
+    assert_eq!(count(), before + 1);
+    assert!(!users.consume_temp_password(id, T0 + 11, &probe()).unwrap());
+    assert_eq!(count(), before + 1);
 }
 
 // ---- concurrency ------------------------------------------------------------
@@ -973,7 +1170,7 @@ fn concurrent_recovery_code_use_succeeds_exactly_once() {
     let (_dir, _store, users) = new_store();
     let a = activate(&users, "yan", 1);
     let wins = race(&users, |u| {
-        u.consume_recovery_code(a.id, &a.codes[4])
+        u.consume_recovery_code(a.id, &code_at(&a.codes, 4), &probe())
             .unwrap()
             .is_some()
     });
@@ -995,7 +1192,9 @@ fn concurrent_temporary_password_use_succeeds_exactly_once() {
     let (_dir, _store, users) = new_store();
     let id = create(&users, "abe");
     assert_eq!(
-        race(&users, |u| u.consume_temp_password(id, T0 + 1).unwrap()),
+        race(&users, |u| u
+            .consume_temp_password(id, T0 + 1, &probe())
+            .unwrap()),
         1
     );
     assert_eq!(users.get(id).unwrap().unwrap().temp_used_at, Some(T0 + 1));
@@ -1029,13 +1228,19 @@ fn a_sealed_store_refuses_every_user_operation() {
     assert!(sealed(users.find(&uname("cal")).unwrap_err()));
     assert!(sealed(users.list().unwrap_err()));
     assert!(sealed(users.credentials(a.id).unwrap_err()));
-    assert!(sealed(users.consume_temp_password(a.id, T0).unwrap_err()));
+    assert!(sealed(
+        users.consume_temp_password(a.id, T0, &probe()).unwrap_err()
+    ));
     assert!(sealed(users.accept_totp_step(a.id, 9).unwrap_err()));
     assert!(sealed(
-        users.has_recovery_code(a.id, &a.codes[0]).unwrap_err()
+        users
+            .has_recovery_code(a.id, &code_at(&a.codes, 0))
+            .unwrap_err()
     ));
     assert!(sealed(
-        users.consume_recovery_code(a.id, &a.codes[0]).unwrap_err()
+        users
+            .consume_recovery_code(a.id, &code_at(&a.codes, 0), &probe())
+            .unwrap_err()
     ));
     assert!(sealed(users.recovery_codes_left(a.id).unwrap_err()));
     assert!(sealed(users.record_login(a.id, T0).unwrap_err()));

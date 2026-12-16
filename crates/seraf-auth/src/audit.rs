@@ -33,6 +33,8 @@ pub enum AuditOutcome {
     Success,
     /// Refused.
     Denied,
+    /// Failed for another reason.
+    Error,
 }
 
 impl AuditOutcome {
@@ -42,6 +44,7 @@ impl AuditOutcome {
         match self {
             Self::Success => "success",
             Self::Denied => "denied",
+            Self::Error => "error",
         }
     }
 }

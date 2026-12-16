@@ -14,8 +14,13 @@
 //! makes the blob fail to decrypt. Deleting a user and restoring an older copy of the
 //! database stay possible, as ADR 0015 accepts.
 //!
-//! Recovery codes are stored as the 32-byte hashes `seraf-auth` makes (they already
-//! contain the user id) next to a `user_id` column. They are matched in constant time.
+//! Recovery codes are stored as 32-byte keyed hashes next to a `user_id` column. The key is
+//! a subkey of the master key (`MasterKey::derive_key` with the info string
+//! `seraf/ui-recovery-code`) and the hash is `seraf-auth`'s `recovery::keyed_hash` over
+//! `0x01 | user id (u64) | code`. Someone who can write the volume but does not hold the
+//! master key cannot plant a code that matches. Hashes are matched in constant time. They
+//! cannot be re-keyed, so a master-key rotation must delete them and have the users
+//! issued new codes (ADR 0015, amendment 2026-12-16).
 //!
 //! # Transactions
 //!
@@ -32,9 +37,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use secrecy::ExposeSecret;
 use seraf_auth::audit::{AuditEntry, AuditOutcome as AuthOutcome, AuditRecord};
+use seraf_auth::consts::LABEL_RECOVERY;
 use seraf_auth::password::PasswordHash;
-use seraf_auth::recovery::RecoveryCodeHash;
+use seraf_auth::recovery::{self, RecoveryCodeHash, RecoveryCodes};
 use seraf_auth::store::{AuditReader, AuditSink, StorageError, UserStore};
 use seraf_auth::totp::TotpSecret;
 use seraf_auth::types::{
@@ -52,7 +59,6 @@ const CONTEXT_LABEL: &[u8] = b"operator-credential";
 const FIELD_PASSWORD: &str = "password";
 const FIELD_TEMP_PASSWORD: &str = "temp-password";
 const FIELD_TOTP: &str = "totp";
-const TOTP_KEY_LEN: usize = 20;
 
 impl From<StoreError> for StorageError {
     fn from(e: StoreError) -> Self {
@@ -218,8 +224,7 @@ fn open(
 
 fn open_totp(mk: &MasterKey, user: &User, blob: &[u8]) -> Result<TotpSecret, StorageError> {
     let bytes = open(mk, user, FIELD_TOTP, blob)?;
-    let key: [u8; TOTP_KEY_LEN] = bytes.as_slice().try_into().map_err(|_| corrupt())?;
-    Ok(TotpSecret::from_bytes(key))
+    TotpSecret::from_slice(&bytes).ok_or_else(corrupt)
 }
 
 fn open_password(mk: &MasterKey, row: &Row) -> Result<PasswordHash, StorageError> {
@@ -250,10 +255,21 @@ fn write_audit(conn: &Connection, r: &AuditRecord) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// The keyed hash of a canonical code under the master key's recovery-code subkey.
+fn code_hash(
+    mk: &MasterKey,
+    id: UserId,
+    canonical: &str,
+) -> Result<RecoveryCodeHash, StorageError> {
+    let key = mk.derive_key(LABEL_RECOVERY)?;
+    Ok(recovery::keyed_hash(key.expose_secret(), id, canonical))
+}
+
 fn insert_codes(
     tx: &Transaction<'_>,
+    mk: &MasterKey,
     id: UserId,
-    codes: &[RecoveryCodeHash; 10],
+    codes: &RecoveryCodes,
 ) -> Result<(), StorageError> {
     tx.execute(
         "DELETE FROM operator_recovery_codes WHERE user_id = ?1",
@@ -263,8 +279,9 @@ fn insert_codes(
     let mut stmt = tx
         .prepare_cached("INSERT INTO operator_recovery_codes (user_id, code_hash) VALUES (?1, ?2)")
         .map_err(|e| db(&e))?;
-    for c in codes {
-        stmt.execute(params![id.0, c.0.as_slice()])
+    for c in codes.canonical() {
+        let h = code_hash(mk, id, c)?;
+        stmt.execute(params![id.0, h.0.as_slice()])
             .map_err(|e| db(&e))?;
     }
     Ok(())
@@ -444,7 +461,12 @@ impl UserStore for AuthStore {
         })
     }
 
-    fn consume_temp_password(&self, id: UserId, now: i64) -> Result<bool, StorageError> {
+    fn consume_temp_password(
+        &self,
+        id: UserId,
+        now: i64,
+        audit: &AuditRecord,
+    ) -> Result<bool, StorageError> {
         self.write(|_, tx| {
             let n = tx
                 .execute(
@@ -455,6 +477,7 @@ impl UserStore for AuthStore {
                 )
                 .map_err(|e| db(&e))?;
             if n == 1 {
+                write_audit(tx, audit)?;
                 return Ok(true);
             }
             load_required(tx, id)?;
@@ -527,7 +550,7 @@ impl UserStore for AuthStore {
             if n != 1 {
                 return Err(StorageError::Conflict);
             }
-            insert_codes(tx, id, u.recovery_codes)?;
+            insert_codes(tx, mk, id, u.recovery_codes)?;
             write_audit(tx, audit)?;
             Ok(new_epoch)
         })
@@ -568,7 +591,7 @@ impl UserStore for AuthStore {
             if n != 1 {
                 return Err(StorageError::Conflict);
             }
-            insert_codes(tx, id, u.recovery_codes)?;
+            insert_codes(tx, mk, id, u.recovery_codes)?;
             write_audit(tx, audit)?;
             Ok(new_epoch)
         })
@@ -662,33 +685,42 @@ impl UserStore for AuthStore {
         &self,
         id: UserId,
         epoch: u32,
-        codes: &[RecoveryCodeHash; 10],
+        codes: &RecoveryCodes,
         audit: &AuditRecord,
     ) -> Result<(), StorageError> {
-        self.write(|_, tx| {
+        self.write(|mk, tx| {
             let row = load_required(tx, id)?;
             check_epoch(&row, epoch)?;
             if row.user.state == UserState::PendingSetup {
                 return Err(StorageError::Conflict);
             }
-            insert_codes(tx, id, codes)?;
+            insert_codes(tx, mk, id, codes)?;
             write_audit(tx, audit)
         })
     }
 
-    fn has_recovery_code(&self, id: UserId, code: &RecoveryCodeHash) -> Result<bool, StorageError> {
-        self.read(|_, conn| Ok(find_code(&codes_of(conn, id)?, code).is_some()))
+    fn has_recovery_code(
+        &self,
+        id: UserId,
+        code: &Zeroizing<String>,
+    ) -> Result<bool, StorageError> {
+        self.read(|mk, conn| {
+            let wanted = code_hash(mk, id, code)?;
+            Ok(find_code(&codes_of(conn, id)?, &wanted).is_some())
+        })
     }
 
     fn consume_recovery_code(
         &self,
         id: UserId,
-        code: &RecoveryCodeHash,
+        code: &Zeroizing<String>,
+        audit: &AuditRecord,
     ) -> Result<Option<u8>, StorageError> {
-        self.write(|_, tx| {
+        self.write(|mk, tx| {
             load_required(tx, id)?;
+            let wanted = code_hash(mk, id, code)?;
             let codes = codes_of(tx, id)?;
-            let Some(hit) = find_code(&codes, code) else {
+            let Some(hit) = find_code(&codes, &wanted) else {
                 return Ok(None);
             };
             let n = tx
@@ -701,6 +733,7 @@ impl UserStore for AuthStore {
                 // Gone since it was read: someone else used it.
                 return Ok(None);
             }
+            write_audit(tx, audit)?;
             Ok(Some(codes_count(codes.len().saturating_sub(1))))
         })
     }
@@ -851,9 +884,8 @@ impl AuditReader for AuthStore {
                 action: e.action,
                 outcome: match e.outcome {
                     crate::audit::AuditOutcome::Success => AuthOutcome::Success,
-                    crate::audit::AuditOutcome::Denied | crate::audit::AuditOutcome::Error => {
-                        AuthOutcome::Denied
-                    }
+                    crate::audit::AuditOutcome::Denied => AuthOutcome::Denied,
+                    crate::audit::AuditOutcome::Error => AuthOutcome::Error,
                 },
                 detail: e.detail,
             })
@@ -865,6 +897,21 @@ impl AuditReader for AuthStore {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_outcomes_are_read_back_as_errors_not_denials() {
+        use crate::audit::{AuditOutcome as Stored, record_as};
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.with_conn_raw(|conn| {
+            record_as(conn, "container", "x.fail", Stored::Error, "d").unwrap();
+            record_as(conn, "container", "x.deny", Stored::Denied, "d").unwrap();
+        });
+        let rows = AuthStore::new(store).recent(2).unwrap();
+        assert_eq!(rows[0].action, "x.deny");
+        assert_eq!(rows[0].outcome, AuthOutcome::Denied);
+        assert_eq!(rows[1].action, "x.fail");
+        assert_eq!(rows[1].outcome, AuthOutcome::Error);
+    }
 
     #[test]
     fn credential_context_bytes_are_exact() {

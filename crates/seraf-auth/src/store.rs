@@ -2,7 +2,9 @@
 
 use crate::audit::{AuditEntry, AuditRecord};
 use crate::password::PasswordHash;
-use crate::recovery::RecoveryCodeHash;
+use zeroize::Zeroizing;
+
+use crate::recovery::RecoveryCodes;
 use crate::session::{Generation, Session, SessionId};
 use crate::types::{
     CredentialUpdate, Credentials, NewUser, Role, TempCredential, TotpUpdate, User, UserId,
@@ -54,7 +56,12 @@ pub trait UserStore: Send + Sync {
     /// The stored secrets of a user.
     fn credentials(&self, id: UserId) -> Result<Option<Credentials>, StorageError>;
     /// Marks the temporary password used. Compare-and-set: false if used, expired or not pending.
-    fn consume_temp_password(&self, id: UserId, now: i64) -> Result<bool, StorageError>;
+    fn consume_temp_password(
+        &self,
+        id: UserId,
+        now: i64,
+        audit: &AuditRecord,
+    ) -> Result<bool, StorageError>;
     /// Compare-and-set of the last accepted TOTP step: true only if `step` is greater.
     fn accept_totp_step(&self, id: UserId, step: u64) -> Result<bool, StorageError>;
     /// Saves password, TOTP key, step and codes at once; state becomes `RecoveryCodesPending`.
@@ -97,16 +104,18 @@ pub trait UserStore: Send + Sync {
         &self,
         id: UserId,
         epoch: u32,
-        codes: &[RecoveryCodeHash; 10],
+        codes: &RecoveryCodes,
         audit: &AuditRecord,
     ) -> Result<(), StorageError>;
-    /// Whether the code exists. Read-only; false for an unknown user.
-    fn has_recovery_code(&self, id: UserId, code: &RecoveryCodeHash) -> Result<bool, StorageError>;
+    /// Whether the code (canonical 16 characters) exists. The store hashes it with its own key. Read-only; false for an unknown user.
+    fn has_recovery_code(&self, id: UserId, code: &Zeroizing<String>)
+    -> Result<bool, StorageError>;
     /// Deletes a matching code. `Some(codes left)` if it existed.
     fn consume_recovery_code(
         &self,
         id: UserId,
-        code: &RecoveryCodeHash,
+        code: &Zeroizing<String>,
+        audit: &AuditRecord,
     ) -> Result<Option<u8>, StorageError>;
     /// Number of unused codes.
     fn recovery_codes_left(&self, id: UserId) -> Result<u8, StorageError>;

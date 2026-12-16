@@ -103,7 +103,7 @@ pub enum HashError {
 
 /// A password hash as a PHC string: `$argon2id$v=19$m=..,t=..,p=..$<salt>$<hash>`.
 #[derive(Clone, PartialEq, Eq)]
-pub struct PasswordHash(String);
+pub struct PasswordHash(Zeroizing<String>);
 
 struct Parsed {
     params: PasswordParams,
@@ -123,7 +123,7 @@ impl PasswordHash {
     /// Parses and bounds-checks a stored PHC string.
     pub fn parse(s: &str) -> Result<Self, HashError> {
         Self::parsed(s)?;
-        Ok(Self(s.to_owned()))
+        Ok(Self(Zeroizing::new(s.to_owned())))
     }
 
     /// The PHC string, for storage.
@@ -186,14 +186,14 @@ impl PasswordHash {
     }
 
     fn encode(params: PasswordParams, salt: &[u8], hash: &[u8; HASH_LEN]) -> Self {
-        Self(format!(
+        Self(Zeroizing::new(format!(
             "$argon2id$v=19$m={},t={},p={}${}${}",
             params.m_kib,
             params.t,
             params.p,
             Base64Unpadded::encode_string(salt),
             Base64Unpadded::encode_string(hash),
-        ))
+        )))
     }
 }
 
@@ -250,7 +250,7 @@ impl Hasher {
             gate: Mutex::new(()),
             queued: AtomicUsize::new(0),
             runs: AtomicU64::new(0),
-            dummy: PasswordHash(String::new()),
+            dummy: PasswordHash(Zeroizing::new(String::new())),
         };
         let random = rand::bytes::<16>()?;
         hasher.dummy = hasher.hash(&crockford::encode(&*random))?;
