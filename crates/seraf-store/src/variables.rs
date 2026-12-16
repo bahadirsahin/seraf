@@ -9,11 +9,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use seraf_auth::audit::Actor;
 use seraf_core::{EnvironmentName, RepositorySlug, Scope, SecretValue, VariableName};
 use zeroize::Zeroizing;
 
 use crate::aad::{VariableContext, scope_tag, variable_context};
-use crate::audit::{self, AuditOutcome, action};
+use crate::audit::{self, ACTOR_CONTAINER, AuditOutcome, action};
 use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
 use crate::store::{Store, checkpoint};
@@ -120,6 +121,27 @@ impl Target {
             Self::Environment(e) => format!("environment {}/{}", e.repository.slug, e.name),
         }
     }
+}
+
+/// Where a variable lives, addressed by names: what the admin UI knows. Unlike [`Target`]
+/// it needs no lookup first, so the repository or environment may not exist yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetName {
+    /// Visible to every repository and environment.
+    Global,
+    /// Visible to one repository.
+    Repository(RepositorySlug),
+    /// Visible to one repository in one environment.
+    Environment(RepositorySlug, EnvironmentName),
+}
+
+/// A repository and its environments, as returned by [`Store::list_targets`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepositoryListing {
+    /// The repository.
+    pub repository: RepositorySlug,
+    /// Its environments, sorted by name.
+    pub environments: Vec<EnvironmentName>,
 }
 
 /// What a write does with the `secured` flag.
@@ -565,95 +587,54 @@ impl Store {
         choice: SecuredChoice,
     ) -> Result<SetOutcome, StoreError> {
         self.with_unsealed(|mk, conn| {
-            let scope = target.scope();
-            let (repo, env) = (target.repository_id(), target.environment_id());
-            let ts = now()?;
-
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let names = verified_names(&tx, target)?
-                .ok_or(StoreError::Database(rusqlite::Error::QueryReturnedNoRows))?;
-            let ctx =
-                |secured, version| context(scope, repo, env, &names, name, secured, version);
-            let existing: Option<(i64, i64, i64)> = tx
-                .query_row(
-                    &format!(
-                        "SELECT id, secured, current_version FROM variables WHERE {IDENTITY}"
-                    ),
-                    params![
-                        scope_tag(scope),
-                        repo.unwrap_or(0),
-                        env.unwrap_or(0),
-                        name.as_str()
-                    ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-
-            let (id, version, secured, created, newly_secured) =
-                if let Some((id, was_secured, current)) = existing {
-                    let was_secured = flag(was_secured)?;
-                    let current = version_from(current)?;
-                    let secured = match choice {
-                        SecuredChoice::Keep => was_secured,
-                        SecuredChoice::Secured => true,
-                        SecuredChoice::Plain => false,
-                    };
-                    if was_secured && !secured {
-                        return Err(StoreError::CannotUnsecure);
-                    }
-                    let newly_secured = !was_secured && secured;
-                    if newly_secured {
-                        reencrypt_all(&tx, mk, id, &ctx)?;
-                        tx.execute("UPDATE variables SET secured = 1 WHERE id = ?1", [id])?;
-                    }
-                    let version = current.checked_add(1).ok_or(StoreError::Integrity)?;
-                    (id, version, secured, false, newly_secured)
-                } else {
-                    let secured = choice != SecuredChoice::Plain;
-                    tx.execute(
-                        "INSERT INTO variables (scope, repository_id, environment_id, name, secured, \
-                         current_version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
-                        params![
-                            scope_tag(scope),
-                            repo,
-                            env,
-                            name.as_str(),
-                            i64::from(secured),
-                            ts
-                        ],
-                    )?;
-                    (tx.last_insert_rowid(), 1, secured, true, false)
-                };
-
-            let blob = seal_value(mk, &ctx(secured, version)?, value.expose_secret().as_bytes())?;
-            tx.execute(
-                "INSERT INTO variable_versions (variable_id, version, value_blob, created_at) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![id, version, blob, ts],
-            )?;
-            tx.execute(
-                "UPDATE variables SET current_version = ?1, updated_at = ?2 WHERE id = ?3",
-                params![version, ts, id],
-            )?;
-            let detail = format!(
-                "{} {name} version {version} {}{}{}",
-                target.describe(),
-                if secured { "secured" } else { "plain" },
-                if created { "; created" } else { "" },
-                if newly_secured { "; now secured" } else { "" },
-            );
-            audit::record(&tx, action::VARIABLE_SET, AuditOutcome::Success, &detail)?;
+            let outcome = write_in_tx(&tx, mk, ACTOR_CONTAINER, target, name, Some(value), choice)?;
             tx.commit()?;
-            if newly_secured {
+            if outcome.newly_secured {
                 // The plain blobs it replaced must not stay in the write-ahead log.
                 checkpoint(conn);
             }
-            Ok(SetOutcome {
-                version,
-                secured,
-                created,
-                newly_secured,
-            })
+            Ok(outcome)
+        })
+    }
+
+    /// [`Store::put_variable`] for a change made by `actor` (a signed-in UI user, say),
+    /// addressed by names.
+    ///
+    /// A missing repository or environment is created in the same transaction, and
+    /// audited as `actor` too (`repository.create`, `environment.create`), before the
+    /// `variable.set` entry. A `value` of `None` writes a new version with the current
+    /// value, which is how the `secured` flag changes without the value being known to
+    /// the caller; the variable must exist, and nothing is created for it.
+    /// If any step fails, nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_variable`], and [`StoreError::VariableNotFound`] for a `value` of
+    /// `None` and no such variable (also if its repository or environment does not exist).
+    pub fn put_variable_as(
+        &self,
+        actor: &Actor,
+        target: &TargetName,
+        name: &VariableName,
+        value: Option<&SecretValue>,
+        choice: SecuredChoice,
+    ) -> Result<SetOutcome, StoreError> {
+        let actor = actor.to_string();
+        self.with_unsealed(|mk, conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let resolved = if value.is_some() {
+                Some(ensure_target(&tx, &actor, target)?)
+            } else {
+                find_target(&tx, target)?
+            };
+            let resolved = resolved.ok_or(StoreError::VariableNotFound)?;
+            let outcome = write_in_tx(&tx, mk, &actor, &resolved, name, value, choice)?;
+            tx.commit()?;
+            if outcome.newly_secured {
+                checkpoint(conn);
+            }
+            Ok(outcome)
         })
     }
 
@@ -737,29 +718,77 @@ impl Store {
     ) -> Result<bool, StoreError> {
         self.with_unsealed(|_, conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let deleted = tx.execute(
-                &format!("DELETE FROM variables WHERE {IDENTITY}"),
-                params![
-                    scope_tag(target.scope()),
-                    target.repository_id().unwrap_or(0),
-                    target.environment_id().unwrap_or(0),
-                    name.as_str()
-                ],
-            )?;
-            if deleted > 0 {
-                audit::record(
-                    &tx,
-                    action::VARIABLE_DELETE,
-                    AuditOutcome::Success,
-                    &format!("{} {name}", target.describe()),
-                )?;
-            }
+            let deleted = delete_in_tx(&tx, ACTOR_CONTAINER, target, name)?;
             tx.commit()?;
-            if deleted > 0 {
+            if deleted {
                 // The deleted ciphertext must not stay in the write-ahead log.
                 checkpoint(conn);
             }
-            Ok(deleted > 0)
+            Ok(deleted)
+        })
+    }
+
+    /// [`Store::delete_variable`] for a change made by `actor`, addressed by names.
+    /// A missing repository or environment is simply "no such variable": nothing is
+    /// created and the answer is `false`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sealed`] or [`StoreError::NotInitialized`] unless unsealed.
+    pub fn delete_variable_as(
+        &self,
+        actor: &Actor,
+        target: &TargetName,
+        name: &VariableName,
+    ) -> Result<bool, StoreError> {
+        let actor = actor.to_string();
+        self.with_unsealed(|_, conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(resolved) = find_target(&tx, target)? else {
+                return Ok(false);
+            };
+            let deleted = delete_in_tx(&tx, &actor, &resolved, name)?;
+            tx.commit()?;
+            if deleted {
+                checkpoint(conn);
+            }
+            Ok(deleted)
+        })
+    }
+
+    /// Every repository with its environments, sorted by slug and then by name, whether
+    /// or not they hold variables. For the admin UI's target picker.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sealed`] / [`StoreError::NotInitialized`] unless unsealed, and
+    /// [`StoreError::Integrity`] for a name that does not validate.
+    pub fn list_targets(&self) -> Result<Vec<RepositoryListing>, StoreError> {
+        self.with_unsealed(|_, conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.slug, e.name FROM repositories r \
+                 LEFT JOIN environments e ON e.repository_id = r.id \
+                 ORDER BY r.slug, e.name",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out: Vec<RepositoryListing> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let slug = RepositorySlug::new(row.get::<_, String>(0)?)
+                    .map_err(|_| StoreError::Integrity)?;
+                if out.last().is_none_or(|l| l.repository != slug) {
+                    out.push(RepositoryListing {
+                        repository: slug,
+                        environments: Vec::new(),
+                    });
+                }
+                if let Some(env) = row.get::<_, Option<String>>(1)? {
+                    let env = EnvironmentName::new(env).map_err(|_| StoreError::Integrity)?;
+                    if let Some(last) = out.last_mut() {
+                        last.environments.push(env);
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -901,6 +930,265 @@ impl Store {
             resolve_all_in(mk, conn, repo, env, include_secured, &[], true)
         })
     }
+}
+
+/// Writes a new version inside `tx` and audits it as `actor`. The caller commits.
+///
+/// A `value` of `None` keeps the current value: the variable must exist, and its current
+/// value is written again as the new version (under the flag the write ends with).
+fn write_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    mk: &MasterKey,
+    actor: &str,
+    target: &Target,
+    name: &VariableName,
+    value: Option<&SecretValue>,
+    choice: SecuredChoice,
+) -> Result<SetOutcome, StoreError> {
+    let scope = target.scope();
+    let (repo, env) = (target.repository_id(), target.environment_id());
+    let ts = now()?;
+
+    let names = verified_names(tx, target)?
+        .ok_or(StoreError::Database(rusqlite::Error::QueryReturnedNoRows))?;
+    let ctx = |secured, version| context(scope, repo, env, &names, name, secured, version);
+    let existing: Option<(i64, i64, i64)> = tx
+        .query_row(
+            &format!("SELECT id, secured, current_version FROM variables WHERE {IDENTITY}"),
+            params![
+                scope_tag(scope),
+                repo.unwrap_or(0),
+                env.unwrap_or(0),
+                name.as_str()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    // The value to keep, read under the flag and version it has now.
+    let mut kept: Option<Zeroizing<Vec<u8>>> = None;
+    let (id, version, secured, created, newly_secured) =
+        if let Some((id, was_secured, current)) = existing {
+            let was_secured = flag(was_secured)?;
+            let current = version_from(current)?;
+            let secured = match choice {
+                SecuredChoice::Keep => was_secured,
+                SecuredChoice::Secured => true,
+                SecuredChoice::Plain => false,
+            };
+            if was_secured && !secured {
+                return Err(StoreError::CannotUnsecure);
+            }
+            if value.is_none() {
+                kept = Some(current_plain(
+                    tx,
+                    mk,
+                    id,
+                    current,
+                    &ctx(was_secured, current)?,
+                )?);
+            }
+            let newly_secured = !was_secured && secured;
+            if newly_secured {
+                reencrypt_all(tx, mk, id, &ctx)?;
+                tx.execute("UPDATE variables SET secured = 1 WHERE id = ?1", [id])?;
+            }
+            let version = current.checked_add(1).ok_or(StoreError::Integrity)?;
+            (id, version, secured, false, newly_secured)
+        } else {
+            if value.is_none() {
+                return Err(StoreError::VariableNotFound);
+            }
+            let secured = choice != SecuredChoice::Plain;
+            tx.execute(
+                "INSERT INTO variables (scope, repository_id, environment_id, name, secured, \
+                 current_version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
+                params![
+                    scope_tag(scope),
+                    repo,
+                    env,
+                    name.as_str(),
+                    i64::from(secured),
+                    ts
+                ],
+            )?;
+            (tx.last_insert_rowid(), 1, secured, true, false)
+        };
+
+    let plain: &[u8] = match (value, &kept) {
+        (Some(v), _) => v.expose_secret().as_bytes(),
+        (None, Some(k)) => k.as_slice(),
+        (None, None) => return Err(StoreError::Integrity),
+    };
+    let blob = seal_value(mk, &ctx(secured, version)?, plain)?;
+    tx.execute(
+        "INSERT INTO variable_versions (variable_id, version, value_blob, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![id, version, blob, ts],
+    )?;
+    tx.execute(
+        "UPDATE variables SET current_version = ?1, updated_at = ?2 WHERE id = ?3",
+        params![version, ts, id],
+    )?;
+    let detail = set_detail(target, name, version, secured, created, newly_secured);
+    audit::record_as(
+        tx,
+        actor,
+        action::VARIABLE_SET,
+        AuditOutcome::Success,
+        &detail,
+    )?;
+    Ok(SetOutcome {
+        version,
+        secured,
+        created,
+        newly_secured,
+    })
+}
+
+/// The audit detail of a write: scope, names, version and flags; never the value.
+fn set_detail(
+    target: &Target,
+    name: &VariableName,
+    version: u32,
+    secured: bool,
+    created: bool,
+    newly_secured: bool,
+) -> String {
+    format!(
+        "{} {name} version {version} {}{}{}",
+        target.describe(),
+        if secured { "secured" } else { "plain" },
+        if created { "; created" } else { "" },
+        if newly_secured { "; now secured" } else { "" },
+    )
+}
+
+/// The current version's plaintext of variable `id`, opened under `ctx`.
+fn current_plain(
+    tx: &rusqlite::Transaction<'_>,
+    mk: &MasterKey,
+    id: i64,
+    version: u32,
+    ctx: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let blob: Vec<u8> = tx
+        .query_row(
+            "SELECT value_blob FROM variable_versions WHERE variable_id = ?1 AND version = ?2",
+            params![id, version],
+            |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()),
+        )
+        .optional()?
+        .ok_or(StoreError::Integrity)?;
+    open_value(mk, ctx, &blob)
+}
+
+/// Deletes a variable inside `tx` and audits it as `actor` if it existed. The caller commits.
+fn delete_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &str,
+    target: &Target,
+    name: &VariableName,
+) -> Result<bool, StoreError> {
+    let deleted = tx.execute(
+        &format!("DELETE FROM variables WHERE {IDENTITY}"),
+        params![
+            scope_tag(target.scope()),
+            target.repository_id().unwrap_or(0),
+            target.environment_id().unwrap_or(0),
+            name.as_str()
+        ],
+    )?;
+    if deleted > 0 {
+        audit::record_as(
+            tx,
+            actor,
+            action::VARIABLE_DELETE,
+            AuditOutcome::Success,
+            &format!("{} {name}", target.describe()),
+        )?;
+    }
+    Ok(deleted > 0)
+}
+
+/// The target `spec` names, with its repository and environment created (and audited as
+/// `actor`) if missing.
+fn ensure_target(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &str,
+    spec: &TargetName,
+) -> Result<Target, StoreError> {
+    let (slug, env) = match spec {
+        TargetName::Global => return Ok(Target::Global),
+        TargetName::Repository(r) => (r, None),
+        TargetName::Environment(r, e) => (r, Some(e)),
+    };
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO repositories (slug, created_at) VALUES (?1, ?2)",
+        params![slug.as_str(), now()?],
+    )?;
+    let id = find_repository_id(tx, slug)?.ok_or(StoreError::Integrity)?;
+    if inserted > 0 {
+        audit::record_as(
+            tx,
+            actor,
+            action::REPOSITORY_CREATE,
+            AuditOutcome::Success,
+            &format!("repository {slug}"),
+        )?;
+    }
+    let repository = RepositoryId {
+        slug: slug.clone(),
+        id,
+    };
+    let Some(name) = env else {
+        return Ok(Target::Repository(repository));
+    };
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO environments (repository_id, name, created_at) VALUES (?1, ?2, ?3)",
+        params![id, name.as_str(), now()?],
+    )?;
+    let env_id = find_environment_id(tx, id, name)?.ok_or(StoreError::Integrity)?;
+    if inserted > 0 {
+        audit::record_as(
+            tx,
+            actor,
+            action::ENVIRONMENT_CREATE,
+            AuditOutcome::Success,
+            &format!("environment {slug}/{name}"),
+        )?;
+    }
+    Ok(Target::Environment(EnvironmentId {
+        repository,
+        name: name.clone(),
+        id: env_id,
+    }))
+}
+
+/// The target `spec` names, or `None` if its repository or environment does not exist.
+fn find_target(conn: &Connection, spec: &TargetName) -> Result<Option<Target>, StoreError> {
+    let (slug, env) = match spec {
+        TargetName::Global => return Ok(Some(Target::Global)),
+        TargetName::Repository(r) => (r, None),
+        TargetName::Environment(r, e) => (r, Some(e)),
+    };
+    let Some(id) = find_repository_id(conn, slug)? else {
+        return Ok(None);
+    };
+    let repository = RepositoryId {
+        slug: slug.clone(),
+        id,
+    };
+    let Some(name) = env else {
+        return Ok(Some(Target::Repository(repository)));
+    };
+    Ok(find_environment_id(conn, id, name)?.map(|env_id| {
+        Target::Environment(EnvironmentId {
+            repository,
+            name: name.clone(),
+            id: env_id,
+        })
+    }))
 }
 
 /// [`Store::resolve`] with the global scope optional and a choice of version.
