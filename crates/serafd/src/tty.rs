@@ -28,6 +28,9 @@ pub enum TtyError {
     /// The user pressed Ctrl-C or Ctrl-\ at the prompt.
     #[error("cancelled")]
     Cancelled,
+    /// More input followed the line, so the value is not a single line.
+    #[error("the value has more than one line; use --stdin for multi-line values")]
+    MultiLine,
     /// Reading or writing the terminal failed.
     #[error("terminal error: {0}")]
     Io(#[from] io::Error),
@@ -92,6 +95,29 @@ pub fn prompt_passphrase(prompt: &str) -> Result<Zeroizing<Vec<u8>>, TtyError> {
 /// [`TtyError::TooLong`] past `max` bytes, [`TtyError::Cancelled`] on Ctrl-C,
 /// [`TtyError::Io`] otherwise.
 pub fn prompt_secret(prompt: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, TtyError> {
+    prompt_silent(prompt, max, false)
+}
+
+/// Like [`prompt_secret`], for a value that may be pasted: input that is still
+/// pending once the line has ended is a second line, not a part of the value.
+///
+/// A pasted multi-line text would otherwise be cut to its first line without a
+/// word, and its other lines would be left for the shell (or thrown away when
+/// the terminal is restored). Everything pending is read and discarded, and
+/// the prompt fails with [`TtyError::MultiLine`].
+///
+/// # Errors
+///
+/// As [`prompt_secret`], and [`TtyError::MultiLine`].
+pub fn prompt_value(prompt: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, TtyError> {
+    prompt_silent(prompt, max, true)
+}
+
+fn prompt_silent(
+    prompt: &str,
+    max: usize,
+    reject_more_lines: bool,
+) -> Result<Zeroizing<Vec<u8>>, TtyError> {
     let mut tty = open_tty()?;
     let original = termios::tcgetattr(&tty).map_err(|e| match e {
         Errno::ENOTTY => TtyError::NoTerminal,
@@ -108,6 +134,7 @@ pub fn prompt_secret(prompt: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, Tty
     // Canonical mode delivers input only once a line is complete, so Ctrl-C
     // would not be seen until Enter. Non-canonical mode hands over every byte
     // as it is typed; `read_line_limited` does the little line editing needed.
+    // (It also has no 4 KiB line limit, which matters for pasted values.)
     silent.local_flags.remove(LocalFlags::ICANON);
     silent.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
     silent.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
@@ -117,11 +144,78 @@ pub fn prompt_secret(prompt: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, Tty
     termios::tcsetattr(&tty, SetArg::TCSAFLUSH, &silent).map_err(io::Error::from)?;
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;
-    let result = read_line_limited(&mut tty, max);
+    let mut result = read_line_limited(&mut tty, max);
+    if reject_more_lines && matches!(result, Ok(_) | Err(TtyError::TooLong)) {
+        // Reads now return after a tenth of a second without input, so what a
+        // paste left behind is drained and the wait for more is short.
+        silent.control_chars[SpecialCharacterIndices::VMIN as usize] = 0;
+        silent.control_chars[SpecialCharacterIndices::VTIME as usize] = 1;
+        let drained = termios::tcsetattr(&tty, SetArg::TCSANOW, &silent)
+            .map_err(|e| TtyError::Io(e.into()))
+            .and_then(|()| reject_pending_lines(&mut tty));
+        // A too-long value stays the verdict; the drain only clears the rest of the paste.
+        if let (Err(e), Ok(_)) = (drained, &result) {
+            result = Err(e);
+        }
+    }
     // ECHONL does nothing in non-canonical mode, so end the prompt line here.
     let _ = tty.write_all(b"\n");
     let _ = tty.flush();
     result
+}
+
+/// The most input read and discarded after a value, so a runaway paste cannot loop forever.
+const MAX_DRAIN: usize = 1 << 20;
+
+/// Reads what is pending until a read returns nothing. Line ends alone are fine
+/// (the LF of a CRLF, a trailing blank line); any other byte means more than one line.
+///
+/// Everything is read before the verdict, so none of it is left for the shell.
+pub(crate) fn reject_pending_lines(mut r: impl Read) -> Result<(), TtyError> {
+    let mut chunk = Zeroizing::new([0_u8; 256]);
+    let mut more = false;
+    let mut total = 0_usize;
+    loop {
+        match r.read(&mut *chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                more |= chunk[..n].iter().any(|b| !matches!(b, b'\n' | b'\r'));
+                chunk[..n].zeroize();
+                total += n;
+                if total > MAX_DRAIN {
+                    more = true;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if more {
+        Err(TtyError::MultiLine)
+    } else {
+        Ok(())
+    }
+}
+
+/// Prompts on `/dev/tty` with echo on and reads one line of at most `max` bytes
+/// (for a question, not a secret).
+///
+/// # Errors
+///
+/// [`TtyError::NoTerminal`] without a controlling terminal, [`TtyError::TooLong`]
+/// past `max` bytes, [`TtyError::Io`] otherwise.
+pub fn prompt_line(prompt: &str, max: usize) -> Result<String, TtyError> {
+    let mut tty = open_tty()?;
+    // Only to learn whether this is a terminal at all.
+    termios::tcgetattr(&tty).map_err(|e| match e {
+        Errno::ENOTTY => TtyError::NoTerminal,
+        other => TtyError::Io(other.into()),
+    })?;
+    tty.write_all(prompt.as_bytes())?;
+    tty.flush()?;
+    let line = read_line_limited(&mut tty, max)?;
+    Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
 /// Reads one line of at most `max` bytes, one byte at a time.
@@ -283,6 +377,61 @@ mod tests {
             assert!(matches!(err, TtyError::Cancelled), "{input:?}");
             assert_eq!(err.to_string(), "cancelled");
         }
+    }
+
+    #[test]
+    fn nothing_pending_or_only_line_ends_is_one_line() {
+        assert!(reject_pending_lines(&b""[..]).is_ok());
+        assert!(reject_pending_lines(&b"\n"[..]).is_ok());
+        assert!(reject_pending_lines(&b"\r\n\r\n\n"[..]).is_ok());
+    }
+
+    #[test]
+    fn any_other_pending_byte_means_more_than_one_line() {
+        for pending in [&b"second line\n"[..], b"\n\nx", b"\r\n x", b"\x04"] {
+            let err = reject_pending_lines(pending).unwrap_err();
+            assert!(matches!(err, TtyError::MultiLine), "{pending:?}");
+        }
+        assert_eq!(
+            TtyError::MultiLine.to_string(),
+            "the value has more than one line; use --stdin for multi-line values"
+        );
+    }
+
+    #[test]
+    fn a_paste_is_read_to_the_end_even_after_the_verdict() {
+        struct Counting<'a>(&'a [u8], usize);
+        impl Read for Counting<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.len().min(buf.len()).min(10);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let paste = b"line two\nline three\nline four\nline five\n";
+        let mut r = Counting(paste, 0);
+        assert!(matches!(
+            reject_pending_lines(&mut r),
+            Err(TtyError::MultiLine)
+        ));
+        assert_eq!(r.1, paste.len(), "everything pending was consumed");
+    }
+
+    #[test]
+    fn an_endless_paste_is_cut_off() {
+        struct Endless;
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        assert!(matches!(
+            reject_pending_lines(Endless),
+            Err(TtyError::MultiLine)
+        ));
     }
 
     #[test]

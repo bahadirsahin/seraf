@@ -138,7 +138,7 @@ Press Enter when you have saved it.\n",
     )
 }
 
-fn tty_exit(err: &TtyError) -> u8 {
+pub(crate) fn tty_exit(err: &TtyError) -> u8 {
     if matches!(err, TtyError::Cancelled) {
         eprintln!("serafd: cancelled; nothing was changed");
     } else {
@@ -308,7 +308,8 @@ mod tests {
             .lines()
             .find(|l| l.contains(written.expose_secret()))
             .unwrap();
-        assert_eq!(line, format!("    {}", written.expose_secret()));
+        // `eq` keeps the secret out of an assertion failure message.
+        assert!(line.eq(&format!("    {}", written.expose_secret())));
         assert_eq!(written.expose_secret().split('-').count(), 14);
         for line in text.lines() {
             assert!(line.chars().count() <= 80, "{line:?}");

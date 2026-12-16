@@ -2,8 +2,9 @@
 
 use std::process::ExitCode;
 
-use clap::Parser;
-
 fn main() -> ExitCode {
-    serafd::run(&serafd::Cli::parse())
+    match serafd::parse_args(std::env::args_os()) {
+        Ok(cli) => serafd::run(&cli),
+        Err(code) => code,
+    }
 }

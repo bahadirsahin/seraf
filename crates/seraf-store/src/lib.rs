@@ -22,4 +22,7 @@ pub use kdf::KdfParams;
 pub use passphrase::{Passphrase, PassphraseError};
 pub use recovery::{RecoveryKey, RecoveryKeyError, RecoveryKeyId, RecoveryKeyText};
 pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
-pub use variables::{EnvironmentId, RepositoryId, Target, Variable, VariableInfo};
+pub use variables::{
+    EnvironmentId, ListedVariable, RepositoryId, SecuredChoice, SetOutcome, Target, Variable,
+    VariableInfo,
+};

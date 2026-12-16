@@ -1,6 +1,7 @@
 //! The audit log: security-relevant operations on the keystore (ADR 0016).
 //!
-//! Details are fixed texts that contain at most key ids, never passphrases,
+//! Details are fixed texts that contain at most key ids and, for variables,
+//! the scope, repository, environment and variable name; never passphrases,
 //! keys or values. The table is unencrypted metadata.
 
 use rusqlite::{Connection, params};
@@ -18,6 +19,10 @@ pub(crate) mod action {
     pub(crate) const PASSPHRASE_RESET: &str = "passphrase.reset";
     pub(crate) const PASSPHRASE_CHANGE: &str = "passphrase.change";
     pub(crate) const RECOVERY_ROTATE: &str = "recovery.rotate";
+    pub(crate) const VARIABLE_SET: &str = "variable.set";
+    pub(crate) const VARIABLE_DELETE: &str = "variable.delete";
+    pub(crate) const REPOSITORY_CREATE: &str = "repository.create";
+    pub(crate) const ENVIRONMENT_CREATE: &str = "environment.create";
 }
 
 /// How an audited operation ended.
@@ -63,7 +68,7 @@ pub struct AuditEvent {
     pub action: String,
     /// How it ended.
     pub outcome: AuditOutcome,
-    /// A short fixed text, at most with key ids in it.
+    /// A short text with at most key ids, or a scope and names, in it; never a value.
     pub detail: String,
 }
 

@@ -768,6 +768,7 @@ dependencies = [
  "nix",
  "proptest",
  "rusqlite",
+ "seraf-core",
  "seraf-store",
  "tempfile",
  "thiserror",

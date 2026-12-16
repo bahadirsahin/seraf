@@ -17,11 +17,12 @@ use crate::interactive::{
 
 /// Success. For `status` only when unsealed; for `recovery status` only when a key is present.
 pub const EXIT_OK: u8 = 0;
-/// Errors, invalid state, bad request, no terminal, server uid mismatch, cancelled.
+/// Errors, invalid state, bad request, no terminal, server uid mismatch, cancelled;
+/// for `var` also not found and conflict.
 pub const EXIT_ERROR: u8 = 1;
 /// Wrong, rejected or mismatched passphrase or recovery key, an unconfirmed key, or a refused peer.
 pub const EXIT_DENIED: u8 = 3;
-/// The daemon is unreachable; for `status` also sealed or uninitialized.
+/// The daemon is unreachable; for `status` and `var` also sealed or uninitialized.
 pub const EXIT_DOWN: u8 = 4;
 
 /// Which client command is running.
@@ -47,6 +48,12 @@ pub enum Kind {
     RecoveryRotate,
     /// `recovery status`
     RecoveryStatus,
+    /// `var set`
+    VarSet,
+    /// `var ls`
+    VarList,
+    /// `var rm`
+    VarDelete,
 }
 
 /// The word `recovery status` prints, and its exit code.
@@ -79,6 +86,17 @@ pub fn exit_code_for_response(kind: Kind, resp: &Response) -> u8 {
         },
         Kind::RecoveryStatus => match resp.status {
             Status::Ok => recovery_status_line(resp).1,
+            other => denied_or_error(other),
+        },
+        // Like `status`, a sealed or uninitialized store is 4; not found and
+        // conflict are 1.
+        Kind::VarSet | Kind::VarList | Kind::VarDelete => match resp.status {
+            Status::Ok => EXIT_OK,
+            Status::InvalidState
+                if matches!(resp.state, WireState::Sealed | WireState::Uninitialized) =>
+            {
+                EXIT_DOWN
+            }
             other => denied_or_error(other),
         },
         Kind::Init
@@ -130,6 +148,8 @@ pub fn run_client(kind: Kind, socket: &Path) -> u8 {
         Kind::PassphraseReset => recover(kind, socket, true).unwrap_or_else(|code| code),
         Kind::PassphraseChange => change(socket).unwrap_or_else(|code| code),
         Kind::RecoveryRotate => rotate(socket).unwrap_or_else(|code| code),
+        // The `var` commands carry their own arguments: see `crate::var`.
+        Kind::VarSet | Kind::VarList | Kind::VarDelete => EXIT_ERROR,
     }
 }
 
@@ -539,6 +559,37 @@ mod tests {
             assert_eq!(code(Status::InvalidState), 1, "{kind:?}");
             assert_eq!(code(Status::BadRequest), 1, "{kind:?}");
             assert_eq!(code(Status::Error), 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn var_commands_map_statuses_like_status_does_for_a_sealed_store() {
+        for kind in [Kind::VarSet, Kind::VarList, Kind::VarDelete] {
+            let code = |s, st| exit_code_for_response(kind, &resp(s, st));
+            assert_eq!(code(Status::Ok, WireState::Unsealed), 0, "{kind:?}");
+            assert_eq!(code(Status::InvalidState, WireState::Sealed), 4, "{kind:?}");
+            assert_eq!(
+                code(Status::InvalidState, WireState::Uninitialized),
+                4,
+                "{kind:?}"
+            );
+            assert_eq!(
+                code(Status::InvalidState, WireState::Unsealed),
+                1,
+                "{kind:?}"
+            );
+            assert_eq!(code(Status::NotFound, WireState::Unsealed), 1, "{kind:?}");
+            assert_eq!(code(Status::Conflict, WireState::Unsealed), 1, "{kind:?}");
+            assert_eq!(code(Status::BadRequest, WireState::Unsealed), 1, "{kind:?}");
+            assert_eq!(code(Status::Error, WireState::Unsealed), 1, "{kind:?}");
+            assert_eq!(code(Status::Forbidden, WireState::Unknown), 3, "{kind:?}");
+            let down = ClientError::NotRunning("x".into());
+            assert_eq!(exit_code_for_error(kind, &down), 4, "{kind:?}");
+            assert_eq!(
+                exit_code_for_error(kind, &ClientError::ServerUidMismatch),
+                1,
+                "{kind:?}"
+            );
         }
     }
 

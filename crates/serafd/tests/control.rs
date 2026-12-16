@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use seraf_store::{KdfParams, RecoveryKey, SealState, Store};
+use seraf_core::{EnvironmentName, MAX_VALUE_LEN, RepositorySlug, VariableName};
+use seraf_store::{KdfParams, RecoveryKey, SealState, SecuredChoice, Store, Target};
 use serafd::control::{
-    ClientError, ControlServer, Request, Response, ServeError, Status, WireRecovery, WireState,
-    call,
-    protocol::{read_response, write_response},
+    ClientError, ControlServer, Request, Response, Selector, ServeError, Status, WireRecovery,
+    WireState, call,
+    protocol::{decode_list, read_response, write_response},
 };
 use serafd::serve::shutdown;
 use tempfile::TempDir;
@@ -177,6 +178,93 @@ fn recovery_lifecycle_over_the_socket() {
     );
     let r = send(Request::Unseal(secret(b"yet another passphrase")));
     assert_eq!((r.status, r.state), (Status::Ok, WireState::Unsealed));
+    handle.join().unwrap();
+}
+
+#[test]
+fn variables_over_the_socket_including_the_largest_value() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 7);
+    let key = RecoveryKey::generate().unwrap();
+    let send = |req: Request| call(&socket, &req).unwrap();
+    assert_eq!(send(init_req(PW, &key)).status, Status::Ok);
+
+    let target = Selector::Environment(
+        RepositorySlug::new("myapp").unwrap(),
+        EnvironmentName::new("production").unwrap(),
+    );
+    let name = VariableName::new("BIG").unwrap();
+    // 64 KiB, the largest value; a line of text per 64 bytes.
+    let value = "0123456789abcdefghijklmnopqrstuvwxyz\n".repeat(MAX_VALUE_LEN / 37 + 1)
+        [..MAX_VALUE_LEN]
+        .to_owned();
+    let r = send(Request::VarSet {
+        target: target.clone(),
+        name: name.clone(),
+        secured: SecuredChoice::Keep,
+        create: true,
+        value: secret(value.as_bytes()),
+    });
+    assert_eq!(r.status, Status::Ok, "{}", r.message);
+    assert_eq!(
+        r.message,
+        "BIG set in environment myapp/production: version 1 (secured, new)"
+    );
+    // The stored value is byte for byte what was sent.
+    let repo = store
+        .find_repository(&RepositorySlug::new("myapp").unwrap())
+        .unwrap()
+        .unwrap();
+    let env = store
+        .find_environment(&repo, &EnvironmentName::new("production").unwrap())
+        .unwrap()
+        .unwrap();
+    let got = store
+        .get_variable(&Target::Environment(env), &name, None)
+        .unwrap()
+        .unwrap();
+    // `eq` keeps the secret out of an assertion failure message.
+    assert!(got.value.expose_secret().eq(&value));
+
+    let r = send(Request::VarList(Selector::All));
+    assert_eq!(r.status, Status::Ok);
+    let entries = decode_list(&r.body).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, name);
+    assert!(entries[0].secured);
+    assert!(!r.message.contains("0123456789"));
+
+    // A set frame past the limit is refused from its header alone.
+    let mut raw = UnixStream::connect(&socket).unwrap();
+    raw.write_all(b"SRFC\x03\x09\x00\x02\x00\x00").unwrap();
+    let resp = read_response(&mut raw).unwrap();
+    assert_eq!(resp.status, Status::BadRequest);
+    drop(raw);
+
+    let r = send(Request::VarDelete {
+        target: target.clone(),
+        name: name.clone(),
+    });
+    assert_eq!(r.status, Status::Ok);
+    let r = send(Request::VarDelete { target, name });
+    assert_eq!(r.status, Status::NotFound);
+    assert_eq!(send(Request::Seal).state, WireState::Sealed);
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_version_2_client_is_refused() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 1);
+    let mut raw = UnixStream::connect(&socket).unwrap();
+    raw.write_all(b"SRFC\x02\x01\0\0\0\0").unwrap();
+    let resp = read_response(&mut raw).unwrap();
+    assert_eq!(resp.status, Status::BadRequest);
+    assert!(resp.message.contains("version 2"), "{}", resp.message);
     handle.join().unwrap();
 }
 
