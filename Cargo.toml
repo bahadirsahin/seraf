@@ -13,12 +13,19 @@ publish = false
 [workspace.dependencies]
 seraf-core = { path = "crates/seraf-core" }
 seraf-store = { path = "crates/seraf-store" }
+seraf-pki = { path = "crates/seraf-pki" }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["zeroize"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 getrandom = "0.4.4"
 hmac = "0.13.0"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser", "zeroize"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["std", "aws-lc-rs"] }
+time = { version = "0.3.55", default-features = false, features = ["std"] }
+x509-parser = { version = "0.18.1", default-features = false }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 secrecy = "0.10.3"
 sha1 = { version = "0.11.0", default-features = false }
