@@ -26,7 +26,9 @@ use crate::service::{
     AuthConfig, Authed, Authenticator, Freshness, Issued, LoginForm, RecoveryLoginForm,
     RequestContext,
 };
-use crate::session::{CsrfToken, MemorySessionStore, Session, SessionId, SessionToken, Stage};
+use crate::session::{
+    CsrfToken, Generation, MemorySessionStore, Session, SessionId, SessionToken, Stage,
+};
 use crate::store::{SessionStore, StorageError, UserStore};
 use crate::temp::TempPassword;
 use crate::totp::{self, TotpSecret};
@@ -1169,13 +1171,16 @@ fn session_caps_evict_the_oldest() {
     // Global cap.
     let store = MemorySessionStore::with_limits(usize::MAX, 10);
     for i in 0..11_i64 {
-        store.insert(dummy_session(i, i), 0).unwrap();
+        store
+            .insert(dummy_session(i, i), &Generation::default())
+            .unwrap();
     }
     assert_eq!(store.len(), 10);
     assert!(store.get(&dummy_session(0, 0).id).unwrap().is_none());
     let real = MemorySessionStore::new();
     for i in 0..i64::try_from(MAX_SESSIONS + 1).unwrap() {
-        real.insert(dummy_session(i, i), 0).unwrap();
+        real.insert(dummy_session(i, i), &Generation::default())
+            .unwrap();
     }
     assert_eq!(real.len(), MAX_SESSIONS);
 }
@@ -2276,25 +2281,38 @@ fn revoked_sessions_do_not_come_back() {
 }
 
 #[test]
-fn session_store_refuses_inserts_after_a_revocation_and_replacing_gone_sessions() {
+fn revocation_counters_are_per_user_except_remove_all() {
     let store = MemorySessionStore::new();
-    let g = store.generation().unwrap();
-    store.insert(dummy_session(1, 1), g).unwrap();
-    assert_eq!(store.generation().unwrap(), g);
-    store.remove_all().unwrap();
+    let (a, b) = (UserId(1), UserId(2));
+    let ga = store.generation(a).unwrap();
+    let gb = store.generation(b).unwrap();
+    store.insert(dummy_session(1, 1), &ga).unwrap();
+    store.insert(dummy_session(2, 1), &ga).unwrap();
+    // Signing out one's other sessions raises nothing.
+    store.remove_user(a, Some(&dummy_session(1, 1).id)).unwrap();
+    assert!(store.generation_ok(a, &ga).unwrap());
+    assert!(store.generation_ok(b, &gb).unwrap());
+    // Removing all of A's sessions raises A's counter only.
+    store.remove_user(a, None).unwrap();
+    assert!(!store.generation_ok(a, &ga).unwrap());
+    assert!(store.generation_ok(b, &gb).unwrap());
     assert!(matches!(
-        store.insert(dummy_session(2, 1), g),
+        store.insert(dummy_session(3, 1), &ga),
         Err(StorageError::Conflict)
     ));
-    let g = store.generation().unwrap();
-    store.insert(dummy_session(3, 1), g).unwrap();
-    store.remove_user(UserId(9), None).unwrap();
+    store.insert(dummy_session(4, 2), &gb).unwrap();
+    // remove_all raises the global counter and fails everybody.
+    let ga = store.generation(a).unwrap();
+    store.remove_all().unwrap();
+    assert!(!store.generation_ok(a, &ga).unwrap());
+    assert!(!store.generation_ok(b, &gb).unwrap());
     assert!(matches!(
-        store.insert(dummy_session(4, 1), g),
+        store.insert(dummy_session(5, 2), &gb),
         Err(StorageError::Conflict)
     ));
     // replace and replace_user need the old session.
     let gone = dummy_session(50, 1).id;
+    let g = store.generation(a).unwrap();
     assert!(matches!(
         store.replace(&gone, dummy_session(5, 1)),
         Err(StorageError::Conflict)
@@ -2303,15 +2321,134 @@ fn session_store_refuses_inserts_after_a_revocation_and_replacing_gone_sessions(
         store.replace_user(&gone, dummy_session(5, 1)),
         Err(StorageError::Conflict)
     ));
-    assert_eq!(store.len(), 1);
-    let g = store.generation().unwrap();
-    store.insert(dummy_session(6, 1), g).unwrap();
-    store.insert(dummy_session(7, 2), g).unwrap();
+    assert_eq!(store.len(), 0);
+    store.insert(dummy_session(6, 1), &g).unwrap();
+    let gb = store.generation(b).unwrap();
+    store.insert(dummy_session(7, 2), &gb).unwrap();
     store
         .replace_user(&dummy_session(6, 1).id, dummy_session(8, 1))
         .unwrap();
-    assert_eq!(store.list_user(UserId(1)).unwrap().len(), 1);
-    assert_eq!(store.list_user(UserId(2)).unwrap().len(), 1);
+    assert_eq!(store.list_user(a).unwrap().len(), 1);
+    assert_eq!(store.list_user(b).unwrap().len(), 1);
+    assert!(!store.generation_ok(a, &g).unwrap());
+    assert!(store.generation_ok(b, &gb).unwrap());
+}
+
+/// Makes a pending user with a temporary password; returns the form to sign in with.
+fn temp_form(e: &Env, name: &str) -> LoginForm {
+    let (_, temp) = e
+        .auth
+        .add_user(&uname(name), Role::Viewer, TEMP_DEFAULT)
+        .unwrap();
+    form(name, &temp.to_string(), "")
+}
+
+#[test]
+fn seal_during_sign_in_fails_it_before_a_one_time_credential_is_spent() {
+    let e = Env::new();
+    let f = temp_form(&e, "slx");
+    let sessions = e.sessions.clone();
+    e.sessions.on_next_generation_check(Box::new(move || {
+        sessions.remove_all().unwrap();
+    }));
+    assert!(matches!(
+        e.auth.login(&ctx(), &f),
+        Err(AuthError::SessionInvalid(SessionEnd::Revoked))
+    ));
+    assert_eq!(e.user("slx").temp_used_at, None);
+    assert_eq!(e.sessions.len(), 0);
+    // The temporary password still works afterwards.
+    assert!(e.auth.login(&ctx(), &f).is_ok());
+
+    // The same for a recovery code.
+    let acct = e.onboard("sly", Role::Editor);
+    let rf = RecoveryLoginForm {
+        username: "sly".to_owned(),
+        password: Zeroizing::new(acct.password.clone()),
+        recovery_code: Zeroizing::new(acct.codes[0].clone()),
+    };
+    let sessions = e.sessions.clone();
+    e.sessions.on_next_generation_check(Box::new(move || {
+        sessions.remove_all().unwrap();
+    }));
+    assert!(matches!(
+        e.auth.login_recovery(&ctx(), &rf),
+        Err(AuthError::SessionInvalid(SessionEnd::Revoked))
+    ));
+    assert_eq!(e.users.recovery_codes_left(e.user("sly").id).unwrap(), 10);
+    assert!(e.auth.login_recovery(&ctx(), &rf).is_ok());
+
+    // And for a regular sign-in: the TOTP step is not spent.
+    let acct = e.onboard("slz", Role::Editor);
+    let code = e.fresh_code(&acct);
+    let sessions = e.sessions.clone();
+    e.sessions.on_next_generation_check(Box::new(move || {
+        sessions.remove_all().unwrap();
+    }));
+    assert!(
+        e.auth
+            .login(&ctx(), &form("slz", &acct.password, &code))
+            .is_err()
+    );
+    assert!(
+        e.auth
+            .login(&ctx(), &form("slz", &acct.password, &code))
+            .is_ok()
+    );
+}
+
+#[test]
+fn other_users_revocations_do_not_fail_a_sign_in() {
+    let e = Env::new();
+    let admin = e.onboard("adm", Role::Admin);
+    e.onboard("vct", Role::Viewer);
+    let victim_id = e.user("vct").id;
+    let admin_sessions: Vec<_> = (0..2).map(|_| e.signin(&admin).unwrap()).collect();
+    let keep = admin_sessions[0].session.id;
+
+    // An admin resets user A while user B is signing in.
+    let f = temp_form(&e, "bxx");
+    let sessions = e.sessions.clone();
+    e.sessions.on_next_generation_check(Box::new(move || {
+        sessions.remove_user(victim_id, None).unwrap();
+    }));
+    assert!(e.auth.login(&ctx(), &f).is_ok());
+
+    // A viewer signs out their other sessions while B is signing in.
+    let f = temp_form(&e, "byy");
+    let sessions = e.sessions.clone();
+    let admin_id = e.user("adm").id;
+    e.sessions.on_next_generation_check(Box::new(move || {
+        sessions.remove_user(admin_id, Some(&keep)).unwrap();
+    }));
+    assert!(e.auth.login(&ctx(), &f).is_ok());
+    assert!(e.user("byy").temp_used_at.is_some());
+}
+
+#[test]
+fn signing_out_other_sessions_in_a_loop_cannot_block_sign_ins() {
+    let e = Env::new();
+    let viewer = e.onboard("vwr", Role::Viewer);
+    let issued = e.signin(&viewer).unwrap();
+    let a = e.authed(&issued);
+    let forms: Vec<LoginForm> = (0..10).map(|i| temp_form(&e, &format!("new{i}"))).collect();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                e.auth.revoke_other_sessions(&ctx(), &a).unwrap();
+            }
+        });
+        for (i, f) in forms.iter().enumerate() {
+            let mut c = ctx();
+            c.peer_uid = Some(2000 + u32::try_from(i).unwrap());
+            e.auth.login(&c, f).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    for i in 0..10 {
+        assert!(e.user(&format!("new{i}")).temp_used_at.is_some());
+    }
 }
 
 #[test]

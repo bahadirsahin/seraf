@@ -39,5 +39,5 @@ pub use service::{
     AuthConfig, Authed, Authenticator, Freshness, Issued, LoginForm, RecoveryLoginForm,
     RequestContext,
 };
-pub use session::{CsrfToken, Session, SessionId, SessionToken, Stage};
+pub use session::{CsrfToken, Generation, Session, SessionId, SessionToken, Stage};
 pub use types::{Role, User, UserId, UserState, Username};

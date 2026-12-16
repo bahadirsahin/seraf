@@ -3,7 +3,7 @@
 use crate::audit::{AuditEntry, AuditRecord};
 use crate::password::PasswordHash;
 use crate::recovery::RecoveryCodeHash;
-use crate::session::{Session, SessionId};
+use crate::session::{Generation, Session, SessionId};
 use crate::types::{
     CredentialUpdate, Credentials, NewUser, Role, TempCredential, TotpUpdate, User, UserId,
     Username,
@@ -141,11 +141,14 @@ pub trait UserStore: Send + Sync {
 /// Sessions are never written back as whole copies: changes go through [`Self::modify`],
 /// which runs under the store's lock, so concurrent requests cannot undo each other.
 pub trait SessionStore: Send + Sync {
-    /// A counter that [`Self::remove_all`] and [`Self::remove_user`] raise.
-    fn generation(&self) -> Result<u64, StorageError>;
+    /// The revocation counters that apply to `user` (see [`Generation`]).
+    fn generation(&self, user: UserId) -> Result<Generation, StorageError>;
+    /// Whether nothing was revoked for `user` (or store-wide) since `expected` was read.
+    /// A sign-in checks this before it spends a one-time credential.
+    fn generation_ok(&self, user: UserId, expected: &Generation) -> Result<bool, StorageError>;
     /// Adds a session, enforcing the per-user and global caps. `Conflict` if the
     /// generation is no longer `expected`: sessions were revoked since the request began.
-    fn insert(&self, s: Session, expected_generation: u64) -> Result<(), StorageError>;
+    fn insert(&self, s: Session, expected: &Generation) -> Result<(), StorageError>;
     /// Atomically replaces `old` by `new`. `Conflict` if `old` is gone.
     fn replace(&self, old: &SessionId, new: Session) -> Result<(), StorageError>;
     /// Atomically deletes every session of `new.user` and adds `new`.

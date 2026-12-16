@@ -195,17 +195,59 @@ impl fmt::Debug for Session {
 }
 
 /// Sessions in memory. This is also the production store.
-#[derive(Debug)]
 pub struct MemorySessionStore {
     inner: Mutex<Inner>,
+    #[cfg(any(test, feature = "test-util"))]
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     per_user: usize,
     total: usize,
 }
 
-#[derive(Debug, Default)]
+/// Revocation counters read at the start of a sign-in.
+///
+/// `global` is raised only by [`SessionStore::remove_all`]; `user` is raised by
+/// removing a user's sessions without keeping one, and by `replace_user`.
+/// Signing out one's *other* sessions raises nothing, so it cannot disturb anybody.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Generation {
+    /// The store-wide counter.
+    pub global: u64,
+    /// The counter of one user.
+    pub user: u64,
+}
+
+#[derive(Default)]
 struct Inner {
     map: HashMap<SessionId, Session>,
-    generation: u64,
+    global: u64,
+    users: HashMap<UserId, u64>,
+}
+
+impl Inner {
+    fn generation(&self, user: UserId) -> Generation {
+        Generation {
+            global: self.global,
+            user: self.users.get(&user).copied().unwrap_or(0),
+        }
+    }
+
+    fn raise_user(&mut self, user: UserId) {
+        *self.users.entry(user).or_insert(0) += 1;
+    }
+}
+
+impl fmt::Debug for Inner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Inner")
+            .field("sessions", &self.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for MemorySessionStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemorySessionStore").finish_non_exhaustive()
+    }
 }
 
 impl Default for MemorySessionStore {
@@ -226,6 +268,8 @@ impl MemorySessionStore {
     pub fn with_limits(per_user: usize, total: usize) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
+            #[cfg(any(test, feature = "test-util"))]
+            hook: Mutex::new(None),
             per_user,
             total,
         }
@@ -233,6 +277,25 @@ impl MemorySessionStore {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `f` once, just before the next generation check: a revocation that arrives
+    /// while a sign-in is in flight.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn on_next_generation_check(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn run_check_hook(&self) {
+        let f = self
+            .hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(f) = f {
+            f();
+        }
     }
 
     /// Number of sessions.
@@ -270,13 +333,19 @@ fn oldest<'a>(it: impl Iterator<Item = &'a Session>) -> Option<SessionId> {
 }
 
 impl SessionStore for MemorySessionStore {
-    fn generation(&self) -> Result<u64, StorageError> {
-        Ok(self.lock().generation)
+    fn generation(&self, user: UserId) -> Result<Generation, StorageError> {
+        Ok(self.lock().generation(user))
     }
 
-    fn insert(&self, s: Session, expected_generation: u64) -> Result<(), StorageError> {
+    fn generation_ok(&self, user: UserId, expected: &Generation) -> Result<bool, StorageError> {
+        #[cfg(any(test, feature = "test-util"))]
+        self.run_check_hook();
+        Ok(self.lock().generation(user) == *expected)
+    }
+
+    fn insert(&self, s: Session, expected: &Generation) -> Result<(), StorageError> {
         let mut g = self.lock();
-        if g.generation != expected_generation {
+        if g.generation(s.user) != *expected {
             return Err(StorageError::Conflict);
         }
         self.add(&mut g.map, s);
@@ -297,6 +366,7 @@ impl SessionStore for MemorySessionStore {
         if !g.map.contains_key(old) {
             return Err(StorageError::Conflict);
         }
+        g.raise_user(new.user);
         g.map.retain(|_, s| s.user != new.user);
         self.add(&mut g.map, new);
         Ok(())
@@ -327,7 +397,9 @@ impl SessionStore for MemorySessionStore {
 
     fn remove_user(&self, user: UserId, keep: Option<&SessionId>) -> Result<usize, StorageError> {
         let mut g = self.lock();
-        g.generation += 1;
+        if keep.is_none() {
+            g.raise_user(user);
+        }
         let before = g.map.len();
         g.map.retain(|id, s| s.user != user || Some(id) == keep);
         Ok(before - g.map.len())
@@ -335,7 +407,7 @@ impl SessionStore for MemorySessionStore {
 
     fn remove_all(&self) -> Result<usize, StorageError> {
         let mut g = self.lock();
-        g.generation += 1;
+        g.global += 1;
         let n = g.map.len();
         g.map.clear();
         Ok(n)

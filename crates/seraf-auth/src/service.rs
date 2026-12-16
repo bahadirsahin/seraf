@@ -20,7 +20,7 @@ use crate::password::{
 use crate::permission::{Permission, allows};
 use crate::ratelimit::LoginLimiter;
 use crate::recovery::{self, RecoveryCodes};
-use crate::session::{CsrfToken, Session, SessionToken, Stage, idle_secs};
+use crate::session::{CsrfToken, Generation, Session, SessionToken, Stage, idle_secs};
 use crate::store::{AuditSink, SessionStore, StorageError, UserStore};
 use crate::temp::TempPassword;
 use crate::totp::{self, TotpEnrollment, TotpSecret};
@@ -378,9 +378,24 @@ impl Authenticator {
         Ok(Issued { token, session })
     }
 
+    /// Fails with `SessionInvalid(Revoked)` if sessions were revoked since the request
+    /// began. Called before a one-time credential is spent.
+    fn check_generation(&self, user: UserId, g: &Generation) -> Result<(), AuthError> {
+        if self.sessions.generation_ok(user, g)? {
+            Ok(())
+        } else {
+            Err(AuthError::SessionInvalid(SessionEnd::Revoked))
+        }
+    }
+
     /// A session that did not exist before: refused if sessions were revoked since
     /// `generation` was read at the start of the request.
-    fn mint(&self, ctx: &RequestContext, m: Mint, generation: u64) -> Result<Issued, AuthError> {
+    fn mint(
+        &self,
+        ctx: &RequestContext,
+        m: Mint,
+        generation: &Generation,
+    ) -> Result<Issued, AuthError> {
         let issued = self.build(ctx, m)?;
         self.sessions
             .insert(issued.session.clone(), generation)
@@ -420,13 +435,14 @@ impl Authenticator {
     /// Signs in with username, password and TOTP code, or with a temporary password.
     #[allow(clippy::too_many_lines)]
     pub fn login(&self, ctx: &RequestContext, form: &LoginForm) -> Result<Issued, AuthError> {
-        let generation = self.sessions.generation()?;
         self.drop_presented(ctx);
         let now = self.now();
         let key = limiter_key(&form.username);
         self.gate(ctx, &key, now, action::LOGIN, Actor::Anonymous)?;
         let name = Username::parse(form.username.trim()).ok();
         let found = self.lookup(name.as_ref())?;
+        let uid = found.as_ref().map_or(UserId(0), |(u, _)| u.id);
+        let generation = self.sessions.generation(uid)?;
         let pending = found
             .as_ref()
             .is_some_and(|(u, _)| u.state == UserState::PendingSetup);
@@ -494,6 +510,7 @@ impl Authenticator {
             if user.disabled {
                 return deny("account_disabled", AuthError::AccountDisabled);
             }
+            self.check_generation(user.id, &generation)?;
             if !self.users.consume_temp_password(user.id, now)? {
                 return deny("temporary_password_used", AuthError::TemporaryPasswordUsed);
             }
@@ -515,6 +532,7 @@ impl Authenticator {
             let Some(step) = step else {
                 return Err(fail(Some(&user)));
             };
+            self.check_generation(user.id, &generation)?;
             if !self.users.accept_totp_step(user.id, step)? {
                 return Err(fail(Some(&user)));
             }
@@ -548,7 +566,7 @@ impl Authenticator {
                 pending_password: None,
                 pending_totp: None,
             },
-            generation,
+            &generation,
         )?;
         let d = Self::session_detail(ctx, &issued.session)
             .kv("method", method)
@@ -584,13 +602,14 @@ impl Authenticator {
         ctx: &RequestContext,
         form: &RecoveryLoginForm,
     ) -> Result<Issued, AuthError> {
-        let generation = self.sessions.generation()?;
         self.drop_presented(ctx);
         let now = self.now();
         let key = limiter_key(&form.username);
         self.gate(ctx, &key, now, action::LOGIN, Actor::Anonymous)?;
         let name = Username::parse(form.username.trim()).ok();
         let found = self.lookup(name.as_ref())?;
+        let uid = found.as_ref().map_or(UserId(0), |(u, _)| u.id);
+        let generation = self.sessions.generation(uid)?;
         let candidate = normalize_password(&form.password).ok();
         let pw_ok = self.check_password(
             candidate.as_deref().map(String::as_str),
@@ -625,6 +644,7 @@ impl Authenticator {
         let (true, true, true, Some((user, _))) = (pw_ok, code_ok, exists, usable) else {
             return Err(fail());
         };
+        self.check_generation(user.id, &generation)?;
         if self.users.consume_recovery_code(user.id, &hash)?.is_none() {
             return Err(fail());
         }
@@ -644,7 +664,7 @@ impl Authenticator {
                 pending_password: None,
                 pending_totp: Some(Arc::new(TotpSecret::generate()?)),
             },
-            generation,
+            &generation,
         )?;
         let d = Self::session_detail(ctx, &issued.session)
             .kv("method", method)
