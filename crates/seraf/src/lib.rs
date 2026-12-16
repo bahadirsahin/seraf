@@ -1,8 +1,8 @@
 //! `seraf`: the Seraf CLI used on CI runners (ADRs 0010, 0017 and 0019).
 //!
 //! It reads variables from `serafd` over mutual TLS. This build has `enroll`, `renew`,
-//! `unenroll`, the read commands `get`, `ls` and `status`, and `ui` (the tunnel to the
-//! admin UI).
+//! `unenroll`, the read commands `get`, `ls` and `status`, `run` and `export` (values into
+//! a command's environment, or to standard output), and `ui` (the tunnel to the admin UI).
 //!
 //! * [`cli`] and [`commands`]: the command line and what each command does. A new command
 //!   is one variant of [`cli::Command`] and one arm of [`commands::dispatch`].

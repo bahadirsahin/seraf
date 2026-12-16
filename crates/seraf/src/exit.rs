@@ -19,6 +19,10 @@ pub const UNAVAILABLE: u8 = 4;
 pub const INCOMPATIBLE: u8 = 5;
 /// A usage error (2 already means not found).
 pub const USAGE: u8 = 64;
+/// `seraf run`: the command was found but could not be executed (the shell's 126).
+pub const NOT_EXECUTABLE: u8 = 126;
+/// `seraf run`: the command was not found (the shell's 127).
+pub const COMMAND_NOT_FOUND: u8 = 127;
 
 /// What a command failed with: the exit code and the message for standard error.
 ///

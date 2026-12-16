@@ -285,6 +285,34 @@ WantedBy=timers.target
 
 **Unenroll.** `seraf unenroll` asks the server to revoke the machine's certificates and, only after the server agrees, deletes the local files. If the server cannot be reached nothing is deleted, so it can be run again. To bring the identity back, make a new token.
 
+### Running a command with variables, and exporting them
+
+Prefer `seraf run`: the values go into the command's environment and nowhere else.
+
+```sh
+seraf run --only DEPLOY_KEY,API_URL -- ./deploy.sh
+seraf run --prefix APP_ -- make test        # APP_NAME, APP_URL, ...
+```
+
+- `seraf run` asks the server for the names after `--only` (comma separated, at most 256; without it, every variable the context shows), adds them to the environment it was started with, and then **replaces itself with the command** (`exec`): same process id, no parent `seraf` holding the values, and the command's exit code or signal is what the job sees. A variable replaces an existing variable of the same name. Secured values are included, since they go to a program and not to a screen. `--prefix P` puts `P` before every name (letters, digits and `_`, not starting with a digit).
+- **Exit codes.** The command's own once it has started. If it cannot start: 127 when it is not found (`check the command name and PATH`), 126 for any other reason, for example no execute permission. A name given to `--only` that the server does not show exits 2 and nothing is started (`not found for repository web (no environment): NAME: check the names with seraf ls`). The other codes before the command starts are those of `seraf get` (ADR 0019).
+- **Refused names.** `seraf run` and the shell format of `seraf export` refuse names that change how the loader, shells and common language runtimes start (exit 1, nothing is started, and nothing is written for `export`): `PATH`, `IFS`, `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PROMPT_COMMAND`; the shell prompts `PS0` to `PS4`, `PROMPT` to `PROMPT4`, `RPROMPT`, `RPROMPT2`; `NODE_OPTIONS`, `PERL5OPT`, `PERL5LIB`, `PERL5DB`, `PERLLIB`, `RUBYOPT`, `RUBYLIB`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONWARNINGS`, `PYTHONHOME`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`; `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`; `EDITOR`, `VISUAL`, `PAGER`, `GIT_PAGER`, `LESSOPEN`, `LESSCLOSE`, `BROWSER`, `GCONV_PATH`, `HOSTALIASES`, `ZDOTDIR`; and names that start with `LD_`, `DYLD_`, `SERAF_` or `GIT_CONFIG`. **This list cannot be complete.** Anyone who can write a variable that a job reads can influence that job, so grant write access to variables accordingly. `--format json` is data and does not refuse names. The check is on the name as it will be set, after `--prefix`, so `--prefix CI_` lets a variable `PATH` through as `CI_PATH`. Rename the variable on the server, or use `--prefix`. `seraf run` without `--only` stops if any variable in the context has a refused name: list names with `seraf ls` and use `--only`.
+- A value with a NUL byte cannot be an environment variable or a shell word; `seraf` says so and names `seraf get NAME` for it.
+- The command gets the umask that `seraf` was started with (`seraf` uses 077 only for itself). Core dumps stay off for the command: the soft and the hard limit are both 0, so the command cannot turn them back on.
+
+`seraf export` writes to standard output only; there is no option to write a file, and no dotenv format (a dotenv file is a file).
+
+```sh
+eval "$(seraf export --only API_URL,REGION)"            # shell: export NAME='value' lines
+seraf export --format json --only API_URL | jq .         # one JSON object
+seraf export --include-secured | some-tool-that-reads-env
+```
+
+- **Shell format** (the default) writes `export NAME='value'`, with each `'` in a value written as `'\''`, which `eval` in any POSIX shell reads back exactly. Use it only with `eval "$(...)"` or a pipe, never `> file`.
+- **JSON** writes one object, name to value.
+- **Secured variables are left out** unless `--include-secured` is given, and they are never written to a terminal: `seraf export --include-secured` with standard output on a terminal is refused (exit 1) before anything is fetched. Pipe it to a command. `--only NAME` for a secured variable without `--include-secured` leaves it out silently; a name that does not exist exits 2.
+- After `eval`, the values are variables of that shell, visible to `set` and to everything it starts. Prefer `seraf run`, which leaves nothing behind in your shell.
+
 ### The files of a runner
 
 `seraf` keeps `client.toml`, `ca.pem` and `credentials.pem` in one directory (`--config-dir`, `SERAF_CONFIG_DIR`, `~/.config/seraf`, or `/etc/seraf`). It checks each of them, and the directory itself, on the open file before it uses them, and refuses to go on if a check fails. The message names the fix.

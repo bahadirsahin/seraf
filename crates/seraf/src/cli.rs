@@ -5,6 +5,7 @@
 //! come from the server and go to standard output, and tokens are never accepted as
 //! arguments (ADR 0010).
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -56,7 +57,7 @@ impl Cli {
     }
 }
 
-/// The commands. `run` and `export` arrive with the next pull request (ADR 0019).
+/// The commands (ADR 0019).
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Enroll this machine: generate a key, send the token and a certificate request, and
@@ -71,6 +72,18 @@ pub enum Command {
     Unenroll,
     /// Write one value to standard output, exactly as stored.
     Get(GetArgs),
+    /// Run a command with variables in its environment.
+    ///
+    /// Fetches the variables, puts them in the environment of CMD and replaces this
+    /// process with CMD (`exec`: same process id, no copy of the values is kept here).
+    /// The exit code is CMD's; 126 means CMD could not be executed and 127 that it was
+    /// not found. Names that change how programs start (`PATH`, `LD_*`, ...) are refused.
+    Run(RunArgs),
+    /// Write variables to standard output as shell `export` lines or as JSON.
+    ///
+    /// Only to standard output: there is no option to write a file. Secured variables are
+    /// left out unless --include-secured is given, and are never written to a terminal.
+    Export(ExportArgs),
     /// List the names, scopes and versions of the variables this machine can read.
     Ls(LsArgs),
     /// Show the server, this machine's identity and certificate, and the context.
@@ -148,6 +161,58 @@ pub struct GetArgs {
     /// Write a secured value even though standard output is a terminal.
     #[arg(long)]
     pub reveal: bool,
+}
+
+/// Arguments of `seraf run`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Set only these variables (comma separated, at most 256). Without it, every
+    /// variable the context shows. A name that is not found is an error (exit 2).
+    #[arg(long, value_name = "A,B", value_delimiter = ',')]
+    pub only: Vec<String>,
+
+    /// Put PREFIX before every name: letters, digits and `_`, not starting with a digit.
+    #[arg(long, value_name = "PREFIX")]
+    pub prefix: Option<String>,
+
+    /// The command and its arguments, after `--`.
+    #[arg(
+        last = true,
+        required = true,
+        num_args = 1..,
+        value_name = "CMD"
+    )]
+    pub command: Vec<OsString>,
+}
+
+/// The formats of `seraf export`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ExportFormat {
+    /// `export NAME='value'` lines, safe for `eval` in a POSIX shell (the default).
+    Shell,
+    /// One JSON object, name to value.
+    Json,
+}
+
+/// Arguments of `seraf export`.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// The output format.
+    #[arg(long, value_enum, default_value = "shell", value_name = "FORMAT")]
+    pub format: ExportFormat,
+
+    /// Include secured variables (never to a terminal).
+    #[arg(long)]
+    pub include_secured: bool,
+
+    /// Export only these variables (comma separated, at most 256). A name that is not
+    /// found is an error (exit 2).
+    #[arg(long, value_name = "A,B", value_delimiter = ',')]
+    pub only: Vec<String>,
+
+    /// Put PREFIX before every name: letters, digits and `_`, not starting with a digit.
+    #[arg(long, value_name = "PREFIX")]
+    pub prefix: Option<String>,
 }
 
 /// Arguments of `seraf ls`.
@@ -255,6 +320,50 @@ mod tests {
             "other users",
         ] {
             assert!(text.contains(needle), "help lacks {needle}");
+        }
+    }
+
+    #[test]
+    fn run_takes_options_and_a_command_after_the_dashes() {
+        let cli = parse(&[
+            "run", "--only", "A,B", "--prefix", "CI_", "--", "make", "-j", "4",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert!(run.only == ["A", "B"] && run.prefix.as_deref() == Some("CI_"));
+        assert!(run.command == ["make", "-j", "4"]);
+        // Options after the dashes belong to the command.
+        let Command::Run(run) = parse(&["run", "--", "env", "--only"]).unwrap().command else {
+            panic!("expected run");
+        };
+        assert!(run.only.is_empty() && run.command == ["env", "--only"]);
+    }
+
+    #[test]
+    fn run_needs_a_command() {
+        assert!(parse(&["run"]).is_err());
+        assert!(parse(&["run", "--only", "A"]).is_err());
+        assert!(parse(&["run", "--"]).is_err());
+        // The command must come after `--`.
+        assert!(parse(&["run", "make"]).is_err());
+    }
+
+    #[test]
+    fn export_has_no_option_to_write_a_file() {
+        let cli = parse(&["export", "--format", "json", "--include-secured"]).unwrap();
+        let Command::Export(export) = cli.command else {
+            panic!("expected export");
+        };
+        assert!(export.format == ExportFormat::Json && export.include_secured);
+        let Command::Export(export) = parse(&["export"]).unwrap().command else {
+            panic!("expected export");
+        };
+        assert!(export.format == ExportFormat::Shell && !export.include_secured);
+        assert!(parse(&["export", "--format", "dotenv"]).is_err());
+        for flag in ["--output", "--file", "-o"] {
+            assert!(parse(&["export", flag, "x"]).is_err());
         }
     }
 

@@ -23,8 +23,8 @@ use seraf_proto::v1::identity_service_client::IdentityServiceClient;
 use seraf_proto::v1::variable_service_client::VariableServiceClient;
 use seraf_proto::v1::{
     Context as WireContext, EnrollRequest, EnrollResponse, GetStatusRequest, GetStatusResponse,
-    GetVariableRequest, ListVariableNamesRequest, RenewRequest, RenewResponse, UnenrollRequest,
-    Variable, VariableInfo,
+    GetVariableRequest, ListVariableNamesRequest, ListVariablesRequest, RenewRequest,
+    RenewResponse, UnenrollRequest, Variable, VariableInfo,
 };
 use seraf_proto::{
     API_REVISION, HEADER_API_REVISION, HEADER_CLIENT_VERSION, HEADER_SERVER_VERSION,
@@ -569,6 +569,35 @@ impl Session {
             .variable
             .take()
             .ok_or_else(|| messages::unknown_reason(Code::Internal, "the answer holds no variable"))
+    }
+
+    /// `ListVariables`: the values of `names` (every visible name if empty), after scope
+    /// precedence. A name that is not visible is left out of the answer, not an error.
+    ///
+    /// # Errors
+    ///
+    /// The failure to show, with its exit code.
+    pub async fn list_variables(
+        &self,
+        context: &Context,
+        names: &[String],
+        include_secured: bool,
+    ) -> Result<Vec<Variable>, Failure> {
+        let call = CallInfo {
+            context: Some(context.to_string()),
+            ..self.call.clone()
+        };
+        let response = self
+            .variables()
+            .list_variables(ListVariablesRequest {
+                context: Some(wire_context(context)),
+                include_secured,
+                names: names.to_vec(),
+            })
+            .await
+            .map_err(|s| self.fail(&s, &call))?;
+        check_server_revision(response.metadata())?;
+        Ok(response.into_inner().variables)
     }
 
     /// `ListVariableNames`: names, scopes, versions, never values.

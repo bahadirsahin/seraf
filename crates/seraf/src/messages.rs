@@ -467,6 +467,109 @@ pub fn cannot_write_output(error: &std::io::Error) -> Failure {
 }
 
 // ---------------------------------------------------------------------------
+// `run` and `export`: C19 to C21 and C50 to C53
+// ---------------------------------------------------------------------------
+
+/// How many missing names C20 lists before it says how many more there are.
+const MAX_NAMES_SHOWN: usize = 10;
+
+/// C19: a name that changes how programs start.
+#[must_use]
+pub fn refused_name(name: &str) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "`{}` cannot be set by seraf because it changes how programs start: rename the variable on the server, or use --prefix",
+            echo(name)
+        ),
+    )
+}
+
+/// C20: names asked for with `--only` that the server did not show.
+#[must_use]
+pub fn only_names_missing(context: &str, names: &[String]) -> Failure {
+    let mut shown: Vec<String> = names
+        .iter()
+        .take(MAX_NAMES_SHOWN)
+        .map(|n| echo(n))
+        .collect();
+    if names.len() > MAX_NAMES_SHOWN {
+        shown.push(format!("and {} more", names.len() - MAX_NAMES_SHOWN));
+    }
+    Failure::new(
+        exit::NOT_FOUND,
+        format!(
+            "not found for {context}: {}: check the names with `seraf ls`",
+            shown.join(", ")
+        ),
+    )
+}
+
+/// C21: the command could not be started.
+#[must_use]
+pub fn cannot_run(command: &str, error: &std::io::Error) -> Failure {
+    let command = echo(command);
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Failure::new(
+            exit::COMMAND_NOT_FOUND,
+            format!("cannot run `{command}`: not found: check the command name and PATH"),
+        )
+    } else {
+        Failure::new(
+            exit::NOT_EXECUTABLE,
+            format!(
+                "cannot run `{command}`: {}: check that it is executable",
+                clean(&error.to_string(), 120)
+            ),
+        )
+    }
+}
+
+/// C50: a value that holds a NUL byte cannot go in an environment or a shell word.
+#[must_use]
+pub fn value_has_nul(name: &str) -> Failure {
+    let name = echo(name);
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "variable `{name}` holds a NUL byte, which an environment variable or a shell word cannot hold: use `seraf get {name}` and pipe it to the program that needs it"
+        ),
+    )
+}
+
+/// C51: `export` would write secured values to a terminal.
+#[must_use]
+pub fn export_secured_to_terminal() -> Failure {
+    Failure::new(
+        exit::ERROR,
+        "`seraf export --include-secured` would write secured values to a terminal: pipe the output to a command, or leave out --include-secured",
+    )
+}
+
+/// C52: `--prefix` is not a valid start of a variable name.
+#[must_use]
+pub fn bad_prefix(prefix: &str) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "prefix `{}` is not valid: it may hold only letters, digits and underscores, and must not start with a digit: check the value of --prefix",
+            echo(prefix)
+        ),
+    )
+}
+
+/// C53: `--only` lists more names than one request takes.
+#[must_use]
+pub fn too_many_only(count: usize, max: usize) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "--only lists {count} names but one request takes at most {max}: use fewer names, or run the command again for the others"
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Enrolling, renewing and unenrolling: C14 to C17, C22, C23, C25 and C40 to C49
 // ---------------------------------------------------------------------------
 
@@ -838,13 +941,12 @@ mod tests {
 
     use super::*;
 
-    // ADR 0019: seraf's full command set. `enroll`, `renew`, `unenroll`, `run` and
-    // `export` come with the next pull requests.
+    // ADR 0019: seraf's full command set.
     const SERAF_COMMANDS: [&str; 8] = [
         "enroll", "get", "run", "export", "ls", "status", "renew", "unenroll",
     ];
     // Options named in messages that belong to commands outside this build.
-    const OTHER_FLAGS: [&str; 2] = ["--only", "--server-name"];
+    const OTHER_FLAGS: [&str; 1] = ["--server-name"];
 
     /// Planted where a value or a token could leak; it must never come out.
     const SENTINEL: &str = "fixture-value-0f3a9c";
@@ -1041,6 +1143,40 @@ mod tests {
             ("C45".into(), owner_needs_root("ci-runner"), 64),
             ("C46".into(), no_config_dir(), 64),
             ("C49".into(), token_cancelled(), 1),
+            ("C19".into(), refused_name("LD_PRELOAD"), 1),
+            (
+                "C20a".into(),
+                only_names_missing("repository `web` (no environment)", &["A".into()]),
+                2,
+            ),
+            (
+                "C20b".into(),
+                only_names_missing(
+                    "repository `web`, environment `production`",
+                    &(0..12).map(|i| format!("NAME_{i}")).collect::<Vec<_>>(),
+                ),
+                2,
+            ),
+            (
+                "C21a".into(),
+                cannot_run(
+                    "build-tool",
+                    &std::io::Error::from(std::io::ErrorKind::NotFound),
+                ),
+                127,
+            ),
+            (
+                "C21b".into(),
+                cannot_run(
+                    "build-tool",
+                    &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                ),
+                126,
+            ),
+            ("C50".into(), value_has_nul("CRED_1"), 1),
+            ("C51".into(), export_secured_to_terminal(), 1),
+            ("C52".into(), bad_prefix("1-x"), 64),
+            ("C53".into(), too_many_only(300, 256), 64),
             (
                 "C48a".into(),
                 unsafe_directory(&path("/c"), "it is a symbolic link"),
@@ -1148,13 +1284,11 @@ mod tests {
                             "{id}: `{span}` names no seraf command"
                         );
                         seen_seraf.insert(sub.to_owned());
-                        // Commands that exist now must really exist.
-                        if seraf.find_subcommand(sub).is_none() {
-                            assert!(
-                                ["run", "export"].contains(&sub),
-                                "{id}: `{span}` is not a seraf command"
-                            );
-                        }
+                        // Every command a message names must really exist.
+                        assert!(
+                            seraf.find_subcommand(sub).is_some(),
+                            "{id}: `{span}` is not a seraf command"
+                        );
                     }
                     Some("serafd") => {
                         seen_serafd += 1;
@@ -1195,7 +1329,9 @@ mod tests {
             }
         }
         // The messages do name the commands of this pull request.
-        for sub in ["enroll", "ls", "status", "renew", "unenroll"] {
+        for sub in [
+            "enroll", "get", "run", "export", "ls", "status", "renew", "unenroll",
+        ] {
             assert!(seen_seraf.contains(sub), "no message names `seraf {sub}`");
         }
         assert!(seen_serafd >= 2);
