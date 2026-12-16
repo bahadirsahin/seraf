@@ -328,7 +328,7 @@ mod tests {
             ),
         };
         let r = dispatch(&store, kdf(), init);
-        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert!(r.status == Status::Ok, "expected an ok response");
         let cas = store.cas().unwrap();
         assert_eq!(cas.len(), 1);
         assert_eq!(cas[0].0.ca_id, FIRST_CA_ID);
@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(status_ca(&store), CaWire::Missing);
 
         let first = dispatch(&store, kdf(), Request::CaInit);
-        assert_eq!(first.status, Status::Ok, "{}", first.message);
+        assert!(first.status == Status::Ok, "expected an ok response");
         assert!(first.message.starts_with("CA created"));
         let second = dispatch(&store, kdf(), Request::CaInit);
         assert_eq!(second.status, Status::Ok);
@@ -395,7 +395,10 @@ mod tests {
                 (r.status, r.state),
                 (Status::InvalidState, WireState::Sealed)
             );
-            assert!(r.message.contains("serafd unseal"), "{}", r.message);
+            assert!(
+                r.message.contains("serafd unseal"),
+                "unexpected response message"
+            );
         }
         let uninitialized = Store::open_in_memory().unwrap();
         let r = dispatch(&uninitialized, kdf(), Request::CaShow);

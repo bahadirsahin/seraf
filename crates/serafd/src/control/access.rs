@@ -729,7 +729,7 @@ mod tests {
 
     fn send_ok(store: &Store, req: Request) -> Response {
         let resp = send(store, req);
-        assert_eq!(resp.status, Status::Ok, "{}", resp.message);
+        assert!(resp.status == Status::Ok, "expected an ok response");
         resp
     }
 
@@ -814,14 +814,13 @@ mod tests {
     fn identities_rules_and_environments_through_the_commands() {
         let store = ready();
         let r = add(&store, "ci-1", false);
-        assert_eq!(r.status, Status::Ok, "{}", r.message);
-        assert!(r.message.contains("ci-1"), "{}", r.message);
+        assert!(r.status == Status::Ok, "expected an ok response");
+        assert!(r.message.contains("ci-1"), "unexpected response message");
         let again = add(&store, "ci-1", false);
         assert_eq!(again.status, Status::Conflict);
         assert!(
             again.message.contains("serafd identity ls"),
-            "{}",
-            again.message
+            "unexpected response message"
         );
         assert_eq!(add(&store, "ayse", true).status, Status::Ok);
 
@@ -868,8 +867,7 @@ mod tests {
         assert_eq!(unknown.status, Status::NotFound);
         assert!(
             unknown.message.contains("serafd identity ls"),
-            "{}",
-            unknown.message
+            "unexpected response message"
         );
         let removed = send_ok(
             &store,
@@ -878,7 +876,10 @@ mod tests {
                 rule: rule.clone(),
             },
         );
-        assert!(removed.message.contains("removed"), "{}", removed.message);
+        assert!(
+            removed.message.contains("removed"),
+            "unexpected response message"
+        );
         let gone = send(
             &store,
             Request::RuleDelete {
@@ -887,7 +888,10 @@ mod tests {
             },
         );
         assert_eq!(gone.status, Status::NotFound);
-        assert!(gone.message.contains("serafd rule ls"), "{}", gone.message);
+        assert!(
+            gone.message.contains("serafd rule ls"),
+            "unexpected response message"
+        );
 
         // Protecting works for names that do not exist, and says nothing about them.
         let protect = |on| Request::EnvProtect {
@@ -906,7 +910,10 @@ mod tests {
             ("web".to_owned(), "prod".to_owned())
         );
         let twice = send_ok(&store, protect(true));
-        assert!(twice.message.contains("already"), "{}", twice.message);
+        assert!(
+            twice.message.contains("already"),
+            "unexpected response message"
+        );
         send_ok(&store, protect(false));
         assert!(
             decode_envs(&send_ok(&store, Request::EnvList).body)
@@ -924,8 +931,7 @@ mod tests {
         assert_eq!(missing.status, Status::NotFound);
         assert!(
             missing.message.contains("serafd identity ls"),
-            "{}",
-            missing.message
+            "unexpected response message"
         );
     }
 
@@ -951,11 +957,14 @@ mod tests {
                 },
             ] {
                 let resp = send(store, req);
-                assert_eq!(resp.status, Status::InvalidState, "{}", resp.message);
+                assert_eq!(
+                    resp.status,
+                    Status::InvalidState,
+                    "unexpected response message"
+                );
                 assert!(
                     resp.message.contains("serafd unseal") || resp.message.contains("serafd init"),
-                    "{}",
-                    resp.message
+                    "unexpected response message"
                 );
             }
         }
@@ -1051,7 +1060,7 @@ mod tests {
             assert!(!resp.message.contains(text));
             assert!(!format!("{resp:?}").contains(text));
             assert!(!format!("{reply:?}").contains(text));
-            assert!(resp.message.contains("ci-1"), "{}", resp.message);
+            assert!(resp.message.contains("ci-1"), "unexpected response message");
             let audit = last_audit(&store);
             assert!(!audit.detail.contains(text) && !audit.action.contains(text));
             // The store has the id and a verifier that this token satisfies, and nothing else of it.
@@ -1160,8 +1169,7 @@ mod tests {
         assert_eq!(unknown.status, Status::NotFound);
         assert!(
             unknown.message.contains("serafd identity"),
-            "{}",
-            unknown.message
+            "unexpected response message"
         );
         assert!(unknown.body.is_empty());
     }
@@ -1199,7 +1207,10 @@ mod tests {
             },
         );
         assert_eq!(resp.status, Status::NotFound);
-        assert!(resp.message.contains("serafd ca init"), "{}", resp.message);
+        assert!(
+            resp.message.contains("serafd ca init"),
+            "unexpected response message"
+        );
     }
 
     // ---- test 37: personal identities and protected environments ----
@@ -1449,8 +1460,7 @@ mod tests {
         assert_ne!(resp.status, Status::Ok);
         assert!(
             resp.message.contains("serafd access verify"),
-            "{}",
-            resp.message
+            "unexpected response message"
         );
     }
 
@@ -1459,7 +1469,11 @@ mod tests {
     /// The generation and fingerprint `access verify` prints for a failed check.
     fn verify_numbers(store: &Store) -> (u64, String) {
         let resp = send(store, Request::AccessVerify);
-        assert_eq!(resp.status, Status::AccessFailed, "{}", resp.message);
+        assert_eq!(
+            resp.status,
+            Status::AccessFailed,
+            "unexpected response message"
+        );
         let text = String::from_utf8(resp.body.to_vec()).unwrap();
         let find = |prefix: &str| {
             text.lines()
@@ -1478,7 +1492,10 @@ mod tests {
     fn verify_reports_a_good_and_a_bad_data_set() {
         let store = ready();
         let first = send_ok(&store, Request::AccessVerify);
-        assert!(first.message.contains("generation 1"), "{}", first.message);
+        assert!(
+            first.message.contains("generation 1"),
+            "unexpected response message"
+        );
         add(&store, "ci-1", false);
         let good = send_ok(&store, Request::AccessVerify);
         let text = String::from_utf8(good.body.to_vec()).unwrap();
@@ -1495,8 +1512,7 @@ mod tests {
         assert_eq!(bad.status, Status::AccessFailed);
         assert!(
             bad.message.contains("serafd access accept"),
-            "{}",
-            bad.message
+            "unexpected response message"
         );
         let text = String::from_utf8(bad.body.to_vec()).unwrap();
         assert!(text.contains("rows that failed their check"), "{text}");
@@ -1520,8 +1536,7 @@ mod tests {
         assert_eq!(wrong_generation.status, Status::Conflict);
         assert!(
             wrong_generation.message.contains("serafd access verify"),
-            "{}",
-            wrong_generation.message
+            "unexpected response message"
         );
         let wrong_fingerprint = send(
             &store,
@@ -1533,8 +1548,7 @@ mod tests {
         assert_ne!(wrong_fingerprint.status, Status::Ok);
         assert!(
             wrong_fingerprint.message.contains("serafd access verify"),
-            "{}",
-            wrong_fingerprint.message
+            "unexpected response message"
         );
         assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
 
@@ -1562,7 +1576,10 @@ mod tests {
             },
         );
         assert_ne!(nothing.status, Status::Ok);
-        assert!(nothing.message.contains("serafd"), "{}", nothing.message);
+        assert!(
+            nothing.message.contains("serafd"),
+            "unexpected response message"
+        );
     }
 
     #[test]
@@ -1575,19 +1592,21 @@ mod tests {
         let (shown, _) = verify_numbers(&store);
         for stale in [shown + 1, 0] {
             let refused = send(&store, Request::AccessReset { generation: stale });
-            assert_eq!(refused.status, Status::Conflict, "{}", refused.message);
+            assert_eq!(
+                refused.status,
+                Status::Conflict,
+                "unexpected response message"
+            );
             assert!(
                 refused.message.contains("serafd access reset"),
-                "{}",
-                refused.message
+                "unexpected response message"
             );
         }
         assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
         let reset = send_ok(&store, Request::AccessReset { generation: shown });
         assert!(
             reset.message.contains("variables were kept"),
-            "{}",
-            reset.message
+            "unexpected response message"
         );
         let g = decode_generation(&reset.body).unwrap();
         assert_eq!(

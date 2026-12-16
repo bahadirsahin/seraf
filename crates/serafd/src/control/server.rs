@@ -623,8 +623,7 @@ mod tests {
                 "initialized and unsealed (recovery key {}; CA pin sha256:",
                 key.id()
             )),
-            "{}",
-            r.message
+            "unexpected response message"
         );
         // Status now shows the recovery key.
         assert_eq!(dispatch(&s, kdf, Request::Status).recovery, id_of(&key));
@@ -928,7 +927,10 @@ mod tests {
                 bare(&text).as_str(),
                 bare(&other_text).as_str(),
             ] {
-                assert!(!r.message.contains(forbidden), "{}", r.message);
+                assert!(
+                    !r.message.contains(forbidden),
+                    "unexpected response message"
+                );
             }
         }
     }

@@ -672,7 +672,7 @@ mod tests {
                 recovery_key: Zeroizing::new(key.to_text().expose_secret().as_bytes().to_vec()),
             },
         );
-        assert_eq!(reply.status, Status::Ok, "{}", reply.message);
+        assert!(reply.status == Status::Ok, "expected an ok response");
         store
     }
 

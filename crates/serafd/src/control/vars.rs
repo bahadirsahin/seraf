@@ -345,7 +345,7 @@ mod tests {
 
     fn listing(store: &Store, selector: Selector) -> Vec<String> {
         let r = call(store, Request::VarList(selector));
-        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert!(r.status == Status::Ok, "expected an ok response");
         decode_list(&r.body)
             .unwrap()
             .iter()
@@ -416,7 +416,7 @@ mod tests {
         );
         // Case matters.
         let r = set(&s, env_target(), "K", SecuredChoice::Keep, true, b"v");
-        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert!(r.status == Status::Ok, "expected an ok response");
         assert_eq!(
             r.message,
             "K set in environment myapp/production: version 1 (secured, new)"
