@@ -95,10 +95,20 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
-          arguments: --all-features
+      # Official release tarball, verified against a pinned SHA-256 (from the release's .sha256 file),
+      # same version as the former EmbarkStudios/cargo-deny-action (a Docker action). No Docker Hub pull.
+      - name: Install cargo-deny
+        env:
+          CARGO_DENY_VERSION: 0.22.2
+          CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+        run: |
+          asset="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSLo "$RUNNER_TEMP/$asset.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${asset}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/$asset.tar.gz" | sha256sum -c -
+          install -d "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$asset.tar.gz" -C "$RUNNER_TEMP/bin" --strip-components=1 "$asset/cargo-deny"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check
 
   image:
     name: Image and Linux binaries (${{ matrix.arch }})
