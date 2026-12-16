@@ -85,3 +85,11 @@ image-scan:
 # Build, smoke-test and scan the image, exactly as CI does
 image-check:
     scripts/image.sh check
+
+# Prepare a release (ADR 0013): checks main and "CI OK", then release-plz on a release/vX.Y.Z branch. VERSION is optional (needed for X.Y.Z-rc.N)
+release-prep version="":
+    scripts/release-prep.sh {{quote(version)}}
+
+# Create and push the signed release tag (ADR 0013): prints the commands, runs them after you type the version
+release-tag *args:
+    scripts/release-tag.sh {{quote(args)}}

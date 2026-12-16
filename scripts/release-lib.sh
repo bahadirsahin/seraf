@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Shared helpers for the release scripts (sourced, not run). Work with macOS's bash 3.2.
+# Callers set `set -euo pipefail` and run from the repository root.
+
+# is_release_version V: V is X.Y.Z or X.Y.Z-rc.N (no leading zeros).
+is_release_version() {
+    local re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
+    [[ "$1" =~ $re ]]
+}
+
+# The [workspace.package] version of Cargo.toml.
+workspace_version() {
+    sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml
+}
+
+# changelog_has VERSION: CHANGELOG.md has a "## [VERSION]" heading.
+changelog_has() {
+    grep -Eq "^## \\[$(printf '%s' "$1" | sed 's/[.]/\\./g')\\]" CHANGELOG.md
+}
+
+# ci_ok REPO SHA: true only if a "CI OK" check run, reported by the GitHub Actions app, succeeded and
+# belongs to the push run of .github/workflows/ci.yml on exactly SHA. Needs `gh` with read access to
+# checks and actions.
+ci_ok() {
+    local repo="$1" sha="$2" urls url run_id run run_path run_event run_sha run_conclusion
+    urls="$(gh api "repos/$repo/commits/$sha/check-runs?check_name=CI%20OK&per_page=100" \
+        --jq '.check_runs[] | select(.app.slug == "github-actions" and .status == "completed" and .conclusion == "success") | .details_url')"
+    for url in $urls; do
+        run_id="$(printf '%s\n' "$url" | sed -n 's#^https://github\.com/[^/]*/[^/]*/actions/runs/\([0-9][0-9]*\)/job/.*#\1#p')"
+        [ -n "$run_id" ] || continue
+        run="$(gh api "repos/$repo/actions/runs/$run_id" --jq '[.path, .event, .head_sha, .conclusion] | @tsv')"
+        IFS=$'\t' read -r run_path run_event run_sha run_conclusion <<<"$run"
+        if [[ "$run_path" =~ ^\.github/workflows/ci\.yml(@.*)?$ ]] && [ "$run_event" = push ] \
+            && [ "$run_sha" = "$sha" ] && [ "$run_conclusion" = success ]; then
+            return 0
+        fi
+    done
+    return 1
+}

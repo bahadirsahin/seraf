@@ -104,6 +104,35 @@ RUN --network=none --mount=type=bind,from=runtime,target=/image \
     case "$sections" in *".dep-v0"*) ;; *) fail "/serafd has no cargo-auditable data";; esac; \
     case "$(/image/serafd --version)" in "serafd "*) ;; *) fail "/serafd --version failed";; esac
 
+# ---- build-cli: the seraf CLI for Linux, built like serafd but in its own cargo run, so feature
+# unification can never change the serafd bytes. Used by `scripts/image.sh release` (ADR 0021).
+FROM build AS build-cli
+ARG SOURCE_DATE_EPOCH
+ARG TARGETARCH
+RUN --network=none \
+    --mount=type=cache,id=serafd-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=serafd-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=serafd-target-${TARGETARCH},target=/src/target,sharing=locked \
+    CARGO_NET_OFFLINE=true cargo auditable build --release --frozen --package seraf; \
+    install -d -m 0755 /out/cli; \
+    install -m 0555 target/release/seraf /out/cli/seraf
+
+# ---- verify-cli: the CLI must be static, carry the auditable data and start.
+FROM build-cli AS verify-cli
+RUN --network=none \
+    fail() { echo "verify-cli: $*" >&2; exit 1; }; \
+    headers="$(readelf -lW /out/cli/seraf)"; dynamic="$(readelf -dW /out/cli/seraf)"; sections="$(readelf -SW /out/cli/seraf)"; \
+    case "$headers" in *"program interpreter"*) fail "seraf is dynamically linked";; esac; \
+    case "$dynamic" in *"(NEEDED)"*) fail "seraf needs shared libraries";; esac; \
+    case "$sections" in *".dep-v0"*) ;; *) fail "seraf has no cargo-auditable data";; esac; \
+    case "$(/out/cli/seraf --version)" in "seraf "*) ;; *) fail "seraf --version failed";; esac
+
+# ---- binaries: only the two executables, exported with `--output type=local` for the release
+# archives. Copying from the checked stages makes the checks part of this target.
+FROM scratch AS binaries
+COPY --from=verify /out/rootfs/serafd /serafd
+COPY --from=verify-cli /out/cli/seraf /seraf
+
 # ---- serafd: the image (default target). Identical to "runtime"; it comes last so a plain
 # build never produces the verify stage.
 FROM runtime AS serafd
