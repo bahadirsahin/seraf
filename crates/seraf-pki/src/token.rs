@@ -86,17 +86,17 @@ pub enum TokenError {
     Random,
     /// The secret does not match the stored verifier.
     #[error(
-        "enrollment token is not valid: check it was copied whole, or create a new one with `serafd runner token`"
+        "enrollment token is not valid: check it was copied whole, or create a new one with `serafd token create NAME`"
     )]
     WrongSecret,
     /// The token was already used.
     #[error(
-        "enrollment token expired or already used: create a new one with `serafd runner token`"
+        "enrollment token expired or already used: create a new one with `serafd token create NAME`"
     )]
     AlreadyUsed,
     /// The token has expired.
     #[error(
-        "enrollment token expired or already used: create a new one with `serafd runner token`"
+        "enrollment token expired or already used: create a new one with `serafd token create NAME`"
     )]
     Expired,
 }
@@ -253,7 +253,7 @@ impl TokenError {
     /// guesser learns nothing. The exact reason belongs in the audit log only.
     #[must_use]
     pub const fn client_message(&self) -> &'static str {
-        "enrollment token is not valid, expired or already used: ask an administrator for a new one (`serafd runner token`)"
+        "enrollment token is not valid, expired or already used: ask an administrator for a new one (`serafd token create NAME`)"
     }
 }
 
@@ -741,6 +741,45 @@ mod tests {
             let client = e.client_message();
             assert!(client.split_once(": ").is_some_and(|(_, n)| !n.is_empty()));
             assert_eq!(client, all[0].client_message());
+        }
+    }
+
+    /// Every text a person can see names only commands that exist: `serafd token create`
+    /// (the one command that makes a token), or the written form of a token.
+    #[test]
+    fn messages_name_only_commands_that_exist() {
+        const COMMANDS: [&str; 1] = ["serafd token create"];
+        const NOT_COMMANDS: [&str; 1] = ["seraf_enr_"];
+        let all = [
+            TokenError::Empty,
+            TokenError::TooLong,
+            TokenError::Prefix,
+            TokenError::InvalidCharacter { position: 12 },
+            TokenError::WrongLength { found: 55 },
+            TokenError::Checksum,
+            TokenError::TtlOutOfRange,
+            TokenError::Random,
+            TokenError::WrongSecret,
+            TokenError::AlreadyUsed,
+            TokenError::Expired,
+        ];
+        let mut texts: Vec<String> = all.iter().map(ToString::to_string).collect();
+        texts.push(all[0].client_message().to_owned());
+        for text in &texts {
+            assert!(
+                !text.contains("serafd runner"),
+                "a command that does not exist"
+            );
+            for (i, span) in text.split('`').enumerate() {
+                // Odd pieces are the ones between backticks.
+                if i % 2 == 1 {
+                    assert!(
+                        COMMANDS.iter().any(|c| span.starts_with(c))
+                            || NOT_COMMANDS.iter().any(|c| span.starts_with(c)),
+                        "a message names a command that does not exist: {span}"
+                    );
+                }
+            }
         }
     }
 

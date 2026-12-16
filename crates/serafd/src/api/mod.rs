@@ -70,6 +70,9 @@ pub struct ApiConfig {
     pub shutdown_grace: Duration,
     /// The time source for certificate renewal.
     pub clock: Clock,
+    /// Most `Enroll` calls a minute from one source (an IPv4 address or an IPv6 /56).
+    /// Tests raise it; the production value is 3.
+    pub enroll_per_source: u32,
 }
 
 impl ApiConfig {
@@ -88,6 +91,7 @@ impl ApiConfig {
             refresh_interval: Duration::from_secs(3600),
             shutdown_grace: Duration::from_secs(5),
             clock: Arc::new(crate::ca::now),
+            enroll_per_source: ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
         }
     }
 }
@@ -108,6 +112,17 @@ pub struct Shared {
     calls: Arc<Semaphore>,
     /// Permits for `Enroll`.
     enrolls: Arc<Semaphore>,
+    /// The limit on `Enroll` calls per minute, over all callers.
+    enroll_rate: ratelimit::TokenBucket,
+    /// The limit on `Enroll` calls per minute from one source.
+    enroll_source_rate: ratelimit::KeyedLimit<std::net::IpAddr>,
+    /// The limit on `Renew` calls per identity.
+    renew_rate: ratelimit::KeyedLimit<seraf_core::IdentityId>,
+    /// The limit on the log lines about those limits being reached.
+    rate_log: ratelimit::LogLimiter,
+    /// The CAs of this cycle, which sign client certificates. None only in tests of the
+    /// layer; a call that needs it then answers `internal`.
+    ca: Option<Arc<pki::CaSet>>,
 }
 
 impl Shared {
@@ -119,7 +134,27 @@ impl Shared {
             wake,
             calls: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             enrolls: Arc::new(Semaphore::new(MAX_ENROLLS_IN_FLIGHT)),
+            enroll_rate: ratelimit::TokenBucket::enroll(),
+            enroll_source_rate: ratelimit::enroll_per_source(),
+            renew_rate: ratelimit::renew_per_identity(),
+            rate_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
+            ca: None,
         }
+    }
+
+    /// The same, with at most `per_minute` `Enroll` calls a minute from one source.
+    #[must_use]
+    pub fn with_enroll_per_source(mut self, per_minute: u32) -> Self {
+        self.enroll_source_rate =
+            ratelimit::KeyedLimit::new(per_minute, per_minute, Duration::from_secs(60));
+        self
+    }
+
+    /// The same, with the CAs that sign the client certificates of `Enroll` and `Renew`.
+    #[must_use]
+    pub fn with_ca(mut self, ca: Arc<pki::CaSet>) -> Self {
+        self.ca = Some(ca);
+        self
     }
 
     /// Runs store work on a blocking thread, so a slow disk never stalls the runtime.

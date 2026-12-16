@@ -914,7 +914,7 @@ fn reuse_of_a_replaced_certificate_is_audited_at_most_once_a_minute() {
 // ---- 11. renewal ----
 
 #[test]
-fn renewing_from_a_previous_certificate_revokes_an_unused_current_one() {
+fn renewing_from_a_previous_certificate_deletes_an_unused_current_one() {
     let (store, first, second) = renewed_runner();
     let principal = store.authenticate(&first, T0 + 2000, peer()).unwrap();
     assert!(principal.is_in_grace());
@@ -925,13 +925,15 @@ fn renewing_from_a_previous_certificate_revokes_an_unused_current_one() {
         states(&store),
         [
             (1, CertificateState::Previous),
-            (2, CertificateState::Revoked),
             (3, CertificateState::Current)
         ]
     );
+    // The unused successor was never presented: it is gone, not revoked.
     assert!(matches!(
         store.authenticate(&second, T0 + 2001, peer()),
-        Err(AccessError::Unauthenticated(AuthFailure::Revoked))
+        Err(AccessError::Unauthenticated(
+            AuthFailure::UnknownCertificate { .. }
+        ))
     ));
     assert_eq!(audit_actions(&store, "certificate.renew").len(), 2);
 }

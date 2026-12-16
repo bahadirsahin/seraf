@@ -34,7 +34,7 @@ pub(crate) const GRACE_SECS: i64 = 3600;
 /// Records are deleted this long after they expire.
 pub(crate) const RETENTION_SECS: i64 = 7 * 86_400;
 /// How long a personal identity lives after enrollment.
-pub(crate) const PERSONAL_LIFETIME_SECS: i64 = 30 * 86_400;
+pub const PERSONAL_LIFETIME_SECS: i64 = 30 * 86_400;
 /// `last_seen_at` is written at most this often.
 pub(crate) const LAST_SEEN_SECS: i64 = 3600;
 
@@ -439,6 +439,8 @@ pub enum AuthFailure {
 /// the exact reason goes to the log and the audit log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenRefusal {
+    /// The text is not an enrollment token, so there was no id to look up.
+    Malformed,
     /// No token with this id.
     Unknown,
     /// The id exists but the secret does not match.
@@ -458,6 +460,7 @@ pub enum TokenRefusal {
 impl TokenRefusal {
     pub(crate) fn describe(self) -> String {
         match self {
+            Self::Malformed => "malformed token text".to_owned(),
             Self::Unknown => "unknown token id".to_owned(),
             Self::WrongSecret => "wrong secret".to_owned(),
             Self::AlreadyUsed { at } => format!("already used at {}", format_utc(at)),
@@ -686,8 +689,8 @@ impl Store {
 }
 
 fn log_failure(report: &IntegrityReport) {
-    for (table, key) in &report.failed_rows {
-        tracing::error!("access data row failed its check: {table} {key}");
+    for (table, row_id) in &report.failed_rows {
+        tracing::error!("access data row failed its check: {table} {row_id}");
     }
     tracing::error!(
         "access data failed its integrity check ({} rows, set MAC {}): the runner API refuses every call; run `serafd access verify` and review the rows: {}",

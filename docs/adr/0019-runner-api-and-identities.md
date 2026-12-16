@@ -149,7 +149,8 @@ Limits:
 - At most 128 connections, and 16 streams per connection.
 - 10 seconds for the TLS handshake and 30 for a request.
 - No compression.
-- `Enroll` accepts 10 calls a minute in total.
+- `Enroll` accepts 3 calls a minute from one source (an IPv4 address or an IPv6 /56), checked first, and 10 calls a minute in total.
+- `Renew` accepts a burst of 3, then 6 calls an hour, for each identity.
 
 Enrolled identities can still use up these limits; denial of service by them stays out of scope (SECURITY.md).
 
@@ -400,3 +401,4 @@ JSON and shell output are written by hand into zeroizing buffers.
 ## Amendments
 
 - 2026-12-16: `access accept` also takes the fingerprint that `access verify` prints. While the check fails, the stored generation is not authenticated, so someone with write access to the volume could change rows after the review and keep the same generation. The fingerprint is a MAC over the rows as stored and cannot be computed without the master key, so `accept` now takes exactly the data that was reviewed. `accept` is refused unless the check has failed, and `reset` keeps only CA rows that passed their check.
+- 2026-12-17: `Renew` is limited for each identity (a burst of 3, then 6 an hour), and `Enroll` also has a limit of 3 a minute for each source, checked before the total. Without the first, one enrolled identity could renew in a loop, each call signing a certificate and rewriting the access data, and slow the API for every runner. Without the second, one address could use up the total and block every enrollment. When a renewal is retried from the previous certificate, the unused successor is now deleted instead of kept as revoked, so retries do not add rows.

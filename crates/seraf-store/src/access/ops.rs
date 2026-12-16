@@ -1352,13 +1352,13 @@ impl Store {
                         .map(|i| identity_actor(&i.name))
                 })
                 .unwrap_or_else(|| "anonymous".to_owned());
-            let token = token_id.map_or_else(String::new, |id| format!("token {}; ", hex(&id)));
+            let token_ref = token_id.map_or_else(String::new, |id| format!("token {}; ", hex(&id)));
             audit::record_best_effort_as(
                 conn,
                 &actor,
                 action::IDENTITY_ENROLL,
                 AuditOutcome::Denied,
-                &format!("{token}{}; peer {peer}", refusal.describe()),
+                &format!("{token_ref}{}; peer {peer}", refusal.describe()),
             );
             Ok(())
         });
@@ -1388,7 +1388,7 @@ impl Store {
 
     /// Records a renewal: from the current certificate, the old previous one is replaced,
     /// the presented one becomes previous and the new one current. From a previous
-    /// certificate whose successor was never used, that successor is revoked and the new
+    /// certificate whose successor was never used, that successor is deleted and the new
     /// one becomes current; if it was used, the renewal is refused and audited.
     ///
     /// # Errors
@@ -1440,13 +1440,12 @@ impl Store {
                         }
                     }
                     Standing::PreviousInGrace => {
-                        for c in data.certs.values_mut() {
-                            if c.identity_id == identity_id && c.state == CertificateState::Current
-                            {
-                                c.state = CertificateState::Revoked;
-                                c.revoked_at = Some(now);
-                            }
-                        }
+                        // The successor was never used, so it was never presented and
+                        // nothing depends on it: it is deleted, not kept as revoked, so
+                        // that repeated retries do not add rows.
+                        data.certs.retain(|_, c| {
+                            c.identity_id != identity_id || c.state != CertificateState::Current
+                        });
                     }
                 }
                 data.certs

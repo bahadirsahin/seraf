@@ -30,6 +30,8 @@ pub enum CsrProblem {
     BadSignature,
     /// The request is larger than 4 KiB.
     TooLarge,
+    /// The bytes are not a well-formed certificate request.
+    Malformed,
 }
 
 impl CsrProblem {
@@ -38,6 +40,7 @@ impl CsrProblem {
             Self::UnsupportedKey => "unsupported key type, use P-384 or P-256",
             Self::BadSignature => "bad signature",
             Self::TooLarge => "larger than 4 KiB",
+            Self::Malformed => "not a well-formed request",
         }
     }
 }
@@ -115,6 +118,8 @@ pub enum ApiError {
     TooLarge,
     /// G16: too many enrollment attempts.
     RateLimited,
+    /// G16, for `Renew`: this identity renewed too often.
+    RenewRateLimited,
     /// G17: the client's API revision is too old, or missing.
     ClientTooOld {
         /// The revision the client sent, 0 if it sent none.
@@ -154,7 +159,7 @@ impl ApiError {
             Self::CsrRefused(_) | Self::SameKey | Self::BadRequest { .. } | Self::TooManyNames => {
                 Code::InvalidArgument
             }
-            Self::TooLarge | Self::RateLimited => Code::ResourceExhausted,
+            Self::TooLarge | Self::RateLimited | Self::RenewRateLimited => Code::ResourceExhausted,
             Self::ClientTooOld { .. } => Code::FailedPrecondition,
             Self::Sealed => Code::Unavailable,
             Self::AccessIntegrity | Self::Internal { .. } => Code::Internal,
@@ -179,7 +184,7 @@ impl ApiError {
             Self::SameKey => Reason::SameKey,
             Self::BadRequest { .. } | Self::TooManyNames => Reason::BadRequest,
             Self::TooLarge => Reason::TooLarge,
-            Self::RateLimited => Reason::RateLimited,
+            Self::RateLimited | Self::RenewRateLimited => Reason::RateLimited,
             Self::ClientTooOld { .. } => Reason::ClientTooOld,
             Self::Sealed => Reason::Sealed,
             Self::AccessIntegrity => Reason::AccessIntegrity,
@@ -241,6 +246,9 @@ impl ApiError {
             Self::TooLarge => "the answer would exceed 4 MiB of values: ask for fewer variables, for example with --only".into(),
             Self::RateLimited => {
                 "too many enrollment attempts on this server: wait a minute, then try again".into()
+            }
+            Self::RenewRateLimited => {
+                "this identity renewed too often: wait ten minutes, then run `seraf renew` again".into()
             }
             Self::ClientTooOld { client, needed } => format!(
                 "this client uses API revision {client} and the server needs {needed} or later: upgrade seraf to {} or later",
@@ -304,8 +312,10 @@ impl ApiError {
     }
 
     /// Maps any failure of an enrollment token, whatever its cause, to the one answer a
-    /// client gets. The exact cause belongs in the audit log and the operator log; the
-    /// `Display` text of [`TokenError`] never reaches a client.
+    /// client gets. The exact cause belongs in the audit log and the operator log; neither
+    /// the `Display` text of [`TokenError`] nor its `client_message` reaches a client: the
+    /// catalogue's G10 is the one answer, and it also says "wrong, expired or already
+    /// used" without telling which check failed.
     #[must_use]
     pub const fn from_token(_cause: &TokenError) -> Self {
         Self::EnrollmentRefused
@@ -412,6 +422,7 @@ mod tests {
             ApiError::CsrRefused(CsrProblem::UnsupportedKey),
             ApiError::CsrRefused(CsrProblem::BadSignature),
             ApiError::CsrRefused(CsrProblem::TooLarge),
+            ApiError::CsrRefused(CsrProblem::Malformed),
             ApiError::SameKey,
             ApiError::BadRequest {
                 field: "repository",
@@ -421,6 +432,7 @@ mod tests {
             ApiError::TooManyNames,
             ApiError::TooLarge,
             ApiError::RateLimited,
+            ApiError::RenewRateLimited,
             ApiError::ClientTooOld {
                 client: 0,
                 needed: 1,
