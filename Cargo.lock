@@ -1309,7 +1309,7 @@ dependencies = [
 name = "seraf-core"
 version = "0.0.0"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.4",
  "zeroize",
 ]
 
