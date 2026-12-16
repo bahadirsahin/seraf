@@ -161,6 +161,39 @@ fn help_lists_the_new_commands() {
     assert!(help.contains("rotate") && help.contains("status"));
 }
 
+/// A build without the `ui` feature (the default) refuses the UI flags and names the next step.
+/// Run by `cargo test -p serafd` with default features; skipped under `--all-features`.
+#[cfg(not(feature = "ui"))]
+#[test]
+fn serve_ui_is_refused_clearly_without_the_ui_feature() {
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = dir.path().join("c.sock");
+    for extra in [&["--ui"][..], &["--ui", "--ui-allow-uid", "1000"]] {
+        let out = Command::new(BIN)
+            .args(["serve", "--db"])
+            .arg(dir.path().join("seraf.db"))
+            .arg("--socket")
+            .arg(&socket)
+            .args(["--listen", LISTEN])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{extra:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains("without the admin UI"), "{err}");
+        assert!(
+            err.contains("`ui` feature") && err.contains("v0.2.0"),
+            "{err}"
+        );
+        // It refused before opening anything.
+        assert!(!socket.exists());
+        assert!(!dir.path().join("seraf.db").exists());
+    }
+}
+
 #[test]
 fn clients_report_a_missing_daemon() {
     let dir = tempfile::Builder::new()

@@ -1419,7 +1419,7 @@ async fn sealed_store_shows_only_the_sealed_page() {
         let r = env.send(get(p, c.cookie.as_deref())).await;
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{p}");
         assert!(r.body.contains("Seraf is sealed."));
-        assert!(r.body.contains("docker exec -it seraf serafd unseal"));
+        assert!(r.body.contains("docker exec -it serafd /serafd unseal"));
     }
     let r = env.send(get("/static/seraf.css", None)).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -1785,6 +1785,7 @@ async fn the_number_of_connections_is_capped() {
         max_connections: 2,
         header_timeout: Duration::from_secs(30),
         shutdown_grace: Duration::from_millis(200),
+        allowed_uids: None,
     };
     let (_dir, path, tx, server) = spawn_server(&env, limits);
     let c1 = tokio::net::UnixStream::connect(&path).await.unwrap();
@@ -1818,6 +1819,7 @@ async fn a_slow_request_head_is_closed() {
         max_connections: 8,
         header_timeout: Duration::from_millis(300),
         shutdown_grace: Duration::from_millis(200),
+        allowed_uids: None,
     };
     let (_dir, path, tx, server) = spawn_server(&env, limits);
     let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();

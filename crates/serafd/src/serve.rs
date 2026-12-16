@@ -15,6 +15,14 @@ use crate::api::{self, ApiConfig};
 use crate::cli::ServeArgs;
 use crate::control::{ControlServer, ServeError};
 
+/// What a build without the `ui` feature says to `serve --ui` (exit code 2).
+pub const UI_NOT_COMPILED_IN: &str = "this serafd was built without the admin UI. Use an image \
+or build that has the `ui` feature (the release image from v0.2.0, or \
+`cargo build --features ui`), then start `serve --ui` again";
+
+/// Whether this build can serve the admin UI.
+pub const UI_COMPILED_IN: bool = cfg!(feature = "ui");
+
 /// Runs the server until a signal arrives.
 ///
 /// The signals are blocked on this thread before any other thread exists, so
@@ -52,9 +60,19 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
                 .map_err(|_| io::Error::other(format!("`{n}` is not a DNS name or an IP address")))
         })
         .collect::<io::Result<Vec<_>>>()?;
+    // The UI's accounts, namespace and directory checks and its socket come before the API
+    // starts; a failure here leaves nothing running.
+    let ui = match ui_prepare(args, &store) {
+        Ok(ui) => ui,
+        Err(e) => {
+            remove_socket(&args.socket);
+            return Err(e);
+        }
+    };
     let runner_api = api::start(Arc::clone(&store), ApiConfig::new(args.listen, names))?;
     let server = server.with_runner_api(runner_api.control());
-    spawn_signal_thread(signals, Arc::clone(&store), args.socket.clone())?;
+    let (server, ui_stop) = ui_start(server, ui)?;
+    spawn_signal_thread(signals, Arc::clone(&store), args.socket.clone(), ui_stop)?;
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -101,18 +119,19 @@ fn spawn_signal_thread(
     signals: SigSet,
     store: Arc<Store>,
     socket: std::path::PathBuf,
+    ui: UiStop,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("signals".into())
         .spawn(move || match signals.wait() {
             Ok(signal) => {
                 info!("received {signal}, shutting down");
-                shutdown(&store, &socket);
+                stop_all(&store, &socket, ui);
                 std::process::exit(0);
             }
             Err(e) => {
                 error!("cannot wait for signals: {e}");
-                shutdown(&store, &socket);
+                stop_all(&store, &socket, ui);
                 std::process::exit(1);
             }
         })
@@ -122,9 +141,142 @@ fn spawn_signal_thread(
 /// Seals the store (dropping and zeroizing the master key) and removes the socket file.
 pub fn shutdown(store: &Store, socket: &Path) {
     store.seal();
+    remove_socket(socket);
+}
+
+fn remove_socket(socket: &Path) {
     match std::fs::remove_file(socket) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => warn!("cannot remove {}: {e}", socket.display()),
+    }
+}
+
+/// The whole shutdown, in this order:
+/// 1. seal the store;
+/// 2. end the UI's sessions (after the seal, never before);
+/// 3. remove the UI socket;
+/// 4. stop the UI, waiting a few seconds at most;
+/// 5. remove the control socket.
+fn stop_all(store: &Store, socket: &Path, ui: UiStop) {
+    store.seal();
+    ui_stop(ui);
+    remove_socket(socket);
+}
+
+// ---- the admin UI ----------------------------------------------------------------------
+
+/// A bound UI socket and its accounts, before the thread starts.
+#[cfg(feature = "ui")]
+struct UiParts {
+    accounts: crate::ui::Accounts,
+    listener: std::os::unix::net::UnixListener,
+    limits: seraf_web::ServeLimits,
+    socket: std::path::PathBuf,
+}
+
+/// What `stop_all` has to stop.
+#[cfg(feature = "ui")]
+struct UiRunning {
+    socket: std::path::PathBuf,
+    hook: crate::control::server::SealHook,
+    handle: crate::ui::UiHandle,
+}
+
+/// Without the `ui` feature there is nothing to hold: the types cannot be built.
+#[cfg(not(feature = "ui"))]
+type UiParts = std::convert::Infallible;
+#[cfg(not(feature = "ui"))]
+type UiRunning = std::convert::Infallible;
+
+type UiPrepared = Option<UiParts>;
+type UiStop = Option<UiRunning>;
+
+#[cfg(not(feature = "ui"))]
+fn ui_prepare(args: &ServeArgs, _store: &Arc<Store>) -> Result<UiPrepared, ServeError> {
+    if args.ui {
+        return Err(ServeError::UiSocket(UI_NOT_COMPILED_IN.to_owned()));
+    }
+    Ok(None)
+}
+
+#[cfg(not(feature = "ui"))]
+#[allow(clippy::unnecessary_wraps)]
+fn ui_start(server: ControlServer, ui: UiPrepared) -> Result<(ControlServer, UiStop), ServeError> {
+    match ui {
+        None => Ok((server, None)),
+        Some(never) => match never {},
+    }
+}
+
+#[cfg(not(feature = "ui"))]
+fn ui_stop(ui: UiStop) {
+    if let Some(never) = ui {
+        match never {}
+    }
+}
+
+/// Builds the accounts and, with `--ui`, checks the namespace and the directory and binds.
+#[cfg(feature = "ui")]
+fn ui_prepare(args: &ServeArgs, store: &Arc<Store>) -> Result<UiPrepared, ServeError> {
+    use crate::control::own_euid;
+    use crate::ui::{self, UiConfig, socket};
+
+    if !args.ui {
+        return Ok(None);
+    }
+    let cfg = UiConfig::new(&args.ui_allow_uid);
+    let accounts = ui::build_accounts(store, &cfg)?;
+    if socket::userns_remapped() {
+        if !args.ui_allow_uid.is_empty() {
+            return Err(ServeError::UiSocket(
+                "--ui-allow-uid cannot work here: this process runs in a remapped user \
+                 namespace, where every peer shows the same overflow uid. Drop the flag; the \
+                 socket's permissions are then the only gate"
+                    .to_owned(),
+            ));
+        }
+        warn!(
+            "this process runs in a remapped user namespace: every UI peer shows the overflow \
+             uid, so sessions are not bound to a tunnel account and rate limits are global"
+        );
+    }
+    socket::check_dir(&args.ui_socket, own_euid())?;
+    let listener = socket::bind(&args.ui_socket)?;
+    Ok(Some(UiParts {
+        accounts,
+        listener,
+        limits: cfg.limits,
+        socket: args.ui_socket.clone(),
+    }))
+}
+
+/// Starts the UI thread and hooks the seal into the control server.
+#[cfg(feature = "ui")]
+fn ui_start(server: ControlServer, ui: UiPrepared) -> Result<(ControlServer, UiStop), ServeError> {
+    let Some(parts) = ui else {
+        return Ok((server, None));
+    };
+    let hook = parts.accounts.seal_hook();
+    let handle = crate::ui::start(parts.listener, parts.accounts.state, parts.limits)?;
+    info!(socket = %parts.socket.display(), "admin UI listening");
+    let server = server.with_seal_hook(Arc::clone(&hook));
+    Ok((
+        server,
+        Some(UiRunning {
+            socket: parts.socket,
+            hook,
+            handle,
+        }),
+    ))
+}
+
+#[cfg(feature = "ui")]
+fn ui_stop(ui: UiStop) {
+    let Some(ui) = ui else { return };
+    (ui.hook)();
+    remove_socket(&ui.socket);
+    if !ui.handle.stop(crate::ui::STOP_WAIT) {
+        warn!("the admin UI did not stop in time; exiting anyway");
     }
 }

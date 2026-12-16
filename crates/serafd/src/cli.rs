@@ -13,6 +13,8 @@ use crate::control::Selector;
 pub const DEFAULT_DB_PATH: &str = "/data/seraf.db";
 /// Default control socket path (a tmpfs in the image).
 pub const DEFAULT_SOCKET_PATH: &str = "/run/serafd/control.sock";
+/// Where `serve --ui` listens by default: a directory the host creates and mounts.
+pub const DEFAULT_UI_SOCKET_PATH: &str = "/run/serafd-ui/ui.sock";
 
 /// Seraf server daemon.
 ///
@@ -586,6 +588,23 @@ pub struct ServeArgs {
     /// one is shown by `token create`.
     #[arg(long = "server-name", value_name = "NAME", value_parser = parse_server_name)]
     pub server_name: Vec<String>,
+    /// Serve the admin UI (ADR 0020) on its own Unix socket. Needs a build with the `ui`
+    /// feature (the release image from v0.2.0 has it) and a socket directory the host created.
+    #[arg(long)]
+    pub ui: bool,
+    /// The UI socket. Its directory must exist, be owned by serafd's user, be setgid, and
+    /// have no group write and nothing for others (mode 2710).
+    #[arg(
+        long = "ui-socket",
+        value_name = "PATH",
+        default_value = DEFAULT_UI_SOCKET_PATH,
+        requires = "ui"
+    )]
+    pub ui_socket: PathBuf,
+    /// Only serve peers with this uid, on top of the socket's permissions; repeatable.
+    /// Without it, anyone who can open the socket is served.
+    #[arg(long = "ui-allow-uid", value_name = "UID", requires = "ui")]
+    pub ui_allow_uid: Vec<u32>,
 }
 
 /// Checks a `--server-name`: a DNS name or an IP address.

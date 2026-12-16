@@ -247,13 +247,13 @@ fn sealed_full(s: StoreStatus) -> Response {
         Sealed {
             heading: "Seraf is not set up.",
             lead: "Create the store first. Run",
-            cmd: "docker exec -it seraf serafd init",
+            cmd: "docker exec -it serafd /serafd init",
         }
     } else {
         Sealed {
             heading: "Seraf is sealed.",
             lead: "Run",
-            cmd: "docker exec -it seraf serafd unseal",
+            cmd: "docker exec -it serafd /serafd unseal",
         }
     };
     page(

@@ -1,0 +1,481 @@
+//! The admin UI inside serafd (build with `--features ui`): the real binary with `serve --ui`,
+//! and the pieces in process (seal ends sessions, the uid allowlist, the seal hook).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use seraf_auth::audit::Actor;
+use seraf_auth::clock::ManualClock;
+use seraf_auth::consts::TEMP_DEFAULT;
+use seraf_auth::password::PasswordParams;
+use seraf_auth::service::{AuthConfig, Freshness, LoginForm, RequestContext};
+use seraf_auth::{AuthError, Role, Username};
+use seraf_store::{KdfParams, Passphrase, RecoveryKey, Store};
+use serafd::control::{ControlServer, Request, Status, call};
+use serafd::ui::{self, UiConfig, socket};
+use tempfile::TempDir;
+use zeroize::Zeroizing;
+
+const BIN: &str = env!("CARGO_BIN_EXE_serafd");
+const LISTEN: &str = "127.0.0.1:0";
+const PW: &[u8] = b"a long enough test passphrase";
+
+/// A short directory: `sun_path` is limited to 104 bytes on macOS.
+fn short_dir() -> TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// A UI socket directory as the host makes it (mode 2710, ours).
+fn ui_dir(parent: &Path) -> PathBuf {
+    let d = parent.join("ui");
+    fs::create_dir(&d).unwrap();
+    // /tmp may belong to a group we are not in (macOS), which makes the kernel drop setgid.
+    nix::unistd::chown(&d, None, Some(nix::unistd::getegid())).unwrap();
+    fs::set_permissions(&d, fs::Permissions::from_mode(0o2710)).unwrap();
+    assert!(
+        fs::metadata(&d).unwrap().mode() & 0o2000 != 0,
+        "this file system does not keep the setgid bit on directories"
+    );
+    d
+}
+
+fn initialized_db(path: &Path) {
+    let store = Store::open(path).unwrap();
+    store
+        .initialize(
+            &Passphrase::from_bytes(PW).unwrap(),
+            &RecoveryKey::generate().unwrap(),
+            KdfParams::insecure_for_tests(),
+        )
+        .unwrap();
+}
+
+fn wait_for(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_exit(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "serafd did not exit");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+/// One HTTP request over the UI socket. Empty if the server closed without a byte.
+fn http(socket: &Path, path: &str) -> String {
+    let mut s = UnixStream::connect(socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    // The server may close first: a failed write is the same as no answer.
+    let _ = s.write_all(req.as_bytes());
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+struct Daemon {
+    child: Child,
+    control: PathBuf,
+    ui: PathBuf,
+    _dir: TempDir,
+}
+
+impl Daemon {
+    fn start(initialized: bool, extra: &[&str]) -> Self {
+        let dir = short_dir();
+        let db = dir.path().join("seraf.db");
+        if initialized {
+            initialized_db(&db);
+        }
+        let control = dir.path().join("c.sock");
+        let ui = ui_dir(dir.path()).join("ui.sock");
+        let child = Command::new(BIN)
+            .args(["serve", "--db"])
+            .arg(&db)
+            .arg("--socket")
+            .arg(&control)
+            .args(["--listen", LISTEN, "--ui", "--ui-socket"])
+            .arg(&ui)
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let d = Self {
+            child,
+            control,
+            ui,
+            _dir: dir,
+        };
+        wait_for(&d.ui);
+        d
+    }
+
+    fn sigterm(&mut self) -> std::process::ExitStatus {
+        kill(
+            Pid::from_raw(self.child.id().try_into().unwrap()),
+            Signal::SIGTERM,
+        )
+        .unwrap();
+        wait_exit(&mut self.child)
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_new_store_shows_not_set_up_with_the_right_command() {
+    let d = Daemon::start(false, &[]);
+    let r = http(&d.ui, "/");
+    assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+    assert!(r.contains("Seraf is not set up."), "{r}");
+    assert!(r.contains("docker exec -it serafd /serafd init"), "{r}");
+    assert!(!r.contains("docker exec -it seraf serafd"), "{r}");
+}
+
+#[test]
+fn sealed_then_unsealed_shows_the_sign_in_page() {
+    let d = Daemon::start(true, &[]);
+    let r = http(&d.ui, "/login");
+    assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+    assert!(r.contains("Seraf is sealed."), "{r}");
+    assert!(r.contains("docker exec -it serafd /serafd unseal"), "{r}");
+    // Static files are served either way.
+    assert!(http(&d.ui, "/static/seraf.css").starts_with("HTTP/1.1 200"));
+
+    let unseal = call(&d.control, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
+    assert_eq!(unseal.status, Status::Ok);
+    let r = http(&d.ui, "/login");
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(r.contains("Sign in"), "{r}");
+
+    // Sealing again closes it.
+    let seal = call(&d.control, &Request::Seal).unwrap();
+    assert_eq!(seal.status, Status::Ok);
+    assert!(http(&d.ui, "/login").starts_with("HTTP/1.1 503"));
+}
+
+#[test]
+fn the_socket_is_0660_and_sigterm_removes_both_sockets() {
+    let mut d = Daemon::start(true, &[]);
+    assert_eq!(fs::metadata(&d.ui).unwrap().mode() & 0o7777, 0o660);
+    assert!(d.control.exists());
+    let status = d.sigterm();
+    assert_eq!(status.code(), Some(0));
+    assert!(!d.ui.exists(), "the UI socket is removed");
+    assert!(!d.control.exists(), "the control socket is removed");
+}
+
+#[test]
+fn a_missing_directory_exits_1_with_the_host_command_and_leaves_no_socket() {
+    let dir = short_dir();
+    let control = dir.path().join("c.sock");
+    let out = Command::new(BIN)
+        .args(["serve", "--db"])
+        .arg(dir.path().join("seraf.db"))
+        .arg("--socket")
+        .arg(&control)
+        .args(["--listen", LISTEN, "--ui", "--ui-socket"])
+        .arg(dir.path().join("nope").join("ui.sock"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("install -d -m 2710"), "{err}");
+    assert!(
+        !dir.path().join("nope").exists(),
+        "serafd must not create it"
+    );
+    assert!(!control.exists(), "the control socket is cleaned up");
+}
+
+#[test]
+fn a_directory_with_the_wrong_mode_exits_1() {
+    for mode in [0o0710, 0o2770, 0o2711] {
+        let dir = short_dir();
+        let ui = ui_dir(dir.path());
+        fs::set_permissions(&ui, fs::Permissions::from_mode(mode)).unwrap();
+        let out = Command::new(BIN)
+            .args(["serve", "--db"])
+            .arg(dir.path().join("seraf.db"))
+            .arg("--socket")
+            .arg(dir.path().join("c.sock"))
+            .args(["--listen", LISTEN, "--ui", "--ui-socket"])
+            .arg(ui.join("ui.sock"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{mode:o}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("chmod 2710"),
+            "{mode:o}"
+        );
+    }
+}
+
+#[test]
+fn ui_options_without_ui_are_usage_errors() {
+    for extra in [
+        &["--ui-allow-uid", "1000"][..],
+        &["--ui-socket", "/tmp/x.sock"],
+    ] {
+        let out = Command::new(BIN)
+            .args(["serve", "--listen", LISTEN])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{extra:?}");
+    }
+}
+
+#[test]
+fn the_uid_allowlist_closes_other_peers_before_any_byte() {
+    let own = nix::unistd::geteuid().as_raw();
+    // Not our uid: the connection is closed without a response.
+    let d = Daemon::start(true, &["--ui-allow-uid", &own.wrapping_add(1).to_string()]);
+    assert_eq!(http(&d.ui, "/login"), "");
+    drop(d);
+    // Our uid among others: served.
+    let ours = own.to_string();
+    let d = Daemon::start(true, &["--ui-allow-uid", "1", "--ui-allow-uid", &ours]);
+    assert!(http(&d.ui, "/login").starts_with("HTTP/1.1 503"));
+}
+
+// ---- in process ------------------------------------------------------------------------
+
+fn weak_config(clock: &Arc<ManualClock>, allowed: &[u32]) -> UiConfig {
+    let mut cfg = UiConfig::new(allowed);
+    cfg.auth = AuthConfig {
+        password_params: PasswordParams::insecure_for_tests(),
+        issuer: "Seraf".to_owned(),
+    };
+    cfg.clock = clock.clone();
+    cfg
+}
+
+fn unsealed_store() -> Arc<Store> {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    store
+        .initialize(
+            &Passphrase::from_bytes(PW).unwrap(),
+            &RecoveryKey::generate().unwrap(),
+            KdfParams::insecure_for_tests(),
+        )
+        .unwrap();
+    store
+}
+
+fn ctx() -> RequestContext {
+    RequestContext {
+        peer_uid: Some(1000),
+        user_agent: None,
+        presented_tokens: vec![],
+    }
+}
+
+/// A control server on a thread (it serves until the test process ends).
+fn serve_control(server: ControlServer) {
+    thread::spawn(move || {
+        let _ = server.serve();
+    });
+}
+
+#[test]
+fn sealing_ends_every_session_and_unsealing_does_not_bring_them_back() {
+    let dir = short_dir();
+    let store = unsealed_store();
+    let clock = Arc::new(ManualClock::new(1_800_000_000));
+    let accounts = ui::build_accounts(&store, &weak_config(&clock, &[])).unwrap();
+    let control = dir.path().join("c.sock");
+    serve_control(
+        ControlServer::bind(
+            &control,
+            Arc::clone(&store),
+            KdfParams::insecure_for_tests(),
+        )
+        .unwrap()
+        .with_seal_hook(accounts.seal_hook()),
+    );
+
+    // `user add`, then the first sign-in with the temporary password: a setup session.
+    let name = Username::parse("alice").unwrap();
+    let (_, temp) = accounts
+        .auth
+        .add_user(&name, Role::Admin, TEMP_DEFAULT)
+        .unwrap();
+    let issued = accounts
+        .auth
+        .login(
+            &ctx(),
+            &LoginForm {
+                username: "alice".to_owned(),
+                password: Zeroizing::new(temp.to_string()),
+                code: String::new(),
+            },
+        )
+        .unwrap();
+    let token = issued.token.as_str().to_owned();
+    let check = || {
+        accounts
+            .auth
+            .authenticate(&ctx(), &[&token], Freshness::Refresh)
+    };
+    assert!(check().is_ok());
+
+    let seal = call(&control, &Request::Seal).unwrap();
+    assert_eq!(seal.status, Status::Ok);
+    assert!(
+        matches!(check(), Err(AuthError::SessionInvalid(_))),
+        "the session ended with the seal"
+    );
+    let unseal = call(&control, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
+    assert_eq!(unseal.status, Status::Ok);
+    assert!(
+        matches!(check(), Err(AuthError::SessionInvalid(_))),
+        "unsealing does not bring it back"
+    );
+}
+
+#[test]
+fn the_seal_hook_runs_once_per_seal_and_only_when_an_open_store_closes() {
+    let dir = short_dir();
+    let store = unsealed_store();
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let control = dir.path().join("c.sock");
+    serve_control(
+        ControlServer::bind(&control, store, KdfParams::insecure_for_tests())
+            .unwrap()
+            .with_seal_hook(Arc::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            })),
+    );
+    let n = || count.load(Ordering::SeqCst);
+    call(&control, &Request::Status).unwrap();
+    assert_eq!(n(), 0, "a read does not seal");
+    call(&control, &Request::Seal).unwrap();
+    assert_eq!(n(), 1);
+    call(&control, &Request::Seal).unwrap();
+    assert_eq!(n(), 1, "sealing a sealed store is not a new seal");
+    let wrong = call(
+        &control,
+        &Request::Unseal(Zeroizing::new(b"wrong wrong wrong wrong".to_vec())),
+    )
+    .unwrap();
+    assert_ne!(wrong.status, Status::Ok);
+    assert_eq!(n(), 1, "a refused unseal is not a seal");
+    call(&control, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
+    assert_eq!(n(), 1);
+    call(&control, &Request::Seal).unwrap();
+    assert_eq!(n(), 2);
+}
+
+#[test]
+fn the_ui_serves_over_its_socket_and_the_allowlist_decides_who_gets_a_byte() {
+    let dir = short_dir();
+    let own = nix::unistd::geteuid().as_raw();
+    let store = unsealed_store();
+    let clock = Arc::new(ManualClock::new(1_800_000_000));
+
+    for (allowed, served) in [
+        (vec![], true),
+        (vec![own], true),
+        (vec![own.wrapping_add(1)], false),
+        (vec![own.wrapping_add(1), own.wrapping_add(2)], false),
+    ] {
+        let cfg = weak_config(&clock, &allowed);
+        let accounts = ui::build_accounts(&store, &cfg).unwrap();
+        let sock = dir
+            .path()
+            .join(format!("u{}.sock", allowed.len() + usize::from(served)));
+        let listener = socket::bind(&sock).unwrap();
+        let handle = ui::start(listener, accounts.state, cfg.limits).unwrap();
+        let r = http(&sock, "/login");
+        assert_eq!(r.starts_with("HTTP/1.1 200"), served, "{allowed:?}: {r}");
+        assert!(
+            served || r.is_empty(),
+            "{allowed:?}: closed before any byte"
+        );
+        assert!(handle.stop(ui::STOP_WAIT), "the UI stops in time");
+        // Once stopped, nobody is accepted.
+        assert!(UnixStream::connect(&sock).is_err() || http(&sock, "/login").is_empty());
+    }
+}
+
+#[test]
+fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
+    use seraf_core::{RepositorySlug, SecretValue, VariableName};
+    use seraf_web::{SecuredChoice, TargetRef, VariableStore};
+
+    let store = unsealed_store();
+    let vars = ui::StoreVariables::new(Arc::clone(&store));
+    let actor = Actor::User(Username::parse("alice").unwrap());
+    let repo = RepositorySlug::new("web").unwrap();
+    let key = VariableName::new("TOKEN").unwrap();
+    vars.set(
+        &actor,
+        &TargetRef::Repository(repo.clone()),
+        &key,
+        Some(&SecretValue::new("s3cret-value".to_owned()).unwrap()),
+        SecuredChoice::Secured,
+    )
+    .unwrap();
+    // The secured value never comes back, and the target list shows the new repository.
+    let rows = vars.list(&TargetRef::Repository(repo)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].secured && rows[0].plain_value.is_none());
+    assert_eq!(vars.targets().unwrap()[0].slug.as_str(), "web");
+    let events = store.audit_events(10).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.action == "variable.set" && e.actor == "user:alice")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.action == "repository.create" && e.actor == "user:alice")
+    );
+    assert!(events.iter().all(|e| !e.detail.contains("s3cret-value")));
+
+    // Sealed: everything says so.
+    store.seal();
+    assert!(matches!(
+        vars.targets(),
+        Err(seraf_web::VarStoreError::Sealed)
+    ));
+    assert_eq!(vars.status(), seraf_web::StoreStatus::Sealed);
+}

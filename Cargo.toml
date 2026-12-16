@@ -15,6 +15,7 @@ seraf-core = { path = "crates/seraf-core" }
 seraf-store = { path = "crates/seraf-store" }
 seraf-pki = { path = "crates/seraf-pki" }
 seraf-auth = { path = "crates/seraf-auth" }
+seraf-web = { path = "crates/seraf-web" }
 seraf-proto = { path = "crates/seraf-proto" }
 serafd = { path = "crates/serafd" }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }

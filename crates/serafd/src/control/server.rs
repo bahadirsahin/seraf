@@ -39,6 +39,9 @@ pub enum ServeError {
     /// Something that is not a socket sits at the socket path; it is never deleted.
     #[error("{0} exists and is not a socket")]
     SocketPathOccupied(PathBuf),
+    /// The admin UI socket cannot be set up. The text says what to do on the host.
+    #[error("admin UI socket: {0}")]
+    UiSocket(String),
     /// The store failed.
     #[error("store error: {0}")]
     Store(#[from] StoreError),
@@ -59,7 +62,12 @@ pub struct ControlServer {
     server_name: Option<String>,
     /// The runner API: told after every request, and asked by `status`.
     api: Option<ApiControl>,
+    /// Called after a request left an unsealed store sealed (ends the UI's sessions).
+    on_seal: Option<SealHook>,
 }
+
+/// What runs after the store was sealed by a request.
+pub type SealHook = Arc<dyn Fn() + Send + Sync>;
 
 /// A socket whose reads and writes all share one deadline.
 ///
@@ -137,6 +145,7 @@ impl ControlServer {
             io_timeout: IO_TIMEOUT,
             server_name: None,
             api: None,
+            on_seal: None,
         })
     }
 
@@ -145,6 +154,15 @@ impl ControlServer {
     #[must_use]
     pub fn with_runner_api(mut self, api: ApiControl) -> Self {
         self.api = Some(api);
+        self
+    }
+
+    /// Sets a function to run after any request that leaves a previously unsealed store
+    /// sealed or otherwise not open. It runs before the runner API is told and before the
+    /// response is written, so a session of the admin UI cannot outlive the seal.
+    #[must_use]
+    pub fn with_seal_hook(mut self, hook: SealHook) -> Self {
+        self.on_seal = Some(hook);
         self
     }
 
@@ -221,6 +239,7 @@ impl ControlServer {
                         | Request::Seal
                         | Request::Recover { .. }
                 );
+                let was_open = self.store.state() == SealState::Unsealed;
                 let response = dispatch_with(
                     &self.store,
                     self.kdf,
@@ -228,6 +247,13 @@ impl ControlServer {
                     self.api.as_ref().map(|api| api.status.as_ref()),
                     req,
                 );
+                // Basing this on the state, not on the request, covers every way to seal.
+                if was_open
+                    && self.store.state() != SealState::Unsealed
+                    && let Some(hook) = &self.on_seal
+                {
+                    hook();
+                }
                 if let Some(api) = &self.api {
                     api.notifier.poke(key_change);
                 }
@@ -559,7 +585,7 @@ fn prepare_socket_dir(socket: &Path, euid: u32) -> Result<(), ServeError> {
 }
 
 /// Removes a leftover socket from a crashed daemon; refuses live sockets and other files.
-fn clear_stale_socket(socket: &Path) -> Result<(), ServeError> {
+pub(crate) fn clear_stale_socket(socket: &Path) -> Result<(), ServeError> {
     let meta = match fs::symlink_metadata(socket) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
