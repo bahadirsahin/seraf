@@ -62,24 +62,21 @@ impl FromStr for Username {
 /// What a user may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
-    /// Read-only.
-    Viewer,
-    /// Can also change variables.
-    Editor,
-    /// Can also read the audit log and manage runners.
+    /// Read-only (ADR 0025).
+    User,
+    /// Can also change variables, read the audit log and manage runners.
     Admin,
 }
 
 impl Role {
     /// Every role.
-    pub const ALL: [Self; 3] = [Self::Viewer, Self::Editor, Self::Admin];
+    pub const ALL: [Self; 2] = [Self::User, Self::Admin];
 
     /// The stored name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Viewer => "viewer",
-            Self::Editor => "editor",
+            Self::User => "user",
             Self::Admin => "admin",
         }
     }

@@ -218,7 +218,7 @@ impl Env {
 #[test]
 fn first_sign_in_sign_in_and_step_up_work_over_sqlite() {
     let e = Env::new();
-    let acct = e.onboard("alice", Role::Editor);
+    let acct = e.onboard("alice", Role::Admin);
     assert_eq!(e.user("alice").state, UserState::Active);
     assert_eq!(acct.codes.len(), 10);
     assert_eq!(e.users.recovery_codes_left(e.user("alice").id).unwrap(), 10);
@@ -261,7 +261,7 @@ fn first_sign_in_sign_in_and_step_up_work_over_sqlite() {
 #[test]
 fn recovery_code_sign_in_consumes_the_code_and_a_new_key_takes_over() {
     let e = Env::new();
-    let acct = e.onboard("rita", Role::Viewer);
+    let acct = e.onboard("rita", Role::User);
     let id = e.user("rita").id;
     let code = acct.codes[3].clone();
     let issued = e
@@ -327,7 +327,7 @@ fn recovery_code_sign_in_consumes_the_code_and_a_new_key_takes_over() {
 #[test]
 fn a_role_change_re_encrypts_and_sign_in_still_works() {
     let e = Env::new();
-    let acct = e.onboard("rose", Role::Viewer);
+    let acct = e.onboard("rose", Role::User);
     let id = e.user("rose").id;
     let before = e.users.credentials(id).unwrap().unwrap();
 
@@ -351,7 +351,7 @@ fn a_role_change_re_encrypts_and_sign_in_still_works() {
 
     // The blobs really changed: with the role edited back by hand they no longer open.
     let e = e.restart_with(|c| {
-        c.execute("UPDATE operator_users SET role = 'viewer'", [])
+        c.execute("UPDATE operator_users SET role = 'user'", [])
             .unwrap();
     });
     assert!(matches!(
@@ -365,7 +365,7 @@ fn a_used_temporary_password_stays_used_after_a_restart() {
     let e = Env::new();
     let (_, temp) = e
         .auth
-        .add_user(&uname("tina"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("tina"), Role::User, TEMP_DEFAULT)
         .unwrap();
     let typed = temp.to_string();
     assert!(e.auth.login(&ctx(), &form("tina", &typed, "")).is_ok());
@@ -384,7 +384,7 @@ fn a_used_temporary_password_stays_used_after_a_restart() {
 #[test]
 fn an_expired_temporary_password_is_refused_and_a_reset_issues_a_new_one() {
     let e = Env::new();
-    let (_, temp) = e.auth.add_user(&uname("ed"), Role::Viewer, 300).unwrap();
+    let (_, temp) = e.auth.add_user(&uname("ed"), Role::User, 300).unwrap();
     e.clock.advance(301);
     assert!(matches!(
         e.auth.login(&ctx(), &form("ed", &temp.to_string(), "")),
@@ -405,7 +405,7 @@ fn an_expired_temporary_password_is_refused_and_a_reset_issues_a_new_one() {
 #[test]
 fn sessions_do_not_survive_a_restart_but_accounts_do() {
     let e = Env::new();
-    let acct = e.onboard("sam", Role::Editor);
+    let acct = e.onboard("sam", Role::Admin);
     let issued = e.signin(&acct).unwrap();
     let e = e.restart();
     assert!(matches!(
@@ -421,8 +421,8 @@ fn sessions_do_not_survive_a_restart_but_accounts_do() {
 /// Two active users; returns their accounts and ids.
 fn two_users() -> (Env, Acct, Acct) {
     let e = Env::new();
-    let a = e.onboard("anna", Role::Editor);
-    let b = e.onboard("bert", Role::Editor);
+    let a = e.onboard("anna", Role::User);
+    let b = e.onboard("bert", Role::User);
     (e, a, b)
 }
 
@@ -580,7 +580,7 @@ fn create(users: &AuthStore, name: &str) -> UserId {
         .create(
             &NewUser {
                 username: uname(name),
-                role: Role::Viewer,
+                role: Role::User,
                 temp: temp_cred(T0 + 3600),
                 created_at: T0,
             },
@@ -1036,7 +1036,7 @@ fn recovery_login(e: &Env, name: &str, acct: &Acct, code: &str) -> Result<Issued
 fn planted_recovery_code_rows_are_refused_at_sign_in() {
     for planted_with_old_unkeyed in [true, false] {
         let e = Env::new();
-        let acct = e.onboard("pia", Role::Viewer);
+        let acct = e.onboard("pia", Role::User);
         let id = e.user("pia").id;
         let code = acct.codes[0].clone();
         let canonical = code.replace('-', "");
@@ -1088,7 +1088,7 @@ fn recovery_codes_work_after_a_seal_and_unseal_and_a_reopen() {
 
     // A full restart: the subkey derives from the same master key.
     let e = Env::new();
-    let acct = e.onboard("rob", Role::Viewer);
+    let acct = e.onboard("rob", Role::User);
     let e = e.restart();
     assert!(recovery_login(&e, "rob", &acct, &acct.codes[1]).is_ok());
 }
@@ -1260,7 +1260,7 @@ fn a_sealed_store_refuses_every_user_operation() {
             .create(
                 &NewUser {
                     username: uname("dan"),
-                    role: Role::Viewer,
+                    role: Role::User,
                     temp: temp_cred(T0 + 60),
                     created_at: T0,
                 },
@@ -1343,8 +1343,12 @@ const FIXTURE_PASSPHRASE_V3: &str = "seraf fixture passphrase v3"; // gitleaks:a
 fn a_fresh_database_has_the_operator_tables() {
     let (_dir, path) = new_db();
     drop(Store::open(&path).unwrap());
-    assert_eq!(query_i64(&path, "PRAGMA user_version"), 4);
-    for table in ["operator_users", "operator_recovery_codes"] {
+    assert_eq!(query_i64(&path, "PRAGMA user_version"), 5);
+    for table in [
+        "operator_users",
+        "operator_recovery_codes",
+        "operator_role_merge",
+    ] {
         assert_eq!(
             query_i64(
                 &path,
@@ -1384,7 +1388,7 @@ fn a_version_3_database_upgrades_keeps_its_data_and_takes_accounts() {
     assert_eq!(users.get(id).unwrap().unwrap().username, uname("fay"));
     drop((users, store));
 
-    assert_eq!(query_i64(&path, "PRAGMA user_version"), 4);
+    assert_eq!(query_i64(&path, "PRAGMA user_version"), 5);
     assert_eq!(
         query_i64(&path, "SELECT count(*) FROM identities"),
         identities
@@ -1445,7 +1449,7 @@ fn the_schema_rejects_malformed_account_rows() {
     assert!(insert("admin", "active", "5", "x'00'").is_err());
     // A well-formed one is accepted, so the refusals above are about their own columns.
     assert!(insert("admin", "active", "NULL", "x'00'").is_ok());
-    assert!(insert("viewer", "pending_setup", "5", "NULL").is_ok());
+    assert!(insert("user", "pending_setup", "5", "NULL").is_ok());
     // Recovery codes need a user and a 32-byte hash.
     assert!(
         conn.execute(

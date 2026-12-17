@@ -340,7 +340,7 @@ fn file_world() -> (TempDir, PathBuf, Expected, String) {
     let ui = Ui::new(&store);
     ui.onboard("alice");
     ui.auth
-        .add_user(&uname("carol"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("carol"), Role::User, TEMP_DEFAULT)
         .unwrap();
     drop(ui);
     drop(store);
@@ -411,7 +411,7 @@ impl Ui {
     fn onboard(&self, name: &str) -> (Acct, Issued) {
         let (_, temp) = self
             .auth
-            .add_user(&uname(name), Role::Editor, TEMP_DEFAULT)
+            .add_user(&uname(name), Role::User, TEMP_DEFAULT)
             .unwrap();
         let issued = self
             .auth
@@ -748,7 +748,7 @@ fn operator_credentials_are_re_encrypted_and_users_are_signed_out() {
     let (_bob, _) = ui.onboard("bob");
     let (_, temp) = ui
         .auth
-        .add_user(&uname("carol"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("carol"), Role::User, TEMP_DEFAULT)
         .unwrap();
     assert_eq!(ui.user("alice").state, UserState::Active);
     assert_eq!(ui.user("carol").state, UserState::PendingSetup);
@@ -1459,6 +1459,11 @@ const COLUMNS: &[(&str, &str, &str)] = &[
         "re-encrypted: auth_rekey::rekey_credentials",
     ),
     (
+        "operator_role_merge",
+        "old_role",
+        "plain: a role name that selects the old context; the conversion runs at unseal",
+    ),
+    (
         "operator_recovery_codes",
         "code_hash",
         "deleted: keyed with a subkey that changes",
@@ -1649,6 +1654,7 @@ fn every_use_of_the_master_key_is_known_to_rekey() {
             "access/ops.rs",            // CA keys: access::rekey::rekey_access
             "access/ops/ca_replace.rs", // the new CA key of a replace: the same
             "auth.rs",                  // credentials: auth_rekey::rekey_credentials
+            "role_merge.rs",            // ADR 0025: same key, new role in the context, at unseal
             "variables.rs",             // values: rekey::reencrypt_values
         ]
     );

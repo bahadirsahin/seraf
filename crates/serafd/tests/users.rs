@@ -78,11 +78,19 @@ struct Daemon {
 
 impl Daemon {
     fn start(initialized: bool) -> Self {
+        Self::start_with(|db| {
+            if initialized {
+                initialized_db(db);
+            }
+        })
+        .unseal_if(initialized)
+    }
+
+    /// Starts `serve` on a database that `prepare` writes first. It is left sealed.
+    fn start_with(prepare: impl FnOnce(&Path)) -> Self {
         let dir = short_dir();
         let db = dir.path().join("seraf.db");
-        if initialized {
-            initialized_db(&db);
-        }
+        prepare(&db);
         let control = dir.path().join("c.sock");
         let child = Command::new(BIN)
             .args(["serve", "--db"])
@@ -96,15 +104,18 @@ impl Daemon {
             .spawn()
             .unwrap();
         wait_for(&control);
-        let d = Self {
+        Self {
             child,
             control,
             _dir: dir,
-        };
-        if initialized {
-            d.unseal();
         }
-        d
+    }
+
+    fn unseal_if(self, yes: bool) -> Self {
+        if yes {
+            self.unseal();
+        }
+        self
     }
 
     fn unseal(&self) {
@@ -198,10 +209,12 @@ fn every_command_end_to_end_with_the_aliases() {
     // `ls` is the same.
     assert_eq!(out(&d.user(&["ls"])), t);
 
-    let r = d.user(&["set-role", "alice", "viewer"]);
+    let r = d.user(&["set-role", "alice", "user"]);
     assert_eq!(r.status.code(), Some(0), "{}", err(&r));
-    assert!(out(&r).contains("now viewer"), "{}", out(&r));
-    assert!(out(&d.user(&["list"])).contains("viewer"));
+    assert!(out(&r).contains("now user"), "{}", out(&r));
+    let listed = out(&d.user(&["list"]));
+    let row = listed.lines().find(|l| l.starts_with("alice")).unwrap();
+    assert!(row.contains("user") && !row.contains("admin"), "{row}");
 
     let r = d.user(&["disable", "alice"]);
     assert_eq!(r.status.code(), Some(0));
@@ -231,7 +244,7 @@ fn every_command_end_to_end_with_the_aliases() {
     // The expiry reaches the list: about two hours from now, not a day.
     assert!(out(&d.user(&["list"])).contains("alice"));
 
-    let r = d.user(&["add", "bob", "--role", "editor", "--expires", "5m"]);
+    let r = d.user(&["add", "bob", "--role", "user", "--expires", "5m"]);
     password_of(&r);
     assert!(out(&d.user(&["list"])).contains("bob"));
 
@@ -267,7 +280,7 @@ fn every_command_end_to_end_with_the_aliases() {
 #[test]
 fn refusals_exit_1_and_name_the_next_step() {
     let d = Daemon::start(true);
-    password_of(&d.user(&["add", "alice", "--role", "editor"]));
+    password_of(&d.user(&["add", "alice", "--role", "user"]));
 
     let dup = d.user(&["add", "alice", "--role", "admin"]);
     assert_eq!(dup.status.code(), Some(1));
@@ -311,7 +324,7 @@ fn a_sealed_store_exits_4_and_says_to_unseal_first() {
         &["disable", "alice"],
         &["enable", "alice"],
         &["remove", "alice"],
-        &["set-role", "alice", "viewer"],
+        &["set-role", "alice", "user"],
     ] {
         let r = d.user(args);
         assert_eq!(r.status.code(), Some(4), "{args:?}: {}", err(&r));
@@ -465,7 +478,7 @@ impl Rig {
 #[test]
 fn every_change_ends_the_users_sessions_and_only_theirs() {
     let rig = Rig::new();
-    let bystander_pw = rig.add("zed", Role::Viewer);
+    let bystander_pw = rig.add("zed", Role::User);
     let bystander = rig.sign_in("zed", &bystander_pw);
     let name = |n: &str| Username::parse(n).unwrap();
 
@@ -498,7 +511,7 @@ fn every_change_ends_the_users_sessions_and_only_theirs() {
     ];
     for (i, (what, change)) in changes.iter().enumerate() {
         let user = format!("user{i}");
-        let pw = rig.add(&user, Role::Editor);
+        let pw = rig.add(&user, Role::User);
         let token = rig.sign_in(&user, &pw);
         assert!(rig.valid(&token), "{what}: the session works first");
         let r = rig.send(&change(&user));
@@ -535,7 +548,7 @@ fn the_audit_says_container_and_never_holds_a_password() {
     let second = TempPasswordReply::decode(&r.body).unwrap().password;
     rig.send(&Request::UserSetRole {
         name: Username::parse("alice").unwrap(),
-        role: Role::Viewer,
+        role: Role::User,
     });
     rig.send(&Request::UserDisable {
         name: Username::parse("alice").unwrap(),
@@ -601,7 +614,7 @@ fn list_roundtrips_through_the_control_socket() {
     assert_eq!(empty.status, Status::Ok);
     assert_eq!(decode_users(&empty.body).unwrap(), vec![]);
     rig.add("alice", Role::Admin);
-    rig.add("bob", Role::Viewer);
+    rig.add("bob", Role::User);
     rig.send(&Request::UserDisable {
         name: Username::parse("bob").unwrap(),
         disabled: true,
@@ -613,7 +626,7 @@ fn list_roundtrips_through_the_control_socket() {
         .collect();
     assert_eq!(
         names,
-        [("alice", Role::Admin, false), ("bob", Role::Viewer, true)]
+        [("alice", Role::Admin, false), ("bob", Role::User, true)]
     );
     assert!(
         entries
@@ -658,9 +671,9 @@ fn removing_or_disabling_the_last_admin_succeeds_with_a_warning() {
     let d = Daemon::start(true);
     password_of(&d.user(&["add", "root1", "--role", "admin"]));
     password_of(&d.user(&["add", "root2", "--role", "admin"]));
-    password_of(&d.user(&["add", "viewer", "--role", "viewer"]));
+    password_of(&d.user(&["add", "plain", "--role", "user"]));
     let warned = |o: &Output| err(o).contains("no enabled admin is left");
-    for args in [&["disable", "root1"][..], &["remove", "viewer"]] {
+    for args in [&["disable", "root1"][..], &["remove", "plain"]] {
         let r = d.user(args);
         assert_eq!(r.status.code(), Some(0), "{args:?}");
         assert!(!warned(&r), "{args:?}: another admin is still enabled");
@@ -683,11 +696,118 @@ fn demoting_the_last_admin_warns_but_demoting_one_of_two_does_not() {
     let d = Daemon::start(true);
     password_of(&d.user(&["add", "root1", "--role", "admin"]));
     password_of(&d.user(&["add", "root2", "--role", "admin"]));
-    let r = d.user(&["set-role", "root1", "viewer"]);
+    let r = d.user(&["set-role", "root1", "user"]);
     assert_eq!(r.status.code(), Some(0));
     assert!(!err(&r).contains("no enabled admin"), "{}", err(&r));
-    let r = d.user(&["set-role", "root2", "editor"]);
+    let r = d.user(&["set-role", "root2", "user"]);
     assert_eq!(r.status.code(), Some(0));
     assert!(err(&r).contains("no enabled admin is left"), "{}", err(&r));
     assert!(err(&r).contains("serafd user add NAME --role admin"));
+}
+
+/// The two refusals of ADR 0025, word for word.
+const MERGED_TEXT: &str = "`editor` and `viewer` were merged into the role `user`, which is read-only: use `user`, or `admin` for someone who must change variables";
+const NOT_A_ROLE_TEXT: &str = "not a role: use `admin` or `user` (`admin` changes variables, manages runners and reads the audit log; `user` is read-only)";
+
+#[test]
+fn the_retired_roles_and_other_words_exit_2_with_the_adr_text() {
+    let d = Daemon::start(true);
+    password_of(&d.user(&["add", "alice", "--role", "user"]));
+    for word in ["editor", "viewer"] {
+        for args in [
+            vec!["add", "bob", "--role", word],
+            vec!["set-role", "alice", word],
+        ] {
+            let r = d.user(&args);
+            assert_eq!(r.status.code(), Some(2), "{args:?}");
+            assert!(out(&r).is_empty(), "{args:?}");
+            assert!(err(&r).contains(MERGED_TEXT), "{args:?}: {}", err(&r));
+        }
+    }
+    for word in ["owner", "Admin", "User", "Editor", ""] {
+        for args in [
+            vec!["add", "bob", "--role", word],
+            vec!["set-role", "alice", word],
+        ] {
+            let r = d.user(&args);
+            assert_eq!(r.status.code(), Some(2), "{args:?}");
+            assert!(err(&r).contains(NOT_A_ROLE_TEXT), "{args:?}: {}", err(&r));
+        }
+    }
+    // Nothing was created or changed by the refusals.
+    let t = out(&d.user(&["list"]));
+    assert!(!t.contains("bob"), "{t}");
+    let row = t.lines().find(|l| l.starts_with("alice")).unwrap();
+    assert!(row.contains("user"), "{row}");
+}
+
+const FIXTURE_V4: &str = include_str!("../../seraf-store/tests/fixtures/v4.sql");
+const FIXTURE_PASSPHRASE_V4: &[u8] = b"correct horse battery staple"; // gitleaks:allow
+
+/// The real binary on a version-4 data directory (written by the release that still had the
+/// editor and viewer roles): `serve` migrates it, the first unseal converts the accounts and
+/// says so, and the accounts keep working.
+#[test]
+fn a_version_4_data_directory_is_upgraded_and_converted_at_the_first_unseal() {
+    let d = Daemon::start_with(|db| {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute_batch(FIXTURE_V4)
+            .unwrap();
+    });
+    let unseal = |d: &Daemon| {
+        call(
+            &d.control,
+            &Request::Unseal(Zeroizing::new(FIXTURE_PASSPHRASE_V4.to_vec())),
+        )
+        .unwrap()
+    };
+    let r = unseal(&d);
+    assert_eq!(r.status, Status::Ok, "{}", r.message);
+    assert!(r.message.starts_with("unsealed\n"), "{}", r.message);
+    assert!(
+        r.message
+            .contains("3 operator accounts became `user` (read-only)."),
+        "{}",
+        r.message
+    );
+    assert!(
+        r.message
+            .contains("Former editors, who can no longer change variables: bob, di."),
+        "{}",
+        r.message
+    );
+    assert!(
+        r.message.contains("serafd user set-role NAME admin"),
+        "{}",
+        r.message
+    );
+    assert!(!r.message.contains("Not converted"), "{}", r.message);
+    assert!(!r.message.contains("Warning"), "{}", r.message);
+
+    // The accounts, with their new roles.
+    let listed = out(&d.user(&["list"]));
+    let role_of = |name: &str| -> String {
+        let row = listed.lines().find(|l| l.starts_with(name)).unwrap();
+        row.split_whitespace().nth(1).unwrap().to_owned()
+    };
+    assert_eq!(
+        ["ann", "bob", "cy", "di"].map(role_of),
+        ["admin", "user", "user", "user"]
+    );
+    // An editor is promoted with the command the answer names, and the next id is new.
+    let r = d.user(&["set-role", "bob", "admin"]);
+    assert_eq!(r.status.code(), Some(0), "{}", err(&r));
+    password_of(&d.user(&["add", "eve", "--role", "user"]));
+
+    // Said once.
+    assert_eq!(call(&d.control, &Request::Seal).unwrap().status, Status::Ok);
+    assert_eq!(unseal(&d).message, "unsealed");
+    // The daemon's log has one line per fact, and no line breaks inside an entry.
+    let log = d.log();
+    let line = log
+        .lines()
+        .find(|l| l.contains("3 operator accounts became `user`"))
+        .unwrap();
+    assert!(line.contains("INFO"), "{line}");
 }

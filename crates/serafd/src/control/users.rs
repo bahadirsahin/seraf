@@ -516,7 +516,7 @@ mod tests {
     fn entry(name: &str) -> UserEntry {
         UserEntry {
             name: Username::parse(name).unwrap(),
-            role: Role::Editor,
+            role: Role::User,
             state: UserState::Active,
             disabled: true,
             temp_used: true,

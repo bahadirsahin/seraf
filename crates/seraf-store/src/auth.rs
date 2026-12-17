@@ -95,6 +95,18 @@ pub(crate) fn credential_context(
     role: Role,
     field: &str,
 ) -> Result<Vec<u8>, StorageError> {
+    context_for_role_name(id, username, role.as_str(), field)
+}
+
+/// [`credential_context`] for a role given by its stored name. The conversion of ADR 0025
+/// needs it for `editor` and `viewer`, which no longer exist as [`Role`] values but are
+/// still the names the blobs of an older database were sealed under.
+pub(crate) fn context_for_role_name(
+    id: UserId,
+    username: &Username,
+    role: &str,
+    field: &str,
+) -> Result<Vec<u8>, StorageError> {
     fn put(out: &mut Vec<u8>, x: &[u8]) -> Result<(), StorageError> {
         out.push(u8::try_from(x.len()).map_err(|_| corrupt())?);
         out.extend_from_slice(x);
@@ -105,7 +117,7 @@ pub(crate) fn credential_context(
     put(&mut out, CONTEXT_LABEL)?;
     out.extend_from_slice(&id.to_be_bytes());
     put(&mut out, username.as_str().as_bytes())?;
-    put(&mut out, role.as_str().as_bytes())?;
+    put(&mut out, role.as_bytes())?;
     put(&mut out, field.as_bytes())?;
     Ok(out)
 }
@@ -789,6 +801,9 @@ impl UserStore for AuthStore {
                 [id.0],
             )
             .map_err(|e| db(&e))?;
+            // A reset also clears an account that is still waiting for its role conversion.
+            tx.execute("DELETE FROM operator_role_merge WHERE user_id = ?1", [id.0])
+                .map_err(|e| db(&e))?;
             tx.execute(
                 "UPDATE operator_users SET password_blob = ?1, totp_blob = NULL, \
                  totp_last_step = NULL, state = 'pending_setup', temp_expires_at = ?2, \
@@ -916,8 +931,10 @@ mod tests {
     #[test]
     fn credential_context_bytes_are_exact() {
         let name = Username::parse("alice").unwrap();
+        // The bytes version 4 wrote for an editor: the conversion of ADR 0025 must keep
+        // producing them for the old role names.
         let ctx =
-            credential_context(UserId(0x0102_0304_0506_0708), &name, Role::Editor, "totp").unwrap();
+            context_for_role_name(UserId(0x0102_0304_0506_0708), &name, "editor", "totp").unwrap();
         let mut expected = vec![19];
         expected.extend_from_slice(b"operator-credential");
         expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
@@ -931,6 +948,29 @@ mod tests {
     }
 
     #[test]
+    fn the_context_of_a_role_is_its_stored_name() {
+        let name = Username::parse("alice").unwrap();
+        for role in Role::ALL {
+            assert_eq!(
+                credential_context(UserId(7), &name, role, "password").unwrap(),
+                context_for_role_name(UserId(7), &name, role.as_str(), "password").unwrap()
+            );
+        }
+        let ctx =
+            credential_context(UserId(0x0102_0304_0506_0708), &name, Role::User, "totp").unwrap();
+        let mut expected = vec![19];
+        expected.extend_from_slice(b"operator-credential");
+        expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        expected.push(5);
+        expected.extend_from_slice(b"alice");
+        expected.push(4);
+        expected.extend_from_slice(b"user");
+        expected.push(4);
+        expected.extend_from_slice(b"totp");
+        assert_eq!(ctx, expected);
+    }
+
+    #[test]
     fn every_field_of_the_context_matters() {
         let a = Username::parse("alice").unwrap();
         let b = Username::parse("alicf").unwrap();
@@ -938,7 +978,7 @@ mod tests {
         for other in [
             credential_context(UserId(2), &a, Role::Admin, FIELD_PASSWORD).unwrap(),
             credential_context(UserId(1), &b, Role::Admin, FIELD_PASSWORD).unwrap(),
-            credential_context(UserId(1), &a, Role::Viewer, FIELD_PASSWORD).unwrap(),
+            credential_context(UserId(1), &a, Role::User, FIELD_PASSWORD).unwrap(),
             credential_context(UserId(1), &a, Role::Admin, FIELD_TOTP).unwrap(),
             credential_context(UserId(1), &a, Role::Admin, FIELD_TEMP_PASSWORD).unwrap(),
         ] {

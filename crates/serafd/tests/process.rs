@@ -268,7 +268,7 @@ fn user_commands_are_refused_clearly_without_the_ui_feature() {
         &["user", "enable", "alice"],
         &["user", "remove", "alice"],
         &["user", "rm", "alice"],
-        &["user", "set-role", "alice", "viewer"],
+        &["user", "set-role", "alice", "user"],
         &["user", "list"],
         &["user", "ls"],
     ] {

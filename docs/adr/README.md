@@ -23,7 +23,8 @@ Each file records one decision: the context, what was decided and what follows f
 | [0017](0017-ci-neutral-variables-scopes-and-platform-presets.md) | CI-neutral variables, scopes and platform presets | Accepted |
 | [0018](0018-internal-ca-and-runner-enrollment.md) | Internal CA and runner enrollment | Accepted (amended by 0023) |
 | [0019](0019-runner-api-and-identities.md) | Runner API and identities | Accepted (amends 0003, 0009, 0010; amended by 0022 and 0023) |
-| [0020](0020-admin-ui-and-operator-authentication.md) | Admin UI and operator authentication | Accepted (amends 0007; amended by 0022) |
+| [0020](0020-admin-ui-and-operator-authentication.md) | Admin UI and operator authentication | Accepted (amends 0007; amended by 0022 and 0025) |
 | [0021](0021-release-and-supply-chain.md) | Release and supply chain | Accepted (amends 0011) |
 | [0022](0022-master-key-rotation-backup-and-restore.md) | Master-key rotation, backup and restore | Accepted (amends 0015, 0016, 0019 and 0020; amended by 0023) |
 | [0023](0023-ca-rotation-and-replace.md) | CA rotation and `ca replace` | Accepted (amends 0018, 0019 and 0022) |
+| [0025](0025-merge-editor-and-viewer-into-one-user-role.md) | Merge the editor and viewer roles into one user role | Accepted (supersedes the role table of 0020) |
