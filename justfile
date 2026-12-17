@@ -31,6 +31,7 @@ test:
     cargo nextest run --workspace --all-features --locked --no-tests=pass
     cargo test --workspace --all-features --locked --doc
     cargo nextest run --workspace --locked --no-tests=pass
+    cargo test --workspace --locked --doc
 
 # Check that the minimum supported Rust version (rust-version in Cargo.toml) still builds
 msrv:

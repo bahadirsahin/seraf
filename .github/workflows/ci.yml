@@ -74,8 +74,9 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --all-features --locked --no-tests=pass
       - run: cargo test --workspace --all-features --locked --doc
-      # The default feature set (no `ui`), which --all-features alone never tests.
+      # The default feature set (no `ui`), which --all-features alone never tests; doc tests too.
       - run: cargo nextest run --workspace --locked --no-tests=pass
+      - run: cargo test --workspace --locked --doc
 
   # The seraf CLI on macOS (ADR 0021). Pinned runner label, never macos-latest. harden-runner is Linux-only.
   test-macos:
