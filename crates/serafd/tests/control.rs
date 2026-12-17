@@ -238,7 +238,7 @@ fn variables_over_the_socket_including_the_largest_value() {
 
     // A set frame past the limit is refused from its header alone.
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"SRFC\x05\x09\x00\x02\x00\x00").unwrap();
+    raw.write_all(b"SRFC\x06\x09\x00\x02\x00\x00").unwrap();
     let resp = read_response(&mut raw).unwrap();
     assert_eq!(resp.status, Status::BadRequest);
     drop(raw);
@@ -269,19 +269,19 @@ fn a_version_2_client_is_refused() {
 }
 
 #[test]
-fn a_version_4_client_is_refused_and_a_version_5_one_is_served() {
+fn a_version_5_client_is_refused_and_a_version_6_one_is_served() {
     let dir = short_dir();
     let socket = dir.path().join("c.sock");
     let store = new_store();
     let handle = serve_n(bind(&socket, &store).unwrap(), 2);
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"SRFC\x04\x01\0\0\0\0").unwrap();
+    raw.write_all(b"SRFC\x05\x01\0\0\0\0").unwrap();
     let resp = read_response(&mut raw).unwrap();
     assert_eq!(resp.status, Status::BadRequest);
-    assert!(resp.message.contains("version 4"), "{}", resp.message);
-    // The same request in version 5 is a status request.
+    assert!(resp.message.contains("version 5"), "{}", resp.message);
+    // The same request in version 6 is a status request.
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"SRFC\x05\x01\0\0\0\0").unwrap();
+    raw.write_all(b"SRFC\x06\x01\0\0\0\0").unwrap();
     assert_eq!(read_response(&mut raw).unwrap().status, Status::Ok);
     handle.join().unwrap();
 }

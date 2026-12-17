@@ -19,6 +19,7 @@ use super::peer::{PeerCred, is_authorized, own_euid, peer_cred};
 use super::protocol::{
     Request, Response, Status, WireRecovery, WireState, read_request, write_response,
 };
+use super::records::{RekeyOutcomeRecord, RekeyPlanRecord};
 use super::users::{self, UserAdmin};
 use super::{access, vars};
 use crate::api::{ApiControl, ListenerStatus};
@@ -32,22 +33,31 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
     /// The socket directory is a symlink, not ours, or open to group or others.
-    #[error("the socket directory {0} must be a real directory owned by this user with mode 0700")]
+    #[error(
+        "the socket directory {0} must be a real directory owned by this user with mode 0700: fix it with chown and chmod 700, or pass another --socket"
+    )]
     InsecureSocketDir(PathBuf),
     /// Another daemon answers on the socket.
-    #[error("another serafd is already listening on {0}")]
+    #[error(
+        "another serafd is already listening on {0}: use that one, stop it first, or pass another --socket"
+    )]
     SocketInUse(PathBuf),
     /// Something that is not a socket sits at the socket path; it is never deleted.
-    #[error("{0} exists and is not a socket")]
+    #[error("{0} exists and is not a socket: move it away, or pass another --socket")]
     SocketPathOccupied(PathBuf),
+    /// A `--server-name` is neither a DNS name nor an IP address.
+    #[error("{0}")]
+    ServerName(String),
     /// The admin UI socket cannot be set up. The text says what to do on the host.
     #[error("admin UI socket: {0}")]
     UiSocket(String),
     /// The store failed.
-    #[error("store error: {0}")]
+    #[error("{0}")]
     Store(#[from] StoreError),
     /// Any other I/O failure.
-    #[error("i/o error: {0}")]
+    #[error(
+        "i/o error: {0}: check the paths of --db and --socket, their permissions and the free space, then start again"
+    )]
     Io(#[from] io::Error),
 }
 
@@ -202,7 +212,9 @@ impl ControlServer {
             match self.listener.accept() {
                 Ok((stream, _)) => self.handle(&stream),
                 Err(e) => {
-                    error!("accept failed: {e}");
+                    error!(
+                        "accept failed: {e}: check the open-file limit of the container; serafd keeps serving"
+                    );
                     thread::sleep(ACCEPT_RETRY_DELAY);
                 }
             }
@@ -224,7 +236,9 @@ impl ControlServer {
         let peer = match peer_cred(stream) {
             Ok(p) => p,
             Err(e) => {
-                warn!("cannot read peer credentials: {e}");
+                warn!(
+                    "cannot read peer credentials: {e}: the client was dropped, run its command again"
+                );
                 return;
             }
         };
@@ -234,9 +248,13 @@ impl ControlServer {
             warn!(
                 uid = peer.uid,
                 pid = ?peer.pid,
-                "refused a connection from another user"
+                "refused a connection from another user: run the command as the user that runs serafd"
             );
-            let refusal = Response::new(Status::Forbidden, WireState::Unknown, "forbidden");
+            let refusal = Response::new(
+                Status::Forbidden,
+                WireState::Unknown,
+                "forbidden: only the user that runs serafd may use this socket; run the command as that user",
+            );
             let _ = write_response(&mut io, &refusal);
             return;
         }
@@ -297,12 +315,12 @@ fn log_outcome(response: &Response, peer: PeerCred) {
             uid = peer.uid,
             pid = ?peer.pid,
             status = ?response.status,
-            "passphrase attempt failed"
+            "passphrase attempt failed: the client asks again; after too many attempts run the command again"
         ),
         Status::WrongRecoveryKey => warn!(
             uid = peer.uid,
             pid = ?peer.pid,
-            "recovery key attempt failed"
+            "recovery key attempt failed: the client asks again; after too many attempts run the command again"
         ),
         Status::Ok => info!(state = response.state.as_str(), "{}", response.message),
         _ => warn!(
@@ -340,6 +358,12 @@ pub(crate) fn dispatch_with(
         }
         req if access::handles(&req) => access::handle_with(store, server_name, api, req),
         req if users::handles(&req) => users::handle(accounts, store, req),
+        Request::RekeyPlan => rekey_plan_reply(store),
+        Request::Rekey {
+            passphrase,
+            new_passphrase,
+            new_recovery_key,
+        } => rekey_reply(store, kdf, &passphrase, &new_passphrase, &new_recovery_key),
         Request::CaInit => ca_reply(store, ca_init(store)),
         Request::CaShow => ca_reply(store, ca_show(store)),
         req => match apply(store, kdf, req) {
@@ -454,6 +478,70 @@ fn ca_reply(store: &Store, outcome: Result<CaOutcome, Failure>) -> Response {
     }
 }
 
+/// `rekey` plan: what a rekey would do and what stops it. Reads only; changes nothing.
+fn rekey_plan_reply(store: &Store) -> Response {
+    let plan = match store.rekey_plan() {
+        Ok(plan) => plan,
+        Err(err) => return error_response(&err, store.state()),
+    };
+    let message = if plan.can_proceed() {
+        "a rekey can go ahead".to_owned()
+    } else {
+        "a rekey cannot go ahead yet: see the reasons and fix them first".to_owned()
+    };
+    match RekeyPlanRecord::from_plan(&plan).encode() {
+        Ok(body) => Response::new(Status::Ok, store.state().into(), message).with_body(body),
+        Err(_) => Response::new(
+            Status::Error,
+            store.state().into(),
+            "the plan is too large to send: run `serafd status`, then try again",
+        ),
+    }
+}
+
+/// `rekey`: replaces the master key (ADR 0022). Passphrases are validated before the recovery
+/// key. The runner API is not cycled: the server key and the CA key in memory stay valid.
+fn rekey_reply(
+    store: &Store,
+    kdf: KdfParams,
+    current: &[u8],
+    new: &[u8],
+    recovery: &[u8],
+) -> Response {
+    let outcome = Passphrase::from_bytes(current)
+        .and_then(|current| Ok((current, Passphrase::from_bytes(new)?)))
+        .map_err(StoreError::from)
+        .and_then(|(current, new)| {
+            let recovery = RecoveryKey::parse(recovery)?;
+            store.rekey(&current, &new, &recovery, kdf)
+        });
+    match outcome {
+        Ok(done) => {
+            // The CA keys were re-sealed: check the CA again so `status` reports it.
+            ca::refresh(store);
+            let message = format!(
+                "master key replaced (key id {} to {}; generation {}; new recovery key {}{})",
+                done.previous_master_key_id,
+                done.master_key_id,
+                done.generation,
+                done.recovery_key,
+                if done.passphrase_kept {
+                    "; passphrase kept"
+                } else {
+                    "; new passphrase set"
+                }
+            );
+            let response = Response::new(Status::Ok, store.state().into(), message);
+            match RekeyOutcomeRecord::from_outcome(&done).encode() {
+                Ok(body) => response.with_body(body),
+                // The rekey is done: never turn that into an error.
+                Err(_) => response,
+            }
+        }
+        Err(err) => error_response(&err, store.state()),
+    }
+}
+
 /// Passphrases are validated before recovery keys.
 fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure> {
     match req {
@@ -519,9 +607,11 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
                 None => format!("recovery key {} created", rotation.current),
             })
         }
-        // Routed to `vars::handle`, `access::handle`, `users::handle` and the `ca_*` functions
-        // by `dispatch`.
-        Request::VarList(_)
+        // Routed to `vars::handle`, `access::handle`, `users::handle`, `rekey_*` and the `ca_*`
+        // functions by `dispatch`.
+        Request::RekeyPlan
+        | Request::Rekey { .. }
+        | Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }
         | Request::Status
@@ -575,8 +665,14 @@ fn error_response(err: &StoreError, state: SealState) -> Response {
         StoreError::WrongRecoveryKey => {
             Response::new(Status::WrongRecoveryKey, state, err.to_string())
         }
-        StoreError::RecoveryKey(_) => {
-            Response::new(Status::BadRequest, state, "malformed recovery key")
+        StoreError::RecoveryKey(_) => Response::new(
+            Status::BadRequest,
+            state,
+            "malformed recovery key: check it against the sheet you saved and try again",
+        ),
+        // The blocker's text names the next step.
+        StoreError::RekeyRefused(blocker) => {
+            Response::new(Status::Error, state, blocker.to_string())
         }
         StoreError::AlreadyInitialized
         | StoreError::NotInitialized
@@ -764,7 +860,10 @@ mod tests {
         };
         let r = dispatch(&s, kdf, bad);
         assert_eq!(r.status, Status::BadRequest);
-        assert_eq!(r.message, "malformed recovery key");
+        assert_eq!(
+            r.message,
+            "malformed recovery key: check it against the sheet you saved and try again"
+        );
         assert_eq!(s.state(), SealState::Uninitialized);
         // The passphrase is checked first.
         let both_bad = Request::Init {
@@ -1061,5 +1160,120 @@ mod tests {
         assert!(first >= Duration::from_millis(250), "{first:?}");
         assert!(first < Duration::from_millis(900), "{first:?}");
         slow.join().unwrap();
+    }
+
+    fn rekey_req(pw: &[u8], new_pw: &[u8], key: &RecoveryKey) -> Request {
+        Request::Rekey {
+            passphrase: secret(pw),
+            new_passphrase: secret(new_pw),
+            new_recovery_key: key_text(key),
+        }
+    }
+
+    #[test]
+    fn rekey_replaces_the_master_key_and_the_old_credentials_stop_working() {
+        let s = store();
+        let kdf = kdf();
+        let key = RecoveryKey::generate().unwrap();
+        assert_eq!(dispatch(&s, kdf, init_req(PW, &key)).status, Status::Ok);
+        let plan = dispatch(&s, kdf, Request::RekeyPlan);
+        assert_eq!(plan.status, Status::Ok);
+        let record = RekeyPlanRecord::decode(&plan.body).unwrap();
+        assert_eq!(record.blockers.len(), 0);
+        assert_eq!(record.ca_keys, 1);
+
+        let new_key = RecoveryKey::generate().unwrap();
+        let r = dispatch(&s, kdf, rekey_req(PW, PW2, &new_key));
+        assert_eq!(r.status, Status::Ok);
+        assert_eq!(r.recovery, id_of(&new_key));
+        let done = RekeyOutcomeRecord::decode(&r.body).unwrap();
+        assert_eq!((done.previous_master_key_id, done.master_key_id), (1, 2));
+        assert_eq!(done.recovery_key, new_key.id().to_bytes());
+        assert!(!done.passphrase_kept);
+        assert!(!r.message.contains("passphrase kept"));
+        let shown = String::from_utf8_lossy(PW2).into_owned();
+        assert!(!r.message.contains(&shown));
+
+        // Sealed again, only the new passphrase opens it.
+        dispatch(&s, kdf, Request::Seal);
+        assert_eq!(
+            dispatch(&s, kdf, unseal_req(PW)).status,
+            Status::WrongPassphrase
+        );
+        assert_eq!(dispatch(&s, kdf, unseal_req(PW2)).status, Status::Ok);
+        // The old recovery key no longer works.
+        assert_eq!(
+            dispatch(&s, kdf, recover_req(&key, b"yet another long passphrase")).status,
+            Status::WrongRecoveryKey
+        );
+    }
+
+    #[test]
+    fn rekey_keeping_the_passphrase_says_so() {
+        let s = store();
+        let kdf = kdf();
+        let key = RecoveryKey::generate().unwrap();
+        dispatch(&s, kdf, init_req(PW, &key));
+        let new_key = RecoveryKey::generate().unwrap();
+        let r = dispatch(&s, kdf, rekey_req(PW, PW, &new_key));
+        assert_eq!(r.status, Status::Ok);
+        assert!(r.message.contains("passphrase kept"));
+        assert!(RekeyOutcomeRecord::decode(&r.body).unwrap().passphrase_kept);
+    }
+
+    #[test]
+    fn rekey_refusals_change_nothing_and_name_the_next_step() {
+        let s = store();
+        let kdf = kdf();
+        let key = RecoveryKey::generate().unwrap();
+        let new_key = RecoveryKey::generate().unwrap();
+        // Not initialized.
+        let r = dispatch(&s, kdf, rekey_req(PW, PW2, &new_key));
+        assert_eq!(r.status, Status::InvalidState);
+        assert!(r.message.contains("serafd init"));
+        let r = dispatch(&s, kdf, Request::RekeyPlan);
+        assert_eq!(r.status, Status::InvalidState);
+        dispatch(&s, kdf, init_req(PW, &key));
+        // A wrong passphrase.
+        let r = dispatch(&s, kdf, rekey_req(b"not the passphrase!!", PW2, &new_key));
+        assert_eq!(r.status, Status::WrongPassphrase);
+        assert_eq!(r.recovery, id_of(&key));
+        // A new passphrase that is too short, and a malformed recovery key.
+        let r = dispatch(&s, kdf, rekey_req(PW, b"short", &new_key));
+        assert_eq!(r.status, Status::PassphraseRejected);
+        let r = dispatch(
+            &s,
+            kdf,
+            Request::Rekey {
+                passphrase: secret(PW),
+                new_passphrase: secret(PW2),
+                new_recovery_key: secret(b"not a key"),
+            },
+        );
+        assert_eq!(r.status, Status::BadRequest);
+        // The recovery key that is installed already.
+        let r = dispatch(&s, kdf, rekey_req(PW, PW2, &key));
+        assert_eq!(r.status, Status::Error);
+        assert!(r.message.contains("generate a new recovery key"));
+        // Sealed.
+        dispatch(&s, kdf, Request::Seal);
+        let r = dispatch(&s, kdf, rekey_req(PW, PW2, &new_key));
+        assert_eq!(r.status, Status::InvalidState);
+        assert!(r.message.contains("serafd unseal"));
+        // Nothing changed through all of that.
+        assert_eq!(dispatch(&s, kdf, unseal_req(PW)).status, Status::Ok);
+        assert_eq!(dispatch(&s, kdf, Request::Status).recovery, id_of(&key));
+    }
+
+    #[test]
+    fn a_rekey_blocker_becomes_a_response_with_its_own_text() {
+        let blocker = seraf_store::RekeyBlocker::AccessNotVerified;
+        let r = error_response(
+            &StoreError::RekeyRefused(blocker.clone()),
+            SealState::Unsealed,
+        );
+        assert_eq!(r.status, Status::Error);
+        assert_eq!(r.message, blocker.to_string());
+        assert!(r.message.contains("`serafd access verify`"));
     }
 }

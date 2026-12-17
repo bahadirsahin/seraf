@@ -6,14 +6,14 @@
 
 use clap::CommandFactory;
 use seraf_pki::PkiError;
-use seraf_store::{PassphraseError, RecoveryKeyError, StoreError};
+use seraf_store::{PassphraseError, RecoveryKeyError, RekeyBlocker, StoreError};
 use serafd::Cli;
 use serafd::ca::CaError;
-use serafd::control::ClientError;
+use serafd::control::{ClientError, ProtocolError, ServeError};
 use serafd::tty::TtyError;
 
 /// Phrases that start a next step when no command is named.
-const STEPS: [&str; 18] = [
+const STEPS: [&str; 24] = [
     "try again",
     "start again",
     "restore",
@@ -32,8 +32,15 @@ const STEPS: [&str; 18] = [
     "start it with",
     "run the command as",
     "pass the right",
+    "fix it with",
+    "use that one",
+    "move it away",
+    "check the paths",
+    "use the `serafd` command of the same version",
+    "run its command again",
 ];
 
+#[allow(clippy::too_many_lines)] // one line per message
 fn catalogue() -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     let store: Vec<StoreError> = vec![
@@ -70,15 +77,65 @@ fn catalogue() -> Vec<String> {
         StoreError::Random,
         StoreError::KdfMemory,
         StoreError::Io(std::io::Error::other("x")),
+        StoreError::RekeyRefused(RekeyBlocker::AccessNotVerified),
+        StoreError::RekeyRefused(RekeyBlocker::Value {
+            description: "NAME (environment ENV of repository REPO, version 2)".into(),
+            remove: Some("serafd var rm --repo REPO --env ENV NAME".into()),
+        }),
+        StoreError::RekeyRefused(RekeyBlocker::Value {
+            description: "\"X\" (scope 9, version 1)".into(),
+            remove: None,
+        }),
+        StoreError::RekeyRefused(RekeyBlocker::Credential {
+            username: "USER".into(),
+            resettable: true,
+        }),
+        StoreError::RekeyRefused(RekeyBlocker::Credential {
+            username: "USER".into(),
+            resettable: false,
+        }),
+        StoreError::RekeyRefused(RekeyBlocker::CaKey { ca_id: 1 }),
+        StoreError::RekeyRefused(RekeyBlocker::NoSpace {
+            needed: 2 << 20,
+            available: 1 << 20,
+        }),
+        StoreError::RekeyRefused(RekeyBlocker::RecoveryKeyReused),
+        StoreError::RekeyRefused(RekeyBlocker::MasterKeyIdExhausted),
     ];
     all.extend(store.iter().map(ToString::to_string));
     let client = [
         ClientError::NotRunning("/run/serafd/control.sock".into()),
         ClientError::ServerUidMismatch,
         ClientError::TimedOut,
+        ClientError::NotSent(ProtocolError::BadLength(0)),
         ClientError::Io(std::io::Error::other("x")),
     ];
     all.extend(client.iter().map(ToString::to_string));
+    let serve = [
+        ServeError::InsecureSocketDir("/run/serafd".into()),
+        ServeError::SocketInUse("/run/serafd/control.sock".into()),
+        ServeError::SocketPathOccupied("/run/serafd/control.sock".into()),
+        ServeError::ServerName(
+            "`x y` is not a DNS name or an IP address: fix the --server-name value and start again"
+                .into(),
+        ),
+        ServeError::Store(StoreError::DatabaseLocked),
+        ServeError::Io(std::io::Error::other("x")),
+    ];
+    all.extend(serve.iter().map(ToString::to_string));
+    let protocol = [
+        ProtocolError::BadMagic,
+        ProtocolError::BadVersion(5),
+        ProtocolError::BadOpcode(99),
+        ProtocolError::BadCode,
+        ProtocolError::BadLength(7),
+        ProtocolError::BadFields,
+        ProtocolError::BadMessage,
+        ProtocolError::BadBody,
+        ProtocolError::Truncated,
+        ProtocolError::Io(std::io::Error::other("x")),
+    ];
+    all.extend(protocol.iter().map(ToString::to_string));
     let tty = [
         TtyError::NoTerminal,
         TtyError::TooLong,

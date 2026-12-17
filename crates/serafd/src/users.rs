@@ -100,10 +100,7 @@ fn refused(resp: &Response) -> u8 {
 }
 
 fn bad_answer(e: &impl std::fmt::Display) -> u8 {
-    eprintln!(
-        "serafd: bad answer from serafd: {e}: use the `serafd` command of the same version as the \
-         daemon, then try again"
-    );
+    eprintln!("serafd: bad answer from serafd: {e}");
     EXIT_ERROR
 }
 

@@ -57,9 +57,13 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
         .map(|n| {
             ServerName::try_from(n.as_str())
                 .map(|name| name.to_owned())
-                .map_err(|_| io::Error::other(format!("`{n}` is not a DNS name or an IP address")))
+                .map_err(|_| {
+                    ServeError::ServerName(format!(
+                        "`{n}` is not a DNS name or an IP address: fix the --server-name value and start again"
+                    ))
+                })
         })
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, ServeError>>()?;
     // The UI's accounts, namespace and directory checks and its socket come before the API
     // starts; a failure here leaves nothing running.
     let ui = match ui_prepare(args, &store) {
@@ -102,7 +106,9 @@ fn warn_about_recovery_key(store: &Store) {
         Ok(RecoveryStatus::Missing) => {
             warn!("no recovery key: run `docker exec -it serafd /serafd recovery rotate`");
         }
-        Err(e) => warn!("the recovery key record is damaged: {e}"),
+        Err(e) => warn!(
+            "the recovery key record is damaged: {e}: restore the database from a backup, then run `serafd recovery rotate`"
+        ),
     }
 }
 
@@ -130,7 +136,7 @@ fn spawn_signal_thread(
                 std::process::exit(0);
             }
             Err(e) => {
-                error!("cannot wait for signals: {e}");
+                error!("cannot wait for signals: {e}: shutting down; start serafd again");
                 stop_all(&store, &socket, ui);
                 std::process::exit(1);
             }
@@ -148,7 +154,10 @@ fn remove_socket(socket: &Path) {
     match std::fs::remove_file(socket) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => warn!("cannot remove {}: {e}", socket.display()),
+        Err(e) => warn!(
+            "cannot remove {}: {e}: remove it by hand before the next start",
+            socket.display()
+        ),
     }
 }
 

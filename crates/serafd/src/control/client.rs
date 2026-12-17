@@ -44,10 +44,13 @@ pub enum ClientError {
         "the control socket is served by another user; refusing to talk to it: run the command as the user that runs serafd, or pass the right `--socket`"
     )]
     ServerUidMismatch,
-    /// The answer was malformed.
+    /// The request was refused before anything was sent: an entry is empty or too long.
     #[error(
-        "bad answer from serafd: {0}: use the `serafd` command of the same version as the daemon, then try again"
+        "the request was not sent because an entry is empty or too long: nothing was changed; check what you typed and run the command again"
     )]
+    NotSent(ProtocolError),
+    /// The answer was malformed.
+    #[error("bad answer from serafd: {0}")]
     Protocol(#[from] ProtocolError),
     /// The daemon accepted the connection but did not answer in time.
     #[error(
@@ -92,7 +95,13 @@ pub fn call_with(
         .set_write_timeout(Some(timeouts.write))
         .and_then(|()| stream.set_read_timeout(Some(timeouts.read)))
         .map_err(ClientError::Io)?;
-    write_request(&mut stream, req).map_err(map_timeout)?;
+    write_request(&mut stream, req).map_err(|e| {
+        if e.is_framing() {
+            ClientError::NotSent(e)
+        } else {
+            map_timeout(e)
+        }
+    })?;
     read_response(&mut stream).map_err(map_timeout)
 }
 

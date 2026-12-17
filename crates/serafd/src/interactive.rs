@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 
 use crate::commands::{EXIT_DENIED, EXIT_ERROR};
 use crate::tty::{
-    CLEAR_SCREEN, MAX_PASSPHRASE_BYTES, TtyError, prompt_passphrase, prompt_secret, write_tty,
+    CLEAR_SCREEN, MAX_PASSPHRASE_BYTES, TtyError, prompt_line, prompt_passphrase, prompt_secret,
+    write_tty,
 };
 
 /// How many times an entry may fail before the command gives up.
@@ -183,9 +184,18 @@ pub(crate) fn give_up() -> u8 {
 ///
 /// An exit code: 3 after too many failed rounds, 1 for a terminal problem or a cancel.
 pub fn new_passphrase() -> Result<Zeroizing<Vec<u8>>, u8> {
+    new_passphrase_prompted("New unseal passphrase: ")
+}
+
+/// [`new_passphrase`] with the wording of the first prompt chosen by the caller.
+///
+/// # Errors
+///
+/// An exit code: 3 after too many failed rounds, 1 for a terminal problem or a cancel.
+pub fn new_passphrase_prompted(prompt: &str) -> Result<Zeroizing<Vec<u8>>, u8> {
     let mut attempts = Attempts::new(MAX_ATTEMPTS);
     loop {
-        let first = prompt_or_none("New unseal passphrase: ", MAX_PASSPHRASE_BYTES)?;
+        let first = prompt_or_none(prompt, MAX_PASSPHRASE_BYTES)?;
         let second = match &first {
             Some(_) => prompt_or_none("Repeat passphrase: ", MAX_PASSPHRASE_BYTES)?,
             None => None,
@@ -199,6 +209,31 @@ pub fn new_passphrase() -> Result<Zeroizing<Vec<u8>>, u8> {
         if !attempts.fail() {
             return Err(give_up());
         }
+    }
+}
+
+/// Whether a typed answer is a yes. Only the whole word counts: a stray `y` or Enter is a no.
+pub(crate) fn is_yes(answer: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case("yes")
+}
+
+/// Asks a question on the terminal and goes on only if the operator types `yes`.
+///
+/// There is no way to skip it: a command that asks needs a terminal.
+///
+/// # Errors
+///
+/// An exit code: 1 for any other answer, a terminal problem or a cancel; nothing was changed.
+pub fn confirm_yes(prompt: &str, again: &str) -> Result<(), u8> {
+    match prompt_line(prompt, 64) {
+        Ok(answer) if is_yes(&answer) => Ok(()),
+        Ok(_) | Err(TtyError::TooLong) => {
+            eprintln!(
+                "serafd: cancelled; nothing was changed: run {again} again when you are ready"
+            );
+            Err(EXIT_ERROR)
+        }
+        Err(e) => Err(tty_exit(&e)),
     }
 }
 
@@ -328,6 +363,16 @@ mod tests {
         }
         assert!(text.ends_with("Press Enter when you have saved it.\n"));
         assert!(sheet("New recovery key", &key).contains("New recovery key (ID "));
+    }
+
+    #[test]
+    fn only_the_word_yes_is_a_yes() {
+        for answer in ["yes", "YES", " Yes \n"] {
+            assert!(is_yes(answer), "{answer:?}");
+        }
+        for answer in ["", "y", "ye", "yess", "no", "yes please", "1"] {
+            assert!(!is_yes(answer), "{answer:?}");
+        }
     }
 
     #[test]

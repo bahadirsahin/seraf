@@ -76,9 +76,8 @@ fn print_message(resp: &Response) -> u8 {
 
 /// A bad answer from the daemon.
 fn bad_answer(e: &impl std::fmt::Display) -> u8 {
-    fail(&format!(
-        "bad answer from serafd: {e}: use the `serafd` command of the same version as the daemon, then try again"
-    ))
+    // `e` is a `ProtocolError`, whose text already names the next step.
+    fail(&format!("bad answer from serafd: {e}"))
 }
 
 // ---------------------------------------------------------------------------

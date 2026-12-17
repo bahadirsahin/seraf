@@ -41,6 +41,7 @@ docker exec -it serafd /serafd unseal
 | `docker exec -it serafd /serafd passphrase change` | Asks for the current passphrase, then a new one twice |
 | `docker exec -it serafd /serafd passphrase reset` | Like `unseal --recovery`, but also works while the store is unsealed |
 | `docker exec -it serafd /serafd recovery rotate` | Creates or replaces the recovery key; needs an unsealed store and the passphrase |
+| `docker exec -it serafd /serafd rekey` | Replaces the master key and re-encrypts everything under it: shows a plan, asks `Continue? Type yes:`, then the current passphrase, a new passphrase (the current one keeps it) and a new recovery key to write down. Needs an unsealed store and a terminal; there is no `--yes`. See section 7 |
 | `docker exec serafd /serafd recovery status` | Prints the recovery key's ID, `none`, `uninitialized` or `damaged` |
 | `docker exec serafd /serafd ca init` | Creates the internal CA of a store made before M2 (`serafd init` creates it for new stores); does nothing if there is one. Needs an unsealed store |
 | `docker exec serafd /serafd identity`, `rule`, `token`, `env`, `access` | Identities, access rules, enrollment tokens, protected environments and the integrity check of the access data: section 12 |
@@ -99,7 +100,18 @@ The recovery key stays valid afterwards. If anyone else may have seen it, rotate
 
 ## 7. If the passphrase or the recovery key leaks
 
-Changing the passphrase (`passphrase change`) re-wraps the same master key, and so does rotating the recovery key. Anyone who has both a leaked credential (the old passphrase, or the recovery key) and any copy of the database (a backup, a disk snapshot) already holds that master key, and it opens every later copy too. A leaked recovery key is therefore as serious as a leaked passphrase, and rotating it only helps against someone who has no copy of the database. After a leak, the master key itself has to be replaced and the secrets rotated. **M1 has no master-key rotation**, so the only recovery is to create a new store with `init` on an empty `/data` volume and enter the secrets again, then rotate the leaked secrets at their source. Master-key rotation will be decided before v0.1.0 (see ADR 0015).
+Changing the passphrase (`passphrase change`) re-wraps the same master key, and so does rotating the recovery key. Anyone who has both a leaked credential (the old passphrase, or the recovery key) and any copy of the database (a backup, a disk snapshot) already holds that master key, and it opens every later copy too. A leaked recovery key is therefore as serious as a leaked passphrase, and rotating it only helps against someone who has no copy of the database. After a leak, the master key itself has to be replaced and the secrets rotated. `serafd rekey` (below) replaces the master key, so that the leaked credentials stop opening any later copy of the database. It does not help for a copy taken before it, and it does not replace the CA key: after a confirmed leak together with a database copy the only complete recovery is still a new store with `init` on an empty `/data` volume, with the secrets entered again and rotated at their source (ADR 0022).
+
+### Replacing the master key
+
+`docker exec -it serafd /serafd rekey` (ADR 0022) re-encrypts every value, the CA keys and the UI credentials under a new master key in one transaction. The server stays unsealed and keeps serving; runners are not disconnected and their requests wait a few seconds.
+
+1. It shows the plan first: what is re-encrypted, the access generation, the unused enrollment tokens that will stop working, and the UI users who will be signed out. Type `yes` to go on. If something blocks the rekey (a value that does not decrypt, access data that is not verified, too little disk space), the plan says what to run next, and nothing is changed.
+2. Enter the current passphrase, then the new passphrase twice (type the current one to keep it).
+3. A new recovery key is shown once. Write it down; the screen is cleared and you type it back. The old recovery key stops working.
+4. The result lists the next steps: keep the new recovery key and destroy the old sheet, take a new backup (older backups still open with the old credentials; delete them after a leak), create new enrollment tokens, and after a leak together with a database copy also rotate every secret at its source and run `serafd user reset NAME` for each UI user.
+
+Exit codes: 0 done; 1 refused or failed (the message says what to do); 3 wrong passphrase three times or the key was not confirmed (the new recovery key was not installed: discard it); 4 the daemon is not running. If the connection breaks after the request was sent, run `serafd recovery status`: if it shows the new recovery key ID, the rekey finished; if not, discard the new key, because the old credentials still work.
 
 ## 8. Memory and swap
 
