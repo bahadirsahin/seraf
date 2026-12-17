@@ -75,6 +75,14 @@ smoke() {
     out="$(docker run "${hardened[@]}" --user 65532:65532 "$image" --version)"
     [[ "$out" == "serafd $version"* ]] || fail "smoke: --version as 65532 printed '$out'"
 
+    # The ui feature must be compiled in. `serve --help` lists --ui in every build, so run
+    # `serve --ui`: it must fail (no writable /data here), but never with the "built without
+    # the admin UI" message.
+    local ui_rc=0 ui_err
+    ui_err="$(docker run "${hardened[@]}" "$image" serve --ui 2>&1 >/dev/null)" || ui_rc=$?
+    [ "$ui_rc" -ne 0 ] || fail "smoke: 'serve --ui' unexpectedly exited 0"
+    [[ "$ui_err" != *"built without the admin UI"* ]] || fail "smoke: image was built without the ui feature"
+
     local rc=0   # no shell: docker run exits 127 when the command can't be found
     docker run --rm --network none --entrypoint /bin/sh "$image" -c true >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 127 ] || fail "smoke: expected exit 127 for /bin/sh, got $rc"

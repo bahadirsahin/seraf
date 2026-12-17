@@ -47,6 +47,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # The default feature set (no `ui`) is what plain `cargo build` produces; --all-features alone never lints it.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -72,6 +74,8 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --all-features --locked --no-tests=pass
       - run: cargo test --workspace --all-features --locked --doc
+      # The default feature set (no `ui`), which --all-features alone never tests.
+      - run: cargo nextest run --workspace --locked --no-tests=pass
 
   root-tests:
     name: Root-only tests
