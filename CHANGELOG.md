@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-rc.2](https://github.com/bahadirsahin/seraf/releases/tag/v0.1.0-rc.2) - 2026-12-17
+
+### Added
+
+- *(ui)* enrollment tokens and revoke on the Runners page ([#67](https://github.com/bahadirsahin/seraf/pull/67))
+- *(ui)* read-only Runners page ([#63](https://github.com/bahadirsahin/seraf/pull/63))
+
+### Fixed
+
+- *(serafd)* name the slug rule for --repo and --env, and drop the v0.2.0 UI note ([#72](https://github.com/bahadirsahin/seraf/pull/72))
+- *(release)* run.sh deploy names init as the next step on a new volume ([#71](https://github.com/bahadirsahin/seraf/pull/71))
+
+### Other
+
+- *(ui)* match the removed M2 placeholder exactly ([#70](https://github.com/bahadirsahin/seraf/pull/70))
+
 ## [0.1.0-rc.1](https://github.com/bahadirsahin/seraf/releases/tag/v0.1.0-rc.1) - 2026-12-17
 
 ### Added
