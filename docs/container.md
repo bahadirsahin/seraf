@@ -83,7 +83,7 @@ The image needs no change for backup or restore: `/data` already belongs to uid 
 
 ### Admin UI socket
 
-The admin UI is part of the image from v0.2.0 and is closed unless `serve` is given `--ui`. An image or build without the `ui` feature refuses `serve --ui` with exit code 2 and says so. The UI listens on a Unix socket in a directory that the **host creates**; serafd never does, because a directory inside the container's `/run` tmpfs could not be reached from the host.
+The admin UI is part of the image and is closed unless `serve` is given `--ui`. An image or build without the `ui` feature refuses `serve --ui` with exit code 2 and says so. The UI listens on a Unix socket in a directory that the **host creates**; serafd never does, because a directory inside the container's `/run` tmpfs could not be reached from the host.
 
 On the host, once, with a group for the people who may open the UI (they are members and are never in the `docker` group):
 

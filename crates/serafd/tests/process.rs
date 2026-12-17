@@ -27,9 +27,11 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
 }
 
+/// Waits until a connection to the socket succeeds. The file appears at `bind`, before the
+/// daemon listens, so its existence alone is not enough.
 fn wait_for(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !path.exists() {
+    while std::os::unix::net::UnixStream::connect(path).is_err() {
         assert!(
             Instant::now() < deadline,
             "{} never appeared",
@@ -99,6 +101,74 @@ fn var_usage_errors_exit_2_and_never_echo_a_stray_value() {
     ]);
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out.stderr).contains("shell history"));
+}
+
+#[test]
+fn an_owner_in_repo_gets_a_specific_message_with_the_name_to_use() {
+    for args in [
+        vec!["var", "set", "--repo", "owner/web-app", "KEY"],
+        vec!["var", "ls", "--repo", "owner/web-app"],
+        vec!["var", "rm", "--repo", "owner/web-app", "KEY"],
+        vec!["rule", "add", "--repo", "owner/web-app", "id"],
+        vec!["env", "protect", "--repo", "owner/web-app", "--env", "prod"],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("`owner/web-app` is not a repository name")
+                && err.contains("`--repo web-app`")
+                && err.contains("GITHUB_REPOSITORY"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("rotate it"), "{err}");
+    }
+    // Another invalid slug: the rule is stated, no owner suggestion.
+    let out = run(&["var", "ls", "--repo", ".bad"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("--repo is not a repository name (not shown)")
+            && err.contains("1 to 128")
+            && !err.contains(".bad"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_invalid_env_gets_a_specific_message() {
+    let out = run(&["var", "set", "--repo", "web-app", "--env", "pro/d", "KEY"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("--env is not an environment name (not shown)")
+            && !err.contains("pro/d")
+            && err.contains("1 to 64")
+            && err.contains("--env production"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_scope_options_document_the_name_rule() {
+    for args in [["var", "set", "--help"], ["var", "ls", "--help"]] {
+        let out = run(&args);
+        let help = text(&out.stdout);
+        assert!(
+            help.contains("without the owner") && help.contains("not `acme/web-app`"),
+            "{help}"
+        );
+        assert!(help.contains("Environment name"), "{help}");
+    }
+}
+
+#[test]
+fn ui_texts_do_not_promise_a_later_release() {
+    let out = run(&["serve", "--help"]);
+    assert!(!text(&out.stdout).contains("v0.2.0"));
+    let out = run(&["user", "--help"]);
+    assert!(!text(&out.stdout).contains("v0.2.0"));
 }
 
 #[test]
@@ -209,7 +279,7 @@ fn user_commands_are_refused_clearly_without_the_ui_feature() {
         let err = text(&out.stderr);
         assert!(err.contains("without the admin UI"), "{err}");
         assert!(
-            err.contains("`ui` feature") && err.contains("v0.2.0"),
+            err.contains("`ui` feature") && err.contains("release image"),
             "{err}"
         );
         assert!(!err.contains("not running"), "{err}");
@@ -240,7 +310,7 @@ fn serve_ui_is_refused_clearly_without_the_ui_feature() {
         let err = text(&out.stderr);
         assert!(err.contains("without the admin UI"), "{err}");
         assert!(
-            err.contains("`ui` feature") && err.contains("v0.2.0"),
+            err.contains("`ui` feature") && err.contains("release image"),
             "{err}"
         );
         // It refused before opening anything.

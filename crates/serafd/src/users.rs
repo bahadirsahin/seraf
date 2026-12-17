@@ -33,7 +33,7 @@ use crate::var::EXIT_USAGE;
 
 /// What a build without the `ui` feature says to `serafd user` (exit code 2).
 pub const NOT_COMPILED_IN: &str = "this serafd was built without the admin UI, so it has no \
-user accounts. Use an image or build that has the `ui` feature (the release image from v0.2.0, \
+user accounts. Use an image or build that has the `ui` feature (the release image, \
 or `cargo build --features ui`), then run this command again";
 
 /// Runs a `user` command and returns the exit code.

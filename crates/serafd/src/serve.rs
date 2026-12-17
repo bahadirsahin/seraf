@@ -17,7 +17,7 @@ use crate::control::{ControlServer, ServeError};
 
 /// What a build without the `ui` feature says to `serve --ui` (exit code 2).
 pub const UI_NOT_COMPILED_IN: &str = "this serafd was built without the admin UI. Use an image \
-or build that has the `ui` feature (the release image from v0.2.0, or \
+or build that has the `ui` feature (the release image, or \
 `cargo build --features ui`), then start `serve --ui` again";
 
 /// Whether this build can serve the admin UI.

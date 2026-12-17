@@ -322,12 +322,16 @@ pub struct RuleScopeArgs {
     #[arg(long)]
     pub global: bool,
     /// This repository (case-sensitive).
+    ///
+    /// Repository name without the owner (`web-app`, not `acme/web-app`): letters, digits, `.`, `_`, `-`, up to 128 bytes; case-sensitive.
     #[arg(long, value_name = "SLUG")]
     pub repo: Option<RepositorySlug>,
     /// Every repository.
     #[arg(long)]
     pub any_repo: bool,
     /// This environment of the repository (case-sensitive).
+    ///
+    /// Environment name: letters, digits, `.`, `_`, `-`, up to 64 bytes; case-sensitive.
     #[arg(long, value_name = "NAME", requires = "rule_repository")]
     pub env: Option<EnvironmentName>,
     /// Every environment of the repository.
@@ -406,9 +410,13 @@ pub enum EnvCommand {
 #[derive(Debug, Args)]
 pub struct EnvArgs {
     /// The repository (case-sensitive).
+    ///
+    /// Repository name without the owner (`web-app`, not `acme/web-app`): letters, digits, `.`, `_`, `-`, up to 128 bytes; case-sensitive.
     #[arg(long, value_name = "SLUG")]
     pub repo: RepositorySlug,
     /// The environment (case-sensitive).
+    ///
+    /// Environment name: letters, digits, `.`, `_`, `-`, up to 64 bytes; case-sensitive.
     #[arg(long, value_name = "NAME")]
     pub env: EnvironmentName,
     /// The control socket of the running daemon.
@@ -549,9 +557,13 @@ pub struct ScopeArgs {
     #[arg(long)]
     pub global: bool,
     /// A variable of this repository (case-sensitive).
+    ///
+    /// Repository name without the owner (`web-app`, not `acme/web-app`): letters, digits, `.`, `_`, `-`, up to 128 bytes; case-sensitive.
     #[arg(long, value_name = "SLUG")]
     pub repo: Option<RepositorySlug>,
     /// A variable of this environment of the repository (case-sensitive).
+    ///
+    /// Environment name: letters, digits, `.`, `_`, `-`, up to 64 bytes; case-sensitive.
     #[arg(
         long,
         value_name = "NAME",
@@ -569,9 +581,13 @@ pub struct OptionalScopeArgs {
     #[arg(long)]
     pub global: bool,
     /// Only this repository's variables, and those of all its environments.
+    ///
+    /// Repository name without the owner (`web-app`, not `acme/web-app`): letters, digits, `.`, `_`, `-`, up to 128 bytes; case-sensitive.
     #[arg(long, value_name = "SLUG")]
     pub repo: Option<RepositorySlug>,
     /// Only the variables of this environment of the repository.
+    ///
+    /// Environment name: letters, digits, `.`, `_`, `-`, up to 64 bytes; case-sensitive.
     #[arg(
         long,
         value_name = "NAME",
@@ -709,7 +725,7 @@ pub struct ServeArgs {
     #[arg(long = "server-name", value_name = "NAME", value_parser = parse_server_name)]
     pub server_name: Vec<String>,
     /// Serve the admin UI (ADR 0020) on its own Unix socket. Needs a build with the `ui`
-    /// feature (the release image from v0.2.0 has it) and a socket directory the host created.
+    /// feature (the release image has it) and a socket directory the host created.
     #[arg(long)]
     pub ui: bool,
     /// The UI socket. Its directory must exist, be owned by serafd's user, be setgid, and

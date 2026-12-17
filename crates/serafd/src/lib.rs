@@ -38,6 +38,43 @@ const VAR_USAGE_ERROR: &str = "serafd: an argument was not recognised (not shown
 a secret); see `serafd var <command> --help`. Values are never taken from the command line; \
 if that was a real secret, it is now in your shell history and the process list: rotate it.";
 
+/// The specific usage error for a `--repo` or `--env` value that is not a valid repository name
+/// or environment name. Those two values are names, never secrets, so they may be shown even
+/// where the rest of the command line is not. `None` for every other failure.
+fn scope_value_message(e: &clap::error::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if e.kind() != ErrorKind::ValueValidation {
+        return None;
+    }
+    let text = |kind| match e.get(kind) {
+        Some(ContextValue::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let arg = text(ContextKind::InvalidArg)?;
+    let value = text(ContextKind::InvalidValue)?;
+    // The value is shown only when it is a valid `owner/name` pair: anything else may be
+    // a secret typed into the wrong place, so only the rule is printed.
+    if arg.starts_with("--repo ") {
+        let owner_and_name = value.split_once('/').filter(|(owner, name)| {
+            seraf_core::RepositorySlug::new(*owner).is_ok()
+                && seraf_core::RepositorySlug::new(*name).is_ok()
+        });
+        Some(match owner_and_name {
+            Some((_, name)) => format!(
+                "serafd: `{value}` is not a repository name: use the name without the owner, e.g. `--repo {name}` (seraf strips the owner from GITHUB_REPOSITORY)"
+            ),
+            None => "serafd: the value of --repo is not a repository name (not shown): use 1 to 128 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, and no `/` (the name without the owner, e.g. `--repo web-app`)".to_owned(),
+        })
+    } else if arg.starts_with("--env ") {
+        Some(
+            "serafd: the value of --env is not an environment name (not shown): use 1 to 64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, e.g. `--env production`"
+                .to_owned(),
+        )
+    } else {
+        None
+    }
+}
+
 /// Parses the command line. On failure or for `--help` and `--version` the
 /// output is printed and the exit code to use is returned.
 ///
@@ -55,7 +92,11 @@ where
     let is_var = args.get(1).is_some_and(|a| a == "var");
     cli::try_parse_from(args).map_err(|e| {
         use clap::error::ErrorKind;
-        if is_var && !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+        if let Some(message) = scope_value_message(&e) {
+            eprintln!("{message}");
+            ExitCode::from(var::EXIT_USAGE)
+        } else if is_var && !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion)
+        {
             eprintln!("{VAR_USAGE_ERROR}");
             ExitCode::from(var::EXIT_USAGE)
         } else {
