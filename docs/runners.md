@@ -146,10 +146,12 @@ pipelines:
           deployment: production
           runs-on:
             - self.hosted
-            - linux
+            - linux.shell
           script:
             - seraf run -- ./deploy.sh
 ```
+
+`linux.shell` selects a Linux **shell** runner, which runs the step directly on the host, where `seraf` and its credentials are. Without the `linux.shell` label, Bitbucket treats the step as a Linux Docker step, which runs in a container that does not have them.
 
 GitHub Actions (the environment is not detected, so name it):
 

@@ -1,11 +1,11 @@
-# 8. Bitbucket-style variables and scopes
+# 8. CI-style variables and scopes
 
 - Status: Superseded by [ADR 0017](0017-ci-neutral-variables-scopes-and-platform-presets.md)
 - Date: 2026-12-15
 
 ## Context
 
-Users already know CI variables from Bitbucket Pipelines. Plain configuration and secrets should be managed in one place.
+Plain configuration and secrets should be managed in one place.
 
 ## Decision
 
@@ -15,3 +15,7 @@ Variables have **flat names** (`CRED_1`; letters, digits and `_`, not starting w
 
 - Names are valid environment variable names, so `seraf run` can export them directly.
 - Access is still decided by the runner's grants on the server, not by the context the runner claims.
+
+## Amendments
+
+- 2026-12-17: Title and context wording made platform-neutral; the decision is unchanged and superseded by ADR 0017.

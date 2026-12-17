@@ -11,7 +11,7 @@ Each file records one decision: the context, what was decided and what follows f
 | [0005](0005-envelope-encryption-sealed-on-start-unsealed-from-the-container.md) | Envelope encryption; sealed on start, unsealed from the container | Accepted (amended by 0015) |
 | [0006](0006-admin-users-are-created-only-from-inside-the-container.md) | Admin users are created only from inside the container | Accepted |
 | [0007](0007-admin-ui-with-askama-and-htmx-reachable-only-through-an-ssh-tunnel.md) | Admin UI with askama and htmx, reachable only through an SSH tunnel | Accepted (amended by 0020) |
-| [0008](0008-bitbucket-style-variables-and-scopes.md) | Bitbucket-style variables and scopes | Superseded by 0017 |
+| [0008](0008-ci-style-variables-and-scopes.md) | CI-style variables and scopes | Superseded by 0017 |
 | [0009](0009-runner-enrollment-with-one-time-tokens.md) | Runner enrollment with one-time tokens | Accepted (amended by 0018 and 0019) |
 | [0010](0010-a-cli-for-runners-secrets-stay-out-of-argv-and-files.md) | A CLI for runners; secrets stay out of argv and files | Accepted (amended by 0019) |
 | [0011](0011-distribution-and-signing.md) | Distribution and signing | Accepted (amended by 0021) |

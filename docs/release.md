@@ -20,7 +20,7 @@ A release has one image and a set of files on the GitHub release page.
 | `seraf-X.Y.Z-aarch64-macos.tar.gz`, `seraf-X.Y.Z-x86_64-macos.tar.gz` | The `seraf` CLI for macOS |
 | `serafd-X.Y.Z-x86_64-linux.tar.gz`, `serafd-X.Y.Z-aarch64-linux.tar.gz` | The server binary (the same file as `/serafd` in the image) |
 | `<archive name>.cdx.json` | One CycloneDX SBOM for each archive above |
-| `serafd-X.Y.Z-image-amd64.cdx.json`, `serafd-X.Y.Z-image-arm64.cdx.json` | One SBOM for each image platform. The SBOMs list components only (no vulnerability data), so they stay stable between runs |
+| `serafd-X.Y.Z-image-amd64.cdx.json`, `serafd-X.Y.Z-image-arm64.cdx.json` | One SBOM for each image platform. The SBOMs list components only (no vulnerability data). They are not reproducible: each one carries a timestamp and a random serial number, so two runs give different files |
 | `run.sh` | Script to verify and deploy the image and install the CLI |
 | `SHA256SUMS` | SHA-256 of every file above |
 | `SHA256SUMS.sigstore.json` | The Sigstore signature bundle for `SHA256SUMS` |

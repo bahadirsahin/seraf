@@ -25,7 +25,7 @@ Secrets and config for CI runners, fetched on demand over mutual TLS from one ha
 
 ## What is seraf?
 
-CI runners often keep credentials in plaintext env files on disk. seraf replaces those files:
+seraf is a self-hosted secrets and configuration server for Linux CI runners. Instead of copying values onto every runner or into every pipeline:
 
 - You enter each value **once**, on the server.
 - A runner **fetches** the values a job needs, **when** the job needs them, and keeps them off disk.
@@ -129,7 +129,7 @@ Renewal is not automatic: run `seraf renew` once a day, for example from a syste
 
 ### On the server
 
-Everything runs inside the container with `docker exec`. These commands exist today; see [docs/operations.md](docs/operations.md) for all of them, exit codes and the recovery key.
+Everything runs inside the container with `docker exec`. These commands exist today; see [docs/operations.md](docs/operations.md) for all of them, exit codes, the recovery key, and the rekey, backup and restore runbook.
 
 | I want to… | Command |
 |---|---|
@@ -143,6 +143,8 @@ Everything runs inside the container with `docker exec`. These commands exist to
 | create a one-time enrollment token | `docker exec serafd /serafd token create runner-01` |
 | change the passphrase | `docker exec -it serafd /serafd passphrase change` |
 | use the recovery key after losing the passphrase | `docker exec -it serafd /serafd unseal --recovery` |
+| replace the master key after a leak | `docker exec -it serafd /serafd rekey` |
+| back up the database while it runs | `docker exec serafd /serafd backup > seraf-backup.db` |
 
 Passphrases, recovery keys and values are read from the terminal or stdin only, never from arguments, environment variables or files.
 
@@ -204,7 +206,7 @@ pipelines:
           deployment: production
           runs-on:
             - self.hosted
-            - linux
+            - linux.shell
           script:
             - seraf run -- ./deploy.sh
 ```
