@@ -746,12 +746,17 @@ async fn bad_origin_or_fetch_site_is_refused() {
         (Some("http://evil.example"), None, true),
         (Some(good.as_str()), Some("cross-site"), true),
         (Some(good.as_str()), Some("same-site"), true),
-        (Some(good.as_str()), None, false),
     ] {
         let r = env.send(mk(o, s, hx)).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{o:?} {s:?} {hx}");
         assert!(r.body.contains(FORM_EXPIRED));
     }
+    // Without `HX-Request` the form did not expire: the page says the script is needed.
+    let r = env.send(mk(Some(&good), None, false)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.body.contains("Script needed"), "{}", r.body);
+    assert!(r.body.contains("Turn on JavaScript"));
+    assert!(!r.body.contains(FORM_EXPIRED));
     for s in [None, Some("same-origin")] {
         let r = env.send(mk(Some(&good), s, true)).await;
         assert_eq!(r.status, StatusCode::OK);

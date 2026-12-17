@@ -166,6 +166,7 @@ Every refusal, in the UI and in `seraf ui`, says what happened and what to do ne
 - backoff: "Too many attempts. Try again in <n> minutes.";
 - missing permission: "Your role (viewer) cannot change variables. Ask an admin.";
 - CSRF or origin failure: "This form expired or came from another page. Reload the page and submit again.";
+- a POST without `HX-Request` (scripts off, or another client; amended 2026-12-18): "This form is sent by the page's script, and this request came without it. Turn on JavaScript for this page, reload it and submit again.";
 - expired temporary password or abandoned setup: "Ask an admin to run `serafd user reset <name>`."
 
 ### Browser defenses
