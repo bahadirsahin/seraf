@@ -293,6 +293,7 @@ mod tests {
                 resettable: true,
             }),
             StoreError::RekeyRefused(RekeyBlocker::CaKey { ca_id: 1 }),
+            StoreError::RekeyRefused(RekeyBlocker::CaSet),
             StoreError::RekeyRefused(RekeyBlocker::NoSpace {
                 needed: 2_000_000,
                 available: 1,

@@ -288,6 +288,7 @@ fn presented(store: &Store, n: &str, serial: u8) -> PresentedCertificate {
         kind: info.kind,
         serial: [serial; 16],
         not_after: T0 + 30 * DAY,
+        issuer_fingerprint: seraf_store::ca_certificate_fingerprint(&CA_CERT),
     }
 }
 
@@ -1129,34 +1130,6 @@ fn rekey_refuses_while_the_access_data_failed_its_check() {
 }
 
 #[test]
-fn a_ca_key_that_does_not_decrypt_is_a_blocker() {
-    let (_dir, path, _, _) = file_world();
-    // The row MAC covers key_blob, so re-MAC through accept: simulate damage by editing the
-    // blob and accepting the reviewed rows.
-    edit(
-        &path,
-        "UPDATE certificate_authorities SET key_blob = zeroblob(120) WHERE ca_id = 2",
-    );
-    let store = open_unsealed(&path);
-    let AccessStatus::Failed(report) = store.access_status() else {
-        panic!("expected a failed check");
-    };
-    store
-        .accept_access(report.generation.unwrap(), &report.fingerprint())
-        .unwrap();
-    let plan = store.rekey_plan().unwrap();
-    assert_eq!(plan.blockers, vec![RekeyBlocker::CaKey { ca_id: 2 }]);
-    let err = store
-        .rekey(&pass(), &new_pass(), &recovery(), params())
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        StoreError::RekeyRefused(RekeyBlocker::CaKey { ca_id: 2 })
-    ));
-    assert!(store.cas().is_err());
-}
-
-#[test]
 fn a_credential_that_does_not_decrypt_is_a_blocker() {
     let (_dir, path) = new_db();
     let store = Arc::new(Store::open(&path).unwrap());
@@ -1673,9 +1646,10 @@ fn every_use_of_the_master_key_is_known_to_rekey() {
     assert_eq!(
         sealers.into_iter().collect::<Vec<_>>(),
         [
-            "access/ops.rs", // CA keys: access::rekey::rekey_access
-            "auth.rs",       // credentials: auth_rekey::rekey_credentials
-            "variables.rs",  // values: rekey::reencrypt_values
+            "access/ops.rs",            // CA keys: access::rekey::rekey_access
+            "access/ops/ca_replace.rs", // the new CA key of a replace: the same
+            "auth.rs",                  // credentials: auth_rekey::rekey_credentials
+            "variables.rs",             // values: rekey::reencrypt_values
         ]
     );
     // Functions of `crypto.rs` that take a master key: each is a way to use it.

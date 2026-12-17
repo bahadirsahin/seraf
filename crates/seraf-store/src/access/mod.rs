@@ -2,6 +2,7 @@
 //! (ADR 0019). The store treats CA certificates and keys, serials, token ids and
 //! verifiers as opaque bytes: it links neither `seraf-pki` nor a TLS library.
 
+mod ca;
 mod integrity;
 mod ops;
 mod policy;
@@ -22,6 +23,9 @@ use zeroize::Zeroizing;
 pub(crate) use ops::write_initial_ca;
 pub(crate) use rekey::{AccessPlan, plan_access, rekey_access};
 
+pub use ca::{
+    CaInvariant, CaReplaceOutcome, CaReplacePins, CaReplacePlan, ca_certificate_fingerprint,
+};
 pub use integrity::Table;
 pub use policy::{DenyReason, Pattern, Rule};
 pub use snapshot::{IntegrityReport, TokenVerifier};
@@ -218,7 +222,9 @@ pub enum AccessStatus {
 pub(crate) enum AccessState {
     Sealed,
     Ready(Arc<AccessSnapshot>),
-    Failed(IntegrityReport),
+    /// A check failed. The copy that was verified last is kept, if there was one in this
+    /// process, so that `accept` and `reset` can tell which CA rows changed since.
+    Failed(IntegrityReport, Option<Arc<AccessSnapshot>>),
 }
 
 /// What an identity looks like to an operator.
@@ -314,6 +320,12 @@ pub struct PresentedCertificate {
     pub serial: [u8; 16],
     /// The end of validity, Unix seconds.
     pub not_after: i64,
+    /// [`ca_certificate_fingerprint`] of the CA certificate that issued this certificate,
+    /// as found by the caller with `seraf-pki` (`CaCertificate::issued`). The store
+    /// requires it to be the fingerprint of the certificate of the CA that the
+    /// certificate's record names, so a certificate from one CA cannot ride on a record of
+    /// another (ADR 0023). All zeros if no CA issued it.
+    pub issuer_fingerprint: [u8; 32],
 }
 
 /// A certificate that was just issued.
@@ -520,6 +532,39 @@ pub enum AccessError {
     /// A CA with this number, or another active CA, exists.
     #[error("a CA already exists: nothing to do, or see `serafd ca show`")]
     CaExists,
+    /// There is no CA to replace.
+    #[error("there is no CA: run `serafd ca init` first")]
+    NoCa,
+    /// The CAs are not the ones the plan showed.
+    #[error("the CAs changed since the plan was shown: run `serafd ca show`, then try again")]
+    CaPlanChanged,
+    /// A change would break a rule of the CA set.
+    #[error(
+        "this would break a rule of the CA set ({0}): run `serafd ca show` to see the CAs, then change them with a command that keeps the rule"
+    )]
+    CaInvariant(CaInvariant),
+    /// The stored CAs break a rule of the CA set.
+    #[error(
+        "the stored CAs break a rule of the CA set ({0}): run `serafd ca replace`, or restore a backup"
+    )]
+    CaSetDamaged(CaInvariant),
+    /// `access accept` never accepts CA rows that failed their check.
+    #[error(
+        "a CA row failed its check, and `access accept` never accepts that: run `serafd access reset`, then `serafd ca init` if no CA is left"
+    )]
+    CaRowsFailed,
+    /// `access accept` never accepts CA rows that differ from the last verified set.
+    ///
+    /// The last verified set is held only in memory: after a restart there is none, so a CA
+    /// row with a valid MAC from an older copy under the same master key is not caught here
+    /// (ADR 0023 §3; `access verify` lists every CA with its pin for review).
+    #[error(
+        "a CA row differs from the last verified set, and `access accept` never accepts that: run `serafd access reset` (it drops those CA rows), then `serafd ca init` if no CA is left; if a CA is left and its key may have leaked, run `serafd rekey`, then `serafd ca replace`"
+    )]
+    CaRowsChanged,
+    /// A request to replace the CA was malformed: a bug in the caller.
+    #[error("the request to replace the CA was invalid and nothing was changed: report a bug")]
+    CaReplaceRequestInvalid,
     /// The reviewed generation is not the current one.
     #[error(
         "the reviewed generation is not the current one (it is {current}): run `serafd access verify` again and review it"
@@ -568,6 +613,13 @@ impl fmt::Debug for AccessError {
             Self::IdentityExists => f.write_str("IdentityExists"),
             Self::IdentityInUse => f.write_str("IdentityInUse"),
             Self::CaExists => f.write_str("CaExists"),
+            Self::NoCa => f.write_str("NoCa"),
+            Self::CaPlanChanged => f.write_str("CaPlanChanged"),
+            Self::CaInvariant(i) => f.debug_tuple("CaInvariant").field(i).finish(),
+            Self::CaSetDamaged(i) => f.debug_tuple("CaSetDamaged").field(i).finish(),
+            Self::CaRowsFailed => f.write_str("CaRowsFailed"),
+            Self::CaRowsChanged => f.write_str("CaRowsChanged"),
+            Self::CaReplaceRequestInvalid => f.write_str("CaReplaceRequestInvalid"),
             Self::GenerationMismatch { current } => f
                 .debug_struct("GenerationMismatch")
                 .field("current", current)
@@ -652,18 +704,18 @@ impl Store {
                                 set_mac,
                             }))
                         }
-                        Err(_) => AccessState::Failed(IntegrityReport::unreadable()),
+                        Err(_) => AccessState::Failed(IntegrityReport::unreadable(), None),
                     }
                 }
                 Ok((_, loaded)) => {
                     log_failure(&loaded.report);
-                    AccessState::Failed(loaded.report)
+                    AccessState::Failed(loaded.report, None)
                 }
                 Err(_) => {
                     tracing::error!(
                         "cannot read the access data: the runner API refuses every call; run `serafd access verify`"
                     );
-                    AccessState::Failed(IntegrityReport::unreadable())
+                    AccessState::Failed(IntegrityReport::unreadable(), None)
                 }
             }
         });
@@ -711,7 +763,7 @@ impl Store {
             AccessState::Ready(s) => AccessStatus::Verified {
                 generation: s.generation,
             },
-            AccessState::Failed(r) => AccessStatus::Failed(r.clone()),
+            AccessState::Failed(r, _) => AccessStatus::Failed(r.clone()),
         }
     }
 }

@@ -40,6 +40,9 @@ pub enum RekeyBlocker {
         /// The CA's number.
         ca_id: u32,
     },
+    /// The stored CAs break a rule of the CA set: a retired CA holds a key, or an active or
+    /// next CA holds none, or the states are wrong.
+    CaSet,
     /// The database's volume has too little free space for the write-ahead log.
     NoSpace {
         /// Bytes the rekey needs.
@@ -98,6 +101,9 @@ impl fmt::Display for RekeyBlocker {
                 "the rekey needs about {} MiB free on the database's volume and {} MiB are free: free space, then run `serafd rekey` again",
                 needed.div_ceil(MIB),
                 available / MIB
+            ),
+            Self::CaSet => f.write_str(
+                "the stored CAs break a rule of the CA set (a retired CA holds no key, an active or next CA holds one), so nothing was changed: run `serafd ca show` to see the CAs, then restore the database from a backup and run `serafd rekey` again",
             ),
             Self::RecoveryKeyReused => f.write_str(
                 "the new recovery key is the current one: generate a new recovery key, then run `serafd rekey` again",
@@ -497,6 +503,7 @@ mod tests {
                 resettable: false,
             },
             RekeyBlocker::CaKey { ca_id: 1 },
+            RekeyBlocker::CaSet,
             RekeyBlocker::NoSpace {
                 needed: 5 * MIB,
                 available: MIB,
@@ -510,6 +517,7 @@ mod tests {
                 | RekeyBlocker::Value { .. }
                 | RekeyBlocker::Credential { .. }
                 | RekeyBlocker::CaKey { .. }
+                | RekeyBlocker::CaSet
                 | RekeyBlocker::NoSpace { .. }
                 | RekeyBlocker::RecoveryKeyReused
                 | RekeyBlocker::MasterKeyIdExhausted => {}

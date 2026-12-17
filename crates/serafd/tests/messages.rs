@@ -96,6 +96,7 @@ fn catalogue() -> Vec<String> {
             resettable: false,
         }),
         StoreError::RekeyRefused(RekeyBlocker::CaKey { ca_id: 1 }),
+        StoreError::RekeyRefused(RekeyBlocker::CaSet),
         StoreError::RekeyRefused(RekeyBlocker::NoSpace {
             needed: 2 << 20,
             available: 1 << 20,

@@ -19,11 +19,13 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use seraf_pki::parse_client_certificate;
+use seraf_pki::{CaCertificate, parse_client_certificate};
 use seraf_proto::{
     API_REVISION, ENROLL_PATH, HEADER_API_REVISION, HEADER_SERVER_VERSION, MIN_CLIENT_API_REVISION,
 };
-use seraf_store::{AccessStatus, PresentedCertificate, SealState};
+use seraf_store::{
+    AccessStatus, PresentedCertificate, SealState, Store, ca_certificate_fingerprint,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::body::Body;
 use tonic::codegen::{BoxFuture, http};
@@ -163,18 +165,40 @@ impl Shared {
             kind: identity.kind,
             serial: *identity.serial.as_bytes(),
             not_after: i64::try_from(identity.validity.not_after.as_secs()).unwrap_or(i64::MAX),
+            issuer_fingerprint: [0; 32],
         };
         let who = identity.id.to_string();
         let store = Arc::clone(&self.store);
         let addr = peer.addr;
         let now = crate::ca::now_secs();
         let principal = self
-            .blocking(move || store.authenticate(&presented, now, addr))
+            .blocking(move || {
+                let issuer_fingerprint = issuer_of(&store, &cert);
+                let presented = PresentedCertificate {
+                    issuer_fingerprint,
+                    ..presented
+                };
+                store.authenticate(&presented, now, addr)
+            })
             .await?
             .map_err(|e| ApiError::from_access(&e, "authenticate", &who, None))?;
         req.extensions_mut().insert(principal);
         Ok(permit)
     }
+}
+
+/// The fingerprint of the stored CA certificate that issued `leaf`; all zeros if none did
+/// or the CAs cannot be read, which the store refuses like an unknown certificate. The
+/// store then requires it to be the CA of the certificate's record.
+fn issuer_of(store: &Store, leaf: &rustls_pki_types::CertificateDer<'_>) -> [u8; 32] {
+    store
+        .ca_records()
+        .ok()
+        .and_then(|cas| {
+            cas.into_iter()
+                .find(|ca| CaCertificate::from_der(&ca.cert_der).is_ok_and(|c| c.issued(leaf)))
+        })
+        .map_or([0; 32], |ca| ca_certificate_fingerprint(&ca.cert_der))
 }
 
 /// Step 1.

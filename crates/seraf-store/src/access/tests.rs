@@ -159,6 +159,7 @@ fn presented(info: &IdentityInfo, serial: u8, now: i64) -> PresentedCertificate 
         kind: info.kind,
         serial: [serial; 16],
         not_after: cert(serial, now).not_after,
+        issuer_fingerprint: ca_certificate_fingerprint(&[0x30, 0x03, 1]),
     }
 }
 
@@ -2415,6 +2416,7 @@ fn a_personal_certificate_may_not_outlive_its_identity() {
         kind: IdentityKind::Personal,
         serial: [5; 16],
         not_after: ok.not_after,
+        issuer_fingerprint: ca_certificate_fingerprint(&[0x30, 0x03, 1]),
     };
     let principal = store.authenticate(&presented, T0 + DAY, peer()).unwrap();
     let mut renewal = cert(6, T0 + DAY);
@@ -2520,9 +2522,27 @@ fn a_ca_key_swapped_to_another_ca_does_not_decrypt() {
         panic!()
     };
     assert_eq!(report.failed_rows.len(), 2);
+    // `access accept` never accepts CA rows (ADR 0023).
+    assert!(matches!(
+        store.accept_access(report.generation.unwrap(), &report.fingerprint()),
+        Err(AccessError::CaRowsFailed)
+    ));
+    // Someone holding the master key can write valid MACs for the swapped rows.
     store
-        .accept_access(report.generation.unwrap(), &report.fingerprint())
+        .with_unsealed(|mk, conn| {
+            let key = integrity::AccessKey::derive(mk)?;
+            let loaded = snapshot::load(conn, &key)?;
+            let generation = loaded.report.generation.unwrap() + 1;
+            let tx = conn.transaction()?;
+            snapshot::rewrite_all_macs(&tx, &loaded.data, &key)?;
+            let set = integrity::set_mac(&key, generation, &loaded.data.macs(&key)?)?;
+            snapshot::write_integrity(&tx, generation, &set, T0)?;
+            tx.commit()?;
+            Ok(())
+        })
         .unwrap();
+    drop(store);
+    let store = reopen(&path);
     assert!(matches!(
         store.cas(),
         Err(AccessError::Store(StoreError::Integrity))

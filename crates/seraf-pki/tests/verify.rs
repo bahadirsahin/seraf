@@ -241,3 +241,36 @@ fn a_server_leaf_without_eku_is_rejected() {
     let leaf = craft(&ca, &params, &p384_key());
     assert!(verify_server_with_pin(&leaf, &rest, &name, &ca.certificate().pin(), t(T0)).is_ok());
 }
+
+#[test]
+fn ca_issued_names_only_the_signing_ca() {
+    let a = new_ca();
+    let b = new_ca();
+    let key = ClientKey::generate().unwrap();
+    let (from_a, _) = issue(&a, &key, IdentityKind::Runner, t(T0 + 10));
+    let (from_b, _) = issue(&b, &key, IdentityKind::Runner, t(T0 + 10));
+    assert!(a.certificate().issued(&from_a.der));
+    assert!(b.certificate().issued(&from_b.der));
+    assert!(!a.certificate().issued(&from_b.der));
+    assert!(!b.certificate().issued(&from_a.der));
+    // Not a certificate at all, or with trailing bytes.
+    assert!(
+        !a.certificate()
+            .issued(&CertificateDer::from(vec![0x30, 0x03, 0x01, 0x01, 0x00]))
+    );
+    let mut padded = from_a.der.as_ref().to_vec();
+    padded.push(0);
+    assert!(!a.certificate().issued(&CertificateDer::from(padded)));
+}
+
+#[test]
+fn ca_issued_refuses_a_forged_signature() {
+    let a = new_ca();
+    let key = ClientKey::generate().unwrap();
+    let (cert, _) = issue(&a, &key, IdentityKind::Runner, t(T0 + 10));
+    // Flip a bit in the signature (the last bytes of the certificate).
+    let mut forged = cert.der.as_ref().to_vec();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    assert!(!a.certificate().issued(&CertificateDer::from(forged)));
+}

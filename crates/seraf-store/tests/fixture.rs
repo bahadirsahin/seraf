@@ -399,6 +399,7 @@ fn the_v3_fixture_unseals_with_verified_access_data() {
         kind: IdentityKind::Runner,
         serial: [0x33; 16],
         not_after: T0 + 30 * 86_400,
+        issuer_fingerprint: seraf_store::ca_certificate_fingerprint(&[0x30, 0x03, 0x01]),
     };
     let principal = store.authenticate(&cert, T0 + 100, peer()).unwrap();
     let ctx = Context {

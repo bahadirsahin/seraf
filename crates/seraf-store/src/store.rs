@@ -741,7 +741,7 @@ impl Store {
             blockers.extend(found);
             let access = match &*self.access.read().unwrap_or_else(PoisonError::into_inner) {
                 AccessState::Ready(snap) => crate::access::plan_access(snap, mk),
-                AccessState::Failed(_) => {
+                AccessState::Failed(..) => {
                     blockers.push(RekeyBlocker::AccessNotVerified);
                     crate::access::AccessPlan::default()
                 }

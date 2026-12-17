@@ -1769,6 +1769,7 @@ dependencies = [
  "secrecy",
  "seraf-auth",
  "seraf-core",
+ "seraf-pki",
  "seraf-store",
  "subtle",
  "tempfile",
