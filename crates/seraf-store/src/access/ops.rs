@@ -845,6 +845,37 @@ impl Store {
         })
     }
 
+    /// Deletes an identity only if the name still belongs to `expected` and the identity has
+    /// no rules and no certificates; tokens go with it. One transaction, so a rollback of a
+    /// just-created identity can never remove another one or one that already has access.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessError::NoSuchIdentity`]; [`AccessError::IdentityInUse`] if the name now maps to
+    /// another identity, or the identity has a rule or a certificate (nothing is deleted).
+    pub fn delete_identity_if(
+        &self,
+        name: &IdentityName,
+        expected: IdentityId,
+    ) -> Result<(), AccessError> {
+        self.container_change(|data, _| {
+            let id = find_identity(data, name)?.id;
+            if id != expected
+                || data.rules.keys().any(|k| k.0 == id)
+                || data.certs.values().any(|c| c.identity_id == id)
+            {
+                return Err(AccessError::IdentityInUse);
+            }
+            data.tokens.retain(|_, t| t.identity_id != id);
+            data.identities.remove(&id);
+            Ok(Ok((
+                (),
+                action::IDENTITY_DELETE,
+                format!("identity {name}"),
+            )))
+        })
+    }
+
     /// Adds a rule, or changes `allow_protected` of an existing one.
     ///
     /// # Errors

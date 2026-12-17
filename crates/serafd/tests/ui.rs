@@ -562,7 +562,7 @@ fn the_runner_adapter_lists_identities_with_their_rules() {
             &Rule::Environment {
                 repository: Pattern::Exact(RepositorySlug::new("web-frontend").unwrap()),
                 environment: Pattern::Exact(EnvironmentName::new("dev").unwrap()),
-                allow_protected: false,
+                allow_protected: true,
             },
         )
         .unwrap();
@@ -606,7 +606,8 @@ fn the_runner_adapter_lists_identities_with_their_rules() {
     assert_eq!(rows[0].scopes.len(), 2);
     assert!(rows[0].scopes.contains(&RunnerScope::Environment(
         "web-frontend".to_owned(),
-        "dev".to_owned()
+        "dev".to_owned(),
+        true
     )));
     assert!(
         rows[0]
@@ -623,4 +624,101 @@ fn the_runner_adapter_lists_identities_with_their_rules() {
 
     store.seal();
     assert_eq!(runners.list().unwrap_err(), RunnerStoreError::Sealed);
+}
+
+#[test]
+fn the_runner_adapter_makes_tokens_and_revokes_like_the_cli() {
+    use seraf_core::IdentityName;
+    use seraf_web::{RunnerKind, RunnerStatus, RunnerStore, RunnerStoreError, TokenFor};
+
+    let store = unsealed_store();
+    let runners =
+        ui::StoreRunners::new(Arc::clone(&store)).with_server_name(Some("seraf.test".to_owned()));
+    let name = IdentityName::new("ci-runner-09").unwrap();
+
+    // A bad lifetime and an unknown identity make nothing.
+    let new = TokenFor::New(name.clone(), RunnerKind::Runner);
+    assert_eq!(
+        runners.issue_token(&new, 30).unwrap_err(),
+        RunnerStoreError::BadTtl
+    );
+    assert_eq!(runners.list().unwrap(), []);
+
+    // No CA yet: nothing is made, the new identity included, and an existing name does not
+    // get a "not found" first.
+    assert_eq!(
+        runners.issue_token(&new, 900).unwrap_err(),
+        RunnerStoreError::NoCa
+    );
+    assert_eq!(
+        runners
+            .issue_token(&TokenFor::Existing(name.clone()), 900)
+            .unwrap_err(),
+        RunnerStoreError::NoCa
+    );
+    assert_eq!(runners.list().unwrap(), []);
+    let (record, key, _) =
+        serafd::ca::generate(serafd::ca::next_id(&store).unwrap(), serafd::ca::now()).unwrap();
+    store.put_ca(&record, &key).unwrap();
+    serafd::ca::refresh(&store);
+
+    // With a CA, an unknown identity is NotFound and nothing is made.
+    assert_eq!(
+        runners
+            .issue_token(&TokenFor::Existing(name.clone()), 900)
+            .unwrap_err(),
+        RunnerStoreError::NotFound
+    );
+    assert_eq!(runners.list().unwrap(), []);
+
+    // A new identity and its token, in one call.
+    let issued = runners.issue_token(&new, 900).unwrap();
+    assert!(issued.created && issued.name == "ci-runner-09");
+    assert!(issued.token.starts_with("seraf_enr_"), "{issued:?}");
+    assert!(issued.pin.starts_with("sha256:"));
+    assert_eq!(issued.server_name, "seraf.test");
+    assert!(!format!("{issued:?}").contains(issued.token.as_str()));
+    let rows = runners.list().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, RunnerStatus::Pending);
+    assert_eq!(rows[0].kind, RunnerKind::Runner);
+    // The same name again is a conflict; an existing identity gets a replacement token.
+    assert_eq!(
+        runners.issue_token(&new, 900).unwrap_err(),
+        RunnerStoreError::Exists
+    );
+    let again = runners
+        .issue_token(&TokenFor::Existing(name.clone()), 3600)
+        .unwrap();
+    assert!(!again.created && again.token.as_str() != issued.token.as_str());
+
+    // The store's entries carry no token; the id is there.
+    for e in store.audit_events(50).unwrap() {
+        assert!(!e.detail.contains(issued.token.as_str()), "{e:?}");
+        assert!(!e.detail.contains(again.token.as_str()), "{e:?}");
+    }
+    assert!(
+        store
+            .audit_events(50)
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "token.create" && e.detail.contains(&again.token_id))
+    );
+
+    // Revoke keeps the identity (and its rules); an unknown name is NotFound.
+    runners.revoke(&name).unwrap();
+    assert_eq!(runners.list().unwrap()[0].status, RunnerStatus::Revoked);
+    assert_eq!(
+        runners
+            .revoke(&IdentityName::new("nobody").unwrap())
+            .unwrap_err(),
+        RunnerStoreError::NotFound
+    );
+
+    store.seal();
+    assert_eq!(
+        runners.issue_token(&new, 900).unwrap_err(),
+        RunnerStoreError::Sealed
+    );
+    assert_eq!(runners.revoke(&name).unwrap_err(), RunnerStoreError::Sealed);
 }

@@ -308,6 +308,110 @@ fn identities_are_created_listed_revoked_and_deleted() {
 }
 
 #[test]
+fn delete_identity_if_removes_only_the_expected_empty_identity() {
+    let store = new_store();
+    let first = store
+        .create_identity(&n("ci-1"), IdentityKind::Runner)
+        .unwrap();
+    // A token goes with it; a match with nothing attached deletes.
+    store
+        .put_enrollment_token(
+            &n("ci-1"),
+            [6; 10],
+            &[1; 32],
+            IdentityKind::Runner,
+            T0,
+            T0 + 900,
+        )
+        .unwrap();
+    store.delete_identity_if(&n("ci-1"), first.id).unwrap();
+    assert_eq!(count(&store, "SELECT count(*) FROM identities"), 0);
+    assert_eq!(count(&store, "SELECT count(*) FROM enrollment_tokens"), 0);
+    assert!(store.verify_access().unwrap().is_ok());
+    assert!(
+        store
+            .audit_events(20)
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "identity.delete")
+    );
+    assert!(matches!(
+        store.delete_identity_if(&n("ci-1"), first.id),
+        Err(AccessError::NoSuchIdentity)
+    ));
+
+    // The name was removed and added again: the old id no longer matches.
+    let second = store
+        .create_identity(&n("ci-1"), IdentityKind::Runner)
+        .unwrap();
+    assert_ne!(first.id, second.id);
+    assert!(matches!(
+        store.delete_identity_if(&n("ci-1"), first.id),
+        Err(AccessError::IdentityInUse)
+    ));
+    assert_eq!(count(&store, "SELECT count(*) FROM identities"), 1);
+
+    // A rule attached: nothing is deleted.
+    store.add_rule(&n("ci-1"), &repo_rule("web")).unwrap();
+    assert!(matches!(
+        store.delete_identity_if(&n("ci-1"), second.id),
+        Err(AccessError::IdentityInUse)
+    ));
+    assert_eq!(count(&store, "SELECT count(*) FROM identities"), 1);
+    assert_eq!(count(&store, "SELECT count(*) FROM access_rules"), 1);
+
+    // A certificate attached: nothing is deleted either.
+    let store = new_store();
+    add_ca(&store, 1, CaState::Active);
+    enroll(&store, "ci-2", IdentityKind::Runner, 5, T0);
+    let ci2 = store
+        .list_identities()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == n("ci-2"))
+        .unwrap();
+    assert!(matches!(
+        store.delete_identity_if(&n("ci-2"), ci2.id),
+        Err(AccessError::IdentityInUse)
+    ));
+    assert_eq!(count(&store, "SELECT count(*) FROM certificates"), 1);
+}
+
+#[test]
+fn delete_identity_if_bumps_the_generation_and_survives_a_reseal() {
+    let store = new_store();
+    let info = store
+        .create_identity(&n("ci-1"), IdentityKind::Runner)
+        .unwrap();
+    // With a pending token, so the reseal also covers the token rows going away.
+    store
+        .put_enrollment_token(
+            &n("ci-1"),
+            [7; 10],
+            &[9; 32],
+            IdentityKind::Runner,
+            T0,
+            T0 + 900,
+        )
+        .unwrap();
+    let before = generation(&store);
+    store.delete_identity_if(&n("ci-1"), info.id).unwrap();
+    assert_eq!(generation(&store), before + 1);
+    store.seal();
+    store.unseal(&pass()).unwrap();
+    assert!(store.verify_access().unwrap().is_ok());
+    assert_eq!(generation(&store), before + 1);
+    // A refusal changes nothing, not even the generation.
+    let again = store
+        .create_identity(&n("ci-1"), IdentityKind::Runner)
+        .unwrap();
+    let g = generation(&store);
+    assert!(store.delete_identity_if(&n("ci-1"), info.id).is_err());
+    assert_eq!(generation(&store), g);
+    assert!(store.delete_identity_if(&n("ci-1"), again.id).is_ok());
+}
+
+#[test]
 fn the_first_change_writes_generation_one_and_each_change_adds_one() {
     let store = new_store();
     assert_eq!(generation(&store), 0);
@@ -2719,6 +2823,7 @@ fn every_error_says_what_to_do_next_and_never_why_a_context_was_refused() {
         AccessError::EnrollmentRefused(TokenRefusal::WrongSecret),
         AccessError::NoSuchIdentity,
         AccessError::IdentityExists,
+        AccessError::IdentityInUse,
         AccessError::CaExists,
         AccessError::GenerationMismatch { current: 3 },
         AccessError::FingerprintMismatch,

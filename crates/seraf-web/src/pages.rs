@@ -11,26 +11,31 @@ use axum::extract::{Extension as Ex, Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use seraf_auth::audit::{Actor as AuditActor, AuditOutcome, AuditRecord, Detail, action};
 use seraf_auth::password::PasswordPolicyError;
 use seraf_auth::permission::{Permission, allows};
 use seraf_auth::{
     AuthError, Authed, Issued, LoginForm, RecoveryLoginForm, Role, SessionEnd, Stage,
 };
-use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
+use seraf_core::{EnvironmentName, IdentityName, RepositorySlug, SecretValue, VariableName};
 use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
 
 use crate::assets;
 use crate::cookie;
 use crate::guard::{ReqInfo, Sess, stage_path};
-use crate::runners::{RunnerScope, RunnerStoreError, short_serial};
+use crate::runners::{
+    RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStoreError, TTL_CHOICES, TokenFor,
+    short_serial,
+};
 use crate::state::AppState;
 use crate::time::{fmt_date, fmt_ts, parse_date};
 use crate::vars::{SecuredChoice, StoreStatus, TargetRef, VarStoreError, VariableRow};
 use crate::views::{
     Account, AccountCodes, Audit, AuditRow, Base, Chrome, Confirmation, DeleteConfirm, ErrorPage,
-    Errors, Link, Login, LoginRecovery, Notice, Opt, RunnerView, Runners, ScopeOpt, Sealed,
-    SetupCodes, SetupPassword, SetupTotp, Tab, UserBar, VarRow, VariableEdit, Variables,
+    Errors, Link, Login, LoginRecovery, NameOpt, Notice, Opt, RunnerRevokeConfirm, RunnerTokenForm,
+    RunnerTokenShown, RunnerView, Runners, ScopeOpt, Sealed, SetupCodes, SetupPassword, SetupTotp,
+    Tab, UserBar, VarRow, VariableEdit, Variables,
 };
 
 // ---- response helpers -------------------------------------------------------
@@ -438,6 +443,9 @@ pub fn routes() -> Router<AppState> {
         .route("/account/sessions/revoke-others", post(account_revoke))
         .route("/audit", get(audit_get))
         .route("/runners", get(runners_get))
+        .route("/runners/tokens/new", get(token_new_get))
+        .route("/runners/tokens", post(token_create_post))
+        .route("/runners/revoke", get(revoke_get).post(revoke_post))
 }
 
 /// The paths of [`routes`], for the test that every route has an access entry.
@@ -466,6 +474,9 @@ pub const PATHS: &[&str] = &[
     "/account/sessions/revoke-others",
     "/audit",
     "/runners",
+    "/runners/tokens/new",
+    "/runners/tokens",
+    "/runners/revoke",
 ];
 
 pub async fn not_found(Ex(info): Ex<ReqInfo>, Ex(sess): Ex<Sess>) -> Response {
@@ -1808,21 +1819,41 @@ async fn audit_get(
     ))
 }
 
+#[derive(Deserialize, Default)]
+struct RunnersQuery {
+    /// `revoked`, with `name`: set by the redirect after a revoke.
+    done: Option<String>,
+    name: Option<String>,
+}
+
+fn runner_error(e: RunnerStoreError, cx: &ErrCtx) -> Response {
+    match e {
+        RunnerStoreError::Sealed => sealed_page(StoreStatus::Sealed),
+        _ => internal(&ErrCtx {
+            htmx: cx.htmx,
+            authed: cx.authed.clone(),
+            in_shell: cx.in_shell,
+        }),
+    }
+}
+
+async fn list_runners(st: &AppState, cx: &ErrCtx) -> Result<Vec<RunnerRow>, Response> {
+    let runners = st.runners.clone();
+    blocking(move || runners.list())
+        .await?
+        .map_err(|e| runner_error(e, cx))
+}
+
 async fn runners_get(
     State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
     Ex(sess): Ex<Sess>,
+    Query(q): Query<RunnersQuery>,
 ) -> Result<Response, Response> {
     let a = need(&sess, &info)?;
     let cx = cx_of(&info, &sess);
-    let runners = st.runners.clone();
-    let list = blocking(move || runners.list()).await?.map_err(|e| {
-        if e == RunnerStoreError::Sealed {
-            sealed_page(StoreStatus::Sealed)
-        } else {
-            internal(&cx)
-        }
-    })?;
+    let list = list_runners(&st, &cx).await?;
+    let can_write = allows(a.user.role, Permission::RunnersWrite);
     let rows = list
         .iter()
         .map(|r| RunnerView {
@@ -1834,12 +1865,371 @@ async fn runners_get(
             last_seen: r.last_seen_at.map(fmt_ts),
             status: r.status.label(),
             unverified: !r.verified,
+            token_href: format!("/runners/tokens/new?name={}", r.name),
+            revoke_href: (r.status != RunnerStatus::Revoked)
+                .then(|| format!("/runners/revoke?name={}", r.name)),
         })
         .collect();
     Ok(page(
         StatusCode::OK,
         app_chrome(&a, "Runners", "runners"),
-        &Runners { rows },
+        &Runners {
+            done: runner_confirmation(&q),
+            can_write,
+            rows,
+        },
+    ))
+}
+
+/// The panel after a revoke. The name is checked, never shown raw.
+fn runner_confirmation(q: &RunnersQuery) -> Option<Confirmation> {
+    if q.done.as_deref()? != "revoked" {
+        return None;
+    }
+    let name = IdentityName::new(q.name.as_deref()?).ok()?;
+    Some(Confirmation {
+        title: format!("{name} revoked"),
+        body: "Its certificates stopped working. It can enroll again with a new token; its rules are kept.",
+        link: None,
+    })
+}
+
+fn kind_opts(selected: &str) -> Vec<ScopeOpt> {
+    [("runner", "Runner"), ("personal", "Personal")]
+        .into_iter()
+        .map(|(value, label)| ScopeOpt {
+            value,
+            label,
+            selected: value == selected,
+        })
+        .collect()
+}
+
+fn ttl_opts(selected: u32) -> Vec<ScopeOpt> {
+    const VALUES: [&str; 4] = ["900", "1800", "3600", "86400"];
+    TTL_CHOICES
+        .iter()
+        .zip(VALUES)
+        .map(|((secs, label), value)| ScopeOpt {
+            value,
+            label,
+            selected: *secs == selected,
+        })
+        .collect()
+}
+
+fn name_opts(list: &[RunnerRow], selected: &str) -> Vec<NameOpt> {
+    list.iter()
+        .map(|r| NameOpt {
+            value: r.name.clone(),
+            label: match r.status {
+                RunnerStatus::Active => r.name.clone(),
+                other => format!("{} ({})", r.name, other.label()),
+            },
+            selected: r.name == selected,
+        })
+        .collect()
+}
+
+#[derive(Deserialize, Default)]
+struct TokenNewQuery {
+    name: Option<String>,
+}
+
+async fn token_new_get(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+    Query(q): Query<TokenNewQuery>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let list = list_runners(&st, &cx).await?;
+    let wanted = q.name.unwrap_or_default();
+    let preselected = list.iter().any(|r| r.name == wanted);
+    Ok(page(
+        StatusCode::OK,
+        app_chrome(&a, "New enrollment token", "runners"),
+        &RunnerTokenForm {
+            errors: Errors::default(),
+            for_new: list.is_empty(),
+            names: name_opts(&list, if preselected { &wanted } else { "" }),
+            new_name: String::new(),
+            kinds: kind_opts("runner"),
+            ttls: ttl_opts(900),
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct TokenBody {
+    #[serde(default, rename = "for")]
+    target: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    new_name: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    ttl: String,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn token_create_post(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+    Form(f): Form<TokenBody>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let list = list_runners(&st, &cx).await?;
+    let for_new = f.target == "new";
+    let ttl_secs = f.ttl.parse::<u32>().ok();
+    let again = |field: &'static str, message: &str| {
+        fragment(
+            StatusCode::OK,
+            &RunnerTokenForm {
+                errors: Errors::one(field, message),
+                for_new,
+                names: name_opts(&list, &f.name),
+                new_name: f.new_name.clone(),
+                kinds: kind_opts(&f.kind),
+                ttls: ttl_opts(ttl_secs.unwrap_or(900)),
+            },
+        )
+    };
+    let who = match f.target.as_str() {
+        "existing" => match IdentityName::new(&f.name) {
+            Ok(n) if list.iter().any(|r| r.name == n.as_str()) => TokenFor::Existing(n),
+            _ => return Ok(again("n1", "Choose an identity from the list.")),
+        },
+        "new" => {
+            let Ok(name) = IdentityName::new(f.new_name.trim()) else {
+                return Ok(again(
+                    "n2",
+                    "That name is not valid. Use 1 to 64 characters: letters, digits, \".\", \"_\" and \"-\".",
+                ));
+            };
+            let kind = match f.kind.as_str() {
+                "runner" => RunnerKind::Runner,
+                "personal" => RunnerKind::Personal,
+                _ => return Ok(again("k", "Choose runner or personal.")),
+            };
+            if list.iter().any(|r| r.name == name.as_str()) {
+                return Ok(again(
+                    "n2",
+                    "An identity with this name already exists. Choose another name, or pick it as an existing identity.",
+                ));
+            }
+            TokenFor::New(name, kind)
+        }
+        _ => return Ok(again("fe", "Choose an existing identity or a new one.")),
+    };
+    let Some((ttl, valid_for)) = ttl_secs.and_then(|t| TTL_CHOICES.iter().find(|(s, _)| *s == t))
+    else {
+        return Ok(again("t", "Choose how long the token is valid."));
+    };
+    let (ttl, valid_for) = (*ttl, *valid_for);
+    let runners = st.runners.clone();
+    let who2 = who.clone();
+    let issued = match blocking(move || runners.issue_token(&who2, ttl)).await? {
+        Ok(i) => i,
+        Err(RunnerStoreError::NotFound) => {
+            return Ok(again(
+                "n1",
+                "That identity no longer exists. Choose another.",
+            ));
+        }
+        Err(RunnerStoreError::Exists) => {
+            return Ok(again(
+                "n2",
+                "An identity with this name already exists. Choose another name, or pick it as an existing identity.",
+            ));
+        }
+        Err(RunnerStoreError::NoCa) => {
+            return Ok(error_response(
+                StatusCode::CONFLICT,
+                &cx,
+                "No certificate authority yet",
+                Notice::with_cmd(
+                    "The server cannot make enrollment tokens before it has a certificate authority. Run",
+                    "serafd ca init",
+                    " on the host, then try again.",
+                ),
+                Some(Link {
+                    href: "/runners".to_owned(),
+                    label: "Back to Runners",
+                }),
+            ));
+        }
+        Err(RunnerStoreError::BadTtl) => {
+            return Ok(again("t", "Choose how long the token is valid."));
+        }
+        Err(e @ (RunnerStoreError::NewIdentityRemoved | RunnerStoreError::NewIdentityLeft)) => {
+            // A rollback, or an identity this request made that could not be removed: both
+            // are failures of the create, by the user who asked. Never the token.
+            if let TokenFor::New(name, kind) = &who {
+                let action = if e == RunnerStoreError::NewIdentityRemoved {
+                    action::RUNNER_CREATE_ROLLBACK
+                } else {
+                    action::RUNNER_CREATE
+                };
+                audit_ui_as(
+                    &st,
+                    &info,
+                    &a,
+                    action,
+                    AuditOutcome::Error,
+                    Detail::new()
+                        .kv("identity", name.as_str())
+                        .kv("kind", kind.label()),
+                )
+                .await;
+            }
+            return Err(runner_error(RunnerStoreError::Unavailable, &cx));
+        }
+        Err(e) => return Err(runner_error(e, &cx)),
+    };
+    // The store's own entries say `container`; these say who asked. The token is never in them.
+    if issued.created
+        && let TokenFor::New(_, kind) = &who
+    {
+        audit_ui(
+            &st,
+            &info,
+            &a,
+            action::RUNNER_CREATE,
+            Detail::new()
+                .kv("identity", &issued.name)
+                .kv("kind", kind.label()),
+        )
+        .await;
+    }
+    audit_ui(
+        &st,
+        &info,
+        &a,
+        action::RUNNER_TOKEN,
+        Detail::new()
+            .kv("identity", &issued.name)
+            .kv("token", &issued.token_id)
+            .num("ttl", u64::from(ttl)),
+    )
+    .await;
+    let mut r = fragment(
+        StatusCode::OK,
+        &RunnerTokenShown {
+            name: issued.name.clone(),
+            token: issued.token,
+            expires: fmt_ts(issued.expires_at),
+            valid_for,
+            server: if issued.server_name.is_empty() {
+                "<server>".to_owned()
+            } else {
+                issued.server_name.clone()
+            },
+            pin: issued.pin.clone(),
+        },
+    );
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
+}
+
+async fn audit_ui(st: &AppState, info: &ReqInfo, a: &Authed, action: &'static str, detail: Detail) {
+    audit_ui_as(st, info, a, action, AuditOutcome::Success, detail).await;
+}
+
+async fn audit_ui_as(
+    st: &AppState,
+    info: &ReqInfo,
+    a: &Authed,
+    action: &'static str,
+    outcome: AuditOutcome,
+    detail: Detail,
+) {
+    let rec = AuditRecord {
+        at: st.clock.now(),
+        actor: AuditActor::User(a.user.username.clone()),
+        action,
+        outcome,
+        detail: detail
+            .peer(info.ctx.peer_uid)
+            .session(&a.session.id)
+            .build(),
+    };
+    let sink = st.audit.clone();
+    let _ = blocking(move || sink.record(&rec)).await;
+}
+
+#[derive(Deserialize, Default)]
+struct RevokeQuery {
+    name: Option<String>,
+}
+
+async fn revoke_get(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+    Query(q): Query<RevokeQuery>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let list = list_runners(&st, &cx).await?;
+    let name = q.name.unwrap_or_default();
+    // Only an identity that can be revoked gets the page.
+    match list
+        .iter()
+        .find(|r| r.name == name && r.status != RunnerStatus::Revoked)
+    {
+        Some(r) => Ok(page(
+            StatusCode::OK,
+            app_chrome(&a, "Revoke runner", "runners"),
+            &RunnerRevokeConfirm {
+                name: r.name.clone(),
+            },
+        )),
+        None => Ok(redirect(info.htmx, "/runners")),
+    }
+}
+
+#[derive(Deserialize)]
+struct RevokeBody {
+    #[serde(default)]
+    name: String,
+}
+
+async fn revoke_post(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+    Form(f): Form<RevokeBody>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let Ok(name) = IdentityName::new(&f.name) else {
+        return Ok(redirect(true, "/runners"));
+    };
+    let runners = st.runners.clone();
+    let n2 = name.clone();
+    match blocking(move || runners.revoke(&n2)).await? {
+        Ok(()) => {}
+        Err(RunnerStoreError::NotFound) => return Ok(redirect(true, "/runners")),
+        Err(e) => return Err(runner_error(e, &cx)),
+    }
+    audit_ui(
+        &st,
+        &info,
+        &a,
+        action::RUNNER_REVOKE,
+        Detail::new().kv("identity", name.as_str()),
+    )
+    .await;
+    Ok(redirect(
+        true,
+        &format!("/runners?done=revoked&name={name}"),
     ))
 }
 

@@ -512,6 +512,11 @@ pub enum AccessError {
     /// An identity with this name exists.
     #[error("the identity already exists: choose another name, or see `serafd identity ls`")]
     IdentityExists,
+    /// The identity is not the one expected, or it has rules or certificates.
+    #[error(
+        "the identity changed or is in use, so it was not deleted: see `serafd identity ls` and `serafd rule ls`"
+    )]
+    IdentityInUse,
     /// A CA with this number, or another active CA, exists.
     #[error("a CA already exists: nothing to do, or see `serafd ca show`")]
     CaExists,
@@ -561,6 +566,7 @@ impl fmt::Debug for AccessError {
             Self::EnrollmentRefused(_) => f.write_str("EnrollmentRefused"),
             Self::NoSuchIdentity => f.write_str("NoSuchIdentity"),
             Self::IdentityExists => f.write_str("IdentityExists"),
+            Self::IdentityInUse => f.write_str("IdentityInUse"),
             Self::CaExists => f.write_str("CaExists"),
             Self::GenerationMismatch { current } => f
                 .debug_struct("GenerationMismatch")

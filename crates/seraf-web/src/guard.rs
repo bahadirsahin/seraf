@@ -124,6 +124,26 @@ pub const ACCESS: &[(&str, &str, Access)] = &[
     ),
     ("/audit", "GET", Access::Perm(Permission::AuditRead)),
     ("/runners", "GET", Access::Perm(Permission::RunnersRead)),
+    (
+        "/runners/tokens/new",
+        "GET",
+        Access::Perm(Permission::RunnersWrite),
+    ),
+    (
+        "/runners/tokens",
+        "POST",
+        Access::Perm(Permission::RunnersWrite),
+    ),
+    (
+        "/runners/revoke",
+        "GET",
+        Access::Perm(Permission::RunnersWrite),
+    ),
+    (
+        "/runners/revoke",
+        "POST",
+        Access::Perm(Permission::RunnersWrite),
+    ),
 ];
 
 /// HEAD is answered like GET.

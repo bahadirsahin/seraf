@@ -274,7 +274,9 @@ fn ui_prepare(args: &ServeArgs, store: &Arc<Store>) -> Result<UiPrepared, ServeE
              this namespace: allow the tunnel account's own uid instead"
         )));
     }
-    let cfg = UiConfig::new(&args.ui_allow_uid);
+    let mut cfg = UiConfig::new(&args.ui_allow_uid);
+    // The `seraf enroll` line on the token page names the same server as `token create`.
+    cfg.server_name = args.server_name.first().map(|n| n.as_str().to_owned());
     let accounts = ui::build_accounts(store, &cfg)?;
     if socket::userns_remapped() {
         if !args.ui_allow_uid.is_empty() {

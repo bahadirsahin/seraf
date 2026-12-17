@@ -109,6 +109,15 @@ pub mod action {
     pub const VARIABLE_SET: &str = "variable.set";
     /// A variable was deleted.
     pub const VARIABLE_DELETE: &str = "variable.delete";
+    /// An operator created an identity in the UI. The store's own entry says `container`.
+    pub const RUNNER_CREATE: &str = "ui.runner.create";
+    /// The token step of a new runner failed in the UI, so the identity that request had
+    /// just created was removed again. The store's own entry says `container`.
+    pub const RUNNER_CREATE_ROLLBACK: &str = "ui.runner.create.rollback";
+    /// An operator created an enrollment token in the UI (its id, never the token).
+    pub const RUNNER_TOKEN: &str = "ui.runner.token";
+    /// An operator revoked an identity in the UI.
+    pub const RUNNER_REVOKE: &str = "ui.runner.revoke";
     /// A repository was created.
     pub const REPOSITORY_CREATE: &str = "repository.create";
     /// An environment was created.

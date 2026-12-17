@@ -123,3 +123,8 @@ th.act{text-align:right;padding-right:var(--space-0)}
 .htmx-indicator{opacity:0}
 .htmx-request .htmx-indicator,.htmx-request.htmx-indicator{opacity:1}
 .user a.account{color:var(--muted)}
+fieldset{border:0;margin:0 0 var(--space-24);padding:0;min-width:0}
+legend{font-weight:var(--weight-semibold,600);font-size:var(--text-15);line-height:var(--leading-15);padding:0;margin-bottom:var(--space-8)}
+fieldset .check{margin-bottom:var(--space-8)}
+fieldset .field,fieldset .row{margin-left:var(--space-24)}
+#runners td.act .btn+.btn{margin-left:var(--space-8)}

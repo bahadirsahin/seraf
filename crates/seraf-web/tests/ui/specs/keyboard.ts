@@ -10,6 +10,11 @@ async function domOrder(page: Page): Promise<string[]> {
       `${e.tagName.toLowerCase()}#${e.id}|${e.getAttribute('name') ?? ''}|${(e.textContent ?? '').trim().slice(0, 30)}|${e.getAttribute('href') ?? ''}`;
     return [...document.querySelectorAll(sel)]
       .filter((e) => (e as HTMLElement).getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden')
+      // A radio group is one Tab stop (its checked button); the arrow keys move inside it.
+      .filter((e) => {
+        const r = e as HTMLInputElement;
+        return !(r.type === 'radio' && !r.checked && r.form?.querySelector(`input[type=radio][name="${r.name}"]:checked`));
+      })
       .map(d);
   }, FOCUSABLE);
 }

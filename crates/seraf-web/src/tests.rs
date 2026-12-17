@@ -1457,7 +1457,8 @@ async fn runners_page_lists_identities_for_admins() {
     let mut alice = runner("alice-laptop", Some("7d10aabbccddeeff00e8b3"));
     alice.kind = RunnerKind::Personal;
     alice.scopes = vec![
-        RunnerScope::Environment("web-frontend".to_owned(), "dev".to_owned()),
+        RunnerScope::Environment("web-frontend".to_owned(), "dev".to_owned(), false),
+        RunnerScope::Environment("web-frontend".to_owned(), "prod".to_owned(), true),
         RunnerScope::Repository("docs".to_owned()),
     ];
     let mut pending = runner("ci-runner-02", None);
@@ -1483,7 +1484,10 @@ async fn runners_page_lists_identities_for_admins() {
     assert!(r.body.contains(">abcd<"), "short serials are whole");
     assert!(r.body.contains("title=\"Certificate serial\""));
     assert!(r.body.contains(">Global<"));
-    assert!(r.body.contains("web-frontend / dev, docs"));
+    assert!(
+        r.body
+            .contains("web-frontend / dev, web-frontend / prod (protected), docs")
+    );
     assert!(!r.body.contains("revoked"));
     assert!(r.body.contains("No rules"));
     assert!(r.body.contains("personal"));
@@ -1496,8 +1500,16 @@ async fn runners_page_lists_identities_for_admins() {
     // The pending row has em dashes for the certificate, expiry and last seen.
     assert!(r.body.matches("&mdash;").count() >= 3);
     // Read only: no forms, no enrollment button, no M2 tag or notice.
-    assert!(!r.body.contains("<form method=\"post\" action=\"/runners"));
-    assert!(!r.body.contains("New enrollment token"));
+    // Actions: a new token for every row, revoke except on revoked ones; no M2 tag.
+    assert!(r.body.contains("New enrollment token"));
+    assert!(
+        r.body
+            .contains("href=\"/runners/tokens/new?name=alice-laptop\"")
+    );
+    assert!(
+        r.body
+            .contains("href=\"/runners/revoke?name=alice-laptop\"")
+    );
     assert!(!r.body.contains("M2"));
 }
 
@@ -1510,6 +1522,8 @@ async fn runners_page_shows_a_revoked_runner() {
     let mut c = onboard(&env, "run", Role::Admin).await;
     let r = c.get(&env, "/runners").await;
     assert!(r.body.contains(">revoked<"), "{}", r.body);
+    assert!(r.body.contains("/runners/tokens/new?name=build-eu-02"));
+    assert!(!r.body.contains("/runners/revoke?name=build-eu-02"));
 }
 
 #[tokio::test]
@@ -1534,6 +1548,412 @@ async fn runners_page_is_for_admins_only() {
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{role:?}");
         assert!(!r.body.contains("ci-runner-01"));
     }
+}
+
+const REVOKED_TITLE: &str = "ci-runner-01 revoked";
+
+fn audit_has(env: &Env, action: &str, user: &str, needle: &str) -> bool {
+    env.audit.records().iter().any(|r| {
+        r.action == action
+            && r.actor.to_string() == format!("user:{user}")
+            && r.detail.contains(needle)
+    })
+}
+
+#[tokio::test]
+async fn token_form_lists_identities_and_preselects() {
+    let env = Env::new();
+    let mut gone = runner("build-eu-02", None);
+    gone.status = RunnerStatus::Revoked;
+    env.runners.set(vec![runner("ci-runner-01", None), gone]);
+    let mut c = onboard(&env, "adm", Role::Admin).await;
+    let r = c.get(&env, "/runners/tokens/new?name=build-eu-02").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("action=\"/runners/tokens\""));
+    assert!(
+        r.body
+            .contains("<option value=\"build-eu-02\" selected>build-eu-02 (revoked)</option>")
+    );
+    assert!(
+        r.body
+            .contains("<option value=\"900\" selected>15 minutes</option>")
+    );
+    assert!(r.body.contains("value=\"existing\" checked"));
+    // Nobody to choose from: the form starts on a new identity.
+    let env2 = Env::new();
+    let mut c2 = onboard(&env2, "adm", Role::Admin).await;
+    let r = c2.get(&env2, "/runners/tokens/new").await;
+    assert!(r.body.contains("value=\"new\" checked"));
+}
+
+#[tokio::test]
+async fn a_token_for_an_existing_identity_is_shown_once_and_audited() {
+    let env = Env::new();
+    env.runners.set(vec![runner("ci-runner-01", None)]);
+    let mut c = onboard(&env, "adm", Role::Admin).await;
+    c.get(&env, "/runners/tokens/new").await;
+    let r = c
+        .post(
+            &env,
+            "/runners/tokens",
+            &[
+                ("for", "existing"),
+                ("name", "ci-runner-01"),
+                ("ttl", "1800"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.target().is_none(), "the token is never in a redirect");
+    assert!(r.body.contains(crate::FAKE_TOKEN));
+    assert!(r.body.contains("Enrollment token for ci-runner-01"));
+    assert!(r.body.contains("It is shown once."));
+    assert!(
+        r.body.contains("2023-11-14T22:43:30Z (30 minutes)"),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains(
+        "seraf enroll --server seraf.example.internal:8443 --ca-pin sha256:9c1e4b00d07f"
+    ));
+    assert!(r.body.contains("href=\"/runners\""));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(env.runners.log(), ["issue:ci-runner-01:existing:1800"]);
+    assert!(audit_has(
+        &env,
+        "ui.runner.token",
+        "adm",
+        "identity=ci-runner-01"
+    ));
+    assert!(audit_has(&env, "ui.runner.token", "adm", "ttl=1800"));
+    assert!(
+        !env.audit
+            .records()
+            .iter()
+            .any(|x| x.action == "ui.runner.create")
+    );
+    // The token is in no audit record and not in the list page.
+    for rec in env.audit.records() {
+        assert!(!rec.detail.contains(crate::FAKE_TOKEN));
+    }
+    let list = c.get(&env, "/runners").await;
+    assert!(!list.body.contains(crate::FAKE_TOKEN));
+}
+
+#[tokio::test]
+async fn a_token_for_a_new_identity_makes_it_first() {
+    let env = Env::new();
+    let mut c = onboard(&env, "adm", Role::Admin).await;
+    c.get(&env, "/runners/tokens/new").await;
+    let r = c
+        .post(
+            &env,
+            "/runners/tokens",
+            &[
+                ("for", "new"),
+                ("new_name", "alice-laptop"),
+                ("kind", "personal"),
+                ("ttl", "900"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Enrollment token for alice-laptop"));
+    assert_eq!(env.runners.log(), ["issue:alice-laptop:new:900"]);
+    assert!(audit_has(
+        &env,
+        "ui.runner.create",
+        "adm",
+        "identity=alice-laptop"
+    ));
+    assert!(audit_has(&env, "ui.runner.create", "adm", "kind=personal"));
+    assert!(audit_has(
+        &env,
+        "ui.runner.token",
+        "adm",
+        "token=00000000000000000042"
+    ));
+    let list = c.get(&env, "/runners").await;
+    assert!(list.body.contains("alice-laptop") && list.body.contains("personal"));
+}
+
+#[tokio::test]
+async fn token_form_errors_name_the_field_and_make_nothing() {
+    let env = Env::new();
+    env.runners.set(vec![runner("ci-runner-01", None)]);
+    let mut c = onboard(&env, "adm", Role::Admin).await;
+    c.get(&env, "/runners/tokens/new").await;
+    let cases: [(&[(&str, &str)], &str); 8] = [
+        (&[("ttl", "900")], "#fe"),
+        (
+            &[("for", "existing"), ("name", "nobody"), ("ttl", "900")],
+            "#n1",
+        ),
+        (
+            &[("for", "existing"), ("name", "../x"), ("ttl", "900")],
+            "#n1",
+        ),
+        (
+            &[
+                ("for", "new"),
+                ("new_name", "bad name!"),
+                ("kind", "runner"),
+                ("ttl", "900"),
+            ],
+            "#n2",
+        ),
+        (
+            &[
+                ("for", "new"),
+                ("new_name", "ci-runner-01"),
+                ("kind", "runner"),
+                ("ttl", "900"),
+            ],
+            "#n2",
+        ),
+        (
+            &[
+                ("for", "new"),
+                ("new_name", "ok-name"),
+                ("kind", "admin"),
+                ("ttl", "900"),
+            ],
+            "#k",
+        ),
+        (
+            &[("for", "existing"), ("name", "ci-runner-01"), ("ttl", "60")],
+            "#t",
+        ),
+        (
+            &[
+                ("for", "existing"),
+                ("name", "ci-runner-01"),
+                ("ttl", "soon"),
+            ],
+            "#t",
+        ),
+    ];
+    for (fields, anchor) in cases {
+        let r = c.post(&env, "/runners/tokens", fields).await;
+        assert_eq!(r.status, StatusCode::OK, "{fields:?}");
+        assert!(r.body.contains("There is a problem"), "{fields:?}");
+        assert!(
+            r.body.contains(&format!("href=\"{anchor}\"")),
+            "{fields:?}: {}",
+            r.body
+        );
+        assert!(!r.body.contains(crate::FAKE_TOKEN));
+    }
+    assert!(env.runners.log().is_empty());
+    assert!(
+        !env.audit
+            .records()
+            .iter()
+            .any(|x| x.action.starts_with("ui.runner"))
+    );
+}
+
+#[tokio::test]
+async fn a_missing_ca_says_what_to_run() {
+    let env = Env::new();
+    env.runners.set(vec![runner("ci-runner-01", None)]);
+    let mut c = onboard(&env, "adm", Role::Admin).await;
+    c.get(&env, "/runners/tokens/new").await;
+    env.runners.set_issue_error(Some(RunnerStoreError::NoCa));
+    let r = c
+        .post(
+            &env,
+            "/runners/tokens",
+            &[
+                ("for", "existing"),
+                ("name", "ci-runner-01"),
+                ("ttl", "900"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(r.body.contains("serafd ca init"));
+}
+
+#[tokio::test]
+async fn a_removed_new_identity_is_audited_with_who_asked() {
+    let env = Env::new();
+    let mut c = onboard(&env, "adm", Role::Admin).await;
+    c.get(&env, "/runners/tokens/new").await;
+    env.runners
+        .set_issue_error(Some(RunnerStoreError::NewIdentityRemoved));
+    let r = c
+        .post(
+            &env,
+            "/runners/tokens",
+            &[
+                ("for", "new"),
+                ("new_name", "alice-laptop"),
+                ("kind", "personal"),
+                ("ttl", "900"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!r.body.contains(crate::FAKE_TOKEN));
+    assert!(audit_has(
+        &env,
+        "ui.runner.create.rollback",
+        "adm",
+        "identity=alice-laptop"
+    ));
+    assert!(
+        env.audit
+            .records()
+            .iter()
+            .any(|x| x.action == "ui.runner.create.rollback" && x.outcome == AuditOutcome::Error)
+    );
+    assert!(
+        !env.audit
+            .records()
+            .iter()
+            .any(|x| x.action == "ui.runner.create" || x.action == "ui.runner.token")
+    );
+}
+
+#[tokio::test]
+async fn a_new_identity_left_behind_is_audited_as_a_failed_create() {
+    let env = Env::new();
+    let mut c = onboard(&env, "adm", Role::Admin).await;
+    c.get(&env, "/runners/tokens/new").await;
+    env.runners
+        .set_issue_error(Some(RunnerStoreError::NewIdentityLeft));
+    let r = c
+        .post(
+            &env,
+            "/runners/tokens",
+            &[
+                ("for", "new"),
+                ("new_name", "alice-laptop"),
+                ("kind", "personal"),
+                ("ttl", "900"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!r.body.contains(crate::FAKE_TOKEN));
+    let recs = env.audit.records();
+    let create = recs
+        .iter()
+        .find(|x| x.action == "ui.runner.create")
+        .expect("a create row");
+    assert_eq!(create.outcome, AuditOutcome::Error);
+    assert!(create.detail.contains("identity=alice-laptop"));
+    assert!(!recs.iter().any(|x| x.action == "ui.runner.token"));
+}
+
+#[tokio::test]
+async fn revoke_confirms_then_revokes_and_shows_a_notice() {
+    let env = Env::new();
+    let mut gone = runner("build-eu-02", None);
+    gone.status = RunnerStatus::Revoked;
+    env.runners.set(vec![runner("ci-runner-01", None), gone]);
+    let mut c = onboard(&env, "adm", Role::Admin).await;
+    let r = c.get(&env, "/runners/revoke?name=ci-runner-01").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Revoke ci-runner-01?"));
+    assert!(r.body.contains("action=\"/runners/revoke\""));
+    assert!(r.body.contains("name=\"name\" value=\"ci-runner-01\""));
+    // Unknown and already revoked identities go back to the list.
+    for n in ["nobody", "build-eu-02", ""] {
+        let r = c.get(&env, &format!("/runners/revoke?name={n}")).await;
+        assert_eq!(r.target(), Some("/runners"), "{n}");
+    }
+    let r = c
+        .post(&env, "/runners/revoke", &[("name", "ci-runner-01")])
+        .await;
+    assert_eq!(r.target(), Some("/runners?done=revoked&name=ci-runner-01"));
+    assert_eq!(env.runners.log(), ["revoke:ci-runner-01"]);
+    assert!(audit_has(
+        &env,
+        "ui.runner.revoke",
+        "adm",
+        "identity=ci-runner-01"
+    ));
+    let r = c.get(&env, r.target().unwrap()).await;
+    assert!(r.body.contains(REVOKED_TITLE));
+    assert!(r.body.contains("its rules are kept"));
+    assert!(!r.body.contains("/runners/revoke?name=ci-runner-01"));
+    // The notice shows a valid name only, never raw text.
+    let r = c.get(&env, "/runners?done=revoked&name=%3Cscript%3E").await;
+    assert!(!r.body.contains("revoked</h2>") && !r.body.contains("<script>"));
+    // An unknown name in the form changes nothing.
+    let r = c.post(&env, "/runners/revoke", &[("name", "nobody")]).await;
+    assert_eq!(r.target(), Some("/runners"));
+    assert_eq!(env.runners.log().len(), 1);
+}
+
+#[tokio::test]
+async fn runner_writes_are_for_admins_and_need_a_csrf_token() {
+    let env = Env::new();
+    env.runners.set(vec![runner("ci-runner-01", None)]);
+    let before = env.audit.records().len();
+    for (name, role) in [("rv", Role::Viewer), ("re", Role::Editor)] {
+        let mut c = onboard(&env, name, role).await;
+        for path in ["/runners/tokens/new", "/runners/revoke?name=ci-runner-01"] {
+            assert_eq!(
+                c.get(&env, path).await.status,
+                StatusCode::FORBIDDEN,
+                "{role:?} {path}"
+            );
+        }
+        let r = c
+            .post(
+                &env,
+                "/runners/tokens",
+                &[
+                    ("for", "existing"),
+                    ("name", "ci-runner-01"),
+                    ("ttl", "900"),
+                ],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{role:?}");
+        assert!(!r.body.contains(crate::FAKE_TOKEN));
+        let r = c
+            .post(&env, "/runners/revoke", &[("name", "ci-runner-01")])
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{role:?}");
+    }
+    assert!(env.runners.log().is_empty());
+    let a = onboard(&env, "adm", Role::Admin).await;
+    let b = onboard(&env, "adm2", Role::Admin).await;
+    for path in ["/runners/tokens", "/runners/revoke"] {
+        let body = form(&[
+            ("for", "existing"),
+            ("name", "ci-runner-01"),
+            ("ttl", "900"),
+        ]);
+        for token in [
+            None,
+            Some("wrong".to_owned()),
+            Some(b.csrf.clone().unwrap()),
+        ] {
+            let r = env
+                .send(post(
+                    path,
+                    a.cookie.as_deref(),
+                    token.as_deref(),
+                    body.clone(),
+                ))
+                .await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+            assert!(r.body.contains(FORM_EXPIRED));
+        }
+    }
+    assert!(env.runners.log().is_empty());
+    assert!(
+        !env.audit
+            .records()
+            .iter()
+            .skip(before)
+            .any(|x| x.action.starts_with("ui.runner"))
+    );
 }
 
 #[tokio::test]
