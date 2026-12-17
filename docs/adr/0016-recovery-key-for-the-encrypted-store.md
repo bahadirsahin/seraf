@@ -1,6 +1,6 @@
 # 16. Recovery key for the encrypted store
 
-- Status: Accepted (amends ADR 0015)
+- Status: Accepted (amends ADR 0015); amended by [ADR 0022](0022-master-key-rotation-backup-and-restore.md)
 - Date: 2026-12-16
 
 ## Context
@@ -133,3 +133,21 @@ The recovery key, its written form, its KEK and the buffers that carry them are 
 - Someone who can write the volume can delete or replace the recovery row or the audit entries. That can make recovery fail, as deleting the keystore can, but it cannot reveal the master key.
 - `init` and `recovery rotate` take longer: the operator saves the key and types it again.
 - The control protocol version changes. Client and daemon are always the same binary, so nothing else is affected.
+
+## Amendments
+
+### Amendment (2026-12-17, ADR 0022)
+
+- **Rekey issues a new recovery key.** The daemon never holds the recovery key, so `serafd rekey` always generates a new one, shows it and asks for it to be typed back, as `init` does. The old key is retired in the same transaction. The consequence "master-key rotation will have to issue a new recovery key in the same step (or ask for the current one)" is decided: it issues a new one. The current passphrase is required.
+- **The passphrase may be kept.** The operator may type the current passphrase as the new one. The outcome says "kept". This is the remedy when only the recovery key leaked.
+- **The X25519 alternative** is not taken. A rekey with a new recovery key needs no new dependency.
+- **New audit actions:**
+
+| Action | Recorded when |
+|---|---|
+| `keystore.rekey` | the master key is replaced |
+| `store.backup` | a backup is written |
+| `store.restore` | a backup is restored into a volume |
+
+  A failed rekey (a wrong current passphrase, a refusal) is recorded as `denied` or `error` on a best-effort basis. Details name key IDs, counts and the generation, never a passphrase, a key or a value.
+- **Backups.** A backup holds both wrapped copies of the master key, as before. Rotating the recovery key or rekeying does not protect backups taken earlier.
