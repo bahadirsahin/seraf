@@ -151,7 +151,14 @@ fn help_lists_the_new_commands() {
     let out = run(&["--help"]);
     assert!(out.status.success());
     let help = text(&out.stdout);
-    for word in ["passphrase", "recovery"] {
+    for word in ["passphrase", "recovery", "user"] {
+        assert!(help.contains(word), "{word}");
+    }
+    let out = run(&["user", "--help"]);
+    let help = text(&out.stdout);
+    for word in [
+        "add", "reset", "disable", "enable", "remove", "rm", "set-role", "list", "ls",
+    ] {
         assert!(help.contains(word), "{word}");
     }
     let out = run(&["unseal", "--help"]);
@@ -159,6 +166,54 @@ fn help_lists_the_new_commands() {
     let out = run(&["recovery", "--help"]);
     let help = text(&out.stdout);
     assert!(help.contains("rotate") && help.contains("status"));
+}
+
+/// Usage errors of `user` exit 2 in every build, before anything is sent to a daemon.
+#[test]
+fn user_usage_errors_exit_2_whatever_the_build() {
+    for args in [
+        &["user", "add", "alice", "--role", "owner"][..],
+        &["user", "add", "Alice", "--role", "admin"],
+        &["user", "add", "alice", "--role", "admin", "--expires", "1m"],
+        &["user", "set-role", "alice", "root"],
+        &["user", "reset"],
+        &["user"],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+/// A build without the `ui` feature (the default) refuses every `user` command with a message
+/// that names the feature, and exit 2, without looking for a daemon.
+/// Run by `cargo test -p serafd` with default features; skipped under `--all-features`.
+#[cfg(not(feature = "ui"))]
+#[test]
+fn user_commands_are_refused_clearly_without_the_ui_feature() {
+    for args in [
+        &["user", "add", "alice", "--role", "admin"][..],
+        &["user", "reset", "alice"],
+        &["user", "disable", "alice"],
+        &["user", "enable", "alice"],
+        &["user", "remove", "alice"],
+        &["user", "rm", "alice"],
+        &["user", "set-role", "alice", "viewer"],
+        &["user", "list"],
+        &["user", "ls"],
+    ] {
+        // A socket path that does not exist: a daemon-down answer would be exit 4.
+        let out = run(&[&args[..2], &["--socket", "/nonexistent/c.sock"], &args[2..]].concat());
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains("without the admin UI"), "{err}");
+        assert!(
+            err.contains("`ui` feature") && err.contains("v0.2.0"),
+            "{err}"
+        );
+        assert!(!err.contains("not running"), "{err}");
+    }
 }
 
 /// A build without the `ui` feature (the default) refuses the UI flags and names the next step.

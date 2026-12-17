@@ -359,7 +359,7 @@ pub(crate) fn token_output(reply: &TokenReply, quiet: bool) -> Zeroizing<Vec<u8>
 }
 
 /// Writes to file descriptor 1 directly, so no buffer of the standard library keeps a copy.
-fn write_stdout(mut bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_stdout(mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
         match nix::unistd::write(io::stdout(), bytes) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
