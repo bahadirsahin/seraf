@@ -79,8 +79,18 @@ On the host, once, with a group for the people who may open the UI (they are mem
 
 ```bash
 groupadd seraf-tunnel
-# /etc/tmpfiles.d/serafd-ui.conf: the host's /run is a tmpfs, so this recreates the directory at every boot
+```
+
+The host's `/run` is a tmpfs, so let systemd recreate the directory at every boot. Put this line in `/etc/tmpfiles.d/serafd-ui.conf`:
+
+```text
 d /run/serafd-ui 2710 65532 seraf-tunnel -
+```
+
+Then create it now, without waiting for a reboot:
+
+```bash
+systemd-tmpfiles --create /etc/tmpfiles.d/serafd-ui.conf
 ```
 
 Then start the container with the directory mounted and `--ui`:

@@ -216,6 +216,10 @@ fn ui_stop(ui: UiStop) {
     }
 }
 
+/// The kernel's overflow uid: what an unmapped peer shows through `SO_PEERCRED`.
+#[cfg(feature = "ui")]
+const OVERFLOW_UID: u32 = 65534;
+
 /// Builds the accounts and, with `--ui`, checks the namespace and the directory and binds.
 #[cfg(feature = "ui")]
 fn ui_prepare(args: &ServeArgs, store: &Arc<Store>) -> Result<UiPrepared, ServeError> {
@@ -224,6 +228,12 @@ fn ui_prepare(args: &ServeArgs, store: &Arc<Store>) -> Result<UiPrepared, ServeE
 
     if !args.ui {
         return Ok(None);
+    }
+    if args.ui_allow_uid.contains(&OVERFLOW_UID) {
+        return Err(ServeError::UiSocket(format!(
+            "--ui-allow-uid {OVERFLOW_UID} would allow every peer whose uid is not mapped into \
+             this namespace: allow the tunnel account's own uid instead"
+        )));
     }
     let cfg = UiConfig::new(&args.ui_allow_uid);
     let accounts = ui::build_accounts(store, &cfg)?;

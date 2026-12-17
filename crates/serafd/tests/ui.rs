@@ -247,6 +247,31 @@ fn a_directory_with_the_wrong_mode_exits_1() {
 }
 
 #[test]
+fn allowing_the_overflow_uid_is_refused() {
+    let dir = short_dir();
+    let ui = ui_dir(dir.path());
+    let out = Command::new(BIN)
+        .args(["serve", "--db"])
+        .arg(dir.path().join("seraf.db"))
+        .arg("--socket")
+        .arg(dir.path().join("c.sock"))
+        .args([
+            "--listen",
+            LISTEN,
+            "--ui",
+            "--ui-allow-uid",
+            "65534",
+            "--ui-socket",
+        ])
+        .arg(ui.join("ui.sock"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tunnel account's own uid"));
+    assert!(!ui.join("ui.sock").exists());
+}
+
+#[test]
 fn ui_options_without_ui_are_usage_errors() {
     for extra in [
         &["--ui-allow-uid", "1000"][..],
