@@ -1,4 +1,4 @@
-//! The control socket framing (version 4).
+//! The control socket framing (version 5).
 //!
 //! Request: `"SRFC"`, version, opcode, payload length (u32 big-endian), payload.
 //! The payload limit is per opcode and checked before anything is allocated.
@@ -24,7 +24,14 @@
 //! - Opcodes 24 and 25 (`CA_INIT`, `CA_SHOW`) carry no payload. Their answer is
 //!   the CA's pin and expiry in the body (see [`crate::control::records::CaInfo`]).
 //!
-//! Version 3 is no longer accepted: client and daemon are always the same binary.
+//! - Opcodes 26 to 31 (operator accounts, ADR 0020): `USER_ADD` (`lp8(name)`, role,
+//!   expiry in seconds as u32), `USER_LIST` (no payload), `USER_RESET` (`lp8(name)`, expiry
+//!   as u32), `USER_SET_ROLE` (`lp8(name)`, role), `USER_DISABLE` (`lp8(name)`, flag: 1
+//!   disable, 0 enable) and `USER_REMOVE` (`lp8(name)`). The role is a u8: 0 viewer,
+//!   1 editor, 2 admin. The answers of `USER_ADD` and `USER_RESET` carry the temporary
+//!   password in the body, and `USER_LIST` the accounts; see [`crate::control::users`].
+//!
+//! Version 4 and older are no longer accepted: client and daemon are always the same binary.
 //! The answers of opcodes 12, 16, 18, 20 and the status request carry structured
 //! bodies, defined in [`crate::control::records`]. A body is held in zeroizing memory,
 //! because the answer to `TOKEN_CREATE` carries the token.
@@ -32,6 +39,7 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 
+use seraf_auth::{Role, Username};
 use seraf_core::{
     EnvironmentName, IdentityKind, IdentityName, MAX_ENVIRONMENT_LEN, MAX_NAME_LEN, MAX_SLUG_LEN,
     MAX_VALUE_LEN, RepositorySlug, VariableName,
@@ -40,7 +48,7 @@ use seraf_store::{Pattern, Rule, SealState, SecuredChoice};
 use zeroize::Zeroizing;
 
 const MAGIC: [u8; 4] = *b"SRFC";
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 /// Longest payload on the wire (the store enforces its own, lower limits).
 pub const MAX_PAYLOAD: usize = 4096;
 /// Longest single field of a payload.
@@ -73,6 +81,12 @@ const OP_ACCESS_ACCEPT: u8 = 22;
 const OP_ACCESS_RESET: u8 = 23;
 const OP_CA_INIT: u8 = 24;
 const OP_CA_SHOW: u8 = 25;
+const OP_USER_ADD: u8 = 26;
+const OP_USER_LIST: u8 = 27;
+const OP_USER_RESET: u8 = 28;
+const OP_USER_SET_ROLE: u8 = 29;
+const OP_USER_DISABLE: u8 = 30;
+const OP_USER_REMOVE: u8 = 31;
 
 const REQUEST_HEADER: usize = 10;
 const RESPONSE_HEADER: usize = 20;
@@ -129,6 +143,21 @@ const MIN_ACCESS_ACCEPT: usize = 8 + 2;
 const MAX_ACCESS_ACCEPT: usize = 8 + 1 + MAX_FINGERPRINT;
 const MIN_ACCESS_RESET: usize = 8;
 const MAX_ACCESS_RESET: usize = 8;
+
+// A username is length-prefixed with one byte.
+const _: () = assert!(Username::MAX_LEN <= 255);
+/// A username field: the length byte and 1 to `MAX_LEN` characters.
+const MIN_USER_FIELD: usize = 2;
+const MAX_USER_FIELD: usize = 1 + Username::MAX_LEN;
+/// Per-opcode payload limits of the user requests (opcodes 26 to 31).
+const MIN_USER_ADD: usize = MIN_USER_FIELD + 1 + 4;
+const MAX_USER_ADD: usize = MAX_USER_FIELD + 1 + 4;
+const MIN_USER_RESET: usize = MIN_USER_FIELD + 4;
+const MAX_USER_RESET: usize = MAX_USER_FIELD + 4;
+const MIN_USER_SET_ROLE: usize = MIN_USER_FIELD + 1;
+const MAX_USER_SET_ROLE: usize = MAX_USER_FIELD + 1;
+const MIN_USER_DISABLE: usize = MIN_USER_FIELD + 1;
+const MAX_USER_DISABLE: usize = MAX_USER_FIELD + 1;
 
 const FLAG_SECURED: u8 = 1;
 const FLAG_PLAIN: u8 = 2;
@@ -303,6 +332,42 @@ pub enum Request {
         /// The fingerprint `access verify` printed.
         fingerprint: String,
     },
+    /// Create an operator account with a temporary password (payload: `lp8(name)`, role,
+    /// validity in seconds as u32).
+    UserAdd {
+        /// The account's name.
+        name: Username,
+        /// Its role.
+        role: Role,
+        /// How long the temporary password works, in seconds.
+        expires_secs: u32,
+    },
+    /// List the operator accounts.
+    UserList,
+    /// Issue a new temporary password and delete the password, TOTP key and recovery codes
+    /// (payload: `lp8(name)`, validity in seconds as u32).
+    UserReset {
+        /// The account's name.
+        name: Username,
+        /// How long the temporary password works, in seconds.
+        expires_secs: u32,
+    },
+    /// Change an account's role (payload: `lp8(name)`, role).
+    UserSetRole {
+        /// The account's name.
+        name: Username,
+        /// The new role.
+        role: Role,
+    },
+    /// Disable or enable an account (payload: `lp8(name)`, flag: 1 disable, 0 enable).
+    UserDisable {
+        /// The account's name.
+        name: Username,
+        /// `true` to disable, `false` to enable.
+        disabled: bool,
+    },
+    /// Remove an account (payload: `lp8(name)`).
+    UserRemove(Username),
     /// Delete all identities, rules, protections, certificates and tokens (payload: the
     /// generation the operator saw, as u64; a stale one is refused).
     AccessReset {
@@ -340,6 +405,13 @@ impl fmt::Debug for Request {
             Self::AccessVerify => "Request::AccessVerify",
             Self::AccessAccept { .. } => "Request::AccessAccept",
             Self::AccessReset { .. } => "Request::AccessReset",
+            // Names only: a temporary password is never part of a request.
+            Self::UserAdd { .. } => "Request::UserAdd",
+            Self::UserList => "Request::UserList",
+            Self::UserReset { .. } => "Request::UserReset",
+            Self::UserSetRole { .. } => "Request::UserSetRole",
+            Self::UserDisable { .. } => "Request::UserDisable",
+            Self::UserRemove(_) => "Request::UserRemove",
         })
     }
 }
@@ -354,7 +426,45 @@ impl PartialEq for Request {
             | (Self::CaShow, Self::CaShow)
             | (Self::IdentityList, Self::IdentityList)
             | (Self::EnvList, Self::EnvList)
-            | (Self::AccessVerify, Self::AccessVerify) => true,
+            | (Self::AccessVerify, Self::AccessVerify)
+            | (Self::UserList, Self::UserList) => true,
+            (
+                Self::UserAdd {
+                    name: n1,
+                    role: r1,
+                    expires_secs: e1,
+                },
+                Self::UserAdd {
+                    name: n2,
+                    role: r2,
+                    expires_secs: e2,
+                },
+            ) => n1 == n2 && r1 == r2 && e1 == e2,
+            (
+                Self::UserReset {
+                    name: n1,
+                    expires_secs: e1,
+                },
+                Self::UserReset {
+                    name: n2,
+                    expires_secs: e2,
+                },
+            ) => n1 == n2 && e1 == e2,
+            (
+                Self::UserSetRole { name: n1, role: r1 },
+                Self::UserSetRole { name: n2, role: r2 },
+            ) => n1 == n2 && r1 == r2,
+            (
+                Self::UserDisable {
+                    name: n1,
+                    disabled: d1,
+                },
+                Self::UserDisable {
+                    name: n2,
+                    disabled: d2,
+                },
+            ) => n1 == n2 && d1 == d2,
+            (Self::UserRemove(a), Self::UserRemove(b)) => a == b,
             (Self::AccessReset { generation: a }, Self::AccessReset { generation: b }) => a == b,
             (
                 Self::IdentityAdd { name: n1, kind: k1 },
@@ -819,6 +929,12 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
         | Request::AccessVerify
         | Request::AccessAccept { .. }
         | Request::AccessReset { .. } => return write_access_request(w, req),
+        Request::UserAdd { .. }
+        | Request::UserList
+        | Request::UserReset { .. }
+        | Request::UserSetRole { .. }
+        | Request::UserDisable { .. }
+        | Request::UserRemove(_) => return write_user_request(w, req),
     };
     let mut total = 0_usize;
     let mut lengths = Vec::with_capacity(fields.len());
@@ -1034,6 +1150,122 @@ fn write_access_request(w: &mut impl Write, req: &Request) -> Result<(), Protoco
     Ok(())
 }
 
+/// The wire code of a role: 0 viewer, 1 editor, 2 admin.
+pub(super) const fn role_code(role: Role) -> u8 {
+    match role {
+        Role::Viewer => 0,
+        Role::Editor => 1,
+        Role::Admin => 2,
+    }
+}
+
+/// The role of a wire code; `None` for one that does not exist.
+pub(super) const fn role_from_code(code: u8) -> Option<Role> {
+    Some(match code {
+        0 => Role::Viewer,
+        1 => Role::Editor,
+        2 => Role::Admin,
+        _ => return None,
+    })
+}
+
+/// Writes a user request (opcodes 26 to 31). Nothing in them is secret.
+fn write_user_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolError> {
+    let mut payload = Vec::with_capacity(MAX_USER_ADD);
+    let name = |n: &Username| n.as_str().as_bytes().to_vec();
+    let op = match req {
+        Request::UserAdd {
+            name: n,
+            role,
+            expires_secs,
+        } => {
+            put_lp8(&mut payload, &name(n))?;
+            payload.push(role_code(*role));
+            payload.extend_from_slice(&expires_secs.to_be_bytes());
+            OP_USER_ADD
+        }
+        Request::UserList => OP_USER_LIST,
+        Request::UserReset {
+            name: n,
+            expires_secs,
+        } => {
+            put_lp8(&mut payload, &name(n))?;
+            payload.extend_from_slice(&expires_secs.to_be_bytes());
+            OP_USER_RESET
+        }
+        Request::UserSetRole { name: n, role } => {
+            put_lp8(&mut payload, &name(n))?;
+            payload.push(role_code(*role));
+            OP_USER_SET_ROLE
+        }
+        Request::UserDisable { name: n, disabled } => {
+            put_lp8(&mut payload, &name(n))?;
+            payload.push(u8::from(*disabled));
+            OP_USER_DISABLE
+        }
+        Request::UserRemove(n) => {
+            put_lp8(&mut payload, &name(n))?;
+            OP_USER_REMOVE
+        }
+        _ => return Err(ProtocolError::BadFields),
+    };
+    write_header(w, op, payload.len())?;
+    w.write_all(&payload)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Reads the payload of a user request (opcodes 26 to 31, except the one without a payload).
+/// The limit of each opcode is checked before the buffer is allocated.
+fn read_user(r: &mut impl Read, op: u8, len: usize) -> Result<Request, ProtocolError> {
+    let limits = match op {
+        OP_USER_ADD => MIN_USER_ADD..=MAX_USER_ADD,
+        OP_USER_RESET => MIN_USER_RESET..=MAX_USER_RESET,
+        OP_USER_SET_ROLE => MIN_USER_SET_ROLE..=MAX_USER_SET_ROLE,
+        OP_USER_DISABLE => MIN_USER_DISABLE..=MAX_USER_DISABLE,
+        OP_USER_REMOVE => MIN_USER_FIELD..=MAX_USER_FIELD,
+        other => return Err(ProtocolError::BadOpcode(other)),
+    };
+    let payload = read_payload(r, len, limits)?;
+    let mut cursor = Cursor { rest: &payload };
+    let name = cursor.username()?;
+    let role = |c: &mut Cursor<'_>| role_from_code(c.u8()?).ok_or(ProtocolError::BadFields);
+    let seconds = |c: &mut Cursor<'_>| {
+        c.array()
+            .map(u32::from_be_bytes)
+            .map_err(|_| ProtocolError::BadFields)
+    };
+    let request = match op {
+        OP_USER_ADD => {
+            let role = role(&mut cursor)?;
+            Request::UserAdd {
+                name,
+                role,
+                expires_secs: seconds(&mut cursor)?,
+            }
+        }
+        OP_USER_RESET => Request::UserReset {
+            name,
+            expires_secs: seconds(&mut cursor)?,
+        },
+        OP_USER_SET_ROLE => Request::UserSetRole {
+            role: role(&mut cursor)?,
+            name,
+        },
+        OP_USER_DISABLE => Request::UserDisable {
+            disabled: match cursor.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(ProtocolError::BadFields),
+            },
+            name,
+        },
+        _ => Request::UserRemove(name),
+    };
+    cursor.finish()?;
+    Ok(request)
+}
+
 /// Splits a payload into exactly `N` fields, each in its own zeroized buffer.
 fn split_fields<const N: usize>(payload: &[u8]) -> Result<[Secret; N], ProtocolError> {
     let mut fields: Vec<Secret> = Vec::with_capacity(N);
@@ -1125,6 +1357,11 @@ impl<'a> Cursor<'a> {
     /// An identity name with a one-byte length.
     pub(super) fn identity(&mut self) -> Result<IdentityName, ProtocolError> {
         IdentityName::new(utf8(self.lp8()?)?).map_err(|_| ProtocolError::BadFields)
+    }
+
+    /// An operator username with a one-byte length.
+    pub(super) fn username(&mut self) -> Result<Username, ProtocolError> {
+        Username::parse(utf8(self.lp8()?)?).map_err(|_| ProtocolError::BadFields)
     }
 
     pub(super) fn repository(&mut self) -> Result<RepositorySlug, ProtocolError> {
@@ -1334,7 +1571,7 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
     .map_err(|_| ProtocolError::BadLength(usize::MAX))?;
     match op {
         OP_STATUS | OP_SEAL | OP_CA_INIT | OP_CA_SHOW | OP_IDENTITY_LIST | OP_ENV_LIST
-        | OP_ACCESS_VERIFY => {
+        | OP_ACCESS_VERIFY | OP_USER_LIST => {
             if len != 0 {
                 return Err(ProtocolError::BadLength(len));
             }
@@ -1345,12 +1582,16 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
                 OP_CA_SHOW => Request::CaShow,
                 OP_IDENTITY_LIST => Request::IdentityList,
                 OP_ENV_LIST => Request::EnvList,
+                OP_USER_LIST => Request::UserList,
                 _ => Request::AccessVerify,
             })
         }
         OP_IDENTITY_ADD | OP_IDENTITY_REVOKE | OP_IDENTITY_DELETE | OP_RULE_ADD | OP_RULE_LIST
         | OP_RULE_DELETE | OP_TOKEN_CREATE | OP_ENV_PROTECT | OP_ACCESS_ACCEPT
         | OP_ACCESS_RESET => read_access(r, op, len),
+        OP_USER_ADD | OP_USER_RESET | OP_USER_SET_ROLE | OP_USER_DISABLE | OP_USER_REMOVE => {
+            read_user(r, op, len)
+        }
         OP_UNSEAL => {
             let [passphrase] = read_fields::<1>(r, len)?;
             Ok(Request::Unseal(passphrase))
@@ -1686,7 +1927,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x04\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
+        assert_eq!(wire, b"SRFC\x05\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
     }
 
     #[test]
@@ -1752,7 +1993,7 @@ mod tests {
     #[test]
     fn rejects_bad_magic_version_and_opcode() {
         assert!(matches!(
-            read(b"XRFC\x04\x01\0\0\0\0"),
+            read(b"XRFC\x05\x01\0\0\0\0"),
             Err(ProtocolError::BadMagic)
         ));
         assert!(matches!(
@@ -1763,14 +2004,14 @@ mod tests {
             read(&frame(2, 1, 0, b"")),
             Err(ProtocolError::BadVersion(2))
         ));
-        // Version 3 is no longer spoken, nor is one that does not exist yet.
-        for old in [3, 5] {
+        // Versions 3 and 4 are no longer spoken, nor is one that does not exist yet.
+        for old in [3, 4, 6] {
             assert!(matches!(
                 read(&frame(old, 1, 0, b"")),
                 Err(ProtocolError::BadVersion(v)) if v == old
             ));
         }
-        for op in [0, 26, 255] {
+        for op in [0, 32, 255] {
             assert!(matches!(
                 read(&frame(VERSION, op, 0, b"")),
                 Err(ProtocolError::BadOpcode(o)) if o == op
@@ -1851,7 +2092,7 @@ mod tests {
     #[test]
     fn rejects_truncated_frames() {
         assert!(matches!(read(b""), Err(ProtocolError::Truncated)));
-        assert!(matches!(read(b"SRFC\x04"), Err(ProtocolError::Truncated)));
+        assert!(matches!(read(b"SRFC\x05"), Err(ProtocolError::Truncated)));
         assert!(matches!(
             read(&frame(VERSION, 3, 10, b"short")),
             Err(ProtocolError::Truncated)
@@ -1863,7 +2104,7 @@ mod tests {
     #[test]
     fn rejects_malformed_responses() {
         let build = |status: u8, state: u8, rec: u8, id: [u8; 4], len: u32, msg: &[u8]| {
-            let mut f = b"SRFC\x04".to_vec();
+            let mut f = b"SRFC\x05".to_vec();
             f.extend_from_slice(&[status, state, rec]);
             f.extend_from_slice(&id);
             f.extend_from_slice(&len.to_be_bytes());
@@ -1938,14 +2179,14 @@ mod tests {
         assert!(sink.is_empty());
 
         // A header that claims too much is refused before anything is allocated or read.
-        let mut f = b"SRFC\x04\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
+        let mut f = b"SRFC\x05\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
         f.extend_from_slice(&u32::try_from(MAX_BODY + 1).unwrap().to_be_bytes());
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::BadLength(n)) if n == MAX_BODY + 1
         ));
         // A body shorter than it claims is a truncated frame.
-        let f = b"SRFC\x04\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
+        let f = b"SRFC\x05\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::Truncated)
@@ -2107,7 +2348,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut want = b"SRFC\x04\x09".to_vec();
+        let mut want = b"SRFC\x05\x09".to_vec();
         // kind 3, repo "app", env "prod", name "KEY", flags secured|create, value.
         let payload = b"\x03\x03app\x04prod\x03KEY\x05abc";
         want.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
@@ -2116,7 +2357,7 @@ mod tests {
 
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::VarList(Selector::All)).unwrap();
-        assert_eq!(wire, b"SRFC\x04\x08\x00\x00\x00\x03\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x05\x08\x00\x00\x00\x03\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -2126,7 +2367,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x04\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
+        assert_eq!(wire, b"SRFC\x05\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
     }
 
     #[test]
@@ -2467,7 +2708,7 @@ mod tests {
 
         #[test]
         fn read_request_never_panics_with_a_valid_header(
-            op in 0_u8..16,
+            op in 0_u8..=31,
             len in 0_u32..6000,
             body in proptest::collection::vec(any::<u8>(), 0..6000),
         ) {
@@ -2486,6 +2727,18 @@ mod tests {
         ) {
             let len = u32::try_from(body.len()).unwrap();
             let _ = read(&frame(VERSION, op, len, &body));
+        }
+
+        #[test]
+        fn decode_users_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
+            let _ = crate::control::decode_users(&bytes);
+        }
+
+        #[test]
+        fn temp_password_reply_decode_never_panics(
+            bytes in proptest::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let _ = crate::control::TempPasswordReply::decode(&bytes);
         }
 
         #[test]
@@ -2685,11 +2938,11 @@ mod tests {
                 name: identity("ci"),
                 kind: IdentityKind::Personal
             }),
-            b"SRFC\x04\x0b\x00\x00\x00\x04\x02ci\x02"
+            b"SRFC\x05\x0b\x00\x00\x00\x04\x02ci\x02"
         );
         assert_eq!(
             wire(&Request::IdentityList),
-            b"SRFC\x04\x0c\x00\x00\x00\x00"
+            b"SRFC\x05\x0c\x00\x00\x00\x00"
         );
         // The rule: kind 3, flags any env | allow protected, repository "web", no environment.
         assert_eq!(
@@ -2701,18 +2954,18 @@ mod tests {
                     allow_protected: true,
                 }
             }),
-            b"SRFC\x04\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
+            b"SRFC\x05\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
         );
         assert_eq!(
             wire(&Request::RuleList(None)),
-            b"SRFC\x04\x10\x00\x00\x00\x01\x00"
+            b"SRFC\x05\x10\x00\x00\x00\x01\x00"
         );
         assert_eq!(
             wire(&Request::TokenCreate {
                 identity: identity("ci"),
                 ttl_secs: 900
             }),
-            b"SRFC\x04\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
+            b"SRFC\x05\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
         );
         assert_eq!(
             wire(&Request::EnvProtect {
@@ -2720,18 +2973,18 @@ mod tests {
                 repository: slug("w"),
                 environment: env("p")
             }),
-            b"SRFC\x04\x13\x00\x00\x00\x05\x01\x01w\x01p"
+            b"SRFC\x05\x13\x00\x00\x00\x05\x01\x01w\x01p"
         );
         assert_eq!(
             wire(&Request::AccessAccept {
                 generation: 3,
                 fingerprint: "ab".into()
             }),
-            b"SRFC\x04\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
+            b"SRFC\x05\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
         );
         assert_eq!(
             wire(&Request::AccessReset { generation: 5 }),
-            b"SRFC\x04\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
+            b"SRFC\x05\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
         );
     }
 
@@ -2918,5 +3171,162 @@ mod tests {
             assert!(text.starts_with("Request::"), "{text}");
             assert!(!text.contains("00112233"), "{text}");
         }
+    }
+
+    fn user_requests() -> Vec<Request> {
+        let name = |n: &str| Username::parse(n).unwrap();
+        let mut reqs = vec![
+            Request::UserList,
+            Request::UserRemove(name("alice")),
+            Request::UserRemove(name(&"a".repeat(Username::MAX_LEN))),
+            Request::UserDisable {
+                name: name("bob"),
+                disabled: true,
+            },
+            Request::UserDisable {
+                name: name("bob"),
+                disabled: false,
+            },
+            Request::UserReset {
+                name: name("carol"),
+                expires_secs: 300,
+            },
+        ];
+        for role in Role::ALL {
+            reqs.push(Request::UserAdd {
+                name: name("dave"),
+                role,
+                expires_secs: 86_400,
+            });
+            reqs.push(Request::UserSetRole {
+                name: name("erin.x-y_z9"),
+                role,
+            });
+        }
+        reqs
+    }
+
+    #[test]
+    fn user_requests_roundtrip_and_differ() {
+        let reqs = user_requests();
+        for req in &reqs {
+            let mut wire = Vec::new();
+            write_request(&mut wire, req).unwrap();
+            assert_eq!(&read(&wire).unwrap(), req);
+            let text = format!("{req:?}");
+            assert!(text.starts_with("Request::User"), "{text}");
+        }
+        for (i, a) in reqs.iter().enumerate() {
+            for (j, b) in reqs.iter().enumerate() {
+                assert_eq!(a == b, i == j, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_user_opcodes_are_26_to_31() {
+        let ops: Vec<u8> = user_requests()
+            .iter()
+            .map(|r| {
+                let mut wire = Vec::new();
+                write_request(&mut wire, r).unwrap();
+                wire[5]
+            })
+            .collect();
+        assert!(ops.iter().all(|op| (26..=31).contains(op)), "{ops:?}");
+        for op in 26..=31 {
+            assert!(
+                ops.contains(&op),
+                "opcode {op} is not written by any request"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_user_payloads_are_refused() {
+        let send = |op: u8, payload: &[u8]| {
+            read(&frame(
+                VERSION,
+                op,
+                u32::try_from(payload.len()).unwrap(),
+                payload,
+            ))
+        };
+        let refused = |op: u8, payload: &[u8], why: &str| {
+            assert!(send(op, payload).is_err(), "{why}");
+        };
+        let secs = 300_u32.to_be_bytes();
+        let add = |name: &[u8], role: u8, secs: &[u8]| {
+            [
+                &[u8::try_from(name.len()).unwrap()][..],
+                name,
+                &[role],
+                secs,
+            ]
+            .concat()
+        };
+        assert!(send(OP_USER_ADD, &add(b"alice", 2, &secs)).is_ok());
+        refused(OP_USER_ADD, &add(b"alice", 3, &secs), "an unknown role");
+        refused(OP_USER_ADD, &add(b"Alice", 2, &secs), "an upper-case name");
+        refused(
+            OP_USER_ADD,
+            &add(b"1alice", 2, &secs),
+            "a name starting with a digit",
+        );
+        refused(
+            OP_USER_ADD,
+            &add(b"al ice", 2, &secs),
+            "a space in the name",
+        );
+        refused(OP_USER_ADD, &add(b"alice", 2, &secs[..3]), "a short expiry");
+        refused(
+            OP_USER_ADD,
+            &add(b"alice", 2, &[secs.as_slice(), &[0]].concat()),
+            "trailing bytes",
+        );
+        refused(
+            OP_USER_ADD,
+            &add(&[b'a'; 33], 2, &secs),
+            "a name of 33 characters",
+        );
+        refused(
+            OP_USER_ADD,
+            &add(b"\xff\xfe", 2, &secs),
+            "a name that is not UTF-8",
+        );
+        // The payload limit is checked before anything is read.
+        assert!(matches!(
+            send(OP_USER_ADD, &[0; 41]),
+            Err(ProtocolError::BadLength(41))
+        ));
+        assert!(matches!(
+            send(OP_USER_REMOVE, &[]),
+            Err(ProtocolError::BadLength(0))
+        ));
+        // A flag that is neither enable nor disable.
+        assert!(send(OP_USER_DISABLE, b"\x01a\x01").is_ok());
+        refused(OP_USER_DISABLE, b"\x01a\x02", "a flag of 2");
+        // `USER_LIST` takes no payload.
+        assert!(matches!(
+            read(&frame(VERSION, OP_USER_LIST, 1, b"x")),
+            Err(ProtocolError::BadLength(1))
+        ));
+    }
+
+    #[test]
+    fn a_version_4_frame_is_refused_for_every_user_opcode() {
+        for op in 26..=31 {
+            assert!(matches!(
+                read(&frame(4, op, 0, b"")),
+                Err(ProtocolError::BadVersion(4))
+            ));
+        }
+        // And a version 4 daemon's answer is refused by this client.
+        let mut f = b"SRFC\x04\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
+        f.resize(RESPONSE_HEADER, 0);
+        assert!(matches!(
+            read_response(&mut &f[..]),
+            Err(ProtocolError::BadVersion(4))
+        ));
     }
 }

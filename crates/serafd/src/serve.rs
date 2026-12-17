@@ -166,10 +166,18 @@ fn stop_all(store: &Store, socket: &Path, ui: UiStop) {
 
 // ---- the admin UI ----------------------------------------------------------------------
 
-/// A bound UI socket and its accounts, before the thread starts.
+/// The accounts, and with `--ui` a bound UI socket, before the thread starts. The accounts
+/// exist whenever the feature is compiled in, so that `serafd user add` works before the UI
+/// is opened.
 #[cfg(feature = "ui")]
 struct UiParts {
     accounts: crate::ui::Accounts,
+    bound: Option<UiBound>,
+}
+
+/// The UI socket, bound and not yet served.
+#[cfg(feature = "ui")]
+struct UiBound {
     listener: std::os::unix::net::UnixListener,
     limits: seraf_web::ServeLimits,
     socket: std::path::PathBuf,
@@ -227,7 +235,11 @@ fn ui_prepare(args: &ServeArgs, store: &Arc<Store>) -> Result<UiPrepared, ServeE
     use crate::ui::{self, UiConfig, socket};
 
     if !args.ui {
-        return Ok(None);
+        let accounts = ui::build_accounts(store, &UiConfig::new(&[]))?;
+        return Ok(Some(UiParts {
+            accounts,
+            bound: None,
+        }));
     }
     if args.ui_allow_uid.contains(&OVERFLOW_UID) {
         return Err(ServeError::UiSocket(format!(
@@ -255,9 +267,11 @@ fn ui_prepare(args: &ServeArgs, store: &Arc<Store>) -> Result<UiPrepared, ServeE
     let listener = socket::bind(&args.ui_socket)?;
     Ok(Some(UiParts {
         accounts,
-        listener,
-        limits: cfg.limits,
-        socket: args.ui_socket.clone(),
+        bound: Some(UiBound {
+            listener,
+            limits: cfg.limits,
+            socket: args.ui_socket.clone(),
+        }),
     }))
 }
 
@@ -267,14 +281,19 @@ fn ui_start(server: ControlServer, ui: UiPrepared) -> Result<(ControlServer, UiS
     let Some(parts) = ui else {
         return Ok((server, None));
     };
+    let server = server.with_accounts(parts.accounts.admin.clone());
+    let Some(bound) = parts.bound else {
+        // The accounts without the UI: only `serafd user` uses them, and no session exists.
+        return Ok((server, None));
+    };
     let hook = parts.accounts.seal_hook();
-    let handle = crate::ui::start(parts.listener, parts.accounts.state, parts.limits)?;
-    info!(socket = %parts.socket.display(), "admin UI listening");
+    let handle = crate::ui::start(bound.listener, parts.accounts.state, bound.limits)?;
+    info!(socket = %bound.socket.display(), "admin UI listening");
     let server = server.with_seal_hook(Arc::clone(&hook));
     Ok((
         server,
         Some(UiRunning {
-            socket: parts.socket,
+            socket: bound.socket,
             hook,
             handle,
         }),

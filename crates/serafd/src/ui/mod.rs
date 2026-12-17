@@ -29,8 +29,8 @@ use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use tracing::{error, info};
 
-use crate::control::ServeError;
 use crate::control::server::SealHook;
+use crate::control::{ServeError, UserAdmin};
 
 pub use vars::StoreVariables;
 
@@ -72,6 +72,9 @@ pub struct Accounts {
     pub state: AppState,
     /// Sign-in, sessions and account changes.
     pub auth: Arc<Authenticator>,
+    /// The same authenticator and user store for the control socket's `user` requests: a
+    /// change made there ends the sessions kept here.
+    pub admin: UserAdmin,
 }
 
 impl Accounts {
@@ -110,10 +113,11 @@ pub fn build_accounts(store: &Arc<Store>, cfg: &UiConfig) -> Result<Accounts, Se
         auth: Arc::clone(&auth),
         vars: Arc::new(StoreVariables::new(Arc::clone(store))),
         audit: accounts.clone(),
-        audit_reader: accounts,
+        audit_reader: accounts.clone(),
         clock: Arc::clone(&cfg.clock),
     };
-    Ok(Accounts { state, auth })
+    let admin = UserAdmin::new(Arc::clone(&auth), accounts);
+    Ok(Accounts { state, auth, admin })
 }
 
 /// The running UI: its thread and the way to stop it.

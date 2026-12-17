@@ -19,6 +19,7 @@ use super::peer::{PeerCred, is_authorized, own_euid, peer_cred};
 use super::protocol::{
     Request, Response, Status, WireRecovery, WireState, read_request, write_response,
 };
+use super::users::{self, UserAdmin};
 use super::{access, vars};
 use crate::api::{ApiControl, ListenerStatus};
 use crate::ca::{self, CaError, CaSummary};
@@ -64,6 +65,8 @@ pub struct ControlServer {
     api: Option<ApiControl>,
     /// Called after a request left an unsealed store sealed (ends the UI's sessions).
     on_seal: Option<SealHook>,
+    /// The operator accounts, for the `user` requests; none in a build without the UI.
+    accounts: Option<UserAdmin>,
 }
 
 /// What runs after the store was sealed by a request.
@@ -146,6 +149,7 @@ impl ControlServer {
             server_name: None,
             api: None,
             on_seal: None,
+            accounts: None,
         })
     }
 
@@ -163,6 +167,14 @@ impl ControlServer {
     #[must_use]
     pub fn with_seal_hook(mut self, hook: SealHook) -> Self {
         self.on_seal = Some(hook);
+        self
+    }
+
+    /// Gives the `user` requests the operator accounts to work on. The admin UI shares the
+    /// same authenticator, so a change made here ends the user's sessions there.
+    #[must_use]
+    pub fn with_accounts(mut self, accounts: UserAdmin) -> Self {
+        self.accounts = Some(accounts);
         self
     }
 
@@ -245,6 +257,7 @@ impl ControlServer {
                     self.kdf,
                     self.server_name.as_deref(),
                     self.api.as_ref().map(|api| api.status.as_ref()),
+                    self.accounts.as_ref(),
                     req,
                 );
                 // Basing this on the state, not on the request, covers every way to seal.
@@ -307,16 +320,18 @@ fn log_outcome(response: &Response, peer: PeerCred) {
 /// The response always carries the store's recovery state after the request.
 #[cfg(test)]
 pub(crate) fn dispatch(store: &Store, kdf: KdfParams, req: Request) -> Response {
-    dispatch_with(store, kdf, None, None, req)
+    dispatch_with(store, kdf, None, None, None, req)
 }
 
 /// [`dispatch`] with the daemon's first `--server-name`, which `token create` reports,
-/// and the state of the runner API, which `status` reports.
+/// the state of the runner API, which `status` reports, and the operator accounts, which
+/// the `user` requests work on.
 pub(crate) fn dispatch_with(
     store: &Store,
     kdf: KdfParams,
     server_name: Option<&str>,
     api: Option<&ListenerStatus>,
+    accounts: Option<&UserAdmin>,
     req: Request,
 ) -> Response {
     let response = match req {
@@ -324,6 +339,7 @@ pub(crate) fn dispatch_with(
             vars::handle(store, req)
         }
         req if access::handles(&req) => access::handle_with(store, server_name, api, req),
+        req if users::handles(&req) => users::handle(accounts, store, req),
         Request::CaInit => ca_reply(store, ca_init(store)),
         Request::CaShow => ca_reply(store, ca_show(store)),
         req => match apply(store, kdf, req) {
@@ -503,7 +519,8 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
                 None => format!("recovery key {} created", rotation.current),
             })
         }
-        // Routed to `vars::handle`, `access::handle` and the `ca_*` functions by `dispatch`.
+        // Routed to `vars::handle`, `access::handle`, `users::handle` and the `ca_*` functions
+        // by `dispatch`.
         Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }
@@ -522,7 +539,13 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         | Request::EnvList
         | Request::AccessVerify
         | Request::AccessAccept { .. }
-        | Request::AccessReset { .. } => Err(StoreError::Integrity.into()),
+        | Request::AccessReset { .. }
+        | Request::UserAdd { .. }
+        | Request::UserList
+        | Request::UserReset { .. }
+        | Request::UserSetRole { .. }
+        | Request::UserDisable { .. }
+        | Request::UserRemove(_) => Err(StoreError::Integrity.into()),
     }
 }
 

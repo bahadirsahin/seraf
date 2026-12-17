@@ -2,8 +2,8 @@
 //!
 //! `serafd serve` runs the daemon; with `--ui` (and a build that has the `ui` feature) it also
 //! serves the admin UI on its own Unix socket (ADR 0020). `init`, `unseal`, `seal`, `status`,
-//! `health`, `passphrase`, `recovery`, `ca`, `var`, `identity`, `rule`, `token`, `env`
-//! and `access` are clients of its control socket
+//! `health`, `passphrase`, `recovery`, `ca`, `var`, `identity`, `rule`, `token`, `env`,
+//! `access` and `user` are clients of its control socket
 //! (see ADRs 0015 and 0016).
 
 pub mod admin;
@@ -18,6 +18,7 @@ pub mod serve;
 pub mod tty;
 #[cfg(feature = "ui")]
 pub mod ui;
+pub mod users;
 pub mod var;
 
 use std::ffi::OsString;
@@ -25,7 +26,7 @@ use std::process::ExitCode;
 
 pub use cli::{
     AccessCommand, CaCommand, Cli, Command, EnvCommand, IdentityCommand, PassphraseCommand,
-    RecoveryCommand, RuleCommand, TokenCommand, VarCommand,
+    RecoveryCommand, RuleCommand, TokenCommand, UserCommand, VarCommand,
 };
 pub use harden::harden_process;
 
@@ -142,6 +143,7 @@ pub fn run(cli: &Cli) -> ExitCode {
             AccessCommand::Accept(a) => admin::access_accept(a),
             AccessCommand::Reset(a) => admin::access_reset(a),
         },
+        Command::User { command } => users::run(command),
     };
     ExitCode::from(code)
 }

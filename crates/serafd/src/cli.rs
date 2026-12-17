@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use seraf_auth::{Role, Username};
 use seraf_core::{EnvironmentName, IdentityName, RepositorySlug};
 use seraf_store::{Pattern, Rule};
 
@@ -136,6 +137,90 @@ pub enum Command {
         #[command(subcommand)]
         command: AccessCommand,
     },
+    /// Manage the operator accounts of the admin UI; needs an unsealed store and a build with the `ui` feature.
+    User {
+        /// What to do.
+        #[command(subcommand)]
+        command: UserCommand,
+    },
+}
+
+/// The `user` subcommands. They talk to the running daemon only: it holds the database
+/// and the UI's sessions.
+#[derive(Debug, Subcommand)]
+pub enum UserCommand {
+    /// Create an account with a temporary password, which is shown once.
+    Add(UserAddArgs),
+    /// Issue a new temporary password; the password, authenticator and recovery codes are deleted and the sessions end.
+    Reset(UserResetArgs),
+    /// Disable an account: it cannot sign in and its sessions end.
+    Disable(UserNameArgs),
+    /// Enable a disabled account.
+    Enable(UserNameArgs),
+    /// Remove an account and end its sessions.
+    #[command(visible_alias = "rm")]
+    Remove(UserNameArgs),
+    /// Change an account's role; its sessions end.
+    SetRole(UserSetRoleArgs),
+    /// List the accounts with role, state, last sign-in and temporary-password expiry.
+    #[command(visible_alias = "ls")]
+    List(SocketArgs),
+}
+
+/// Options of `user add`.
+#[derive(Debug, Args)]
+pub struct UserAddArgs {
+    /// The account's role: admin, editor or viewer.
+    #[arg(long, value_name = "ROLE", value_parser = parse_role)]
+    pub role: Role,
+    /// How long the temporary password works: Ns, Nm or Nh, from 5m to 24h.
+    #[arg(long, value_name = "DURATION", value_parser = parse_expires, default_value = "24h")]
+    pub expires: u32,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The account's name: a lowercase letter, then lowercase letters, digits, '.', '_' or '-', up to 32 characters.
+    #[arg(value_name = "NAME", value_parser = parse_username)]
+    pub name: Username,
+}
+
+/// Options of `user reset`.
+#[derive(Debug, Args)]
+pub struct UserResetArgs {
+    /// How long the temporary password works: Ns, Nm or Nh, from 5m to 24h.
+    #[arg(long, value_name = "DURATION", value_parser = parse_expires, default_value = "24h")]
+    pub expires: u32,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The account's name.
+    #[arg(value_name = "NAME", value_parser = parse_username)]
+    pub name: Username,
+}
+
+/// An account name and the socket.
+#[derive(Debug, Args)]
+pub struct UserNameArgs {
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The account's name.
+    #[arg(value_name = "NAME", value_parser = parse_username)]
+    pub name: Username,
+}
+
+/// Options of `user set-role`.
+#[derive(Debug, Args)]
+pub struct UserSetRoleArgs {
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The account's name.
+    #[arg(value_name = "NAME", value_parser = parse_username)]
+    pub name: Username,
+    /// The new role: admin, editor or viewer.
+    #[arg(value_name = "ROLE", value_parser = parse_role)]
+    pub role: Role,
 }
 
 /// The `identity` subcommands.
@@ -365,25 +450,50 @@ fn parse_identity_name(text: &str) -> Result<IdentityName, String> {
     })
 }
 
+fn parse_username(text: &str) -> Result<Username, String> {
+    Username::parse(text).map_err(|_| {
+        "not a valid user name: use a lowercase letter, then lowercase letters, digits, '.', '_' \
+         or '-', 32 characters at most"
+            .to_owned()
+    })
+}
+
+fn parse_role(text: &str) -> Result<Role, String> {
+    text.parse().map_err(|_| {
+        "not a role: use admin, editor or viewer (`admin` can also read the audit log and \
+         manage runners; `editor` can change variables; `viewer` is read-only)"
+            .to_owned()
+    })
+}
+
 /// `Ns`, `Nm` or `Nh`, from 1 minute to 24 hours, as seconds.
 fn parse_ttl(text: &str) -> Result<u32, String> {
-    let bad = || "--ttl must be between 1m and 24h: for example --ttl 30m".to_owned();
-    let unit = text.chars().last().ok_or_else(bad)?;
-    let factor = match unit {
+    parse_duration(text, 60, 86_400)
+        .ok_or_else(|| "--ttl must be between 1m and 24h: for example --ttl 30m".to_owned())
+}
+
+/// `Ns`, `Nm` or `Nh`, from 5 minutes to 24 hours, as seconds.
+fn parse_expires(text: &str) -> Result<u32, String> {
+    parse_duration(text, 300, 86_400).ok_or_else(|| crate::control::EXPIRES_MESSAGE.to_owned())
+}
+
+/// `Ns`, `Nm` or `Nh` as seconds, if within `min..=max`.
+fn parse_duration(text: &str, min: u64, max: u64) -> Option<u32> {
+    let factor = match text.chars().last()? {
         's' => 1_u64,
         'm' => 60,
         'h' => 3600,
-        _ => return Err(bad()),
+        _ => return None,
     };
     let digits = &text[..text.len() - 1];
     if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(bad());
+        return None;
     }
-    let secs = digits.parse::<u64>().map_err(|_| bad())? * factor;
-    if !(60..=86_400).contains(&secs) {
-        return Err(bad());
+    let secs = digits.parse::<u64>().ok()? * factor;
+    if !(min..=max).contains(&secs) {
+        return None;
     }
-    u32::try_from(secs).map_err(|_| bad())
+    u32::try_from(secs).ok()
 }
 
 /// The fingerprint as `access verify` prints it: 32 hex characters.
@@ -1145,6 +1255,86 @@ mod tests {
             &["access", "accept", "--generation", "1", "--fingerprint", ""],
             &["access", "verify", "--yes"],
             &["access", "reset", "--generation", "1"],
+        ] {
+            let err = parse(args).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    fn user(args: &[&str]) -> UserCommand {
+        let mut full = vec!["user"];
+        full.extend_from_slice(args);
+        match parse(&full).unwrap().command {
+            Command::User { command } => command,
+            other => panic!("not a user command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_commands_parse_with_their_aliases() {
+        let UserCommand::Add(a) = user(&["add", "alice", "--role", "admin"]) else {
+            panic!("not add")
+        };
+        assert_eq!(
+            (a.name.as_str(), a.role, a.expires),
+            ("alice", Role::Admin, 86_400)
+        );
+        let UserCommand::Add(a) = user(&["add", "bob", "--role", "viewer", "--expires", "5m"])
+        else {
+            panic!("not add")
+        };
+        assert_eq!((a.role, a.expires), (Role::Viewer, 300));
+        let UserCommand::Reset(a) = user(&["reset", "bob", "--expires", "24h"]) else {
+            panic!("not reset")
+        };
+        assert_eq!(a.expires, 86_400);
+        let UserCommand::SetRole(a) = user(&["set-role", "bob", "editor"]) else {
+            panic!("not set-role")
+        };
+        assert_eq!(a.role, Role::Editor);
+        assert!(matches!(user(&["disable", "bob"]), UserCommand::Disable(_)));
+        assert!(matches!(user(&["enable", "bob"]), UserCommand::Enable(_)));
+        for word in ["remove", "rm"] {
+            assert!(
+                matches!(user(&[word, "bob"]), UserCommand::Remove(_)),
+                "{word}"
+            );
+        }
+        for word in ["list", "ls"] {
+            assert!(matches!(user(&[word]), UserCommand::List(_)), "{word}");
+        }
+    }
+
+    #[test]
+    fn user_usage_errors_exit_2() {
+        for args in [
+            &["user"][..],
+            &["user", "add", "alice"],
+            &["user", "add", "alice", "--role", "owner"],
+            &["user", "add", "alice", "--role", "Admin"],
+            &["user", "add", "Alice", "--role", "admin"],
+            &["user", "add", "1alice", "--role", "admin"],
+            &["user", "add", "al ice", "--role", "admin"],
+            &["user", "add", &"a".repeat(33), "--role", "admin"],
+            &["user", "add", "alice", "--role", "admin", "--expires", "4m"],
+            &[
+                "user",
+                "add",
+                "alice",
+                "--role",
+                "admin",
+                "--expires",
+                "25h",
+            ],
+            &["user", "add", "alice", "--role", "admin", "--expires", "1d"],
+            &["user", "add", "alice", "--role", "admin", "--expires", "0"],
+            &["user", "reset", "alice", "--expires", "299s"],
+            &["user", "reset"],
+            &["user", "set-role", "alice"],
+            &["user", "set-role", "alice", "root"],
+            &["user", "disable"],
+            &["user", "remove"],
+            &["user", "list", "extra"],
         ] {
             let err = parse(args).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{args:?}");
