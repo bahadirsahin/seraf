@@ -14,7 +14,7 @@
 <a class="skip" href="#main">Skip to content</a>
 {% if let Some(u) = chrome.user %}<div class="app">
 <aside class="sidebar"><a class="brand" href="/variables" aria-label="seraf home"><img class="logo-light" src="/static/seraf-logo.svg" alt="seraf"><img class="logo-dark" src="/static/seraf-logo-dark.svg" alt="" aria-hidden="true"></a>
-<nav class="nav" aria-label="Main"><a href="/variables"{% if u.active == "variables" %} aria-current="page"{% endif %}>Variables</a>{% if u.runners %}<a href="/runners"{% if u.active == "runners" %} aria-current="page"{% endif %}>Runners<span class="tag">M2</span></a>{% endif %}{% if u.audit %}<a href="/audit"{% if u.active == "audit" %} aria-current="page"{% endif %}>Audit</a>{% endif %}</nav>
+<nav class="nav" aria-label="Main"><a href="/variables"{% if u.active == "variables" %} aria-current="page"{% endif %}>Variables</a>{% if u.runners %}<a href="/runners"{% if u.active == "runners" %} aria-current="page"{% endif %}>Runners</a>{% endif %}{% if u.audit %}<a href="/audit"{% if u.active == "audit" %} aria-current="page"{% endif %}>Audit</a>{% endif %}</nav>
 <div class="user"><div>{{ u.name }} <span class="tag">{{ u.role }}</span></div>
 <a class="account" href="/account"{% if u.active == "account" %} aria-current="page"{% endif %}>Account</a>
 <form method="post" action="/logout" hx-post="/logout"><button class="btn sm" type="submit">Sign out</button></form></div></aside>

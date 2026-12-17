@@ -6,6 +6,7 @@ use seraf_auth::Authenticator;
 use seraf_auth::clock::Clock;
 use seraf_auth::store::{AuditReader, AuditSink};
 
+use crate::runners::RunnerStore;
 use crate::vars::VariableStore;
 
 /// Everything the handlers need. Cheap to clone.
@@ -15,6 +16,8 @@ pub struct AppState {
     pub auth: Arc<Authenticator>,
     /// Variables.
     pub vars: Arc<dyn VariableStore>,
+    /// Runner and personal identities (read-only).
+    pub runners: Arc<dyn RunnerStore>,
     /// Where the UI writes its own audit records (denials).
     pub audit: Arc<dyn AuditSink>,
     /// The audit log for the admin page.

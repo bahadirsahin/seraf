@@ -279,7 +279,20 @@ pub struct Audit {
 
 #[derive(Template)]
 #[template(path = "runners.html")]
-pub struct Runners;
+pub struct Runners {
+    pub rows: Vec<RunnerView>,
+}
+
+pub struct RunnerView {
+    pub name: String,
+    pub kind: &'static str,
+    pub serial: Option<String>,
+    pub expires: Option<String>,
+    pub scope: String,
+    pub last_seen: Option<String>,
+    pub status: &'static str,
+    pub unverified: bool,
+}
 
 #[derive(Template)]
 #[template(path = "sealed.html")]

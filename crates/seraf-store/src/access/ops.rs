@@ -192,6 +192,7 @@ fn to_info(
     last_seen_at: Option<i64>,
     verified: bool,
 ) -> IdentityInfo {
+    let current = current_cert(data, row.id);
     IdentityInfo {
         id: row.id,
         name: row.name.clone(),
@@ -201,7 +202,8 @@ fn to_info(
         created_at: row.created_at,
         enrolled_at: row.enrolled_at,
         last_seen_at,
-        certificate_not_after: current_cert(data, row.id).map(|c| c.not_after),
+        certificate_not_after: current.map(|c| c.not_after),
+        certificate_serial: current.map(|c| c.serial),
         verified,
     }
 }

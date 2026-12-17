@@ -23,13 +23,14 @@ use zeroize::Zeroizing;
 use crate::assets;
 use crate::cookie;
 use crate::guard::{ReqInfo, Sess, stage_path};
+use crate::runners::{RunnerScope, RunnerStoreError, short_serial};
 use crate::state::AppState;
 use crate::time::{fmt_date, fmt_ts, parse_date};
 use crate::vars::{SecuredChoice, StoreStatus, TargetRef, VarStoreError, VariableRow};
 use crate::views::{
     Account, AccountCodes, Audit, AuditRow, Base, Chrome, Confirmation, DeleteConfirm, ErrorPage,
-    Errors, Link, Login, LoginRecovery, Notice, Opt, Runners, ScopeOpt, Sealed, SetupCodes,
-    SetupPassword, SetupTotp, Tab, UserBar, VarRow, VariableEdit, Variables,
+    Errors, Link, Login, LoginRecovery, Notice, Opt, RunnerView, Runners, ScopeOpt, Sealed,
+    SetupCodes, SetupPassword, SetupTotp, Tab, UserBar, VarRow, VariableEdit, Variables,
 };
 
 // ---- response helpers -------------------------------------------------------
@@ -1807,11 +1808,49 @@ async fn audit_get(
     ))
 }
 
-async fn runners_get(Ex(info): Ex<ReqInfo>, Ex(sess): Ex<Sess>) -> Result<Response, Response> {
+async fn runners_get(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+) -> Result<Response, Response> {
     let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let runners = st.runners.clone();
+    let list = blocking(move || runners.list()).await?.map_err(|e| {
+        if e == RunnerStoreError::Sealed {
+            sealed_page(StoreStatus::Sealed)
+        } else {
+            internal(&cx)
+        }
+    })?;
+    let rows = list
+        .iter()
+        .map(|r| RunnerView {
+            name: r.name.clone(),
+            kind: r.kind.label(),
+            serial: r.serial.as_deref().map(short_serial),
+            expires: r.certificate_not_after.map(fmt_ts),
+            scope: runner_scopes(&r.scopes),
+            last_seen: r.last_seen_at.map(fmt_ts),
+            status: r.status.label(),
+            unverified: !r.verified,
+        })
+        .collect();
     Ok(page(
         StatusCode::OK,
         app_chrome(&a, "Runners", "runners"),
-        &Runners,
+        &Runners { rows },
     ))
+}
+
+/// `Global`, `repo`, `repo / env`, joined by commas; `No rules` for none.
+fn runner_scopes(scopes: &[RunnerScope]) -> String {
+    if scopes.is_empty() {
+        return "No rules".to_owned();
+    }
+    scopes
+        .iter()
+        .map(RunnerScope::label)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
