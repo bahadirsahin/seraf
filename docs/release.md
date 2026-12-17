@@ -91,6 +91,33 @@ Example: `SERAF_REGISTRY=ghcr.io SERAF_BIND=127.0.0.1 SERAF_SERVER_NAMES=ci.exam
 
 `deploy` refuses to start without a server name. Runners check the server certificate against the name they connect to, so list every DNS name and IP address your runners use. Each name must be a DNS name (letters, digits and `-`, labels of at most 63 characters, no wildcard, no trailing dot) or an IPv4/IPv6 address (no brackets, no zone id); anything else is refused before anything changes. They are passed to `serafd serve --server-name NAME`.
 
+### Upgrading and rolling back
+
+A new image can migrate the database when it opens it, and migrations only go forward: an older image cannot open a database that a newer one has migrated. So take a backup first, while the old container still runs (see [operations.md](operations.md), section 9):
+
+```sh
+umask 077
+docker exec serafd /serafd backup > seraf-before-upgrade.db
+bash run.sh deploy --server-name ci.example.org
+docker exec -it serafd /serafd unseal
+```
+
+Keep that file until you are sure about the new version. Check `docker exec serafd /serafd status` and the log after the upgrade.
+
+To roll back, restore the backup into a new volume with the **old** image (the restore does not migrate, so the older image reads it), then start the old image on that volume:
+
+```sh
+docker volume create serafd-data-rollback
+docker run --rm -i --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --user 65532:65532 --ulimit core=0 \
+  -v serafd-data-rollback:/data "$OLD_IMAGE" restore < seraf-before-upgrade.db
+SERAF_VOLUME=serafd-data-rollback bash old-run.sh deploy --server-name ci.example.org
+```
+
+Set `SERAF_VOLUME=serafd-data-rollback` on every later `deploy` as well (or move the data back to `serafd-data`): without it `run.sh` uses `serafd-data` and starts an empty server there.
+
+`$OLD_IMAGE` is the old image by digest, and `old-run.sh` is the `run.sh` of the old release. Unseal with the passphrase valid when the backup was taken, then review and accept the access data as the restore asks (operations.md, section 9). Anything changed after the backup is lost: tokens, identities, rules, UI users and variables. The newer volume stays untouched until you remove it.
+
 ## 5. Verify the image yourself
 
 `run.sh` does this for you. To do it by hand, use the image digest from the release notes (or from `bash run.sh version`):

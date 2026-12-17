@@ -98,6 +98,13 @@ pub enum Command {
     /// Replace the master key and re-encrypt everything under it; shows a plan first, then asks for
     /// the current passphrase, a new one and a new recovery key. Needs a terminal.
     Rekey(SocketArgs),
+    /// Make a consistent copy of the database while serafd runs, in any seal state but
+    /// uninitialized: written to standard output (redirect it to a file), or with --dir into a
+    /// directory. The copy opens with the passphrase valid now, or the recovery key.
+    Backup(BackupArgs),
+    /// Restore a backup read from standard input into an empty data directory; never talks to
+    /// a running daemon. Run it before `serve`, on a new volume.
+    Restore(RestoreArgs),
     /// Create or show the internal CA; needs an unsealed store.
     Ca {
         /// What to do.
@@ -729,6 +736,27 @@ fn parse_server_name(raw: &str) -> Result<String, String> {
         })
 }
 
+/// Options of `backup`.
+#[derive(Debug, Args)]
+pub struct BackupArgs {
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// Write `seraf-<UTC>-g<generation>.db` into this directory instead of standard output.
+    /// An absolute path inside the container, to a directory that exists, belongs to serafd's
+    /// user and has no group or other access; serafd never creates it.
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+}
+
+/// Options of `restore`.
+#[derive(Debug, Args)]
+pub struct RestoreArgs {
+    /// The database file to create. It must not exist, or be empty or uninitialized.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_DB_PATH)]
+    pub db: PathBuf,
+}
+
 /// Options shared by the client commands.
 #[derive(Debug, Args)]
 pub struct SocketArgs {
@@ -896,6 +924,37 @@ mod tests {
             &["rekey", "--yes"][..],
             &["rekey", "--passphrase", "X"],
             &["rekey", "--key", "X"],
+        ] {
+            let mut full = vec!["serafd"];
+            full.extend_from_slice(args);
+            assert!(try_parse_from(full).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn backup_and_restore_take_only_their_own_options() {
+        let command = try_parse_from(["serafd", "backup", "--socket", "/x", "--dir", "/backup"])
+            .unwrap()
+            .command;
+        assert!(matches!(
+            command,
+            Command::Backup(a) if a.socket.as_os_str() == "/x"
+                && a.dir.as_deref() == Some(std::path::Path::new("/backup"))
+        ));
+        let command = try_parse_from(["serafd", "backup"]).unwrap().command;
+        assert!(matches!(command, Command::Backup(a) if a.dir.is_none()));
+        let command = try_parse_from(["serafd", "restore", "--db", "/data/x.db"])
+            .unwrap()
+            .command;
+        assert!(matches!(command, Command::Restore(a) if a.db.as_os_str() == "/data/x.db"));
+        let command = try_parse_from(["serafd", "restore"]).unwrap().command;
+        assert!(matches!(command, Command::Restore(a) if a.db.as_os_str() == DEFAULT_DB_PATH));
+        for args in [
+            &["backup", "--passphrase", "X"][..],
+            &["backup", "--db", "/x"],
+            &["restore", "--socket", "/x"],
+            &["restore", "--dir", "/x"],
+            &["restore", "file.db"],
         ] {
             let mut full = vec!["serafd"];
             full.extend_from_slice(args);

@@ -633,7 +633,7 @@ impl Store {
                                 .ok()
                                 .flatten()
                                 .map_or_else(String::new, |t| {
-                                    format!(", last changed {} UTC", format_utc(t))
+                                    format!(", last change {} UTC", format_utc(t))
                                 });
                             tracing::info!(
                                 "access data verified, generation {generation}{changed}"

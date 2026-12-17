@@ -11,20 +11,26 @@
 //! | identity list | count, then per identity: `lp8(name)`, kind, status, flags (1 verified, 2 expires, 4 enrolled, 8 seen, 16 certificate), then four `i64`: expiry, enrolment, last use, certificate end |
 //! | rule list | count, then per rule: `lp8(identity)`, rule, verified |
 //! | environment list | count, then per environment: `lp8(repository)`, `lp8(environment)`, verified |
-//! | status | access state, generation (u64), CA state, `lp8(pin or reason)`, `not_after`, listening, reason |
+//! | status | access state, generation (u64), last change (`i64`, zero without one), CA state, `lp8(pin or reason)`, `not_after`, listening, reason |
 //! | CA | `lp8(pin)`, `not_after` |
 //! | token | `lp8(token text)`, `expires_at`, `lp8(pin)`, `lp8(first server name)` |
 //! | rule change | change (0 added, 1 updated, 2 unchanged), warned (0 or 1) |
 //! | generation | u64 |
 //! | rekey plan | `master_key_id`, values, credentials, `ca_keys` (u32 each), generation (u64), `unused_tokens` (u32), `users_signed_out` (u32), `database_bytes` (u64), free flag (0 or 1), `free_bytes` (u64, zero without the flag), then three text lists: token identities, signed-out users, blockers |
 //! | rekey outcome | previous and new `master_key_id` (u32), previous-key flag (0 or 1), previous recovery id (4 bytes, zero without the flag), new recovery id (4 bytes), `passphrase_kept` (0 or 1), values, credentials, `ca_keys` (u32 each), generation (u64), `users_signed_out` (u32), `recovery_codes_deleted` (u32), then two text lists: deleted-token identities, signed-out users |
+//! | backup summary | `lp16(path)`, schema version (u32), `master_key_id` (u32), recovery flag (0 or 1) and id (4 bytes), `passphrase_set_at` (`i64`), generation flag, generation (u64), verified flag, `access_changed_at` flag and value (`i64`), `newest_audit_at` flag and value (`i64`), five counts (u64: repositories, environments, variables, identities, audit entries), bytes (u64); a value is zero when its flag is clear |
 //!
 //! A text list is a u32 count, then per text a u16 length and the UTF-8 bytes.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 
 use seraf_core::{EnvironmentName, IdentityKind, IdentityName, RepositorySlug};
-use seraf_store::{IdentityStatus, RekeyOutcome, RekeyPlan, Rule, RuleChange};
+use seraf_store::{
+    BackupSummary, IdentityStatus, RekeyOutcome, RekeyPlan, Rule, RuleChange, StoreCounts,
+};
 use zeroize::Zeroizing;
 
 use super::protocol::{Cursor, ProtocolError, put_lp8, put_rule};
@@ -326,7 +332,12 @@ pub enum AccessWire {
     /// Verified, and nothing stored yet.
     Empty,
     /// Verified at this generation.
-    Verified(u64),
+    Verified {
+        /// The generation.
+        generation: u64,
+        /// When the access data last changed, Unix seconds; `None` if unknown.
+        changed_at: Option<i64>,
+    },
     /// The check failed; the generation in the database, 0 if there is none.
     Failed(u64),
 }
@@ -441,11 +452,14 @@ impl StatusInfo {
     /// Encodes the status record.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let (access, generation) = match self.access {
-            AccessWire::Sealed => (0, 0),
-            AccessWire::Empty => (1, 0),
-            AccessWire::Verified(g) => (2, g),
-            AccessWire::Failed(g) => (3, g),
+        let (access, generation, changed_at) = match self.access {
+            AccessWire::Sealed => (0, 0, 0),
+            AccessWire::Empty => (1, 0, 0),
+            AccessWire::Verified {
+                generation,
+                changed_at,
+            } => (2, generation, changed_at.unwrap_or(0)),
+            AccessWire::Failed(g) => (3, g, 0),
         };
         let (ca, text, not_after) = match &self.ca {
             CaWire::Unknown => (0, "", 0),
@@ -460,6 +474,7 @@ impl StatusInfo {
         let text = truncated(text, MAX_STATUS_TEXT);
         let mut out = vec![access];
         out.extend_from_slice(&generation.to_be_bytes());
+        put_i64(&mut out, changed_at);
         out.push(ca);
         out.push(u8::try_from(text.len()).unwrap_or(u8::MAX));
         out.extend_from_slice(text.as_bytes());
@@ -480,11 +495,15 @@ impl StatusInfo {
         let mut cursor = Cursor { rest: body };
         let access = bad(cursor.u8())?;
         let generation = u64::from_be_bytes(bad(cursor.array())?);
-        let access = match (access, generation) {
-            (0, 0) => AccessWire::Sealed,
-            (1, 0) => AccessWire::Empty,
-            (2, g) => AccessWire::Verified(g),
-            (3, g) => AccessWire::Failed(g),
+        let changed_at = get_i64(&mut cursor)?;
+        let access = match (access, generation, changed_at) {
+            (0, 0, 0) => AccessWire::Sealed,
+            (1, 0, 0) => AccessWire::Empty,
+            (2, generation, changed_at) => AccessWire::Verified {
+                generation,
+                changed_at: (changed_at != 0).then_some(changed_at),
+            },
+            (3, g, 0) => AccessWire::Failed(g),
             _ => return Err(ProtocolError::BadBody),
         };
         let ca = bad(cursor.u8())?;
@@ -523,7 +542,17 @@ impl StatusInfo {
         let access = match self.access {
             AccessWire::Sealed => "access: sealed".to_owned(),
             AccessWire::Empty => "access: empty (nothing stored yet)".to_owned(),
-            AccessWire::Verified(g) => format!("access: verified, generation {g}"),
+            AccessWire::Verified {
+                generation,
+                changed_at: Some(at),
+            } => format!(
+                "access: verified, generation {generation}, last change {} UTC",
+                seraf_core::format_utc(at)
+            ),
+            AccessWire::Verified {
+                generation,
+                changed_at: None,
+            } => format!("access: verified, generation {generation}"),
             AccessWire::Failed(g) => format!(
                 "access: failed its integrity check (generation {g} in the database): \
                  run `serafd access verify`"
@@ -1051,6 +1080,163 @@ impl RekeyOutcomeRecord {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Backup (ADR 0022)
+// ---------------------------------------------------------------------------
+
+/// A flag and a value that is zero without the flag.
+fn put_optional(out: &mut Vec<u8>, value: Option<i64>) {
+    out.push(u8::from(value.is_some()));
+    put_i64(out, value.unwrap_or(0));
+}
+
+fn get_optional(cursor: &mut Cursor<'_>) -> Result<Option<i64>, ProtocolError> {
+    let present = get_bool(cursor)?;
+    let value = get_i64(cursor)?;
+    match (present, value) {
+        (true, value) => Ok(Some(value)),
+        (false, 0) => Ok(None),
+        (false, _) => Err(ProtocolError::BadBody),
+    }
+}
+
+/// What a backup contains, as the `BACKUP` answer carries it. Holds no secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupSummaryRecord {
+    /// The file: the staging file for the client to stream, or the final file.
+    pub path: PathBuf,
+    /// The schema version of the copy.
+    pub schema_version: u32,
+    /// The master key id of the copy.
+    pub master_key_id: u32,
+    /// The id of the recovery key the copy opens with, if it has one.
+    pub recovery_key: Option<[u8; 4]>,
+    /// When the passphrase was last set, Unix seconds.
+    pub passphrase_set_at: i64,
+    /// The access generation of the copy; `None` if there is none yet.
+    pub generation: Option<u64>,
+    /// Whether the generation was verified with the access key (the store was unsealed).
+    pub generation_verified: bool,
+    /// When the access data last changed, Unix seconds.
+    pub access_changed_at: Option<i64>,
+    /// When the newest audit entry was written, Unix seconds.
+    pub newest_audit_at: Option<i64>,
+    /// Row counts.
+    pub counts: StoreCounts,
+    /// Size of the file in bytes.
+    pub bytes: u64,
+}
+
+impl BackupSummaryRecord {
+    /// The record for a backup the store made at `path`.
+    #[must_use]
+    pub fn from_summary(path: PathBuf, summary: &BackupSummary) -> Self {
+        Self {
+            path,
+            schema_version: u32::try_from(summary.schema_version).unwrap_or(u32::MAX),
+            master_key_id: summary.master_key_id,
+            recovery_key: summary
+                .recovery_key
+                .map(seraf_store::RecoveryKeyId::to_bytes),
+            passphrase_set_at: summary.passphrase_set_at,
+            generation: summary.generation,
+            generation_verified: summary.generation_verified == Some(true),
+            access_changed_at: summary.access_changed_at,
+            newest_audit_at: summary.newest_audit_at,
+            counts: summary.counts,
+            bytes: summary.bytes,
+        }
+    }
+
+    /// Encodes the record.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadBody`] if the path is too long.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        let path = self.path.as_os_str().as_bytes();
+        let len = u16::try_from(path.len()).map_err(|_| ProtocolError::BadBody)?;
+        let mut out = Vec::with_capacity(path.len() + 128);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(path);
+        out.extend_from_slice(&self.schema_version.to_be_bytes());
+        out.extend_from_slice(&self.master_key_id.to_be_bytes());
+        out.push(u8::from(self.recovery_key.is_some()));
+        out.extend_from_slice(&self.recovery_key.unwrap_or([0; 4]));
+        put_i64(&mut out, self.passphrase_set_at);
+        out.push(u8::from(self.generation.is_some()));
+        out.extend_from_slice(&self.generation.unwrap_or(0).to_be_bytes());
+        out.push(u8::from(self.generation_verified));
+        put_optional(&mut out, self.access_changed_at);
+        put_optional(&mut out, self.newest_audit_at);
+        for n in [
+            self.counts.repositories,
+            self.counts.environments,
+            self.counts.variables,
+            self.counts.identities,
+            self.counts.audit_entries,
+            self.bytes,
+        ] {
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decodes a record.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadBody`] for a body that is not exactly one record.
+    pub fn decode(body: &[u8]) -> Result<Self, ProtocolError> {
+        let mut c = Cursor { rest: body };
+        let len = usize::from(u16::from_be_bytes(bad(c.array())?));
+        if len > c.rest.len() {
+            return Err(ProtocolError::BadBody);
+        }
+        let (path, rest) = c.rest.split_at(len);
+        c.rest = rest;
+        let path = PathBuf::from(OsStr::from_bytes(path));
+        let schema_version = get_u32(&mut c)?;
+        let master_key_id = get_u32(&mut c)?;
+        let has_recovery = get_bool(&mut c)?;
+        let recovery: [u8; 4] = bad(c.array())?;
+        if !has_recovery && recovery != [0; 4] {
+            return Err(ProtocolError::BadBody);
+        }
+        let passphrase_set_at = get_i64(&mut c)?;
+        let has_generation = get_bool(&mut c)?;
+        let generation = get_u64(&mut c)?;
+        if !has_generation && generation != 0 {
+            return Err(ProtocolError::BadBody);
+        }
+        let generation_verified = get_bool(&mut c)?;
+        let access_changed_at = get_optional(&mut c)?;
+        let newest_audit_at = get_optional(&mut c)?;
+        let counts = StoreCounts {
+            repositories: get_u64(&mut c)?,
+            environments: get_u64(&mut c)?,
+            variables: get_u64(&mut c)?,
+            identities: get_u64(&mut c)?,
+            audit_entries: get_u64(&mut c)?,
+        };
+        let bytes = get_u64(&mut c)?;
+        finished(&c)?;
+        Ok(Self {
+            path,
+            schema_version,
+            master_key_id,
+            recovery_key: has_recovery.then_some(recovery),
+            passphrase_set_at,
+            generation: has_generation.then_some(generation),
+            generation_verified,
+            access_changed_at,
+            newest_audit_at,
+            counts,
+            bytes,
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::too_many_lines)]
 mod tests {
@@ -1155,7 +1341,14 @@ mod tests {
         for access in [
             AccessWire::Sealed,
             AccessWire::Empty,
-            AccessWire::Verified(7),
+            AccessWire::Verified {
+                generation: 7,
+                changed_at: Some(1_800_000_000),
+            },
+            AccessWire::Verified {
+                generation: 7,
+                changed_at: None,
+            },
             AccessWire::Failed(0),
             AccessWire::Failed(u64::MAX),
         ] {
@@ -1208,8 +1401,12 @@ mod tests {
         let mut sealed_generation = body.clone();
         sealed_generation[8] = 1;
         assert!(StatusInfo::decode(&sealed_generation).is_err());
+        // A change time while sealed.
+        let mut sealed_change = body.clone();
+        sealed_change[16] = 1;
+        assert!(StatusInfo::decode(&sealed_change).is_err());
         // An unknown access state, an unknown CA state, a reason while listening.
-        for (at, value) in [(0, 9), (9, 9), (body.len() - 1, 1)] {
+        for (at, value) in [(0, 9), (17, 9), (body.len() - 1, 1)] {
             let mut broken = body.clone();
             broken[at] = value;
             assert!(StatusInfo::decode(&broken).is_err(), "byte {at}");
@@ -1246,7 +1443,10 @@ mod tests {
         assert!(lines[1].contains("`serafd ca init`"), "{lines:?}");
         assert!(lines[2].contains("`serafd access verify`"), "{lines:?}");
         let ready = StatusInfo {
-            access: AccessWire::Verified(2),
+            access: AccessWire::Verified {
+                generation: 2,
+                changed_at: None,
+            },
             ca: CaWire::Ready {
                 pin: "sha256:00".into(),
                 not_after: 400 * 86_400,
@@ -1255,6 +1455,22 @@ mod tests {
         }
         .lines(0);
         assert_eq!(ready[0], "access: verified, generation 2");
+        let timed = StatusInfo {
+            access: AccessWire::Verified {
+                generation: 2,
+                changed_at: Some(1_800_000_000),
+            },
+            ca: CaWire::Missing,
+            listener: Listener::Listening,
+        }
+        .lines(0);
+        assert_eq!(
+            timed[0],
+            format!(
+                "access: verified, generation 2, last change {} UTC",
+                seraf_core::format_utc(1_800_000_000)
+            )
+        );
         assert!(ready[1].starts_with("ca: sha256:00, expires "), "{ready:?}");
         assert!(!ready[1].contains("warning"));
         assert_eq!(ready[2], "runner API: listening");
@@ -1553,5 +1769,66 @@ mod tests {
         let at = 16 + 8 + 4 + 4 + 8 + 1 + 8;
         body[at..at + 4].copy_from_slice(&[0xff; 4]);
         assert!(RekeyPlanRecord::decode(&body).is_err());
+    }
+
+    fn backup_record() -> BackupSummaryRecord {
+        BackupSummaryRecord {
+            path: PathBuf::from("/data/.seraf-backup-0123456789abcdef.tmp"),
+            schema_version: 4,
+            master_key_id: 2,
+            recovery_key: Some([1, 2, 3, 4]),
+            passphrase_set_at: 1_800_000_000,
+            generation: Some(9),
+            generation_verified: true,
+            access_changed_at: Some(1_800_000_100),
+            newest_audit_at: Some(1_800_000_200),
+            counts: StoreCounts {
+                repositories: 1,
+                environments: 2,
+                variables: 3,
+                identities: 4,
+                audit_entries: 5,
+            },
+            bytes: 123_456,
+        }
+    }
+
+    #[test]
+    fn a_backup_summary_roundtrips_and_refuses_what_does_not_fit() {
+        let record = backup_record();
+        let body = record.encode().unwrap();
+        assert_eq!(BackupSummaryRecord::decode(&body).unwrap(), record);
+        let bare = BackupSummaryRecord {
+            recovery_key: None,
+            generation: None,
+            generation_verified: false,
+            access_changed_at: None,
+            newest_audit_at: None,
+            ..record
+        };
+        assert_eq!(
+            BackupSummaryRecord::decode(&bare.encode().unwrap()).unwrap(),
+            bare
+        );
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert!(BackupSummaryRecord::decode(&trailing).is_err());
+        assert!(BackupSummaryRecord::decode(&body[..body.len() - 1]).is_err());
+        assert!(BackupSummaryRecord::decode(b"").is_err());
+        // A path that claims more than the body holds.
+        assert!(BackupSummaryRecord::decode(&[0xff, 0xff, 1]).is_err());
+        // A value without its flag.
+        let path_len = backup_record().path.as_os_str().len();
+        let mut stray = bare.encode().unwrap();
+        stray[2 + path_len + 8 + 1 + 3] = 1; // the recovery id, flag clear
+        assert!(BackupSummaryRecord::decode(&stray).is_err());
+        let mut bad_flag = body;
+        bad_flag[2 + path_len + 8] = 2;
+        assert!(BackupSummaryRecord::decode(&bad_flag).is_err());
+        let long = BackupSummaryRecord {
+            path: PathBuf::from("/".repeat(70_000)),
+            ..backup_record()
+        };
+        assert!(long.encode().is_err());
     }
 }

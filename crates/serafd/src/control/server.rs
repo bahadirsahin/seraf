@@ -19,7 +19,7 @@ use super::peer::{PeerCred, is_authorized, own_euid, peer_cred};
 use super::protocol::{
     Request, Response, Status, WireRecovery, WireState, read_request, write_response,
 };
-use super::records::{RekeyOutcomeRecord, RekeyPlanRecord};
+use super::records::{BackupSummaryRecord, RekeyOutcomeRecord, RekeyPlanRecord};
 use super::users::{self, UserAdmin};
 use super::{access, vars};
 use crate::api::{ApiControl, ListenerStatus};
@@ -77,6 +77,8 @@ pub struct ControlServer {
     on_seal: Option<SealHook>,
     /// The operator accounts, for the `user` requests; none in a build without the UI.
     accounts: Option<UserAdmin>,
+    /// The directory of the database, where `backup` puts its staging files.
+    data_dir: Option<PathBuf>,
 }
 
 /// What runs after the store was sealed by a request.
@@ -160,6 +162,7 @@ impl ControlServer {
             api: None,
             on_seal: None,
             accounts: None,
+            data_dir: None,
         })
     }
 
@@ -185,6 +188,14 @@ impl ControlServer {
     #[must_use]
     pub fn with_accounts(mut self, accounts: UserAdmin) -> Self {
         self.accounts = Some(accounts);
+        self
+    }
+
+    /// Sets the directory of the database: `backup` without `--dir` writes its staging file
+    /// there, for the client to stream and delete.
+    #[must_use]
+    pub fn with_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(dir.into());
         self
     }
 
@@ -258,8 +269,10 @@ impl ControlServer {
             let _ = write_response(&mut io, &refusal);
             return;
         }
+        let mut staged_backup = false;
         let response = match read_request(&mut io) {
             Ok(req) => {
+                staged_backup = matches!(req, Request::Backup { staging: true, .. });
                 // These requests can change the master key: the runner API then starts a
                 // new cycle, with a new server key.
                 let key_change = matches!(
@@ -276,6 +289,7 @@ impl ControlServer {
                     self.server_name.as_deref(),
                     self.api.as_ref().map(|api| api.status.as_ref()),
                     self.accounts.as_ref(),
+                    self.data_dir.as_deref(),
                     req,
                 );
                 // Basing this on the state, not on the request, covers every way to seal.
@@ -305,6 +319,13 @@ impl ControlServer {
         let mut io = DeadlineStream::new(stream, self.io_timeout);
         if let Err(e) = write_response(&mut io, &response) {
             debug!("cannot send the response: {e}");
+            // The client never learned the staging file's name, so nobody will delete it.
+            if staged_backup
+                && response.status == Status::Ok
+                && let Ok(record) = BackupSummaryRecord::decode(&response.body)
+            {
+                let _ = fs::remove_file(&record.path);
+            }
         }
     }
 }
@@ -338,18 +359,19 @@ fn log_outcome(response: &Response, peer: PeerCred) {
 /// The response always carries the store's recovery state after the request.
 #[cfg(test)]
 pub(crate) fn dispatch(store: &Store, kdf: KdfParams, req: Request) -> Response {
-    dispatch_with(store, kdf, None, None, None, req)
+    dispatch_with(store, kdf, None, None, None, None, req)
 }
 
 /// [`dispatch`] with the daemon's first `--server-name`, which `token create` reports,
-/// the state of the runner API, which `status` reports, and the operator accounts, which
-/// the `user` requests work on.
+/// the state of the runner API, which `status` reports, the operator accounts, which the
+/// `user` requests work on, and the database's directory, where `backup` stages its file.
 pub(crate) fn dispatch_with(
     store: &Store,
     kdf: KdfParams,
     server_name: Option<&str>,
     api: Option<&ListenerStatus>,
     accounts: Option<&UserAdmin>,
+    data_dir: Option<&Path>,
     req: Request,
 ) -> Response {
     let response = match req {
@@ -364,6 +386,7 @@ pub(crate) fn dispatch_with(
             new_passphrase,
             new_recovery_key,
         } => rekey_reply(store, kdf, &passphrase, &new_passphrase, &new_recovery_key),
+        Request::Backup { dir, staging } => backup_reply(store, data_dir, dir.as_deref(), staging),
         Request::CaInit => ca_reply(store, ca_init(store)),
         Request::CaShow => ca_reply(store, ca_show(store)),
         req => match apply(store, kdf, req) {
@@ -542,6 +565,56 @@ fn rekey_reply(
     }
 }
 
+/// `backup` (ADR 0022): a consistent copy of the database, in any seal state but
+/// uninitialized. Writes nothing the daemon's own user could not already read.
+fn backup_reply(
+    store: &Store,
+    data_dir: Option<&Path>,
+    dir: Option<&Path>,
+    staging: bool,
+) -> Response {
+    let state = WireState::from(store.state());
+    let target = match (dir, staging, data_dir) {
+        (Some(dir), false, _) => dir,
+        (None, true, Some(data_dir)) => data_dir,
+        (None, true, None) => {
+            return Response::new(
+                Status::Error,
+                state,
+                "this daemon does not know its data directory: start it with `serafd serve`, or pass --dir to write the backup into a directory",
+            );
+        }
+        _ => {
+            return Response::new(
+                Status::BadRequest,
+                state,
+                "bad backup request: use the `serafd` command of the same version as the daemon, then try again",
+            );
+        }
+    };
+    match store.backup_into(target, staging) {
+        Ok((path, summary)) => {
+            let message = format!("backup written to {}", path.display());
+            let record = BackupSummaryRecord::from_summary(path, &summary);
+            if let Ok(body) = record.encode() {
+                Response::new(Status::Ok, state, message).with_body(body)
+            } else {
+                // The copy exists; only its summary cannot be sent. Never leave a staging
+                // file behind for that.
+                if staging {
+                    let _ = std::fs::remove_file(&record.path);
+                }
+                Response::new(
+                    Status::Error,
+                    state,
+                    "the backup's path is too long to report: use a shorter --dir, then try again",
+                )
+            }
+        }
+        Err(err) => error_response(&err, store.state()),
+    }
+}
+
 /// Passphrases are validated before recovery keys.
 fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure> {
     match req {
@@ -611,6 +684,7 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         // functions by `dispatch`.
         Request::RekeyPlan
         | Request::Rekey { .. }
+        | Request::Backup { .. }
         | Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }
@@ -780,6 +854,55 @@ mod tests {
 
     fn id_of(key: &RecoveryKey) -> WireRecovery {
         WireRecovery::Present(key.id().to_bytes())
+    }
+
+    #[test]
+    fn a_backup_request_that_cannot_work_is_refused_with_its_step() {
+        let s = store();
+        // A staging backup needs the daemon's data directory.
+        let r = dispatch_with(
+            &s,
+            kdf(),
+            None,
+            None,
+            None,
+            None,
+            Request::Backup {
+                dir: None,
+                staging: true,
+            },
+        );
+        assert_eq!(r.status, Status::Error);
+        assert!(r.message.contains("--dir"));
+        // A directory together with staging, or neither, is not a request the client makes.
+        for req in [
+            Request::Backup {
+                dir: Some(PathBuf::from("/backup")),
+                staging: true,
+            },
+            Request::Backup {
+                dir: None,
+                staging: false,
+            },
+        ] {
+            let r = dispatch_with(&s, kdf(), None, None, None, Some(Path::new("/data")), req);
+            assert_eq!(r.status, Status::BadRequest);
+            assert!(r.message.contains("try again"));
+        }
+        // An uninitialized store has nothing to back up.
+        let r = dispatch_with(
+            &s,
+            kdf(),
+            None,
+            None,
+            None,
+            None,
+            Request::Backup {
+                dir: Some(PathBuf::from("/backup")),
+                staging: false,
+            },
+        );
+        assert_ne!(r.status, Status::Ok);
     }
 
     #[test]

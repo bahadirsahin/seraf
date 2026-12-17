@@ -28,6 +28,10 @@
 //!   [`crate::control::records::RekeyPlanRecord`]) and `REKEY` (three fields: the current
 //!   passphrase, the new passphrase, the new recovery key; the answer's body is a
 //!   [`crate::control::records::RekeyOutcomeRecord`]). Opcode 32 is reserved.
+//! - Opcode 35 (ADR 0022): `BACKUP`, a flags byte (1: a staging file in the data directory,
+//!   for the client to stream and delete) and, without that flag, the absolute path of a
+//!   directory as the rest of the payload; the answer's body is a
+//!   [`crate::control::records::BackupSummaryRecord`].
 //! - Opcodes 26 to 31 (operator accounts, ADR 0020): `USER_ADD` (`lp8(name)`, role,
 //!   expiry in seconds as u32), `USER_LIST` (no payload), `USER_RESET` (`lp8(name)`, expiry
 //!   as u32), `USER_SET_ROLE` (`lp8(name)`, role), `USER_DISABLE` (`lp8(name)`, flag: 1
@@ -40,8 +44,11 @@
 //! bodies, defined in [`crate::control::records`]. A body is held in zeroizing memory,
 //! because the answer to `TOKEN_CREATE` carries the token.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use seraf_auth::{Role, Username};
 use seraf_core::{
@@ -94,6 +101,7 @@ const OP_USER_REMOVE: u8 = 31;
 // 32 is reserved for `sessions revoke`.
 const OP_REKEY_PLAN: u8 = 33;
 const OP_REKEY: u8 = 34;
+const OP_BACKUP: u8 = 35;
 
 const REQUEST_HEADER: usize = 10;
 const RESPONSE_HEADER: usize = 20;
@@ -270,6 +278,17 @@ pub enum Request {
         /// The new recovery key, as written.
         new_recovery_key: Secret,
     },
+    /// Make a consistent copy of the database (ADR 0022). With `staging` the daemon writes a
+    /// staging file in its data directory (`dir` is then `None`) and the answer names it, for
+    /// the client to stream and delete. Otherwise `dir` is the absolute path of a directory,
+    /// and the daemon writes the final file there. The answer's body is a
+    /// [`BackupSummaryRecord`](crate::control::records::BackupSummaryRecord).
+    Backup {
+        /// The directory for the final file; `None` with `staging`.
+        dir: Option<PathBuf>,
+        /// Write a staging file for the client to stream.
+        staging: bool,
+    },
     /// List variables (names and metadata, never values).
     VarList(Selector),
     /// Write a new version of a variable.
@@ -408,6 +427,7 @@ impl fmt::Debug for Request {
             Self::RotateRecovery { .. } => "Request::RotateRecovery([REDACTED])",
             Self::RekeyPlan => "Request::RekeyPlan",
             Self::Rekey { .. } => "Request::Rekey([REDACTED])",
+            Self::Backup { .. } => "Request::Backup",
             Self::VarList(_) => "Request::VarList",
             Self::VarSet { .. } => "Request::VarSet([REDACTED])",
             Self::VarDelete { .. } => "Request::VarDelete",
@@ -601,6 +621,16 @@ impl PartialEq for Request {
                     new_recovery_key: b3,
                 },
             ) => a1 == b1 && a2 == b2 && a3 == b3,
+            (
+                Self::Backup {
+                    dir: d1,
+                    staging: s1,
+                },
+                Self::Backup {
+                    dir: d2,
+                    staging: s2,
+                },
+            ) => d1 == d2 && s1 == s2,
             (Self::VarList(a), Self::VarList(b)) => a == b,
             (
                 Self::VarSet {
@@ -965,6 +995,9 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
                 new_recovery_key.as_slice(),
             ],
         ),
+        Request::Backup { dir, staging } => {
+            return write_backup_request(w, dir.as_deref(), *staging);
+        }
         Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
             return write_var_request(w, req);
         }
@@ -1005,6 +1038,60 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
     }
     w.flush()?;
     Ok(())
+}
+
+/// The flag of a `BACKUP` request that asks for a staging file.
+const BACKUP_STAGING: u8 = 1;
+const MIN_BACKUP: usize = 1;
+const MAX_BACKUP: usize = 1 + MAX_FIELD;
+
+/// A backup directory as it travels: absolute, not empty, no NUL, at most [`MAX_FIELD`] bytes.
+fn backup_dir_ok(dir: &Path) -> bool {
+    let bytes = dir.as_os_str().as_bytes();
+    dir.is_absolute() && bytes.len() <= MAX_FIELD && !bytes.contains(&0)
+}
+
+fn write_backup_request(
+    w: &mut impl Write,
+    dir: Option<&Path>,
+    staging: bool,
+) -> Result<(), ProtocolError> {
+    let path: &[u8] = match (dir, staging) {
+        (None, true) => b"",
+        (Some(dir), false) if backup_dir_ok(dir) => dir.as_os_str().as_bytes(),
+        (Some(dir), false) if dir.as_os_str().len() > MAX_FIELD => {
+            return Err(ProtocolError::BadLength(dir.as_os_str().len()));
+        }
+        _ => return Err(ProtocolError::BadFields),
+    };
+    write_header(w, OP_BACKUP, 1 + path.len())?;
+    w.write_all(&[if staging { BACKUP_STAGING } else { 0 }])?;
+    w.write_all(path)?;
+    w.flush()?;
+    Ok(())
+}
+
+fn read_backup(r: &mut impl Read, len: usize) -> Result<Request, ProtocolError> {
+    let payload = read_payload(r, len, MIN_BACKUP..=MAX_BACKUP)?;
+    let (flags, path) = payload.split_first().ok_or(ProtocolError::BadFields)?;
+    match (*flags, path) {
+        (BACKUP_STAGING, []) => Ok(Request::Backup {
+            dir: None,
+            staging: true,
+        }),
+        (0, path) => {
+            let dir = PathBuf::from(OsStr::from_bytes(path));
+            if backup_dir_ok(&dir) {
+                Ok(Request::Backup {
+                    dir: Some(dir),
+                    staging: false,
+                })
+            } else {
+                Err(ProtocolError::BadFields)
+            }
+        }
+        _ => Err(ProtocolError::BadFields),
+    }
 }
 
 fn write_header(w: &mut impl Write, op: u8, payload_len: usize) -> Result<(), ProtocolError> {
@@ -1682,6 +1769,7 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
                 new_recovery_key,
             })
         }
+        OP_BACKUP => read_backup(r, len),
         OP_VAR_LIST => read_var_list(r, len),
         OP_VAR_SET => read_var_set(r, len),
         OP_VAR_DELETE => read_var_delete(r, len),
@@ -1934,6 +2022,14 @@ mod tests {
                 passphrase: secret(b"pass stand-in"),
                 new_passphrase: secret(b"new pass stand-in"),
                 new_recovery_key: secret(b"key stand-in"),
+            },
+            Request::Backup {
+                dir: None,
+                staging: true,
+            },
+            Request::Backup {
+                dir: Some(PathBuf::from("/backup")),
+                staging: false,
             },
             Request::VarList(Selector::All),
             Request::VarList(Selector::Repository(RepositorySlug::new("myapp").unwrap())),
@@ -2328,6 +2424,103 @@ mod tests {
     }
 
     #[test]
+    fn the_backup_request_has_its_own_opcode_and_layout() {
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &Request::Backup {
+                dir: None,
+                staging: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(wire, b"SRFC\x06\x23\x00\x00\x00\x01\x01");
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &Request::Backup {
+                dir: Some(PathBuf::from("/backup")),
+                staging: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(wire, b"SRFC\x06\x23\x00\x00\x00\x08\x00/backup");
+        let longest = PathBuf::from(format!("/{}", "d".repeat(MAX_FIELD - 1)));
+        let req = Request::Backup {
+            dir: Some(longest),
+            staging: false,
+        };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &req).unwrap();
+        assert_eq!(read(&wire).unwrap(), req);
+    }
+
+    #[test]
+    fn malformed_backup_requests_are_refused() {
+        // Nothing is written for a request that cannot be valid.
+        for req in [
+            Request::Backup {
+                dir: None,
+                staging: false,
+            },
+            Request::Backup {
+                dir: Some(PathBuf::from("/backup")),
+                staging: true,
+            },
+            Request::Backup {
+                dir: Some(PathBuf::from("relative")),
+                staging: false,
+            },
+            Request::Backup {
+                dir: Some(PathBuf::from("")),
+                staging: false,
+            },
+            Request::Backup {
+                dir: Some(PathBuf::from("/a\0b")),
+                staging: false,
+            },
+        ] {
+            let mut wire = Vec::new();
+            assert!(write_request(&mut wire, &req).is_err(), "{req:?}");
+            assert!(wire.is_empty());
+        }
+        let mut wire = Vec::new();
+        let long = PathBuf::from(format!("/{}", "d".repeat(MAX_FIELD)));
+        assert!(matches!(
+            write_request(
+                &mut wire,
+                &Request::Backup {
+                    dir: Some(long),
+                    staging: false
+                }
+            ),
+            Err(ProtocolError::BadLength(_))
+        ));
+        // On the wire: no payload, an unknown flag, staging with a path, a path with no
+        // flag cleared, a relative path, a NUL, and an oversized payload.
+        for payload in [
+            &b""[..],
+            b"\x02",
+            b"\x03/x",
+            b"\x01/x",
+            b"\x00",
+            b"\x00relative",
+            b"\x00/a\0b",
+        ] {
+            let len = u32::try_from(payload.len()).unwrap();
+            assert!(
+                read(&frame(VERSION, OP_BACKUP, len, payload)).is_err(),
+                "{payload:?}"
+            );
+        }
+        let len = u32::try_from(MAX_BACKUP + 1).unwrap();
+        assert!(matches!(
+            read(&frame(VERSION, OP_BACKUP, len, b"")),
+            Err(ProtocolError::BadLength(_))
+        ));
+    }
+
+    #[test]
     fn request_debug_is_redacted() {
         for req in all_requests() {
             let text = format!("{req:?}");
@@ -2341,6 +2534,7 @@ mod tests {
                     | Request::CaInit
                     | Request::CaShow
                     | Request::RekeyPlan
+                    | Request::Backup { .. }
                     | Request::VarList(_)
                     | Request::VarDelete { .. }
             ) {

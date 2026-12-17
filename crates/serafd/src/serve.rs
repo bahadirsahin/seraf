@@ -41,8 +41,15 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
     signals.thread_block().map_err(io::Error::from)?;
 
     init_tracing(args);
+    let data_dir = data_dir(&args.db)?;
     let store = Arc::new(Store::open(&args.db)?);
-    let server = ControlServer::bind(&args.socket, Arc::clone(&store), KdfParams::RECOMMENDED)?;
+    // The database is open, so this process holds its lock and no other serafd, backup or
+    // restore can be in flight: whatever they left behind is stale, and a half-written
+    // restore target is a full copy of a database.
+    seraf_store::clean_stale_backups(&data_dir);
+    seraf_store::clean_stale_restores(&data_dir);
+    let server = ControlServer::bind(&args.socket, Arc::clone(&store), KdfParams::RECOMMENDED)?
+        .with_data_dir(&data_dir);
     let server = if let Some(first) = args.server_name.first() {
         server.with_server_name(first.as_str())
     } else {
@@ -94,6 +101,17 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
     let result = server.serve();
     drop(runner_api);
     result
+}
+
+/// The real, absolute directory of the database file, where `backup` stages its files. It is
+/// resolved once, so that a symlinked `--db` path does not make every backup refuse the
+/// directory (a backup directory must have no symlink in its path).
+fn data_dir(db: &Path) -> Result<std::path::PathBuf, ServeError> {
+    let db = std::path::absolute(db)?;
+    let dir = db
+        .parent()
+        .map_or_else(|| std::path::PathBuf::from("/"), Path::to_path_buf);
+    Ok(std::fs::canonicalize(dir)?)
 }
 
 /// Tells the operator at start if the store cannot be recovered from a lost passphrase.
