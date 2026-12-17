@@ -137,7 +137,7 @@ Every refusal says what to do next:
 
 - It stops the old master key from opening any copy taken later. It does not change anything in a copy taken before. Values, the CA key, password hashes and TOTP keys in a leaked copy stay compromised.
 - Rotate those values at their source and run `serafd user reset` for every UI user.
-- **The CA key gap.** Rekey does not change the CA key. After a confirmed leak of a credential together with a database copy, the CA key is exposed too. The only complete recovery today is a new store. This is documented now. `serafd ca replace` will be built as the first step of the CA rotation that ADR 0018 already requires before v1.0.0.
+- **The CA key gap.** Rekey does not change the CA key. After a confirmed leak of a credential together with a database copy, the CA key is exposed too. The only complete recovery today is a new store. This is documented now. ADR 0023 decides how `serafd ca replace`, run right after `serafd rekey`, closes this gap; rekey alone leaves runner certificates minted with the leaked CA key working.
 - Backups taken before a rekey still open with the old credentials. After a leak-driven rekey, delete them.
 
 ### Backup
@@ -264,7 +264,7 @@ New actions: `keystore.rekey`, `store.backup` and `store.restore`. Their details
 
 ## Consequences
 
-- A leaked passphrase or recovery key has a full remedy for later copies. The CA key is the exception until `serafd ca replace` exists.
+- A leaked passphrase or recovery key has a full remedy for later copies. The CA key is the exception until `serafd ca replace` exists. ADR 0023 decides how `serafd ca replace`, run right after `serafd rekey`, closes this gap; rekey alone leaves runner certificates minted with the leaked CA key working.
 - A rekey pauses data operations for its whole transaction. For a normal store this is about two seconds for the two Argon2 runs, plus a short time for the data.
 - A rekey signs UI users out and deletes unused enrollment tokens. The plan says so before the operator confirms.
 - Every rekey issues a new recovery key, so the operator must store a new sheet each time.
