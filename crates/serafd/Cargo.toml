@@ -8,11 +8,19 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# The admin UI (ADR 0020): `serve --ui` and its socket. Off by default; from v0.2.0 the
+# release image has it compiled in, and it stays closed unless `serve` is given `--ui`.
+ui = ["dep:seraf-web", "dep:seraf-auth", "seraf-web/ui"]
+
 [dependencies]
 seraf-core.workspace = true
 seraf-store.workspace = true
 seraf-pki.workspace = true
 seraf-proto.workspace = true
+seraf-auth = { workspace = true, optional = true }
+seraf-web = { workspace = true, optional = true }
 clap.workspace = true
 nix.workspace = true
 getrandom.workspace = true
@@ -32,6 +40,7 @@ zeroize.workspace = true
 [dev-dependencies]
 # Tests need the weak KDF parameters.
 seraf-store = { workspace = true, features = ["test-util"] }
+seraf-auth = { workspace = true, features = ["test-util"] }
 aws-lc-rs.workspace = true
 proptest.workspace = true
 rusqlite.workspace = true
@@ -50,3 +59,8 @@ workspace = true
 [package.metadata.cargo-machete]
 # The library target of rustls-webpki is named `webpki`, which machete does not map back.
 ignored = ["rustls-webpki"]
+
+# Drives the real binary with `--features ui`.
+[[test]]
+name = "ui"
+required-features = ["ui"]

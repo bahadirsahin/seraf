@@ -1,6 +1,7 @@
 //! The `serafd` daemon and its control commands.
 //!
-//! `serafd serve` runs the daemon. `init`, `unseal`, `seal`, `status`,
+//! `serafd serve` runs the daemon; with `--ui` (and a build that has the `ui` feature) it also
+//! serves the admin UI on its own Unix socket (ADR 0020). `init`, `unseal`, `seal`, `status`,
 //! `health`, `passphrase`, `recovery`, `ca`, `var`, `identity`, `rule`, `token`, `env`
 //! and `access` are clients of its control socket
 //! (see ADRs 0015 and 0016).
@@ -15,6 +16,8 @@ pub mod harden;
 pub mod interactive;
 pub mod serve;
 pub mod tty;
+#[cfg(feature = "ui")]
+pub mod ui;
 pub mod var;
 
 use std::ffi::OsString;
@@ -66,6 +69,10 @@ pub fn run(cli: &Cli) -> ExitCode {
         return ExitCode::from(commands::EXIT_ERROR);
     }
     let code = match &cli.command {
+        Command::Serve(args) if args.ui && !serve::UI_COMPILED_IN => {
+            eprintln!("serafd: {}", serve::UI_NOT_COMPILED_IN);
+            var::EXIT_USAGE
+        }
         Command::Serve(args) => match serve::serve(args) {
             Ok(()) => commands::EXIT_OK,
             Err(e) => {

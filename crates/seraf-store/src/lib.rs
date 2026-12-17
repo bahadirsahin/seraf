@@ -32,6 +32,6 @@ pub use passphrase::{Passphrase, PassphraseError};
 pub use recovery::{RecoveryKey, RecoveryKeyError, RecoveryKeyId, RecoveryKeyText};
 pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
 pub use variables::{
-    EnvironmentId, ListedVariable, RepositoryId, SecuredChoice, SetOutcome, Target, Variable,
-    VariableInfo,
+    EnvironmentId, ListedVariable, RepositoryId, RepositoryListing, SecuredChoice, SetOutcome,
+    Target, TargetName, Variable, VariableInfo,
 };

@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{ConnectInfo, DefaultBodyLimit};
@@ -22,8 +22,16 @@ use crate::pages;
 use crate::peer::PeerInfo;
 use crate::state::AppState;
 
+/// How often a refused peer is logged at most.
+const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Whether a peer with `uid` may be served under `allowed`.
+fn peer_allowed(allowed: Option<&[u32]>, uid: u32) -> bool {
+    allowed.is_none_or(|list| list.contains(&uid))
+}
+
 /// Limits of the listener.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ServeLimits {
     /// Open connections. When all are taken, new ones wait in the socket's backlog.
     pub max_connections: usize,
@@ -31,6 +39,10 @@ pub struct ServeLimits {
     pub header_timeout: Duration,
     /// Time that open requests get to finish after shutdown starts.
     pub shutdown_grace: Duration,
+    /// Peer uids (`SO_PEERCRED`) that may connect. `None`: any peer that can open the socket,
+    /// so its file permissions are the only gate. With a list, a connection from any other uid
+    /// is closed before a byte is read.
+    pub allowed_uids: Option<Vec<u32>>,
 }
 
 impl Default for ServeLimits {
@@ -39,6 +51,7 @@ impl Default for ServeLimits {
             max_connections: 128,
             header_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(10),
+            allowed_uids: None,
         }
     }
 }
@@ -114,6 +127,7 @@ pub async fn serve_with(
     let graceful = GracefulShutdown::new();
     let mut conns = tokio::task::JoinSet::new();
     let mut failures: u32 = 0;
+    let mut refused_logged: Option<Instant> = None;
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         // Reap finished connection tasks so the set does not grow.
@@ -159,6 +173,18 @@ pub async fn serve_with(
                 continue;
             }
         };
+        if !peer_allowed(limits.allowed_uids.as_deref(), uid) {
+            // At most one warning per interval, so a loop of refused connects cannot flood the log.
+            if refused_logged.is_none_or(|t| t.elapsed() >= REFUSED_LOG_INTERVAL) {
+                tracing::warn!(
+                    uid,
+                    "closed a connection from a uid that is not allowed (--ui-allow-uid); \
+                     the socket's group may be too broad"
+                );
+                refused_logged = Some(Instant::now());
+            }
+            continue;
+        }
         let svc = TowerToHyperService::new(
             app.clone()
                 .layer(axum::Extension(ConnectInfo(PeerInfo { uid: Some(uid) }))),
@@ -179,4 +205,19 @@ pub async fn serve_with(
     conns.abort_all();
     while conns.join_next().await.is_some() {}
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peer_allowed;
+
+    #[test]
+    fn no_list_allows_everyone_and_a_list_only_its_members() {
+        assert!(peer_allowed(None, 0));
+        assert!(peer_allowed(Some(&[1000, 1001]), 1001));
+        assert!(!peer_allowed(Some(&[1000, 1001]), 1002));
+        // An empty list allows nobody: it is not the same as no list.
+        assert!(!peer_allowed(Some(&[]), 1000));
+        assert!(!peer_allowed(Some(&[1000]), 0), "root is not special");
+    }
 }

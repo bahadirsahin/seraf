@@ -253,3 +253,22 @@ The commands that run on the runner machine (`seraf enroll`, `renew`, `unenroll`
 ### Audit
 
 Every change to the access data (for example `identity.create`, `token.create`, `environment.protect`, `access.accept`, `access.reset`) is recorded in the `audit_log` table in the same transaction as the change, and the detail ends with `generation N`. Tokens and keys are never recorded; a token is recorded by its id.
+
+## 13. The admin UI
+
+`serafd serve --ui` also serves the admin UI (ADR 0020) on a Unix socket, `/run/serafd-ui/ui.sock` by default. It needs an image or build with the `ui` feature (the release image from v0.2.0) and a socket directory that the host creates; [container](container.md#admin-ui-socket) has the host setup. A build without the feature exits 2 and says so.
+
+| Option of `serve` | What it does |
+|---|---|
+| `--ui` | Serves the UI. Without it nothing listens, even in a build that has the feature |
+| `--ui-socket PATH` | The socket. Default `/run/serafd-ui/ui.sock`. Needs `--ui` |
+| `--ui-allow-uid UID` | Only serve this peer uid; repeatable. Needs `--ui`. Without it, anyone who can open the socket is served |
+
+- **Open it** from your computer with `seraf ui --host <tunnel account>@<host>`.
+- **It listens from the start**, also while the store is sealed or not set up. Then every page says so and names the command: `docker exec -it serafd /serafd unseal`, or `docker exec -it serafd /serafd init`. Nobody can sign in while the store is sealed, because the TOTP keys need the master key.
+- **Sealing ends every session**, whether you run `serafd seal`, stop the container or restart it. After an unseal everyone signs in again.
+- **Start errors** exit 1 and print what to run on the host: the directory is missing, is not owned by serafd's user, lacks the setgid bit, has group write or has access for others (`chmod 2710 /run/serafd-ui`). If `status` works but tunnel accounts cannot connect, check the socket's group: serafd warns at start when it is its own group.
+- **Accounts.** Operators are created with `serafd user add`, which comes in a later change. Until then the sign-in page is served, but nobody can sign in.
+- **Audit.** Changes made in the UI are written to the audit log with the actor `user:<name>`; commands run in the container keep the actor `container`.
+- **Stopping.** SIGTERM seals the store, ends the sessions, removes both sockets and exits 0.
+
