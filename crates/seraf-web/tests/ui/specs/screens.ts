@@ -218,6 +218,27 @@ export const screens: Screen[] = [
   // Admin pages and refusals.
   { id: 'audit', empty: ['#log'], prepare: as('admin', '/audit') },
   { id: 'runners', prepare: as('admin', '/runners') },
+  { id: 'runners-revoked', prepare: as('admin', '/runners?done=revoked&name=build-eu-02') },
+  { id: 'runner-token-new', prepare: as('admin', '/runners/tokens/new?name=ci-runner-02') },
+  {
+    id: 'runner-token-shown',
+    prepare: async (p) => {
+      await as('admin', '/runners/tokens/new?name=ci-runner-02')(p);
+      await p.locator('form[action="/runners/tokens"] button[type=submit]').click();
+      await p.waitForSelector('code.token');
+    },
+  },
+  {
+    id: 'runner-token-error',
+    errors: true,
+    prepare: async (p) => {
+      await as('admin', '/runners/tokens/new')(p);
+      await p.check('#fn');
+      await p.fill('#n2', 'bad name!');
+      await submitBad(p, 'form[action="/runners/tokens"]');
+    },
+  },
+  { id: 'runner-revoke-confirm', prepare: as('admin', '/runners/revoke?name=legacy-box') },
   { id: 'forbidden', prepare: as('viewer', '/audit') },
   { id: 'not-found', prepare: as('editor', '/no-such-page') },
 ];

@@ -38,10 +38,11 @@ mod tests;
 #[cfg(feature = "ui")]
 pub use peer::PeerInfo;
 #[cfg(feature = "test-util")]
-pub use runners::MemoryRunners;
+pub use runners::{FAKE_TOKEN, MemoryRunners};
 #[cfg(feature = "ui")]
 pub use runners::{
-    RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStore, RunnerStoreError,
+    IssuedToken, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStore, RunnerStoreError,
+    TTL_CHOICES, TokenFor,
 };
 #[cfg(feature = "ui")]
 pub use server::{ServeLimits, router, serve, serve_with};

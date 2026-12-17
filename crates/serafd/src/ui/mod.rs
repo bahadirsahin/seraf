@@ -49,6 +49,9 @@ pub struct UiConfig {
     pub clock: Arc<dyn Clock>,
     /// The listener's limits, including the uid allowlist.
     pub limits: ServeLimits,
+    /// The first `--server-name` of `serve`, for the `seraf enroll` line on the token page.
+    /// Empty: the page says `<server>`, as `serafd token create` does.
+    pub server_name: Option<String>,
 }
 
 impl UiConfig {
@@ -63,6 +66,7 @@ impl UiConfig {
                 allowed_uids: (!allowed_uids.is_empty()).then(|| allowed_uids.to_vec()),
                 ..ServeLimits::default()
             },
+            server_name: None,
         }
     }
 }
@@ -114,7 +118,9 @@ pub fn build_accounts(store: &Arc<Store>, cfg: &UiConfig) -> Result<Accounts, Se
     let state = AppState {
         auth: Arc::clone(&auth),
         vars: Arc::new(StoreVariables::new(Arc::clone(store))),
-        runners: Arc::new(StoreRunners::new(Arc::clone(store))),
+        runners: Arc::new(
+            StoreRunners::new(Arc::clone(store)).with_server_name(cfg.server_name.clone()),
+        ),
         audit: accounts.clone(),
         audit_reader: accounts.clone(),
         clock: Arc::clone(&cfg.clock),

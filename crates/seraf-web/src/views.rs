@@ -280,6 +280,8 @@ pub struct Audit {
 #[derive(Template)]
 #[template(path = "runners.html")]
 pub struct Runners {
+    pub done: Option<Confirmation>,
+    pub can_write: bool,
     pub rows: Vec<RunnerView>,
 }
 
@@ -292,6 +294,44 @@ pub struct RunnerView {
     pub last_seen: Option<String>,
     pub status: &'static str,
     pub unverified: bool,
+    pub token_href: String,
+    /// `None` for a revoked identity.
+    pub revoke_href: Option<String>,
+}
+
+/// An identity in the token form's list.
+pub struct NameOpt {
+    pub value: String,
+    pub label: String,
+    pub selected: bool,
+}
+
+#[derive(Template)]
+#[template(path = "runner_token.html")]
+pub struct RunnerTokenForm {
+    pub errors: Errors,
+    pub for_new: bool,
+    pub names: Vec<NameOpt>,
+    pub new_name: String,
+    pub kinds: Vec<ScopeOpt>,
+    pub ttls: Vec<ScopeOpt>,
+}
+
+#[derive(Template)]
+#[template(path = "runner_token_shown.html")]
+pub struct RunnerTokenShown {
+    pub name: String,
+    pub token: zeroize::Zeroizing<String>,
+    pub expires: String,
+    pub valid_for: &'static str,
+    pub server: String,
+    pub pin: String,
+}
+
+#[derive(Template)]
+#[template(path = "runner_revoke_confirm.html")]
+pub struct RunnerRevokeConfirm {
+    pub name: String,
 }
 
 #[derive(Template)]

@@ -1,0 +1,7 @@
+<main id="main" class="content">
+<div class="head"><div><h1>Revoke runner</h1></div></div>
+<section class="confirm" aria-labelledby="h"><h2 id="h">Revoke {{ name }}?</h2>
+<p>Its certificates stop working at once, and running jobs on it can no longer read variables. Its rules are kept: it can come back by enrolling with a new token.</p>
+<form method="post" action="/runners/revoke" hx-post="/runners/revoke" hx-target="main" hx-swap="outerHTML"><input type="hidden" name="name" value="{{ name }}">
+<div class="actions"><button class="btn danger solid" type="submit">Revoke</button><a class="btn" href="/runners">Cancel</a></div></form></section>
+</main>

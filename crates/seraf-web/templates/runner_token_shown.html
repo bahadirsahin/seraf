@@ -1,0 +1,10 @@
+<main id="main" class="content">
+<div class="head"><div><h1>Enrollment token for {{ name }}</h1></div></div>
+<section class="notice" aria-labelledby="th"><strong id="th">Copy it now. It is shown once.</strong>
+<code class="token">{{ token.as_str() }}</code>
+<p class="small muted">Expires {{ expires }} ({{ valid_for }}). Treat it as a secret until it is used: not in a ticket, a chat or a CI log.</p></section>
+<h2>On the machine</h2>
+<code class="token">seraf enroll --server {{ server }}:8443 --ca-pin {{ pin }}</code>
+<p class="small muted">The command asks for the token. Leaving this page does not cancel it; create another token to replace it.</p>
+<div class="actions"><a class="btn primary" href="/runners">Done</a></div>
+</main>

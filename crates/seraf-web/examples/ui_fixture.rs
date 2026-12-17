@@ -121,7 +121,8 @@ fn seed_runners(runners: &MemoryRunners) {
         verified: true,
         scopes,
     };
-    let env = |r: &str, e: &str| RunnerScope::Environment(r.to_owned(), e.to_owned());
+    let env = |r: &str, e: &str| RunnerScope::Environment(r.to_owned(), e.to_owned(), false);
+    let protected = |r: &str, e: &str| RunnerScope::Environment(r.to_owned(), e.to_owned(), true);
     runners.set(vec![
         row(
             "alice-laptop",
@@ -131,6 +132,15 @@ fn seed_runners(runners: &MemoryRunners) {
             Some(5),
             Some(3),
             vec![env("web-frontend", "dev")],
+        ),
+        row(
+            "build-eu-02",
+            RunnerKind::Runner,
+            RunnerStatus::Revoked,
+            Some("a07b5e3c1f9d0291d4"),
+            Some(23),
+            Some(2),
+            vec![RunnerScope::Repository("payments".to_owned())],
         ),
         row(
             "ci-runner-01",
@@ -157,7 +167,7 @@ fn seed_runners(runners: &MemoryRunners) {
             Some("c3e29b6a4d1f07aa"),
             Some(14),
             Some(300),
-            vec![env("web-frontend", "staging")],
+            vec![protected("web-frontend", "staging")],
         ),
     ]);
 }
