@@ -70,6 +70,8 @@ Unseal the server and manage admin users from inside the container (ADR 0005, AD
 docker exec -it serafd /serafd unseal
 ```
 
+Port 8443 accepts connections only while the store is unsealed, so a sealed container refuses runners until you unseal it. After the first unseal, create identities, rules and tokens as described in [operations](operations.md), then enroll each runner as described in [runners](runners.md).
+
 ## 4. Building locally
 
 Requirements: Docker running, and `brew install hadolint trivy`.

@@ -1,0 +1,201 @@
+# Runners: installing and using `seraf`
+
+This page is for the person who sets up a CI runner and for the jobs that run on it. `seraf` is the CLI on the runner. It reads variables from `serafd` over gRPC with mutual TLS. The server side (identities, rules, tokens, the runner API) is in [operations](operations.md). The design is in [ADR 0017](adr/0017-ci-neutral-variables-scopes-and-platform-presets.md) (context and platform presets), [ADR 0018](adr/0018-internal-ca-and-runner-enrollment.md) (CA and enrollment) and [ADR 0019](adr/0019-runner-api-and-identities.md) (the runner API and the CLI).
+
+**The flow:**
+1. An operator creates an identity for the runner, gives it rules, and creates a one-time enrollment token (`serafd identity add`, `rule add`, `token create`; see [operations](operations.md)).
+2. On the runner, you install `seraf` and enroll with the token and the server's CA pin.
+3. Jobs read variables with `seraf run`, `seraf get` or `seraf export`. A timer renews the certificate.
+
+## 1. Install
+
+`bash run.sh install-cli` installs the right archive for the host after checking its hash against the verified script. To install by hand, see [release](release.md). `seraf --version` prints the version.
+
+## 2. Enroll
+
+Run this once per machine. Make a token for the identity (see "Enrollment tokens" in [operations](operations.md)), then on the machine:
+
+```sh
+printf '%s' "$TOKEN" | seraf enroll --server ci.example.org:8443 --ca-pin sha256:PIN --token-stdin
+```
+
+Without `--token-stdin`, `seraf enroll` asks for the token on the terminal and does not show what you type.
+
+- **The token never goes on the command line or in the environment.** A usage error that includes the token in an argument does not repeat it. Take the pin from the `token create` output, through a channel the server's network path cannot change: `seraf` compares the server's CA with it before it sends anything, and a server that does not match gets no request (`the server's CA does not match --ca-pin ...`: stop, and compare the pin with the operator's copy).
+- A token that is mistyped is found on the machine, before connecting (`the enrollment token is not valid (checksum mismatch)`), so it is not spent.
+- `seraf enroll` generates the key on the machine: P-384, or P-256 with `--key-type p256` for keys that hardware cannot make as P-384. It checks the answer (the pinned CA is in the bundle, the certificate is for its key and verifies against the bundle) before it writes anything. The key is never sent and is not encrypted on disk.
+- **Where the files go:** `--config-dir`, `SERAF_CONFIG_DIR`, `/etc/seraf` as root, otherwise `~/.config/seraf`. The directory is made with mode 0700, and `ca.pem`, `client.toml` and `credentials.pem` with mode 0600. As root, `--owner USER` is required: the files belong to USER, the account that jobs run as. Root enrolls only into root-controlled paths such as `/etc/seraf`: every parent directory must belong to root and be closed to group and others, so `/tmp` and anything under it is refused. Without root, `--owner` can only name yourself.
+- `--default-repo` and `--default-env` write the default context to `client.toml`.
+- Enrolling again with a new token replaces the files, and revokes the identity's earlier certificates on the server.
+
+## 3. The context: repository and environment
+
+Most commands need a **context**: a repository and, optionally, an environment. `seraf` finds each part in this order, and the later steps win:
+
+1. `client.toml` (`default_repo`, `default_env`), written by `seraf enroll --default-repo` and `--default-env`.
+2. The CI platform, if one is detected. Detection uses the platform's marker variable (`BITBUCKET_BUILD_NUMBER` for Bitbucket Pipelines, `GITHUB_ACTIONS` for GitHub Actions):
+
+   | Platform | Repository from | Environment from |
+   |---|---|---|
+   | Bitbucket Pipelines | `BITBUCKET_REPO_SLUG` | `BITBUCKET_DEPLOYMENT_ENVIRONMENT` |
+   | GitHub Actions | `GITHUB_REPOSITORY` | none: GitHub sets no variable for it, so use `SERAF_ENV` or `--env` |
+
+   A detected platform replaces both parts from `client.toml`. If it finds no environment, the context has none.
+3. `SERAF_REPO` and `SERAF_ENV`, each for its own part.
+4. The global flags `--repo`, `--env` and `--no-env` (no environment at all).
+
+If both platforms or neither are detected, nothing is detected. A context has to be complete only for the commands that need a repository: `seraf status` works without one.
+
+The context is a **claim made by the job**, not proof. It only chooses among the variables the server's rules already allow for this runner. It never grants access. A context the runner has no rule for is refused as a whole, with the same answer whether or not it exists. Use `seraf status` to see the context and where each part came from.
+
+## 4. Reading values
+
+| Command | What it does |
+|---|---|
+| `seraf ls` | The names, secured flag, scope (`global`, `repository` or `environment`), version and update time of the variables this machine can read. Never values. `--json` prints one array of objects |
+| `seraf get NAME` | One value to standard output, exactly as stored: no newline is added (on a terminal a plain value gets one so the prompt starts on its own line). `--version N` reads an older version |
+| `seraf status` | The server and both versions, this machine's identity, its certificate (key type, expiry, renewal date), the CA pins, the rules, and the context with its sources. It needs no repository |
+
+A **secured** value is refused when standard output is a terminal, unless you add `--reveal`. In a job, pipe it to the tool that needs it:
+
+```sh
+seraf get REGISTRY_TOKEN | docker login -u ci --password-stdin registry.example.com
+```
+
+The most specific scope wins: environment, then repository, then global (ADR 0017). Global variables are included only if the runner has a `global` rule.
+
+## 5. Run a command with variables
+
+Prefer `seraf run`: the values go into the command's environment and nowhere else.
+
+```sh
+seraf run --only DEPLOY_KEY,API_URL -- ./deploy.sh
+seraf run --prefix APP_ -- make test        # APP_NAME, APP_URL, ...
+```
+
+- `seraf run` asks the server for the names after `--only` (comma separated, at most 256; without it, every variable the context shows), adds them to the environment it was started with, and then **replaces itself with the command** (`exec`): same process id, no parent `seraf` holding the values, and the command's exit code or signal is what the job sees. A variable replaces an existing variable of the same name. Secured values are included, since they go to a program and not to a screen. `--prefix P` puts `P` before every name (letters, digits and `_`, not starting with a digit).
+- **Exit codes.** The command's own once it has started. If it cannot start: 127 when it is not found (`check the command name and PATH`), 126 for any other reason, for example no execute permission. A name given to `--only` that the server does not show exits 2 and nothing is started (`not found for repository web (no environment): NAME: check the names with seraf ls`). The other codes before the command starts are those of `seraf get` (ADR 0019).
+- **Refused names.** `seraf run` and the shell format of `seraf export` refuse names that change how the loader, shells and common language runtimes start (exit 1, nothing is started, and nothing is written for `export`): `PATH`, `IFS`, `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PROMPT_COMMAND`; the shell prompts `PS0` to `PS4`, `PROMPT` to `PROMPT4`, `RPROMPT`, `RPROMPT2`; `NODE_OPTIONS`, `PERL5OPT`, `PERL5LIB`, `PERL5DB`, `PERLLIB`, `RUBYOPT`, `RUBYLIB`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONWARNINGS`, `PYTHONHOME`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`; `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`; `EDITOR`, `VISUAL`, `PAGER`, `GIT_PAGER`, `LESSOPEN`, `LESSCLOSE`, `BROWSER`, `GCONV_PATH`, `HOSTALIASES`, `ZDOTDIR`; and names that start with `LD_`, `DYLD_`, `SERAF_` or `GIT_CONFIG`. **This list cannot be complete.** Anyone who can write a variable that a job reads can influence that job, so grant write access to variables accordingly. `--format json` is data and does not refuse names. The check is on the name as it will be set, after `--prefix`, so `--prefix CI_` lets a variable `PATH` through as `CI_PATH`. Rename the variable on the server, or use `--prefix`. `seraf run` without `--only` stops if any variable in the context has a refused name: list names with `seraf ls` and use `--only`.
+- A value with a NUL byte cannot be an environment variable or a shell word; `seraf` says so and names `seraf get NAME` for it.
+- The command gets the umask that `seraf` was started with (`seraf` uses 077 only for itself). Core dumps stay off for the command: the soft and the hard limit are both 0, so the command cannot turn them back on.
+
+## 6. Export variables
+
+`seraf export` writes to standard output only; there is no option to write a file, and no dotenv format (a dotenv file is a file).
+
+```sh
+eval "$(seraf export --only API_URL,REGION)"            # shell: export NAME='value' lines
+seraf export --format json --only API_URL | jq .         # one JSON object
+seraf export --include-secured | some-tool-that-reads-env
+```
+
+- **Shell format** (the default) writes `export NAME='value'`, with each `'` in a value written as `'\''`, which `eval` in any POSIX shell reads back exactly. Use it only with `eval "$(...)"` or a pipe, never `> file`.
+- **JSON** writes one object, name to value.
+- **Secured variables are left out** unless `--include-secured` is given, and they are never written to a terminal: `seraf export --include-secured` with standard output on a terminal is refused (exit 1) before anything is fetched. Pipe it to a command. `--only NAME` for a secured variable without `--include-secured` leaves it out silently; a name that does not exist exits 2.
+- After `eval`, the values are variables of that shell, visible to `set` and to everything it starts. Prefer `seraf run`, which leaves nothing behind in your shell.
+
+## 7. Renew the certificate
+
+A runner certificate is valid for 30 days. `seraf renew` replaces the certificate when less than a third of its life is left (around day 20 of 30), and does nothing, with exit 0, before that. `--force` renews anyway. It keeps the key type, makes a new key, and replaces `ca.pem` with the bundle in the answer (refused, with nothing written, if the bundle holds none of the CAs the machine trusted until then), then `credentials.pem`, each with an atomic rename: a crash at any point leaves files that work, and the next run renews again. A lock on `.lock` in the directory means two renewals cannot run at once (`another seraf renew is running`). An expired certificate cannot renew: enroll again with a new token. `seraf` warns on standard error once renewal is due. Run it daily, as the user that owns the files (`--owner` at enrollment), with a systemd timer (change `User=ci` to that account):
+
+```ini
+# /etc/systemd/system/seraf-renew.service
+[Service]
+Type=oneshot
+User=ci
+ExecStart=/usr/local/bin/seraf renew
+
+# /etc/systemd/system/seraf-renew.timer
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+## 8. Take a runner out of service
+
+`seraf unenroll` asks the server to revoke the machine's certificates and, only after the server agrees, deletes the local files. If the server cannot be reached nothing is deleted, so it can be run again. To bring the identity back, make a new token.
+
+On the server, `serafd identity revoke NAME` stops the identity's certificates without the runner's help (see [operations](operations.md)).
+
+## 9. The files of a runner
+
+`seraf` keeps `client.toml`, `ca.pem` and `credentials.pem` in one directory (`--config-dir`, `SERAF_CONFIG_DIR`, `~/.config/seraf`, or `/etc/seraf`). It checks each of them, and the directory itself, on the open file before it uses them, and refuses to go on if a check fails. The message names the fix.
+
+| What | Required | If not |
+|---|---|---|
+| The directory, `client.toml`, `ca.pem` | Owned by the user running `seraf` or by root; not writable by the group or others; a directory and regular files | `... can be changed by other users: run chmod go-w PATH`, or `... belongs to uid N, who is neither you nor root: change its owner with chown ...` |
+| `credentials.pem` | A regular file owned by the user running `seraf`; no access at all for the group or others (mode 0600) | `... can be read by other users: run chmod 600 PATH`, or `... belongs to uid N, not to you ...` |
+
+Anyone who can change `ca.pem` or `client.toml` can point a runner at a server of their choosing, so these are treated like the key. A FIFO or another special file in their place is refused, and never waited on.
+
+## 10. In a pipeline
+
+Both platforms use self-hosted Linux runners with `seraf` enrolled. The jobs only call `seraf`; the runner's identity and rules decide what it can read.
+
+Bitbucket Pipelines:
+
+```yaml
+pipelines:
+  branches:
+    main:
+      - step:
+          name: Deploy
+          deployment: production
+          runs-on:
+            - self.hosted
+            - linux
+          script:
+            - seraf run -- ./deploy.sh
+```
+
+GitHub Actions (the environment is not detected, so name it):
+
+```yaml
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux]
+    env:
+      SERAF_ENV: production
+    steps:
+      - uses: actions/checkout@v4
+      - run: seraf run -- ./deploy.sh
+```
+
+Do not put an enrollment token in a pipeline file, a variable of the CI platform or a log. Enroll runners when you set them up, not in a job. Never put `credentials.pem` into an image: a machine cloned with its credentials splits at the next renewal, and the first to renew keeps working while the other is refused (ADR 0019). Enroll each machine at its first boot.
+
+## 11. Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Any other error, including a refused variable name and a secured value on a terminal |
+| 2 | Not found |
+| 3 | Denied, not enrolled, revoked, or the certificate is no longer valid |
+| 4 | The server is sealed, unreachable or rate-limiting |
+| 5 | The server's API is incompatible with this `seraf` |
+| 64 | Usage error (2 already means "not found") |
+| 126, 127 | `seraf run` only: the command could not be executed, or was not found. Otherwise the command's own code |
+
+Every message says what happened and what to do next. A message never contains a value or a token. A sealed server and a stopped one look the same to a runner, because the port is closed while the store is sealed: ask an operator to run `serafd unseal`.
+
+```sh
+value=$(seraf get DB_PASSWORD); rc=$?
+case $rc in
+  0) ;;
+  2) echo "not found" >&2; exit 1 ;;
+  3) echo "access denied" >&2; exit 1 ;;
+  4) echo "server sealed or unreachable" >&2; exit 1 ;;
+esac
+```
+
+Command substitution puts a secret into a shell variable; use it only where `seraf run` or a pipe cannot do the job.
+
+## 12. Notes on security
+
+- A runner is trusted with what its rules allow, and with nothing else. Dedicate runners to a repository or a level of trust where jobs must not see each other's variables, because jobs on one runner share its credentials.
+- A copied `credentials.pem` works until it is revoked or until an hour after the real holder's next renewal. If a copy renews first, the real runner is refused, and the audit log shows both. Revoke the identity and enroll again.
+- Anyone who can write a variable that a job reads can influence that job. See "Refused names" above, and grant write access accordingly.
+- `seraf` never accepts a token or a value as an argument, and never reads a token from the environment.
