@@ -204,6 +204,28 @@ What the scripts do:
 - `just release-prep` checks a clean tree, branch `main` equal to `origin/main`, and a green "CI OK" on that commit. It runs `release-plz` on a new branch (the version comes from the Conventional Commits, or from the version you give), updates `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md`, runs `cargo check`, and commits. It does not push.
 - `just release-tag` checks `main`, the clean tree, the release commit `chore(release): vX.Y.Z`, the version and changelog, that the tag does not exist yet, "CI OK", and that your SSH key is in `.github/allowed_signers`. It prints the `git tag -s` and `git push` commands. They run only after you type the tag. `just release-tag --print-only` prints and stops.
 
+### Release candidates and the first final release
+
+`release-plz` 0.5.0 finds the last release from tags of the form `vX.Y.Z` only; it does not see
+pre-release tags (`vX.Y.Z-rc.N`). So `just release-prep` refuses, and the release is prepared by
+hand, when the newest tag is a pre-release (every rc after the first, and the final after rcs), or
+when release-plz writes no new changelog section. To prepare it by hand, with the same checks:
+
+1. On `main`, clean and equal to `origin/main`, with "CI OK" green on that commit:
+   `git switch -c release/vVERSION`.
+2. Set `version` under `[workspace.package]` in `Cargo.toml`, then `cargo update --workspace` and
+   `cargo check --workspace --locked`.
+3. Add a `## [VERSION](https://github.com/OWNER/REPO/releases/tag/vVERSION) - YYYY-MM-DD` section
+   above the previous one in `CHANGELOG.md`, with the `feat`/`fix` pull requests since the last tag
+   (`git log vLAST..HEAD`) under Added, Fixed and Other, in the same format. Keep older sections
+   as they are. For a final release after rcs, list everything since the previous final release
+   (or since the start), so the final's notes stand alone.
+4. Commit with the subject `chore(release): vVERSION` (`just release-tag` checks it), push and open
+   the pull request as usual.
+
+If `just release-prep` stopped after creating the release branch, go back with
+`git switch --discard-changes main && git branch -D release/vVERSION` (or `release/next`) first; this drops what release-plz changed.
+
 Before you approve, check that the Docker Hub token has not expired.
 
 What the workflow does on a tag:

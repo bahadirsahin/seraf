@@ -33,11 +33,24 @@ head="$(git rev-parse HEAD)"
 repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 ci_ok "$repo" "$head" || fail "'CI OK' is not green on $head yet; wait for the CI run on main"
 
+# release-plz 0.5.0 (git_only) sees only vX.Y.Z tags: after a pre-release tag it would miss the
+# commits since that tag and set-version would rename an old section. Such releases are prepared
+# by hand (docs/release.md, "Release candidates and the first final release").
+# The tags on origin, not local ones (a stale local tag could hide the newest pre-release).
+newest_tag="$(git -c versionsort.suffix=- ls-remote --tags --refs --sort=-v:refname origin 'v*' | sed -n '1s#.*refs/tags/##p')"
+case "$newest_tag" in
+    *-*) fail "the newest tag is the pre-release $newest_tag, which release-plz cannot see; prepare this release by hand (docs/release.md)" ;;
+esac
+sections_before="$(grep -c '^## \[[0-9]' CHANGELOG.md || true)"
+
 if [ -n "$wanted" ]; then git switch -c "release/v$wanted"; else git switch -c release/next; fi
 # update writes one CHANGELOG.md section per crate; release-changelog.sh merges them into one.
 # With VERSION, set-version then sets the exact version and renames that section.
 release-plz update
 scripts/release-changelog.sh "$(workspace_version)"
+# Fail closed if release-plz wrote no new section: set-version would otherwise rename an old one.
+[ "$(grep -c '^## \[[0-9]' CHANGELOG.md || true)" -gt "$sections_before" ] ||
+    fail "release-plz wrote no new CHANGELOG.md section (no changes it can see since the last vX.Y.Z tag); prepare this release by hand (docs/release.md)"
 if [ -n "$wanted" ]; then release-plz set-version "$wanted"; fi
 cargo update --workspace
 git diff --quiet HEAD -- Cargo.toml && fail "release-plz left the workspace version unchanged; pass the version, e.g. just release-prep 0.1.0"
