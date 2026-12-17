@@ -85,40 +85,49 @@ The image needs no change for backup or restore: `/data` already belongs to uid 
 
 The admin UI is part of the image and is closed unless `serve` is given `--ui`. An image or build without the `ui` feature refuses `serve --ui` with exit code 2 and says so. The UI listens on a Unix socket in a directory that the **host creates**; serafd never does, because a directory inside the container's `/run` tmpfs could not be reached from the host.
 
-On the host, once, with a group for the people who may open the UI (they are members and are never in the `docker` group):
+Use `run.sh deploy --ui` (see [release](release.md)). It sets up the host and starts the container with the UI on:
 
 ```bash
-groupadd seraf-tunnel
+bash run.sh deploy --server-name ci.example.org --ui --ui-user alice --ui-user bob
 ```
 
-The host's `/run` is a tmpfs, so let systemd recreate the directory at every boot. Put this line in `/etc/tmpfiles.d/serafd-ui.conf`:
+- `--ui-user USER` (repeatable) names the host accounts whose ssh sessions may open the UI. The default is the account that runs the script (`$SUDO_USER` if set). `root` alone is refused. You can also set `SERAF_UI=1` and `SERAF_UI_USERS=alice,bob`. `--ui` works on the first deploy; the UI shows a "sealed" page until you unseal.
+- **On the host**, after the image checks and before the old container is replaced, run.sh runs these commands. It prints each one first and uses `sudo` only when it is not root:
+  - `groupadd --system serafd-ui`, if the group is missing;
+  - `usermod -aG serafd-ui USER` for each user who is not yet a member. A new membership applies at the user's **next login**: they must log out and ssh in again;
+  - `install -d -m 2710 -o 65532 -g serafd-ui /run/serafd-ui`, if the directory is missing;
+  - it writes `/etc/tmpfiles.d/serafd-ui.conf` with the line below, so systemd recreates the directory at every boot (the host's `/run` is a tmpfs):
 
-```text
-d /run/serafd-ui 2710 65532 seraf-tunnel -
-```
+    ```text
+    d /run/serafd-ui 2710 65532 serafd-ui -
+    ```
 
-Then create it now, without waiting for a reboot:
+- **No `systemd-tmpfiles`?** run.sh does not write the file. It prints a warning and the command to run at boot (`install -d -m 2710 -o 65532 -g serafd-ui /run/serafd-ui`). Without it, after a reboot serafd cannot start its UI.
+- **Refuse, don't fix.** If `/run/serafd-ui` already exists with another owner, group or mode (expected `65532:serafd-ui:2710`), or is a symlink or not a directory, run.sh stops and prints the fix command. If `/etc/tmpfiles.d/serafd-ui.conf` exists with other content, or is a symlink, it stops too. It never changes an existing directory or file. The old container keeps running.
+- **The container** gets one more mount, `--mount type=bind,source=/run/serafd-ui,target=/run/serafd-ui`, and `serve ... --ui --ui-allow-uid UID` for the numeric uid of each `--ui-user`. All hardening flags stay. run.sh waits for `admin UI listening` in the log; if serafd stops or does not report it, deploy fails and prints the last log lines.
+- **A redeploy without `--ui` turns the UI off.** run.sh says so when the old container had it on. Add `--ui` (or `SERAF_UI=1`) to every later deploy.
+- **Next steps.** run.sh prints them: `seraf ui --host USER@server` from your machine, and, if there is no admin account yet, after init and unseal:
 
 ```bash
-systemd-tmpfiles --create /etc/tmpfiles.d/serafd-ui.conf
+docker exec -it serafd /serafd user add NAME --role admin
 ```
 
-Then start the container with the directory mounted and `--ui`:
+By hand, this is what run.sh does. First the group, membership, directory and tmpfiles.d line above, then:
 
 ```bash
 docker run -d --name serafd ... \
   --mount type=bind,source=/run/serafd-ui,target=/run/serafd-ui \
-  "$IMAGE" serve --server-name ci.example.org --ui
+  "$IMAGE" serve --server-name ci.example.org --ui --ui-allow-uid 1000
 ```
 
-- **Use `--mount`, not `-v`.** `-v` creates a missing source as `root:root` with mode 0755, which serafd refuses at every restart. `--mount type=bind` fails instead when the directory is missing.
-- **What serafd checks at start**, on the directory itself (a symlink is refused): a real directory, owned by serafd's user (65532), with the setgid bit, no group write and nothing for others. Mode `2710` is intended; `2750` passes. If a check fails, serafd exits 1 and prints the command to run on the host (for example `chmod 2710 /run/serafd-ui`).
+- **Create the directory first.** With `--mount type=bind`, Docker refuses to start when the directory is missing. Do not use `-v` here: it creates a missing source as `root:root` with mode 0755, which serafd refuses at every restart.
+- **What serafd checks at start**, on the directory itself (a symlink is refused): a real directory, owned by serafd's user (65532), with the setgid bit, no group write and nothing for others. Mode `2710` is intended; run.sh requires exactly `2710`. If a check fails, serafd exits 1 and prints the command to run on the host (for example `chmod 2710 /run/serafd-ui`).
 - **The socket** is `/run/serafd-ui/ui.sock` (`--ui-socket PATH` changes it), mode `0660`, and gets the directory's group through the setgid bit. serafd reads each peer's uid with `SO_PEERCRED`. `--ui-allow-uid UID` (repeatable) additionally closes every connection from another uid before reading a byte; use it if the group is wider than the people who should connect.
 - **User namespaces.** With remapping (rootless Docker or `userns-remap`) every peer shows the overflow uid, so `--ui-allow-uid` is refused and the uid binding of sessions has no effect.
 - **sshd** for the tunnel accounts, in `sshd_config`:
 
   ```
-  Match Group seraf-tunnel
+  Match Group serafd-ui
       AllowStreamLocalForwarding local
       AllowTcpForwarding no
       PermitTTY no

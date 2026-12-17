@@ -9,13 +9,17 @@
 #   run.sh deploy [--server-name NAME]...  verify the image, pull it by digest, replace the container;
 #                                 NAME is a DNS name or IP address runners connect to (repeatable),
 #                                 or set SERAF_SERVER_NAMES=name1,name2 (both are merged)
+#                                 --ui [--ui-user USER]...  also serve the admin UI on a Unix socket (Linux host);
+#                                 USER is a host account whose ssh sessions may open it (default: the
+#                                 account running this script), or set SERAF_UI=1 / SERAF_UI_USERS=a,b
 #   run.sh install-cli [--dest D] download the seraf CLI for this host, check its hash, install it
 #   run.sh verify                 do all the checks and change nothing
 #   run.sh version                print what this script is bound to
 #
 # Settings (all optional, validated): SERAF_REGISTRY (docker.io | ghcr.io), SERAF_CONTAINER_NAME,
 # SERAF_VOLUME, SERAF_PORT, SERAF_BIND (IPv4 address to publish on), SERAF_DEST (install-cli),
-# SERAF_SERVER_NAMES (deploy: comma-separated server names, required unless --server-name is given).
+# SERAF_SERVER_NAMES (deploy: comma-separated server names, required unless --server-name is given),
+# SERAF_UI (0 or 1), SERAF_UI_USERS (deploy --ui: comma-separated host account names).
 # Nothing here can skip a check, select another release or change the expected signer.
 set -euo pipefail
 
@@ -63,6 +67,16 @@ if [ -n "$bind" ]; then
     bind="$bind:"
 fi
 dest="${SERAF_DEST:-/usr/local/bin}"
+ui_env="${SERAF_UI:-0}"
+case "$ui_env" in
+    0 | 1) ;;
+    *) die "SERAF_UI must be 0 or 1, got '$ui_env'" ;;
+esac
+# Fixed on purpose: not read from the environment. One line each.
+ui_dir='/run/serafd-ui'
+ui_group='serafd-ui'
+tmpfiles_conf='/etc/tmpfiles.d/serafd-ui.conf'
+tmpfiles_tool='systemd-tmpfiles'
 
 image_ref="$registry/$IMAGE_NAME@$IMAGE_DIGEST"
 tmp=""
@@ -209,8 +223,113 @@ add_server_name() {
     server_names+=("$n")
 }
 
+# valid_user_name NAME: a POSIX-style host account name, lowercase only.
+valid_user_name() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
+
+# add_ui_user NAME: validate the syntax, then append to ui_users unless already present.
+add_ui_user() {
+    local n="$1" have
+    valid_user_name "$n" || die "invalid user name '$n': use a host account name (lowercase letters, digits, '_' and '-', at most 32 characters)"
+    for have in ${ui_users[@]+"${ui_users[@]}"}; do
+        [ "$have" = "$n" ] && return 0
+    done
+    ui_users+=("$n")
+}
+
+# resolve_ui_users: fills ui_uids (one numeric uid per ui_users entry). With no user given, uses the
+# account that runs this script ($SUDO_USER if set). Refuses unknown users and root as the only user.
+resolve_ui_users() {
+    local u uid non_root=0
+    if [ "${#ui_users[@]}" -eq 0 ]; then
+        u="${SUDO_USER:-}"
+        if [ -z "$u" ] || [ "$u" = root ]; then u="$(id -un)"; fi
+        valid_user_name "$u" || die "cannot use '$u' as the UI user; name one with --ui-user USER"
+        ui_users+=("$u")
+    fi
+    ui_uids=()
+    for u in "${ui_users[@]}"; do
+        uid="$(id -u "$u" 2>/dev/null)" || die "unknown user '$u' (--ui-user must be an existing host account)"
+        [[ "$uid" =~ ^[0-9]{1,10}$ ]] && [ "$uid" -le 4294967294 ] || die "user '$u' has an unusable uid '$uid'"
+        [ "$uid" -ne 65534 ] || die "user '$u' has uid 65534 (nobody/overflow), which serafd refuses; use a real account"
+        [ "$uid" -eq 0 ] || non_root=1
+        ui_uids+=("$uid")
+    done
+    [ "$non_root" -eq 1 ] || die "root cannot be the only UI user: name an operator account with --ui-user USER, so ssh does not need root"
+}
+
+# priv CMD...: run a privileged command (through sudo unless already root), printing it first.
+priv() {
+    if [ "$(id -u)" -eq 0 ]; then
+        printf '+ %s\n' "$*"
+        "$@"
+    else
+        printf '+ sudo %s\n' "$*"
+        sudo "$@"
+    fi
+}
+
+# check_ui_host: read-only checks of the socket directory and the tmpfiles.d file. Sets ui_dir_missing
+# and ui_conf_missing for prepare_ui_host. Never changes an existing directory or file.
+check_ui_host() {
+    local st have want="d $ui_dir 2710 65532 $ui_group -"
+    ui_dir_missing=0
+    ui_conf_missing=0
+    if [ -L "$ui_dir" ]; then
+        die "$ui_dir is a symlink; refusing to use it. Remove it, then run again:  sudo rm '$ui_dir'"
+    elif [ -e "$ui_dir" ]; then
+        [ -d "$ui_dir" ] || die "$ui_dir exists and is not a directory; remove it, then run again:  sudo rm '$ui_dir'"
+        st="$(stat -c '%u:%G:%a' "$ui_dir" 2>/dev/null)" || die "cannot read the owner of $ui_dir (this needs GNU stat; deploy --ui is for Linux hosts)"
+        [ "$st" = "65532:$ui_group:2710" ] || die "$ui_dir has owner:group:mode '$st', expected 65532:$ui_group:2710. Fix it, then run again:  sudo chown 65532:$ui_group '$ui_dir' && sudo chmod 2710 '$ui_dir'"
+    else
+        ui_dir_missing=1
+    fi
+    if ! command -v "$tmpfiles_tool" >/dev/null 2>&1; then return 0; fi
+    if [ -L "$tmpfiles_conf" ]; then
+        die "$tmpfiles_conf is a symlink; refusing to write through it. Remove it, then run again:  sudo rm '$tmpfiles_conf'"
+    elif [ -e "$tmpfiles_conf" ]; then
+        have="$(cat "$tmpfiles_conf")" || die "cannot read $tmpfiles_conf"
+        [ "$have" = "$want" ] || die "$tmpfiles_conf already exists with different content, and run.sh does not overwrite it. It must hold exactly:
+  $want
+Fix it (or remove it so run.sh writes it), then run again."
+    else
+        ui_conf_missing=1
+    fi
+}
+
+# prepare_ui_host: the privileged steps. Group, membership, directory, tmpfiles.d file.
+prepare_ui_host() {
+    local u groups owner
+    owner="$(getent passwd 65532 2>/dev/null | cut -d: -f1 || true)"
+    if [ -n "$owner" ]; then
+        echo "warning: host account '$owner' has uid 65532: it owns /run/serafd-ui and could replace serafd's UI socket" >&2
+    fi
+    if ! getent group "$ui_group" >/dev/null 2>&1; then priv groupadd --system "$ui_group"; fi
+    for u in "${ui_users[@]}"; do
+        groups="$(id -nG "$u")"
+        case " $groups " in
+            *" $ui_group "*) ;;
+            *)
+                priv usermod -aG "$ui_group" "$u"
+                echo "note: $u joined group $ui_group; it applies from the next login (log out and ssh in again)"
+                ;;
+        esac
+    done
+    if [ "$ui_dir_missing" -eq 1 ]; then priv install -d -m 2710 -o 65532 -g "$ui_group" "$ui_dir"; fi
+    if command -v "$tmpfiles_tool" >/dev/null 2>&1; then
+        if [ "$ui_conf_missing" -eq 1 ]; then
+            [ -d "$(dirname "$tmpfiles_conf")" ] || priv install -d -m 0755 "$(dirname "$tmpfiles_conf")"
+            printf 'd %s 2710 65532 %s -\n' "$ui_dir" "$ui_group" >"$tmp/serafd-ui.conf"
+            priv install -m 0644 "$tmp/serafd-ui.conf" "$tmpfiles_conf"
+        fi
+    else
+        echo "warning: $tmpfiles_tool not found. /run is cleared at every boot, so $ui_dir will be gone and serafd (restart: unless-stopped) cannot start its UI. Recreate it at boot, for example from a root-run boot script:" >&2
+        echo "  install -d -m 2710 -o 65532 -g $ui_group $ui_dir" >&2
+    fi
+}
+
 cmd_deploy() {
-    local -a server_names=()
+    local -a server_names=() ui_users=() ui_uids=() ui_mount=() ui_serve=()
+    local ui_on="$ui_env" ui_dir_missing=0 ui_conf_missing=0
     local env_names="${SERAF_SERVER_NAMES:-}" part
     if [ -n "$env_names" ]; then
         case "$env_names" in
@@ -221,13 +340,27 @@ cmd_deploy() {
         IFS=, read -r -a parts <<<"$env_names"
         for part in "${parts[@]}"; do add_server_name "$part"; done
     fi
+    local env_users="${SERAF_UI_USERS:-}" ui_flag_user=0
+    if [ -n "$env_users" ]; then
+        case "$env_users" in
+            *[[:cntrl:]]*) die "SERAF_UI_USERS contains a newline or another control character" ;;
+            ,* | *, | *,,*) die "SERAF_UI_USERS has an empty element: '$env_users'" ;;
+        esac
+        local -a uparts
+        IFS=, read -r -a uparts <<<"$env_users"
+        for part in "${uparts[@]}"; do add_ui_user "$part"; done
+    fi
     while [ $# -gt 0 ]; do
         case "$1" in
+            --ui) ui_on=1; shift ;;
+            --ui-user) [ $# -ge 2 ] || die "--ui-user needs a user name"; add_ui_user "$2"; ui_flag_user=1; shift 2 ;;
+            --ui-user=*) add_ui_user "${1#--ui-user=}"; ui_flag_user=1; shift ;;
             --server-name) [ $# -ge 2 ] || die "--server-name needs a name"; add_server_name "$2"; shift 2 ;;
             --server-name=*) add_server_name "${1#--server-name=}"; shift ;;
-            *) die "unknown option '$1' (deploy takes --server-name NAME)" ;;
+            *) die "unknown option '$1' (deploy takes --server-name NAME, --ui, --ui-user USER)" ;;
         esac
     done
+    if [ "$ui_flag_user" -eq 1 ] && [ "$ui_on" -ne 1 ]; then die "--ui-user needs --ui"; fi
     if [ "${#server_names[@]}" -eq 0 ]; then
         die "deploy needs at least one server name: runners check the server certificate against the name they connect to. List every DNS name and IP address they use, for example:
   SERAF_SERVER_NAMES=ci.example.org,10.0.0.7 ./run.sh deploy
@@ -235,13 +368,34 @@ cmd_deploy() {
     fi
     local -a name_args=()
     for part in "${server_names[@]}"; do name_args+=(--server-name "$part"); done
+    if [ "$ui_on" -eq 1 ]; then
+        need getent "Install getent (libc-bin)."
+        resolve_ui_users
+        ui_serve=(--ui)
+        for part in "${ui_uids[@]}"; do ui_serve+=(--ui-allow-uid "$part"); done
+        # --mount, not -v: -v would create a missing directory as root:root 0755, which serafd refuses
+        # at every restart; --mount fails clearly instead.
+        ui_mount=(--mount "type=bind,source=$ui_dir,target=/run/serafd-ui")
+    fi
     need docker "Install Docker Engine."
     need curl "Install curl."
     check_cosign
     verify_image
     pull_and_check_image
+    if [ "$ui_on" -eq 1 ]; then
+        tmp="$(mktemp -d)"
+        check_ui_host
+        prepare_ui_host
+    fi
     # Only now change anything. If a step above failed, the old container is still running.
     if docker container inspect "$container" >/dev/null 2>&1; then
+        if [ "$ui_on" -ne 1 ]; then
+            local old_args
+            old_args="$(docker container inspect --format '{{join .Args " "}}' "$container" 2>/dev/null || true)"
+            case " $old_args " in
+                *" --ui "*) echo "note: the previous container had the admin UI on; this deploy has it off (add --ui to keep it)" ;;
+            esac
+        fi
         docker rm -f "$container" >/dev/null
     fi
     # Flags from docs/container.md. --pull=never: run exactly what was verified.
@@ -260,23 +414,43 @@ cmd_deploy() {
         --ulimit core=0 \
         -p "$bind$port:8443" \
         -v "$volume:/data" \
-        "$image_ref" serve "${name_args[@]}" >/dev/null
+        ${ui_mount[@]+"${ui_mount[@]}"} \
+        "$image_ref" serve "${name_args[@]}" ${ui_serve[@]+"${ui_serve[@]}"} >/dev/null
     echo "started $container from $image_ref"
     # The next step depends on the volume: a new one needs init, an existing one unseal. Ask the
     # daemon with `health` (same state word as `status`, but a 3 s timeout and exit 0 in every seal
     # state); it needs a moment to start: 10 tries, each at most about 4 s.
-    local state="" _
+    local state="" ui_up=0 status _
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         state="$(docker exec "$container" /serafd health 2>/dev/null | head -n 1 || true)"
-        case "$state" in uninitialized|sealed|unsealed) break ;; esac
+        if [ "$ui_on" -eq 1 ]; then
+            status="$(docker inspect --format '{{.State.Status}}' "$container" 2>/dev/null || true)"
+            case "$status" in
+                exited | dead | restarting) die "serafd stopped right after start (status $status). The previous container was replaced; fix the cause and run deploy again. Last log lines:
+$(docker logs --tail 20 "$container" 2>&1 || true)" ;;
+            esac
+            case "$(docker logs "$container" 2>&1 || true)" in *"admin UI listening"*) ui_up=1 ;; esac
+        fi
+        case "$state" in uninitialized|sealed|unsealed) [ "$ui_on" -ne 1 ] || [ "$ui_up" -eq 1 ] && break ;; esac
         sleep 1
     done
+    if [ "$ui_on" -eq 1 ] && [ "$ui_up" -ne 1 ]; then
+        die "serafd did not report 'admin UI listening' in time. The previous container was replaced; fix the cause and run deploy again. Last log lines:
+$(docker logs --tail 20 "$container" 2>&1 || true)"
+    fi
     case "$state" in
         uninitialized) echo "next: docker exec -it $container /serafd init   (a new volume: creates the keystore and the recovery key)" ;;
         sealed) echo "next: docker exec -it $container /serafd unseal" ;;
         unsealed) echo "serafd is unsealed" ;;
         *) echo "next: check 'docker logs $container'; then 'docker exec -it $container /serafd init' on a new volume, or '... /serafd unseal' on an existing one" ;;
     esac
+    if [ "$ui_on" -eq 1 ]; then
+        local i
+        for i in "${!ui_users[@]}"; do
+            echo "UI: run 'seraf ui --host ${ui_users[$i]}@${server_names[0]}' from your machine"
+        done
+        echo "UI: no admin account yet? After init/unseal: docker exec -it $container /serafd user add NAME --role admin"
+    fi
 }
 
 cmd_install_cli() {
@@ -322,5 +496,5 @@ case "${1:-}" in
     install-cli) shift; cmd_install_cli "$@" ;;
     verify) [ $# -eq 1 ] || die "verify takes no arguments"; cmd_verify ;;
     version) echo "seraf $RELEASE_VERSION commit $RELEASE_COMMIT image $IMAGE_DIGEST" ;;
-    *) echo "usage: run.sh deploy [--server-name NAME]... | install-cli [--dest DIR] | verify | version" >&2; exit 2 ;;
+    *) echo "usage: run.sh deploy [--server-name NAME]... [--ui [--ui-user USER]...] | install-cli [--dest DIR] | verify | version" >&2; exit 2 ;;
 esac
