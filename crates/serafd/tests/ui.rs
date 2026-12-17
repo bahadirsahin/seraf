@@ -66,9 +66,11 @@ fn initialized_db(path: &Path) {
         .unwrap();
 }
 
+/// Waits until a connection to the socket succeeds. The file appears at `bind`, before the
+/// daemon listens, so its existence alone is not enough.
 fn wait_for(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !path.exists() {
+    while std::os::unix::net::UnixStream::connect(path).is_err() {
         assert!(
             Instant::now() < deadline,
             "{} never appeared",

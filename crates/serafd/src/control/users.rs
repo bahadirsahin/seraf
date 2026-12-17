@@ -68,7 +68,7 @@ const UNSEAL_FIRST: &str = "the store is sealed: run `docker exec -it serafd /se
 const INIT_FIRST: &str =
     "the store is not initialized: run `docker exec -it serafd /serafd init` first";
 const NO_UI: &str = "this serafd was built without the admin UI, so it has no accounts: use an \
-     image or build that has the `ui` feature (the release image from v0.2.0, or \
+     image or build that has the `ui` feature (the release image, or \
      `cargo build --features ui`)";
 
 /// Applies a user request. `admin` is `None` in a build without the `ui` feature.

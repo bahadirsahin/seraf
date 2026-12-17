@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
-# The admin UI (ADR 0020): `serve --ui` and its socket. Off by default; from v0.2.0 the
+# The admin UI (ADR 0020): `serve --ui` and its socket. Off by default; the
 # release image has it compiled in, and it stays closed unless `serve` is given `--ui`.
 ui = ["dep:seraf-web", "seraf-web/ui"]
 

@@ -414,7 +414,7 @@ Every change to the access data (for example `identity.create`, `token.create`, 
 
 ## 13. The admin UI
 
-`serafd serve --ui` also serves the admin UI (ADR 0020) on a Unix socket, `/run/serafd-ui/ui.sock` by default. It needs an image or build with the `ui` feature (the release image from v0.2.0) and a socket directory that the host creates; [container](container.md#admin-ui-socket) has the host setup. A build without the feature exits 2 and says so.
+`serafd serve --ui` also serves the admin UI (ADR 0020) on a Unix socket, `/run/serafd-ui/ui.sock` by default. It needs an image or build with the `ui` feature (the release image) and a socket directory that the host creates; [container](container.md#admin-ui-socket) has the host setup. A build without the feature exits 2 and says so.
 
 | Option of `serve` | What it does |
 |---|---|
