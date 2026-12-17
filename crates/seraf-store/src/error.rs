@@ -94,6 +94,16 @@ pub enum StoreError {
         "database schema does not match this version of serafd: run the serafd version that created the database, or restore it from a backup"
     )]
     SchemaMismatch,
+    /// A schema migration left rows that break their foreign keys.
+    #[error(
+        "migrating the database from version {from} to version {to} left rows that break their foreign keys, so nothing was changed: restore a backup or report this as a bug"
+    )]
+    MigrationBrokeForeignKeys {
+        /// `user_version` before the migrations.
+        from: i64,
+        /// `user_version` the migrations were taking the database to.
+        to: i64,
+    },
     /// The file is not a Seraf database.
     #[error(
         "the file is not a Seraf database: check the `--db` path of `serafd serve` and the data volume, then start again"
@@ -217,6 +227,7 @@ mod tests {
             | StoreError::VariableNotFound
             | StoreError::SchemaTooNew { .. }
             | StoreError::SchemaMismatch
+            | StoreError::MigrationBrokeForeignKeys { .. }
             | StoreError::NotASerafDatabase
             | StoreError::DatabaseLocked
             | StoreError::BackupDirMissing(_)
@@ -263,6 +274,7 @@ mod tests {
                 supported: 1,
             },
             StoreError::SchemaMismatch,
+            StoreError::MigrationBrokeForeignKeys { from: 4, to: 5 },
             StoreError::NotASerafDatabase,
             StoreError::DatabaseLocked,
             StoreError::BackupDirMissing("/backup".into()),
