@@ -64,6 +64,7 @@ case "\$1 \$2" in
             *image.revision*) echo '$commit' ;;
         esac ;;
     "container inspect") exit 1 ;;
+    "exec "*) echo "\${FAKE_STATE:-sealed}" ;; # the next-step probe: serafd health
     *) echo "\$@" >>"$1/calls" ;;
 esac
 FAKE
@@ -72,6 +73,11 @@ FAKE
 fakedocker "$work/fd-ok" "bahadirsahin/serafd@$digest"
 SERAF_SERVER_NAMES=ci.example.org PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy >/dev/null || fail "deploy refused the short Docker Hub RepoDigests form"
 grep -q -- '--pull=never' "$work/fd-ok/calls" || fail "deploy did not start the container"
+# The next step follows the daemon's state: init on a new volume, unseal on an existing one.
+out="$(FAKE_STATE=uninitialized SERAF_SERVER_NAMES=ci.example.org PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy)" || fail "deploy failed"
+case "$out" in *"next: docker exec -it serafd /serafd init"*) ;; *) fail "deploy on a new volume did not name init: $out" ;; esac
+out="$(FAKE_STATE=sealed SERAF_SERVER_NAMES=ci.example.org PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy)" || fail "deploy failed"
+case "$out" in *"next: docker exec -it serafd /serafd unseal"*) ;; *) fail "deploy on a sealed volume did not name unseal: $out" ;; esac
 fakedocker "$work/fd-bad" "bahadirsahin/serafd@sha256:$(printf 'e%.0s' {1..64})"
 if SERAF_SERVER_NAMES=ci.example.org PATH="$work/fd-bad:$PATH" "$bash_bin" "$run" deploy >/dev/null 2>&1; then fail "deploy accepted a different digest"; fi
 
