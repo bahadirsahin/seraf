@@ -94,8 +94,19 @@ jobs:
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest
-      - run: cargo clippy -p seraf --all-targets --locked -- -D warnings
+      # Lean on purpose (runs on every PR): build, test, and the hardened-runtime signature check that
+      # scripts/release-macos.sh enforces. Lints run on Linux.
+      - run: cargo build -p seraf --locked
       - run: cargo nextest run -p seraf --locked --no-tests=pass
+      - name: Sign ad hoc with the hardened runtime and check the flag
+        run: |
+          bin=target/debug/seraf
+          codesign --force --sign - --options runtime --timestamp=none "$bin"
+          codesign --verify --strict "$bin"
+          sig_info="$(codesign -d --verbose=2 "$bin" 2>&1)"
+          grep -Eq 'flags=[^ ]*\([^ )]*runtime' <<<"$sig_info" \
+            || { echo "seraf is not signed with the hardened runtime; check the codesign flags in scripts/release-macos.sh. codesign reported: $sig_info" >&2; exit 1; }
+          "$bin" --version
 
   root-tests:
     name: Root-only tests (${{ matrix.os }})
