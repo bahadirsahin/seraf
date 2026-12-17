@@ -285,6 +285,9 @@ pub struct IntegrityReport {
     /// an operator can review what accepting would make permanent. Never holds keys,
     /// verifiers or other secrets.
     pub failed_details: Vec<String>,
+    /// Whether the stored set MAC is all zeros, which `serafd restore` writes to force a
+    /// review of the restored access data. `BLAKE2b` never produces it in practice.
+    pub restored: bool,
     /// The set MAC over the rows as they are in the database, under the access key.
     pub(crate) fingerprint_mac: Mac,
 }
@@ -305,7 +308,15 @@ impl IntegrityReport {
     /// What to do next, in words an operator can act on.
     #[must_use]
     pub fn advice(&self) -> String {
-        if self.failed_rows.is_empty() && !self.set_mac_ok {
+        if self.restored && !self.failed_rows.is_empty() {
+            "the access data looks restored from a backup, but some rows fail their check: a verified backup has no failing rows, so either the backup was taken as stored while sealed and already failed, or the database was changed afterwards; prefer `serafd access reset`, and do not accept these rows unless you know why they differ".to_owned()
+        } else if self.restored {
+            format!(
+                "restored from a backup: review the rows above with `serafd identity ls` and `serafd rule ls`, revoke again what was revoked after the backup, then run `serafd access accept --generation {} --fingerprint {}`; if you did not run `serafd restore`, someone changed the database: prefer `serafd access reset`",
+                self.generation.unwrap_or(0),
+                self.fingerprint()
+            )
+        } else if self.failed_rows.is_empty() && !self.set_mac_ok {
             "every row verifies but the set does not match: rows may have been deleted or rolled back, which accepting would make permanent; prefer `serafd access reset`, and use `serafd access accept` only if you know why the data changed".to_owned()
         } else {
             format!(
@@ -331,6 +342,7 @@ impl IntegrityReport {
             counts: [0; 6],
             differences_from_memory: None,
             failed_details: Vec::new(),
+            restored: false,
             fingerprint_mac: [0; 32],
         }
     }
@@ -553,6 +565,17 @@ pub(crate) fn read_integrity(conn: &Connection) -> Result<Option<(u64, Mac)>, St
     .transpose()
 }
 
+/// When the integrity row was last written, Unix seconds. `None` if there is no row.
+pub(crate) fn read_integrity_changed_at(conn: &Connection) -> Result<Option<i64>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT updated_at FROM access_integrity WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Reads all six tables and the integrity row and checks
 /// every row MAC and the set MAC. Rows that fail are still returned in `data`, so
 /// that an operator can accept them as they are; nothing uses them before that.
@@ -689,6 +712,7 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
             counts,
             differences_from_memory: None,
             failed_details: details,
+            restored: integrity.is_some_and(|(_, stored)| stored == [0_u8; 32]),
             fingerprint_mac,
         },
         has_unreadable_rows: unreadable,
@@ -1070,4 +1094,24 @@ pub(crate) fn rewrite_all_macs(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod advice_tests {
+    use super::*;
+
+    #[test]
+    fn a_restore_with_failing_rows_recommends_a_reset() {
+        let mut report = IntegrityReport::unreadable();
+        report.restored = true;
+        assert!(report.advice().contains("serafd access accept"));
+        report.failed_rows.push((Table::Identities, "x".to_owned()));
+        let advice = report.advice();
+        assert!(
+            advice.contains("a verified backup has no failing rows"),
+            "{advice}"
+        );
+        assert!(advice.contains("serafd access reset"), "{advice}");
+        assert!(!advice.contains("access accept --generation"), "{advice}");
+    }
 }

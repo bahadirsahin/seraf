@@ -882,6 +882,25 @@ impl Store {
         }
     }
 
+    /// Runs `op` with the connection and, if unsealed, the master key, holding the
+    /// `keys` read guard so the store cannot be sealed halfway. Works while sealed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotInitialized`] without a keystore, or what `op` returns.
+    pub(crate) fn with_conn_and_key<T>(
+        &self,
+        op: impl FnOnce(Option<&MasterKey>, &Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let keys = self.keys_read();
+        let mk = match &*keys {
+            KeyState::Uninitialized => return Err(StoreError::NotInitialized),
+            KeyState::Sealed => None,
+            KeyState::Unsealed(mk) => Some(mk),
+        };
+        op(mk, &lock(&self.conn))
+    }
+
     /// Runs `op` on the connection only, without the key. Lock order: `keys`, then this.
     pub(crate) fn with_conn_raw<T>(&self, op: impl FnOnce(&Connection) -> T) -> T {
         op(&lock(&self.conn))

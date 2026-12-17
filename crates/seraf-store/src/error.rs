@@ -4,6 +4,8 @@
 //! material. Each one says what happened and what to do next (ADR 0019): the
 //! catalogue test in `serafd` checks that every variant has a next step.
 
+use std::path::PathBuf;
+
 use rusqlite::ErrorCode;
 
 use crate::passphrase::PassphraseError;
@@ -102,6 +104,53 @@ pub enum StoreError {
         "the database is locked by another process: stop the other serafd or process that uses it, then try again"
     )]
     DatabaseLocked,
+    /// The backup directory is missing.
+    #[error(
+        "the backup directory {} does not exist: create it first (in a container, mount a host directory there with --mount type=bind,source=DIR,target=PATH), then try again",
+        .0.display()
+    )]
+    BackupDirMissing(PathBuf),
+    /// The backup directory is not private to the user serafd runs as.
+    #[error(
+        "the backup directory {} is not a private directory: it must be an absolute path to a real directory (no symlink) owned by the user serafd runs as, with mode 0700, no symlink anywhere in its path (pass the real path) and no directory above it writable by other users; on the host run `install -d -m 0700 -o UID -g GID DIR` for that user, then try again",
+        .0.display()
+    )]
+    BackupDirUnsafe(PathBuf),
+    /// Restore needs an empty target.
+    #[error(
+        "{} already holds an initialized database or other files: restore writes only into an empty volume, so create one (`docker volume create NAME`) and restore there, then try again",
+        .0.display()
+    )]
+    RestoreTargetNotEmpty(PathBuf),
+    /// The live access data is not verified, so a backup cannot vouch for it.
+    #[error(
+        "the live access data is not verified, so the backup would not be consistent with it: review it with `serafd access verify` and run `serafd access accept`, or back up while sealed"
+    )]
+    BackupAccessUnverified,
+    /// The data directory of a restore target is missing or not a directory.
+    #[error(
+        "the data directory {} does not exist or is not a directory: check the `--db` path and that the data volume is mounted, then try again",
+        .0.display()
+    )]
+    DataDirUnusable(PathBuf),
+    /// The input is not a usable backup.
+    #[error("the backup is not usable ({0}): check the file, or use another backup")]
+    BackupInvalid(&'static str),
+    /// The backup was written by a newer serafd.
+    #[error(
+        "the backup was written by a newer serafd (schema {found}, this one supports {supported}): restore it with that version or newer"
+    )]
+    BackupTooNew {
+        /// `user_version` found in the backup.
+        found: i64,
+        /// Number of migrations this build knows.
+        supported: usize,
+    },
+    /// The copy failed its checks after it was written.
+    #[error(
+        "the backup copy failed its check ({0}): delete the partial file and try again; if it repeats, check the free space and the health of the volume"
+    )]
+    BackupCheckFailed(String),
     /// The operating system could not provide random bytes.
     #[error("the operating system could not provide random bytes: check the host, then try again")]
     Random,
@@ -146,6 +195,7 @@ mod tests {
     use super::*;
 
     /// Every variant, built with an exhaustive match so that a new one cannot be forgotten.
+    #[allow(clippy::too_many_lines, reason = "one case per variant")]
     fn every_error() -> Vec<StoreError> {
         let probe = StoreError::Sealed;
         // The match fails to compile when a variant is added without a case here.
@@ -169,6 +219,14 @@ mod tests {
             | StoreError::SchemaMismatch
             | StoreError::NotASerafDatabase
             | StoreError::DatabaseLocked
+            | StoreError::BackupDirMissing(_)
+            | StoreError::BackupDirUnsafe(_)
+            | StoreError::RestoreTargetNotEmpty(_)
+            | StoreError::BackupInvalid(_)
+            | StoreError::BackupAccessUnverified
+            | StoreError::DataDirUnusable(_)
+            | StoreError::BackupTooNew { .. }
+            | StoreError::BackupCheckFailed(_)
             | StoreError::Random
             | StoreError::KdfMemory
             | StoreError::RekeyRefused(_)
@@ -207,6 +265,17 @@ mod tests {
             StoreError::SchemaMismatch,
             StoreError::NotASerafDatabase,
             StoreError::DatabaseLocked,
+            StoreError::BackupDirMissing("/backup".into()),
+            StoreError::BackupDirUnsafe("/backup".into()),
+            StoreError::RestoreTargetNotEmpty("/data/seraf.db".into()),
+            StoreError::BackupInvalid("it is not a Seraf database"),
+            StoreError::BackupAccessUnverified,
+            StoreError::DataDirUnusable("/data".into()),
+            StoreError::BackupTooNew {
+                found: 99,
+                supported: 4,
+            },
+            StoreError::BackupCheckFailed("integrity check".to_owned()),
             StoreError::Random,
             StoreError::KdfMemory,
             StoreError::RekeyRefused(RekeyBlocker::AccessNotVerified),

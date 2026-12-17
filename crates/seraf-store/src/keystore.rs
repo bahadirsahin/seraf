@@ -71,6 +71,14 @@ impl KeystoreRecord {
         }))
     }
 
+    /// When the passphrase wrap was last written (`updated_at`), Unix seconds.
+    pub(crate) fn passphrase_set_at(conn: &Connection) -> Result<i64, StoreError> {
+        conn.query_row("SELECT updated_at FROM keystore WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .map_err(|_| StoreError::KeystoreCorrupt)
+    }
+
     /// Inserts the row. A row that already exists is [`StoreError::AlreadyInitialized`].
     pub(crate) fn insert(&self, conn: &Connection) -> Result<(), StoreError> {
         let t = now();
