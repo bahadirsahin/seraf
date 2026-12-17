@@ -32,8 +32,8 @@ use seraf_auth::session::MemorySessionStore;
 use seraf_auth::{AuthConfig, Authenticator, Role, Username};
 use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
 use seraf_web::{
-    AppState, MemoryVariables, PeerInfo, RepositoryEntry, SecuredChoice, StoreStatus, TargetRef,
-    VariableStore, router,
+    AppState, MemoryRunners, MemoryVariables, PeerInfo, RepositoryEntry, RunnerKind, RunnerRow,
+    RunnerScope, RunnerStatus, SecuredChoice, StoreStatus, TargetRef, VariableStore, router,
 };
 
 /// Fixed start, so that every date on a screen is the same in every run.
@@ -100,6 +100,66 @@ fn seed(vars: &MemoryVariables) {
         )
         .unwrap();
     }
+}
+
+/// Runners as on the approved mockup, with dates relative to the fixed start.
+fn seed_runners(runners: &MemoryRunners) {
+    const DAY: i64 = 86_400;
+    let row = |name: &str,
+               kind: RunnerKind,
+               status: RunnerStatus,
+               serial: Option<&str>,
+               expires_days: Option<i64>,
+               seen_hours_ago: Option<i64>,
+               scopes: Vec<RunnerScope>| RunnerRow {
+        name: name.to_owned(),
+        kind,
+        status,
+        serial: serial.map(str::to_owned),
+        certificate_not_after: expires_days.map(|d| T0 + d * DAY),
+        last_seen_at: seen_hours_ago.map(|h| T0 - h * 3600),
+        verified: true,
+        scopes,
+    };
+    let env = |r: &str, e: &str| RunnerScope::Environment(r.to_owned(), e.to_owned());
+    runners.set(vec![
+        row(
+            "alice-laptop",
+            RunnerKind::Personal,
+            RunnerStatus::Active,
+            Some("7d10c4a95e2b60f1e8b3"),
+            Some(5),
+            Some(3),
+            vec![env("web-frontend", "dev")],
+        ),
+        row(
+            "ci-runner-01",
+            RunnerKind::Runner,
+            RunnerStatus::Active,
+            Some("4f9a31d07be85c21e"),
+            Some(28),
+            Some(1),
+            vec![RunnerScope::Global],
+        ),
+        row(
+            "ci-runner-02",
+            RunnerKind::Runner,
+            RunnerStatus::Pending,
+            None,
+            None,
+            None,
+            vec![],
+        ),
+        row(
+            "legacy-box",
+            RunnerKind::Runner,
+            RunnerStatus::Active,
+            Some("c3e29b6a4d1f07aa"),
+            Some(14),
+            Some(300),
+            vec![env("web-frontend", "staging")],
+        ),
+    ]);
 }
 
 async fn now(State(c): State<Control>) -> String {
@@ -176,9 +236,12 @@ async fn main() {
     let vars = Arc::new(MemoryVariables::new());
     vars.set_now(T0);
     seed(&vars);
+    let runners = Arc::new(MemoryRunners::new());
+    seed_runners(&runners);
     let state = AppState {
         auth: auth.clone(),
         vars: vars.clone(),
+        runners,
         audit: audit.clone(),
         audit_reader: audit,
         clock: clock.clone(),

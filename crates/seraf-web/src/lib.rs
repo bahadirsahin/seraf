@@ -20,6 +20,8 @@ mod pages;
 #[cfg(feature = "ui")]
 mod peer;
 #[cfg(feature = "ui")]
+mod runners;
+#[cfg(feature = "ui")]
 mod server;
 #[cfg(feature = "ui")]
 mod state;
@@ -35,6 +37,12 @@ mod tests;
 
 #[cfg(feature = "ui")]
 pub use peer::PeerInfo;
+#[cfg(feature = "test-util")]
+pub use runners::MemoryRunners;
+#[cfg(feature = "ui")]
+pub use runners::{
+    RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStore, RunnerStoreError,
+};
 #[cfg(feature = "ui")]
 pub use server::{ServeLimits, router, serve, serve_with};
 #[cfg(feature = "ui")]

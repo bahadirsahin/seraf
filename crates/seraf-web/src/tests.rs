@@ -27,6 +27,9 @@ use seraf_core::{RepositorySlug, SecretValue, VariableName};
 use tower::ServiceExt;
 
 use crate::guard::{ACCESS, Access, CSP, SetupStep};
+use crate::runners::{
+    MemoryRunners, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStoreError,
+};
 use crate::vars::{
     MemoryVariables, RepositoryEntry, SecuredChoice, StoreStatus, TargetRef, VariableStore,
 };
@@ -41,6 +44,7 @@ struct Env {
     auth: Arc<Authenticator>,
     audit: Arc<MemoryAudit>,
     vars: Arc<MemoryVariables>,
+    runners: Arc<MemoryRunners>,
     clock: Arc<ManualClock>,
     sessions: Arc<MemorySessionStore>,
 }
@@ -69,9 +73,11 @@ impl Env {
             .unwrap(),
         );
         let vars = Arc::new(MemoryVariables::new());
+        let runners = Arc::new(MemoryRunners::new());
         let state = AppState {
             auth: auth.clone(),
             vars: vars.clone(),
+            runners: runners.clone(),
             audit: audit.clone(),
             audit_reader: audit.clone(),
             clock: clock.clone(),
@@ -81,6 +87,7 @@ impl Env {
             auth,
             audit,
             vars,
+            runners,
             clock,
             sessions,
         }
@@ -90,6 +97,7 @@ impl Env {
         AppState {
             auth: self.auth.clone(),
             vars: self.vars.clone(),
+            runners: self.runners.clone(),
             audit: self.audit.clone(),
             audit_reader: self.audit.clone(),
             clock: self.clock.clone(),
@@ -1415,7 +1423,7 @@ async fn sealed_store_shows_only_the_sealed_page() {
     let env = Env::new();
     let c = onboard(&env, "sue", Role::Viewer).await;
     env.vars.set_status(StoreStatus::Sealed);
-    for p in ["/login", "/variables", "/audit", "/nope"] {
+    for p in ["/login", "/variables", "/audit", "/runners", "/nope"] {
         let r = env.send(get(p, c.cookie.as_deref())).await;
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{p}");
         assert!(r.body.contains("Seraf is sealed."));
@@ -1430,14 +1438,115 @@ async fn sealed_store_shows_only_the_sealed_page() {
     assert!(r.target().unwrap().starts_with("/login"));
 }
 
+fn runner(name: &str, serial: Option<&str>) -> RunnerRow {
+    RunnerRow {
+        name: name.to_owned(),
+        kind: RunnerKind::Runner,
+        status: RunnerStatus::Active,
+        serial: serial.map(str::to_owned),
+        certificate_not_after: Some(T0),
+        last_seen_at: Some(T0),
+        verified: true,
+        scopes: vec![RunnerScope::Global],
+    }
+}
+
 #[tokio::test]
-async fn runners_page_is_a_stub_for_admins() {
+async fn runners_page_lists_identities_for_admins() {
+    let env = Env::new();
+    let mut alice = runner("alice-laptop", Some("7d10aabbccddeeff00e8b3"));
+    alice.kind = RunnerKind::Personal;
+    alice.scopes = vec![
+        RunnerScope::Environment("web-frontend".to_owned(), "dev".to_owned()),
+        RunnerScope::Repository("docs".to_owned()),
+    ];
+    let mut pending = runner("ci-runner-02", None);
+    pending.status = RunnerStatus::Pending;
+    pending.certificate_not_after = None;
+    pending.last_seen_at = None;
+    pending.scopes = vec![];
+    let mut bad = runner("legacy-box", Some("abcd"));
+    bad.verified = false;
+    env.runners.set(vec![
+        runner("ci-runner-01", Some("4f9a0000000000c21e")),
+        alice,
+        bad,
+        pending,
+    ]);
+    let mut c = onboard(&env, "run", Role::Admin).await;
+    let r = c.get(&env, "/runners").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("<h1>Runners</h1>"));
+    assert!(r.body.contains("serafd rule"));
+    assert!(r.body.contains("4f9a\u{2026}c21e"), "{}", r.body);
+    assert!(r.body.contains("7d10\u{2026}e8b3"));
+    assert!(r.body.contains(">abcd<"), "short serials are whole");
+    assert!(r.body.contains("title=\"Certificate serial\""));
+    assert!(r.body.contains(">Global<"));
+    assert!(r.body.contains("web-frontend / dev, docs"));
+    assert!(!r.body.contains("revoked"));
+    assert!(r.body.contains("No rules"));
+    assert!(r.body.contains("personal"));
+    assert!(r.body.contains("pending"));
+    assert!(r.body.contains("2023-11-14T22:13:30Z"));
+    assert!(
+        r.body
+            .contains("active <span class=\"muted\">(unverified)</span>")
+    );
+    // The pending row has em dashes for the certificate, expiry and last seen.
+    assert!(r.body.matches("&mdash;").count() >= 3);
+    // Read only: no forms, no enrollment button, no M2 tag or notice.
+    assert!(!r.body.contains("<form method=\"post\" action=\"/runners"));
+    assert!(!r.body.contains("New enrollment token"));
+    assert!(!r.body.contains("M2"));
+}
+
+#[tokio::test]
+async fn runners_page_shows_a_revoked_runner() {
+    let env = Env::new();
+    let mut gone = runner("build-eu-02", Some("a07b00000091d4"));
+    gone.status = RunnerStatus::Revoked;
+    env.runners.set(vec![gone]);
+    let mut c = onboard(&env, "run", Role::Admin).await;
+    let r = c.get(&env, "/runners").await;
+    assert!(r.body.contains(">revoked<"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn runners_page_shows_an_empty_state() {
     let env = Env::new();
     let mut c = onboard(&env, "run", Role::Admin).await;
     let r = c.get(&env, "/runners").await;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body.contains("Depends on M2"));
-    assert!(!r.body.contains("<form method=\"post\" action=\"/runners"));
+    assert!(r.body.contains("No runners yet"));
+    assert!(r.body.contains("serafd identity add"));
+    assert!(r.body.contains("serafd token create"));
+    assert!(!r.body.contains("<table"));
+}
+
+#[tokio::test]
+async fn runners_page_is_for_admins_only() {
+    let env = Env::new();
+    env.runners.set(vec![runner("ci-runner-01", None)]);
+    for (name, role) in [("rv", Role::Viewer), ("re", Role::Editor)] {
+        let mut c = onboard(&env, name, role).await;
+        let r = c.get(&env, "/runners").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{role:?}");
+        assert!(!r.body.contains("ci-runner-01"));
+    }
+}
+
+#[tokio::test]
+async fn runners_page_maps_store_errors() {
+    let env = Env::new();
+    let mut c = onboard(&env, "run", Role::Admin).await;
+    env.runners.set_error(Some(RunnerStoreError::Sealed));
+    let r = c.get(&env, "/runners").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.body.contains("Seraf is sealed."));
+    env.runners.set_error(Some(RunnerStoreError::Unavailable));
+    let r = c.get(&env, "/runners").await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[tokio::test]
@@ -1486,6 +1595,7 @@ async fn serves_over_a_unix_socket_and_records_the_peer_uid() {
     let state = AppState {
         auth: env.auth.clone(),
         vars: env.vars.clone(),
+        runners: env.runners.clone(),
         audit: env.audit.clone(),
         audit_reader: env.audit.clone(),
         clock: env.clock.clone(),

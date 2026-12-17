@@ -242,6 +242,8 @@ pub struct IdentityInfo {
     pub last_seen_at: Option<i64>,
     /// When its current certificate expires.
     pub certificate_not_after: Option<i64>,
+    /// The serial of its current certificate (the one `certificate_not_after` belongs to).
+    pub certificate_serial: Option<[u8; 16]>,
     /// Whether the row passed its integrity check. Only `false` after a failed check.
     pub verified: bool,
 }

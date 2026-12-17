@@ -10,6 +10,7 @@
 //! calls [`Accounts::seal_hook`] after every request that leaves an open store closed, and
 //! [`crate::serve`] calls it on shutdown, always after the seal.
 
+mod runners;
 pub mod socket;
 mod vars;
 
@@ -32,6 +33,7 @@ use tracing::{error, info};
 use crate::control::server::SealHook;
 use crate::control::{ServeError, UserAdmin};
 
+pub use runners::StoreRunners;
 pub use vars::StoreVariables;
 
 /// How long open requests get to finish when the UI is stopped.
@@ -92,7 +94,7 @@ impl Accounts {
 }
 
 /// Builds the accounts over the shared store: `AuthStore` as user store and audit, in-memory
-/// sessions, one clock, and the variable adapter.
+/// sessions, one clock, and the variable and runner adapters.
 ///
 /// # Errors
 ///
@@ -112,6 +114,7 @@ pub fn build_accounts(store: &Arc<Store>, cfg: &UiConfig) -> Result<Accounts, Se
     let state = AppState {
         auth: Arc::clone(&auth),
         vars: Arc::new(StoreVariables::new(Arc::clone(store))),
+        runners: Arc::new(StoreRunners::new(Arc::clone(store))),
         audit: accounts.clone(),
         audit_reader: accounts.clone(),
         clock: Arc::clone(&cfg.clock),

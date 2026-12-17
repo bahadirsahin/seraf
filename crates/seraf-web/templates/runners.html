@@ -1,5 +1,8 @@
 <main id="main" class="content">
-<div class="notice warn" role="note">Depends on M2. Not available in the v0.2.0 preview.</div>
-<div class="head"><div><h1>Runners</h1></div></div>
-<div class="empty"><h2>No runners yet</h2><p class="muted">Runner enrollment arrives with the runner API (M2). Nothing can be changed here yet.</p></div>
-</main>
+<div class="head"><div><h1>Runners</h1><p class="muted">Machines and people that read variables. Rules are managed with <code>serafd rule</code>.</p></div></div>
+{% if rows.is_empty() %}<div class="empty" id="runners"><h2>No runners yet</h2><p class="muted">Create an identity with <code>serafd identity add</code>, then issue its enrollment token with <code>serafd token create</code>.</p></div>
+{% else %}<div id="runners"><table><caption class="sr-only">Runners</caption>
+<thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Certificate</th><th scope="col">Expires (UTC)</th><th scope="col">Scope</th><th scope="col">Last seen (UTC)</th><th scope="col">Status</th></tr></thead>
+<tbody>{% for r in rows %}<tr><td class="key">{{ r.name }}</td><td>{{ r.kind }}</td><td class="num" title="Certificate serial">{% if let Some(s) = r.serial %}{{ s }}{% else %}&mdash;{% endif %}</td><td class="num">{% if let Some(t) = r.expires %}{{ t }}{% else %}&mdash;{% endif %}</td><td>{{ r.scope }}</td><td class="num">{% if let Some(t) = r.last_seen %}{{ t }}{% else %}&mdash;{% endif %}</td><td>{{ r.status }}{% if r.unverified %} <span class="muted">(unverified)</span>{% endif %}</td></tr>
+{% endfor %}</tbody></table></div>
+{% endif %}</main>

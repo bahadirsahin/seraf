@@ -843,6 +843,33 @@ fn states(store: &Store) -> Vec<(u8, CertificateState)> {
 }
 
 #[test]
+fn the_listing_carries_the_serial_of_the_current_certificate_only() {
+    let store = new_store();
+    add_ca(&store, 1, CaState::Active);
+    store
+        .create_identity(&n("ci-1"), IdentityKind::Runner)
+        .unwrap();
+    let serial_of = |store: &Store| {
+        let info = store.list_identities().unwrap().remove(0);
+        (info.certificate_serial, info.certificate_not_after)
+    };
+    // Not enrolled yet: none.
+    assert_eq!(serial_of(&store), (None, None));
+    // One active certificate.
+    enroll(&store, "ci-1", IdentityKind::Runner, 1, T0);
+    assert_eq!(serial_of(&store), (Some([1; 16]), Some(T0 + 30 * DAY)));
+    // A renewal leaves the older one as Previous: the new one is shown.
+    let (store, _first, _second) = renewed_runner();
+    assert_eq!(
+        store.list_identities().unwrap()[0].certificate_serial,
+        Some([2; 16])
+    );
+    // Revoked: no current certificate left.
+    store.revoke_identity(&n("r1")).unwrap();
+    assert_eq!(serial_of(&store), (None, None));
+}
+
+#[test]
 fn a_replaced_certificate_works_during_its_grace_period_only() {
     let (store, first, second) = renewed_runner();
     assert_eq!(

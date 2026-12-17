@@ -534,3 +534,93 @@ fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
     ));
     assert_eq!(vars.status(), seraf_web::StoreStatus::Sealed);
 }
+
+#[test]
+fn the_runner_adapter_lists_identities_with_their_rules() {
+    use seraf_core::{EnvironmentName, IdentityKind, IdentityName, RepositorySlug};
+    use seraf_store::{Pattern, Rule};
+    use seraf_web::{RunnerKind, RunnerScope, RunnerStatus, RunnerStore, RunnerStoreError};
+
+    const NOW: i64 = 1_800_000_000;
+
+    let store = unsealed_store();
+    let runners = ui::StoreRunners::new(Arc::clone(&store));
+    assert_eq!(runners.list().unwrap(), []);
+
+    let ci = IdentityName::new("ci-runner-01").unwrap();
+    let alice = IdentityName::new("alice-laptop").unwrap();
+    let new = IdentityName::new("ci-runner-02").unwrap();
+    store.create_identity(&ci, IdentityKind::Runner).unwrap();
+    store
+        .create_identity(&alice, IdentityKind::Personal)
+        .unwrap();
+    store.create_identity(&new, IdentityKind::Runner).unwrap();
+    store.add_rule(&ci, &Rule::Global).unwrap();
+    store
+        .add_rule(
+            &alice,
+            &Rule::Environment {
+                repository: Pattern::Exact(RepositorySlug::new("web-frontend").unwrap()),
+                environment: Pattern::Exact(EnvironmentName::new("dev").unwrap()),
+                allow_protected: false,
+            },
+        )
+        .unwrap();
+    store
+        .add_rule(&alice, &Rule::Repository(Pattern::Any))
+        .unwrap();
+
+    // `ci-runner-01` enrolls: its current certificate's serial is listed, in full hex.
+    store
+        .put_ca(
+            &seraf_store::CaRecord {
+                ca_id: 1,
+                state: seraf_store::CaState::Active,
+                cert_der: vec![0x30, 0x03, 1],
+                created_at: NOW,
+            },
+            &seraf_store::CaKey::new(vec![0xa1; 64]),
+        )
+        .unwrap();
+    store
+        .put_enrollment_token(&ci, [7; 10], &[9; 32], IdentityKind::Runner, NOW, NOW + 900)
+        .unwrap();
+    store
+        .complete_enrollment(
+            [7; 10],
+            &seraf_store::NewCertificate {
+                serial: [0xab; 16],
+                ca_id: 1,
+                issued_at: NOW,
+                not_after: NOW + 86_400,
+            },
+            NOW,
+            "127.0.0.1:1".parse().unwrap(),
+        )
+        .unwrap();
+
+    let rows = runners.list().unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["alice-laptop", "ci-runner-01", "ci-runner-02"]);
+    assert_eq!(rows[0].kind, RunnerKind::Personal);
+    assert_eq!(rows[0].scopes.len(), 2);
+    assert!(rows[0].scopes.contains(&RunnerScope::Environment(
+        "web-frontend".to_owned(),
+        "dev".to_owned()
+    )));
+    assert!(
+        rows[0]
+            .scopes
+            .contains(&RunnerScope::Repository("*".to_owned()))
+    );
+    assert_eq!(rows[1].scopes, [RunnerScope::Global]);
+    assert_eq!(rows[2].status, RunnerStatus::Pending);
+    assert_eq!(rows[2].scopes, []);
+    assert!(rows.iter().all(|r| r.verified));
+    assert_eq!(rows[1].serial.as_deref(), Some("ab".repeat(16).as_str()));
+    assert!(rows[0].serial.is_none() && rows[2].serial.is_none());
+    assert!(rows[2].certificate_not_after.is_none() && rows[2].last_seen_at.is_none());
+
+    store.seal();
+    assert_eq!(runners.list().unwrap_err(), RunnerStoreError::Sealed);
+}
