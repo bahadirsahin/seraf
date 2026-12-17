@@ -2,7 +2,7 @@
 //!
 //! `serafd serve` runs the daemon; with `--ui` (and a build that has the `ui` feature) it also
 //! serves the admin UI on its own Unix socket (ADR 0020). `init`, `unseal`, `seal`, `status`,
-//! `health`, `passphrase`, `recovery`, `ca`, `var`, `identity`, `rule`, `token`, `env`,
+//! `health`, `passphrase`, `recovery`, `rekey`, `ca`, `var`, `identity`, `rule`, `token`, `env`,
 //! `access` and `user` are clients of its control socket
 //! (see ADRs 0015 and 0016).
 
@@ -66,7 +66,9 @@ where
 /// Runs the command line and returns the process exit code.
 pub fn run(cli: &Cli) -> ExitCode {
     if let Err(e) = harden_process() {
-        eprintln!("serafd: cannot harden the process: {e}");
+        eprintln!(
+            "serafd: cannot harden the process: {e}: run serafd with the container settings in docs/operations.md, then try again"
+        );
         return ExitCode::from(commands::EXIT_ERROR);
     }
     let code = match &cli.command {
@@ -110,6 +112,7 @@ pub fn run(cli: &Cli) -> ExitCode {
                 commands::run_client(commands::Kind::RecoveryStatus, &a.socket)
             }
         },
+        Command::Rekey(a) => commands::run_client(commands::Kind::Rekey, &a.socket),
         Command::Ca { command } => match command {
             CaCommand::Init(a) => commands::run_client(commands::Kind::CaInit, &a.socket),
             CaCommand::Show(a) => commands::run_client(commands::Kind::CaShow, &a.socket),

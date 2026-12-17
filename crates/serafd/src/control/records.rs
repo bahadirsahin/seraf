@@ -16,11 +16,15 @@
 //! | token | `lp8(token text)`, `expires_at`, `lp8(pin)`, `lp8(first server name)` |
 //! | rule change | change (0 added, 1 updated, 2 unchanged), warned (0 or 1) |
 //! | generation | u64 |
+//! | rekey plan | `master_key_id`, values, credentials, `ca_keys` (u32 each), generation (u64), `unused_tokens` (u32), `users_signed_out` (u32), `database_bytes` (u64), free flag (0 or 1), `free_bytes` (u64, zero without the flag), then three text lists: token identities, signed-out users, blockers |
+//! | rekey outcome | previous and new `master_key_id` (u32), previous-key flag (0 or 1), previous recovery id (4 bytes, zero without the flag), new recovery id (4 bytes), `passphrase_kept` (0 or 1), values, credentials, `ca_keys` (u32 each), generation (u64), `users_signed_out` (u32), `recovery_codes_deleted` (u32), then two text lists: deleted-token identities, signed-out users |
+//!
+//! A text list is a u32 count, then per text a u16 length and the UTF-8 bytes.
 
 use std::fmt;
 
 use seraf_core::{EnvironmentName, IdentityKind, IdentityName, RepositorySlug};
-use seraf_store::{IdentityStatus, Rule, RuleChange};
+use seraf_store::{IdentityStatus, RekeyOutcome, RekeyPlan, Rule, RuleChange};
 use zeroize::Zeroizing;
 
 use super::protocol::{Cursor, ProtocolError, put_lp8, put_rule};
@@ -740,6 +744,313 @@ pub fn decode_generation(body: &[u8]) -> Result<u64, ProtocolError> {
         .map_err(|_| ProtocolError::BadBody)
 }
 
+// ---------------------------------------------------------------------------
+// Rekey (ADR 0022)
+// ---------------------------------------------------------------------------
+
+/// Most names of one list that an answer carries. The counts are always complete.
+const MAX_LISTED: usize = 200;
+/// Most blockers an answer carries.
+const MAX_BLOCKERS: usize = 50;
+/// Longest text of a list, in bytes (a blocker's text is a few hundred).
+const MAX_TEXT: usize = 2000;
+
+fn put_texts(out: &mut Vec<u8>, texts: &[String], max: usize) -> Result<(), ProtocolError> {
+    let texts = &texts[..texts.len().min(max)];
+    put_count(out, texts.len())?;
+    for text in texts {
+        let text = truncated(text, MAX_TEXT);
+        let len = u16::try_from(text.len()).map_err(|_| ProtocolError::BadBody)?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+    Ok(())
+}
+
+fn get_texts(cursor: &mut Cursor<'_>) -> Result<Vec<String>, ProtocolError> {
+    let count = usize::try_from(u32::from_be_bytes(bad(cursor.array())?))
+        .map_err(|_| ProtocolError::BadBody)?;
+    // Every text takes at least its two length bytes.
+    if count > cursor.rest.len() / 2 {
+        return Err(ProtocolError::BadBody);
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = usize::from(u16::from_be_bytes(bad(cursor.array())?));
+        if len > cursor.rest.len() {
+            return Err(ProtocolError::BadBody);
+        }
+        let (bytes, rest) = cursor.rest.split_at(len);
+        cursor.rest = rest;
+        out.push(String::from_utf8(bytes.to_vec()).map_err(|_| ProtocolError::BadBody)?);
+    }
+    Ok(out)
+}
+
+fn get_u32(cursor: &mut Cursor<'_>) -> Result<u32, ProtocolError> {
+    Ok(u32::from_be_bytes(bad(cursor.array())?))
+}
+
+fn get_u64(cursor: &mut Cursor<'_>) -> Result<u64, ProtocolError> {
+    Ok(u64::from_be_bytes(bad(cursor.array())?))
+}
+
+fn finished(cursor: &Cursor<'_>) -> Result<(), ProtocolError> {
+    if cursor.rest.is_empty() {
+        Ok(())
+    } else {
+        Err(ProtocolError::BadBody)
+    }
+}
+
+/// What a rekey would do and what stops it, as the `REKEY_PLAN` answer carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RekeyPlanRecord {
+    /// The current master key id; the new one is this plus 1.
+    pub master_key_id: u32,
+    /// Value versions that will be re-encrypted.
+    pub values: u32,
+    /// Encrypted credential blobs of UI users.
+    pub credentials: u32,
+    /// CA keys that will be re-sealed.
+    pub ca_keys: u32,
+    /// The access generation now.
+    pub generation: u64,
+    /// Enrollment tokens that were never used and will be deleted.
+    pub unused_tokens: u32,
+    /// The identities those tokens belong to (at most 200 are listed).
+    pub token_identities: Vec<String>,
+    /// How many UI users will be signed out.
+    pub users_signed_out_count: u32,
+    /// The UI users who will be signed out (at most 200 are listed).
+    pub users_signed_out: Vec<String>,
+    /// The database file's size in bytes.
+    pub database_bytes: u64,
+    /// Free bytes on the database's volume, if known.
+    pub free_bytes: Option<u64>,
+    /// What stops the rekey, each with its next step. Empty when it can go ahead.
+    pub blockers: Vec<String>,
+}
+
+impl RekeyPlanRecord {
+    /// The record for a plan of the store.
+    #[must_use]
+    pub fn from_plan(plan: &RekeyPlan) -> Self {
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Self {
+            master_key_id: plan.master_key_id,
+            values: plan.values,
+            credentials: plan.credentials,
+            ca_keys: plan.ca_keys,
+            generation: plan.generation,
+            unused_tokens: plan.unused_tokens,
+            token_identities: plan
+                .token_identities
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            users_signed_out_count: count(plan.users_signed_out.len()),
+            users_signed_out: plan.users_signed_out.clone(),
+            database_bytes: plan.database_bytes,
+            free_bytes: plan.free_bytes,
+            blockers: plan.blockers.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// Encodes the record.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadBody`] if a count does not fit.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        let mut out = Vec::with_capacity(96);
+        for n in [
+            self.master_key_id,
+            self.values,
+            self.credentials,
+            self.ca_keys,
+        ] {
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+        out.extend_from_slice(&self.generation.to_be_bytes());
+        out.extend_from_slice(&self.unused_tokens.to_be_bytes());
+        out.extend_from_slice(&self.users_signed_out_count.to_be_bytes());
+        out.extend_from_slice(&self.database_bytes.to_be_bytes());
+        out.push(u8::from(self.free_bytes.is_some()));
+        out.extend_from_slice(&self.free_bytes.unwrap_or(0).to_be_bytes());
+        put_texts(&mut out, &self.token_identities, MAX_LISTED)?;
+        put_texts(&mut out, &self.users_signed_out, MAX_LISTED)?;
+        put_texts(&mut out, &self.blockers, MAX_BLOCKERS)?;
+        Ok(out)
+    }
+
+    /// Decodes a record.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadBody`] for a body that is not exactly one record.
+    pub fn decode(body: &[u8]) -> Result<Self, ProtocolError> {
+        let mut c = Cursor { rest: body };
+        let master_key_id = get_u32(&mut c)?;
+        let values = get_u32(&mut c)?;
+        let credentials = get_u32(&mut c)?;
+        let ca_keys = get_u32(&mut c)?;
+        let generation = get_u64(&mut c)?;
+        let unused_tokens = get_u32(&mut c)?;
+        let users_signed_out_count = get_u32(&mut c)?;
+        let database_bytes = get_u64(&mut c)?;
+        let has_free = get_bool(&mut c)?;
+        let free = get_u64(&mut c)?;
+        if !has_free && free != 0 {
+            return Err(ProtocolError::BadBody);
+        }
+        let token_identities = get_texts(&mut c)?;
+        let users_signed_out = get_texts(&mut c)?;
+        let blockers = get_texts(&mut c)?;
+        finished(&c)?;
+        Ok(Self {
+            master_key_id,
+            values,
+            credentials,
+            ca_keys,
+            generation,
+            unused_tokens,
+            token_identities,
+            users_signed_out_count,
+            users_signed_out,
+            database_bytes,
+            free_bytes: has_free.then_some(free),
+            blockers,
+        })
+    }
+}
+
+/// What a finished rekey did, as the `REKEY` answer carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RekeyOutcomeRecord {
+    /// The master key id before.
+    pub previous_master_key_id: u32,
+    /// The master key id now.
+    pub master_key_id: u32,
+    /// The replaced recovery key's id, if there was a readable one.
+    pub previous_recovery_key: Option<[u8; 4]>,
+    /// The new recovery key's id.
+    pub recovery_key: [u8; 4],
+    /// Whether the new passphrase equals the current one.
+    pub passphrase_kept: bool,
+    /// Value versions re-encrypted.
+    pub values: u32,
+    /// Credential blobs re-encrypted.
+    pub credentials: u32,
+    /// CA keys re-sealed.
+    pub ca_keys: u32,
+    /// The access generation now.
+    pub generation: u64,
+    /// The identities whose unused tokens were deleted (at most 200 are listed).
+    pub tokens_deleted: Vec<String>,
+    /// How many UI users were signed out.
+    pub users_signed_out_count: u32,
+    /// The UI users who were signed out (at most 200 are listed).
+    pub users_signed_out: Vec<String>,
+    /// Recovery-code hashes deleted.
+    pub recovery_codes_deleted: u32,
+}
+
+impl RekeyOutcomeRecord {
+    /// The record for the store's outcome.
+    #[must_use]
+    pub fn from_outcome(outcome: &RekeyOutcome) -> Self {
+        Self {
+            previous_master_key_id: outcome.previous_master_key_id,
+            master_key_id: outcome.master_key_id,
+            previous_recovery_key: outcome
+                .previous_recovery_key
+                .map(seraf_store::RecoveryKeyId::to_bytes),
+            recovery_key: outcome.recovery_key.to_bytes(),
+            passphrase_kept: outcome.passphrase_kept,
+            values: outcome.values,
+            credentials: outcome.credentials,
+            ca_keys: outcome.ca_keys,
+            generation: outcome.generation,
+            tokens_deleted: outcome
+                .tokens_deleted
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            users_signed_out_count: u32::try_from(outcome.users_signed_out.len())
+                .unwrap_or(u32::MAX),
+            users_signed_out: outcome.users_signed_out.clone(),
+            recovery_codes_deleted: outcome.recovery_codes_deleted,
+        }
+    }
+
+    /// Encodes the record.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadBody`] if a count does not fit.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        let mut out = Vec::with_capacity(80);
+        out.extend_from_slice(&self.previous_master_key_id.to_be_bytes());
+        out.extend_from_slice(&self.master_key_id.to_be_bytes());
+        out.push(u8::from(self.previous_recovery_key.is_some()));
+        out.extend_from_slice(&self.previous_recovery_key.unwrap_or([0; 4]));
+        out.extend_from_slice(&self.recovery_key);
+        out.push(u8::from(self.passphrase_kept));
+        for n in [self.values, self.credentials, self.ca_keys] {
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+        out.extend_from_slice(&self.generation.to_be_bytes());
+        out.extend_from_slice(&self.users_signed_out_count.to_be_bytes());
+        out.extend_from_slice(&self.recovery_codes_deleted.to_be_bytes());
+        put_texts(&mut out, &self.tokens_deleted, MAX_LISTED)?;
+        put_texts(&mut out, &self.users_signed_out, MAX_LISTED)?;
+        Ok(out)
+    }
+
+    /// Decodes a record.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadBody`] for a body that is not exactly one record.
+    pub fn decode(body: &[u8]) -> Result<Self, ProtocolError> {
+        let mut c = Cursor { rest: body };
+        let previous_master_key_id = get_u32(&mut c)?;
+        let master_key_id = get_u32(&mut c)?;
+        let has_previous = get_bool(&mut c)?;
+        let previous: [u8; 4] = bad(c.array())?;
+        if !has_previous && previous != [0; 4] {
+            return Err(ProtocolError::BadBody);
+        }
+        let recovery_key: [u8; 4] = bad(c.array())?;
+        let passphrase_kept = get_bool(&mut c)?;
+        let values = get_u32(&mut c)?;
+        let credentials = get_u32(&mut c)?;
+        let ca_keys = get_u32(&mut c)?;
+        let generation = get_u64(&mut c)?;
+        let users_signed_out_count = get_u32(&mut c)?;
+        let recovery_codes_deleted = get_u32(&mut c)?;
+        let tokens_deleted = get_texts(&mut c)?;
+        let users_signed_out = get_texts(&mut c)?;
+        finished(&c)?;
+        Ok(Self {
+            previous_master_key_id,
+            master_key_id,
+            previous_recovery_key: has_previous.then_some(previous),
+            recovery_key,
+            passphrase_kept,
+            values,
+            credentials,
+            ca_keys,
+            generation,
+            tokens_deleted,
+            users_signed_out_count,
+            users_signed_out,
+            recovery_codes_deleted,
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::too_many_lines)]
 mod tests {
@@ -1139,5 +1450,108 @@ mod tests {
                 prop_assert_eq!(info.encode(), bytes);
             }
         }
+    }
+
+    fn plan_record() -> RekeyPlanRecord {
+        RekeyPlanRecord {
+            master_key_id: 3,
+            values: 12,
+            credentials: 4,
+            ca_keys: 1,
+            generation: 42,
+            unused_tokens: 2,
+            token_identities: vec!["ci-7".into(), "ci-8".into()],
+            users_signed_out_count: 2,
+            users_signed_out: vec!["ayse".into(), "mehmet".into()],
+            database_bytes: 1 << 20,
+            free_bytes: Some(1 << 30),
+            blockers: vec!["the store is damaged: run `serafd status`".into()],
+        }
+    }
+
+    fn outcome_record() -> RekeyOutcomeRecord {
+        RekeyOutcomeRecord {
+            previous_master_key_id: 3,
+            master_key_id: 4,
+            previous_recovery_key: Some([1, 2, 3, 4]),
+            recovery_key: [5, 6, 7, 8],
+            passphrase_kept: true,
+            values: 12,
+            credentials: 4,
+            ca_keys: 1,
+            generation: 43,
+            tokens_deleted: vec!["ci-7".into()],
+            users_signed_out_count: 1,
+            users_signed_out: vec!["ayse".into()],
+            recovery_codes_deleted: 10,
+        }
+    }
+
+    #[test]
+    fn rekey_records_roundtrip_and_refuse_damage() {
+        let plan = plan_record();
+        let body = plan.encode().unwrap();
+        assert_eq!(RekeyPlanRecord::decode(&body).unwrap(), plan);
+        let empty = RekeyPlanRecord {
+            token_identities: vec![],
+            users_signed_out: vec![],
+            blockers: vec![],
+            free_bytes: None,
+            ..plan
+        };
+        assert_eq!(
+            RekeyPlanRecord::decode(&empty.encode().unwrap()).unwrap(),
+            empty
+        );
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert!(RekeyPlanRecord::decode(&trailing).is_err());
+        assert!(RekeyPlanRecord::decode(&body[..body.len() - 1]).is_err());
+        assert!(RekeyPlanRecord::decode(b"").is_err());
+        // A free size without its flag.
+        let mut no_flag = empty.encode().unwrap();
+        no_flag[16 + 8 + 4 + 4 + 8 + 8] = 1;
+        assert!(RekeyPlanRecord::decode(&no_flag).is_err());
+
+        let outcome = outcome_record();
+        let body = outcome.encode().unwrap();
+        assert_eq!(RekeyOutcomeRecord::decode(&body).unwrap(), outcome);
+        let first = RekeyOutcomeRecord {
+            previous_recovery_key: None,
+            passphrase_kept: false,
+            ..outcome
+        };
+        assert_eq!(
+            RekeyOutcomeRecord::decode(&first.encode().unwrap()).unwrap(),
+            first
+        );
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert!(RekeyOutcomeRecord::decode(&trailing).is_err());
+        assert!(RekeyOutcomeRecord::decode(&body[..body.len() - 1]).is_err());
+        // An id without its flag, and a flag that is not 0 or 1.
+        let mut no_flag = first.encode().unwrap();
+        no_flag[9] = 1;
+        assert!(RekeyOutcomeRecord::decode(&no_flag).is_err());
+        let mut bad_flag = body;
+        bad_flag[8] = 2;
+        assert!(RekeyOutcomeRecord::decode(&bad_flag).is_err());
+    }
+
+    #[test]
+    fn the_rekey_lists_are_capped_and_a_huge_count_is_refused() {
+        let many: Vec<String> = (0..MAX_LISTED + 50).map(|i| format!("u{i}")).collect();
+        let record = RekeyPlanRecord {
+            users_signed_out_count: u32::try_from(many.len()).unwrap(),
+            users_signed_out: many,
+            ..plan_record()
+        };
+        let decoded = RekeyPlanRecord::decode(&record.encode().unwrap()).unwrap();
+        assert_eq!(decoded.users_signed_out.len(), MAX_LISTED);
+        assert_eq!(decoded.users_signed_out_count, 250);
+        let mut body = plan_record().encode().unwrap();
+        let at = 16 + 8 + 4 + 4 + 8 + 1 + 8;
+        body[at..at + 4].copy_from_slice(&[0xff; 4]);
+        assert!(RekeyPlanRecord::decode(&body).is_err());
     }
 }

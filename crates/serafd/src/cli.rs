@@ -95,6 +95,9 @@ pub enum Command {
         #[command(subcommand)]
         command: RecoveryCommand,
     },
+    /// Replace the master key and re-encrypt everything under it; shows a plan first, then asks for
+    /// the current passphrase, a new one and a new recovery key. Needs a terminal.
+    Rekey(SocketArgs),
     /// Create or show the internal CA; needs an unsealed store.
     Ca {
         /// What to do.
@@ -881,6 +884,23 @@ mod tests {
                 command: RecoveryCommand::Status(_)
             }
         ));
+    }
+
+    #[test]
+    fn rekey_takes_only_the_socket() {
+        let command = try_parse_from(["serafd", "rekey", "--socket", "/x"])
+            .unwrap()
+            .command;
+        assert!(matches!(command, Command::Rekey(a) if a.socket.as_os_str() == "/x"));
+        for args in [
+            &["rekey", "--yes"][..],
+            &["rekey", "--passphrase", "X"],
+            &["rekey", "--key", "X"],
+        ] {
+            let mut full = vec!["serafd"];
+            full.extend_from_slice(args);
+            assert!(try_parse_from(full).is_err(), "{args:?}");
+        }
     }
 
     fn var_args(args: &[&str]) -> Result<Cli, clap::Error> {

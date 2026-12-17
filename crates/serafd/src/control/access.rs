@@ -105,7 +105,8 @@ pub(crate) fn handle_with(
     reply.unwrap_or_else(|refusal| refusal)
 }
 
-type Reply = Result<Response, Response>;
+/// An answer: `Ok` on success, `Err` for a refusal, both ready to send.
+pub(crate) type Reply = Result<Response, Response>;
 
 fn ok(store: &Store, message: impl Into<String>) -> Response {
     Response::new(Status::Ok, WireState::from(store.state()), message)
@@ -414,7 +415,7 @@ fn env_list(store: &Store) -> Reply {
 /// The token exists in memory only here: in the generator's zeroizing secret, in its
 /// written form and in the reply body, all zeroized on drop. The store keeps the
 /// verifier and the id, the audit log the id.
-fn token_create(
+pub(crate) fn token_create(
     store: &Store,
     server_name: Option<&str>,
     name: &IdentityName,

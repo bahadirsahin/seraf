@@ -6,14 +6,14 @@ use std::path::Path;
 use seraf_store::{RecoveryKey, RecoveryKeyId};
 use zeroize::Zeroizing;
 
-use crate::control::records::StatusInfo;
+use crate::control::records::{RekeyOutcomeRecord, RekeyPlanRecord, StatusInfo};
 use crate::control::{
-    ClientError, Request, Response, Secret, Status, Timeouts, WireRecovery, WireState, call,
-    call_with,
+    ClientError, ProtocolError, Request, Response, Secret, Status, Timeouts, WireRecovery,
+    WireState, call, call_with,
 };
 use crate::interactive::{
-    Attempts, MAX_ATTEMPTS, confirm_new_recovery_key, enter_recovery_key, existing_passphrase,
-    give_up, new_passphrase,
+    Attempts, MAX_ATTEMPTS, confirm_new_recovery_key, confirm_yes, enter_recovery_key,
+    existing_passphrase, give_up, new_passphrase, new_passphrase_prompted,
 };
 
 /// Success. For `status` only when unsealed; for `recovery status` only when a key is present.
@@ -47,6 +47,8 @@ pub enum Kind {
     PassphraseReset,
     /// `recovery rotate`
     RecoveryRotate,
+    /// `rekey`
+    Rekey,
     /// `recovery status`
     RecoveryStatus,
     /// `ca init`
@@ -119,7 +121,8 @@ pub fn exit_code_for_response(kind: Kind, resp: &Response) -> u8 {
         | Kind::Seal
         | Kind::PassphraseChange
         | Kind::PassphraseReset
-        | Kind::RecoveryRotate => match resp.status {
+        | Kind::RecoveryRotate
+        | Kind::Rekey => match resp.status {
             Status::Ok => EXIT_OK,
             other => denied_or_error(other),
         },
@@ -164,6 +167,7 @@ pub fn run_client(kind: Kind, socket: &Path) -> u8 {
         Kind::PassphraseReset => recover(kind, socket, true).unwrap_or_else(|code| code),
         Kind::PassphraseChange => change(socket).unwrap_or_else(|code| code),
         Kind::RecoveryRotate => rotate(socket).unwrap_or_else(|code| code),
+        Kind::Rekey => rekey(socket).unwrap_or_else(|code| code),
         // The `var` commands carry their own arguments: see `crate::var`.
         Kind::VarSet | Kind::VarList | Kind::VarDelete | Kind::Access => EXIT_ERROR,
     }
@@ -186,7 +190,23 @@ fn conclude(kind: Kind, result: Result<Response, ClientError>) -> u8 {
             exit_code_for_response(kind, &resp)
         }
         Err(e) => {
-            eprintln!("serafd: {e}");
+            // After a broken connection the key commands print their own advice (see
+            // `key_advice`): "run the command again" would be unsafe there.
+            let key_kind = matches!(kind, Kind::Init | Kind::RecoveryRotate | Kind::Rekey);
+            let unknown_outcome = !matches!(
+                e,
+                ClientError::NotRunning(_)
+                    | ClientError::ServerUidMismatch
+                    | ClientError::NotSent(_)
+            );
+            if !(key_kind && unknown_outcome) {
+                match &e {
+                    ClientError::Protocol(ProtocolError::Truncated | ProtocolError::Io(_)) => {
+                        eprintln!("serafd: {e}, then run the command again");
+                    }
+                    _ => eprintln!("serafd: {e}"),
+                }
+            }
             exit_code_for_error(kind, &e)
         }
     }
@@ -300,12 +320,21 @@ fn init_inner(socket: &Path) -> Result<u8, u8> {
             recovery_key: key_secret(&key),
         },
     );
-    let advice = key_advice(&result, key.id(), "recovery key shown");
+    let advice = key_advice(&result, key.id(), "recovery key shown", Wording::Install);
     let code = conclude(Kind::Init, result);
     if let Some(text) = advice {
         eprintln!("serafd: {text}");
     }
     Ok(code)
+}
+
+/// Which command a recovery key advice is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wording {
+    /// `init` and `recovery rotate`: the key was either installed or not.
+    Install,
+    /// `rekey`: everything else changed with it.
+    Rekey,
 }
 
 /// What to tell the operator about a recovery key that was shown, after the
@@ -318,12 +347,21 @@ fn key_advice(
     result: &Result<Response, ClientError>,
     id: RecoveryKeyId,
     name: &str,
+    wording: Wording,
 ) -> Option<String> {
     match result {
         Ok(resp) if resp.status == Status::Ok => None,
         Ok(_) => Some(format!("the {name} was not installed; discard it")),
-        Err(ClientError::NotRunning(_) | ClientError::ServerUidMismatch) => Some(format!(
+        Err(
+            ClientError::NotRunning(_) | ClientError::ServerUidMismatch | ClientError::NotSent(_),
+        ) => Some(format!(
             "nothing was changed; the {name} was not installed; discard it"
+        )),
+        Err(_) if wording == Wording::Rekey => Some(format!(
+            "the outcome is unknown: the daemon may have finished the rekey. \
+             Run `serafd recovery status` (after `serafd status`): if it reports ID {id}, \
+             the rekey finished: keep the {name} and destroy the old sheet; \
+             otherwise discard the {name}, because the old passphrase and recovery key still work"
         )),
         Err(_) => Some(format!(
             "the outcome is unknown: the daemon may have installed the {name}. \
@@ -485,8 +523,259 @@ fn rotate(socket: &Path) -> Result<u8, u8> {
                 }
             }
             other => {
-                let advice = key_advice(&other, key.id(), "new recovery key");
+                let advice = key_advice(&other, key.id(), "new recovery key", Wording::Install);
                 let code = conclude(Kind::RecoveryRotate, other);
+                if let Some(text) = advice {
+                    eprintln!("serafd: {text}");
+                }
+                return Ok(code);
+            }
+        }
+    }
+}
+
+/// Two figures and a noun: `3 values`, `1 value`.
+fn counted(n: u32, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A list of names for one line, with the rest counted.
+fn names(listed: &[String], total: u32) -> String {
+    let more = usize::try_from(total).map_or(0, |t| t.saturating_sub(listed.len()));
+    let mut text = listed.join(", ");
+    if more > 0 {
+        text.push_str(" and ");
+        text.push_str(&more.to_string());
+        text.push_str(" more");
+    }
+    text
+}
+
+fn mib(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 20)
+}
+
+/// What the plan says, before the operator confirms.
+fn plan_lines(plan: &RekeyPlanRecord) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Rekey plan: master key id {} becomes {}",
+        plan.master_key_id,
+        plan.master_key_id.saturating_add(1)
+    )];
+    lines.push(format!(
+        "  re-encrypted under the new key: {}, {}, {}",
+        counted(plan.values, "stored value version", "stored value versions"),
+        counted(plan.credentials, "UI credential", "UI credentials"),
+        counted(plan.ca_keys, "CA key", "CA keys")
+    ));
+    if plan.generation > 0 {
+        lines.push(format!(
+            "  access data: generation {} -> {}",
+            plan.generation,
+            plan.generation.saturating_add(1)
+        ));
+    }
+    if plan.unused_tokens > 0 {
+        lines.push(format!(
+            "  {} for {} will stop working: create new ones afterwards with `serafd token create NAME`",
+            counted(
+                plan.unused_tokens,
+                "unused enrollment token",
+                "unused enrollment tokens"
+            ),
+            names(&plan.token_identities, plan.unused_tokens)
+        ));
+    }
+    if plan.users_signed_out_count > 0 {
+        lines.push(format!(
+            "  {} will be signed out and get new recovery codes at their next sign-in: {}",
+            counted(plan.users_signed_out_count, "UI user", "UI users"),
+            names(&plan.users_signed_out, plan.users_signed_out_count)
+        ));
+    }
+    lines.push("  runners keep working; their requests wait a few seconds".to_owned());
+    if let Some(free) = plan.free_bytes {
+        lines.push(format!(
+            "  database: {} MiB, {} MiB free on its volume",
+            mib(plan.database_bytes),
+            free >> 20
+        ));
+    }
+    lines.push(
+        "  a new recovery key replaces the old one; the old passphrase and key stop working"
+            .to_owned(),
+    );
+    lines
+}
+
+/// What the rekey did and what to do now.
+fn outcome_lines(done: &RekeyOutcomeRecord) -> Vec<String> {
+    let new_key = RecoveryKeyId::from_bytes(done.recovery_key);
+    let mut lines = vec![
+        format!(
+            "master key replaced: key id {} -> {}, access generation {}",
+            done.previous_master_key_id, done.master_key_id, done.generation
+        ),
+        format!(
+            "re-encrypted {}, {}, {}",
+            counted(done.values, "stored value version", "stored value versions"),
+            counted(done.credentials, "UI credential", "UI credentials"),
+            counted(done.ca_keys, "CA key", "CA keys")
+        ),
+        if done.passphrase_kept {
+            "the unseal passphrase is unchanged".to_owned()
+        } else {
+            "the unseal passphrase is the new one".to_owned()
+        },
+        "Next steps:".to_owned(),
+    ];
+    let old = done
+        .previous_recovery_key
+        .map(|id| format!(" (the old one was {})", RecoveryKeyId::from_bytes(id)))
+        .unwrap_or_default();
+    lines.push(format!(
+        "  1. keep the new recovery key (ID {new_key}) and destroy the old sheet{old}"
+    ));
+    lines.push(
+        "  2. take a new backup, and delete older backups if a credential leaked: they still open with the old credentials"
+            .to_owned(),
+    );
+    let mut step = 3;
+    if !done.tokens_deleted.is_empty() {
+        lines.push(format!(
+            "  {step}. create new enrollment tokens with `serafd token create NAME` for: {}",
+            done.tokens_deleted.join(", ")
+        ));
+        step += 1;
+    }
+    if done.users_signed_out_count > 0 {
+        lines.push(format!(
+            "  {step}. tell the signed-out UI users to sign in again: {}",
+            names(&done.users_signed_out, done.users_signed_out_count)
+        ));
+        step += 1;
+    }
+    lines.push(format!(
+        "  {step}. after a confirmed leak of a credential together with a copy of the database: also rotate every secret at its source, run `serafd user reset NAME` for each UI user, and read \"Limits of a rekey\" in docs/operations.md"
+    ));
+    lines
+}
+
+/// The checks and the question before any secret is typed: the seal state, the plan, its
+/// blockers and the `yes`.
+fn rekey_plan_confirmed(socket: &Path) -> Result<(), u8> {
+    match probe(socket)?.state {
+        WireState::Unsealed => {}
+        WireState::Sealed => {
+            return Err(fail(
+                "the store is sealed: run `serafd unseal`, then `serafd rekey` again",
+            ));
+        }
+        _ => {
+            return Err(fail(
+                "the store is not initialized: there is no master key to replace; run `serafd init`",
+            ));
+        }
+    }
+    let planned = call(socket, &Request::RekeyPlan).map_err(|e| {
+        eprintln!("serafd: {e}");
+        exit_code_for_error(Kind::Rekey, &e)
+    })?;
+    if planned.status != Status::Ok {
+        eprintln!("serafd: {}", planned.message);
+        return Err(exit_code_for_response(Kind::Rekey, &planned).max(EXIT_ERROR));
+    }
+    let plan = RekeyPlanRecord::decode(&planned.body).map_err(|_| {
+        fail("bad answer from serafd: the plan is malformed: use the `serafd` command of the same version as the daemon, then try again")
+    })?;
+    if !plan.blockers.is_empty() {
+        eprintln!("serafd: a rekey cannot go ahead yet, nothing was changed:");
+        for blocker in &plan.blockers {
+            eprintln!("serafd: {blocker}");
+        }
+        return Err(EXIT_ERROR);
+    }
+    for line in plan_lines(&plan) {
+        say(&line);
+    }
+    confirm_yes("Continue? Type yes: ", "`serafd rekey`")?;
+    Ok(())
+}
+
+/// `rekey` (ADR 0022): the plan, a confirmation, the passphrases, the new recovery key, then
+/// the request.
+fn rekey(socket: &Path) -> Result<u8, u8> {
+    rekey_plan_confirmed(socket)?;
+    let prompt = "Current unseal passphrase: ";
+    let mut current = existing_passphrase(prompt)?;
+    say("To keep the current passphrase, type it again as the new one.");
+    let new = new_passphrase_prompted("New unseal passphrase (type the current one to keep it): ")?;
+    let key = RecoveryKey::generate().map_err(|e| fail(&e.to_string()))?;
+    // Nothing is sent before the key is confirmed, so a cancel leaves nothing behind.
+    confirm_new_recovery_key(&key, "New recovery key")?;
+    let mut attempts = Attempts::new(MAX_ATTEMPTS);
+    loop {
+        // An empty passphrase cannot be sent: ask again, as for a wrong one.
+        if current.is_empty() {
+            eprintln!("serafd: the passphrase is empty: type your current unseal passphrase");
+            if !attempts.fail() {
+                eprintln!(
+                    "serafd: nothing was changed; the new recovery key was not installed: discard it"
+                );
+                return Ok(give_up());
+            }
+            current = existing_passphrase(prompt).inspect_err(|_| {
+                eprintln!(
+                    "serafd: nothing was changed; the new recovery key was not installed: discard it"
+                );
+            })?;
+            continue;
+        }
+        let req = Request::Rekey {
+            passphrase: dup(&current),
+            new_passphrase: dup(&new),
+            new_recovery_key: key_secret(&key),
+        };
+        match call(socket, &req) {
+            Ok(resp)
+                if matches!(
+                    resp.status,
+                    Status::WrongPassphrase | Status::PassphraseRejected
+                ) =>
+            {
+                eprintln!("serafd: {}", resp.message);
+                if attempts.fail() {
+                    // The daemon refused this key, so a cancelled re-prompt must not
+                    // leave the operator believing it was installed.
+                    current = existing_passphrase(prompt).inspect_err(|_| {
+                        eprintln!(
+                            "serafd: nothing was changed; the new recovery key was not installed: discard it"
+                        );
+                    })?;
+                } else {
+                    eprintln!(
+                        "serafd: nothing was changed; the new recovery key was not installed: discard it"
+                    );
+                    return Ok(give_up());
+                }
+            }
+            Ok(resp) if resp.status == Status::Ok => {
+                if let Ok(done) = RekeyOutcomeRecord::decode(&resp.body) {
+                    for line in outcome_lines(&done) {
+                        say(&line);
+                    }
+                } else {
+                    // The rekey is done whatever the body says.
+                    say(&resp.message);
+                    say(
+                        "run `serafd recovery status` to read the new recovery key ID, and destroy the old sheet",
+                    );
+                }
+                return Ok(EXIT_OK);
+            }
+            other => {
+                let advice = key_advice(&other, key.id(), "new recovery key", Wording::Rekey);
+                let code = conclude(Kind::Rekey, other);
                 if let Some(text) = advice {
                     eprintln!("serafd: {text}");
                 }
@@ -509,6 +798,7 @@ mod tests {
             result,
             RecoveryKeyId::from_bytes([1, 2, 3, 4]),
             "new recovery key",
+            Wording::Install,
         )
     }
 
@@ -590,6 +880,7 @@ mod tests {
             Kind::PassphraseChange,
             Kind::PassphraseReset,
             Kind::RecoveryRotate,
+            Kind::Rekey,
         ] {
             let code = |s| exit_code_for_response(kind, &resp(s, WireState::Sealed));
             assert_eq!(code(Status::Ok), 0, "{kind:?}");
@@ -743,5 +1034,134 @@ mod tests {
             exit_code_for_response(Kind::Status, &resp(Status::Ok, WireState::Sealed)),
             EXIT_DOWN
         );
+    }
+
+    fn plan() -> RekeyPlanRecord {
+        RekeyPlanRecord {
+            master_key_id: 3,
+            values: 12,
+            credentials: 4,
+            ca_keys: 1,
+            generation: 42,
+            unused_tokens: 2,
+            token_identities: vec!["ci-7".into(), "ci-8".into()],
+            users_signed_out_count: 3,
+            users_signed_out: vec!["ayse".into(), "mehmet".into()],
+            database_bytes: 3 << 20,
+            free_bytes: Some(900 << 20),
+            blockers: vec![],
+        }
+    }
+
+    #[test]
+    fn the_plan_names_what_changes_and_what_stops_working() {
+        let text = plan_lines(&plan()).join("\n");
+        for want in [
+            "master key id 3 becomes 4",
+            "12 stored value versions",
+            "1 CA key",
+            "generation 42 -> 43",
+            "2 unused enrollment tokens for ci-7, ci-8 will stop working",
+            "`serafd token create NAME`",
+            "3 UI users will be signed out",
+            "ayse, mehmet and 1 more",
+            "3 MiB, 900 MiB free",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        // Nothing to say about tokens, users or generation when there are none.
+        let quiet = RekeyPlanRecord {
+            unused_tokens: 0,
+            token_identities: vec![],
+            users_signed_out_count: 0,
+            users_signed_out: vec![],
+            generation: 0,
+            free_bytes: None,
+            ..plan()
+        };
+        let text = plan_lines(&quiet).join("\n");
+        for gone in ["token", "signed out", "generation", "MiB"] {
+            assert!(!text.contains(gone), "{gone}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_outcome_gives_the_next_steps() {
+        let done = RekeyOutcomeRecord {
+            previous_master_key_id: 3,
+            master_key_id: 4,
+            previous_recovery_key: Some([1, 2, 3, 4]),
+            recovery_key: [5, 6, 7, 8],
+            passphrase_kept: false,
+            values: 1,
+            credentials: 0,
+            ca_keys: 1,
+            generation: 43,
+            tokens_deleted: vec!["ci-7".into()],
+            users_signed_out_count: 1,
+            users_signed_out: vec!["ayse".into()],
+            recovery_codes_deleted: 3,
+        };
+        let text = outcome_lines(&done).join("\n");
+        for want in [
+            "key id 3 -> 4",
+            "1 stored value version",
+            "the new one",
+            "keep the new recovery key (ID ",
+            "the old one was ",
+            "take a new backup",
+            "`serafd token create NAME` for: ci-7",
+            "sign in again: ayse",
+            "`serafd user reset NAME`",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        assert!(
+            !outcome_lines(&RekeyOutcomeRecord {
+                tokens_deleted: vec![],
+                users_signed_out_count: 0,
+                users_signed_out: vec![],
+                ..done
+            })
+            .join("\n")
+            .contains("sign in again")
+        );
+    }
+
+    #[test]
+    fn a_lost_rekey_connection_says_how_to_find_out() {
+        let id = RecoveryKeyId::from_bytes([1, 2, 3, 4]);
+        let lost: Result<Response, ClientError> =
+            Err(ClientError::Io(io::ErrorKind::UnexpectedEof.into()));
+        let text = key_advice(&lost, id, "new recovery key", Wording::Rekey).unwrap();
+        assert!(text.contains("`serafd recovery status`"), "{text}");
+        assert!(text.contains("the rekey finished"), "{text}");
+        assert!(text.contains(&id.to_string()), "{text}");
+        assert!(text.contains("destroy the old sheet"), "{text}");
+        assert!(
+            text.contains("old passphrase and recovery key still work"),
+            "{text}"
+        );
+        // An answer that refused the request, or no daemon, leaves the key unused.
+        let refused: Result<Response, ClientError> = Ok(resp(Status::Error, WireState::Unsealed));
+        assert!(
+            key_advice(&refused, id, "new recovery key", Wording::Rekey)
+                .unwrap()
+                .contains("discard it")
+        );
+        let ok: Result<Response, ClientError> = Ok(resp(Status::Ok, WireState::Unsealed));
+        assert!(key_advice(&ok, id, "new recovery key", Wording::Rekey).is_none());
+    }
+
+    #[test]
+    fn an_unsent_request_leaves_the_key_unused() {
+        let id = RecoveryKeyId::from_bytes([1, 2, 3, 4]);
+        let unsent: Result<Response, ClientError> =
+            Err(ClientError::NotSent(ProtocolError::BadLength(0)));
+        for wording in [Wording::Install, Wording::Rekey] {
+            let text = key_advice(&unsent, id, "new recovery key", wording).unwrap();
+            assert!(text.contains("nothing was changed"), "{text}");
+            assert!(text.contains("discard it"), "{text}");
+        }
     }
 }
