@@ -119,7 +119,18 @@ Exit codes: 0 done; 1 refused or failed (the message says what to do); 3 wrong p
 ### Limits of a rekey
 
 - A rekey stops the old master key from opening any copy taken **later**. It changes nothing in a copy taken before it: that copy's values, CA key, password hashes and TOTP keys stay compromised. Rotate the values at their source and run `serafd user reset NAME` for each UI user.
-- It does not replace the CA private key. If a copy that holds it leaked, someone may be able to issue runner certificates. Today the only complete recovery is a new store (`init` on an empty `/data` volume) and enrolling the runners again. A `serafd ca replace` command is planned as the first step of the CA rotation that [ADR 0018](adr/0018-internal-ca-and-runner-enrollment.md) requires before v1.0.0.
+- It does not replace the CA private key. Certificate serials are stored in every copy of the database, so someone who has the leaked CA key and a copy can mint runner certificates that the server accepts, and a rekey alone does not stop that. **`serafd ca replace` is not available yet.** Until it ships, the only complete recovery after a leak of a credential together with a database copy is a new store (`init` on an empty `/data` volume), with the runners enrolled again and the secrets entered again and rotated at their source.
+
+### After a leak, once `ca replace` ships
+
+This is the planned procedure from [ADR 0023](adr/0023-ca-rotation-and-replace.md). Do not look for these commands before the release notes say they exist. The order matters, so that the new CA key never exists under the leaked master key:
+
+1. Run `serafd rekey`, then `serafd ca replace`.
+2. Take a new backup and delete the older ones. A backup from before the replace brings back the leaked CA.
+3. Rotate the secrets at their source, and run `serafd user reset NAME` for each UI user.
+4. For each runner, run `serafd token create NAME`. Give the token and the new CA pin (from `serafd ca show`) to the person who runs that runner, over a trusted channel, not through the old server. On the runner, run `seraf enroll --ca-pin NEW_PIN`.
+5. On a machine that cannot enroll again soon, delete the `seraf` config directory. Its jobs then fail, instead of trusting a server that may be fake.
+
 - Backups taken before a rekey still open with the old credentials. After a leak, delete them.
 
 ## 8. Memory and swap
