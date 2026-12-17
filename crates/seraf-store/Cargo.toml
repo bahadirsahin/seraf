@@ -32,6 +32,7 @@ zeroize.workspace = true
 # Integration tests need the weak KDF parameters.
 seraf-store = { workspace = true, features = ["test-util"] }
 seraf-auth = { workspace = true, features = ["test-util"] }
+seraf-pki.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

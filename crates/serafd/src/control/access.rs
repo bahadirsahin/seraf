@@ -1317,6 +1317,9 @@ mod tests {
             kind: IdentityKind::Personal,
             serial: cert.serial,
             not_after: cert.not_after,
+            issuer_fingerprint: seraf_store::ca_certificate_fingerprint(
+                &store.ca_records().unwrap()[0].cert_der,
+            ),
         };
         let principal = store.authenticate(&presented, now + 1, peer()).unwrap();
         let ctx = Context {

@@ -11,6 +11,7 @@ use seraf_core::{
 };
 use subtle::ConstantTimeEq;
 
+use super::ca::{CaInvariant, ca_certificate_fingerprint, check_ca_set};
 use super::integrity::{AccessKey, Table, set_mac};
 use super::policy::{Decision, decide};
 use super::snapshot::{
@@ -31,6 +32,8 @@ use crate::error::StoreError;
 use crate::keystore::now as wall_clock;
 use crate::store::Store;
 use crate::variables::{Variable, VariableInfo, resolve_all_in, resolve_in, resolve_info_in};
+
+mod ca_replace;
 
 /// A throttled audit entry is written at most this often per identity and reason.
 const THROTTLE_SECS: i64 = 60;
@@ -245,8 +248,15 @@ fn check_new_certificate(
     new: &NewCertificate,
     latest: Option<i64>,
 ) -> Result<(), AccessError> {
+    // Only the active CA signs (ADR 0023).
+    if !data
+        .cas
+        .get(&new.ca_id)
+        .is_some_and(|c| c.state == CaState::Active)
+    {
+        return Err(AccessError::CaInvariant(CaInvariant::NotActive));
+    }
     if data.certs.contains_key(&new.serial)
-        || !data.cas.contains_key(&new.ca_id)
         || new.not_after <= new.issued_at
         || latest.is_some_and(|l| new.not_after > l)
     {
@@ -279,8 +289,21 @@ impl Store {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             AccessState::Ready(s) => Ok(Arc::clone(s)),
-            AccessState::Failed(_) => Err(AccessError::AccessIntegrity),
+            AccessState::Failed(..) => Err(AccessError::AccessIntegrity),
             AccessState::Sealed => Err(AccessError::Sealed),
+        }
+    }
+
+    /// The copy that was verified last, while the access data is in the failed state and
+    /// this process held one.
+    fn last_verified(&self) -> Option<Arc<AccessSnapshot>> {
+        match &*self
+            .access
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            AccessState::Failed(_, last) => last.clone(),
+            _ => None,
         }
     }
 
@@ -361,7 +384,7 @@ impl Store {
         &self,
         conn: &Connection,
         key: &AccessKey,
-        snap: &AccessSnapshot,
+        snap: &Arc<AccessSnapshot>,
     ) {
         let report = match load(conn, key) {
             Ok(mut loaded) => {
@@ -382,7 +405,7 @@ impl Store {
                 "does not match"
             }
         );
-        self.set_state(AccessState::Failed(report));
+        self.set_state(AccessState::Failed(report, Some(Arc::clone(snap))));
     }
 
     /// A change made by a control-socket command. The builder answers `Ok(Ok(..))` with
@@ -439,6 +462,23 @@ impl Store {
                 {
                     return Err(AccessError::CaExists);
                 }
+                // A retired CA holds no key, and only the rollover makes one. The first
+                // CA of a set is active, and there is at most one next CA.
+                match record.state {
+                    CaState::Retired => {
+                        return Err(AccessError::CaInvariant(CaInvariant::KeyState));
+                    }
+                    CaState::Next if data.cas.values().any(|c| c.state == CaState::Retired) => {
+                        return Err(AccessError::CaInvariant(CaInvariant::RetiredExists));
+                    }
+                    CaState::Next if data.cas.values().any(|c| c.state == CaState::Next) => {
+                        return Err(AccessError::CaInvariant(CaInvariant::SecondNext));
+                    }
+                    CaState::Next if !data.cas.values().any(|c| c.state == CaState::Active) => {
+                        return Err(AccessError::CaInvariant(CaInvariant::NoActive));
+                    }
+                    _ => {}
+                }
                 data.cas.insert(
                     record.ca_id,
                     CaRow {
@@ -460,18 +500,22 @@ impl Store {
         })
     }
 
-    /// Every stored CA with its decrypted key, by number.
+    /// The active and the next CA with their decrypted keys, by number. A retired CA
+    /// holds no key and is not listed: its certificate is in [`Store::ca_records`].
     ///
     /// # Errors
     ///
-    /// The usual refusals, and [`StoreError::Integrity`] if a key does not decrypt
-    /// for its CA number.
+    /// The usual refusals, [`AccessError::CaSetDamaged`] if the stored CAs break a rule of
+    /// the CA set, and [`StoreError::Integrity`] if a key does not decrypt for its CA
+    /// number.
     pub fn cas(&self) -> Result<Vec<(CaRecord, CaKey)>, AccessError> {
         self.with_unsealed_as(|mk, _conn| {
             let snap = self.ready()?;
+            check_ca_set(&snap.data.cas).map_err(AccessError::CaSetDamaged)?;
             snap.data
                 .cas
                 .values()
+                .filter(|row| row.state != CaState::Retired)
                 .map(|row| {
                     let plain = open_value(mk, &ca_key_context(row.ca_id), &row.key_blob)?;
                     Ok((
@@ -581,7 +625,7 @@ impl Store {
                     .access
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
-                AccessState::Failed(_)
+                AccessState::Failed(..)
             ) {
                 return Err(AccessError::NothingToAccept);
             }
@@ -597,6 +641,25 @@ impl Store {
             if loaded.has_unreadable_rows {
                 return Err(AccessError::Store(StoreError::Integrity));
             }
+            // CA rows are never accepted: a failed row, or one that differs from the last
+            // verified set, goes through `access reset` or `ca replace` (ADR 0023).
+            let ca_row_failed = loaded
+                .report
+                .failed_rows
+                .iter()
+                .any(|(t, _)| *t == Table::CertificateAuthorities);
+            if ca_row_failed {
+                return Err(AccessError::CaRowsFailed);
+            }
+            // While this process holds the copy that was verified last, any CA row that was
+            // added, removed or changed since (even with a valid MAC) is refused.
+            if self
+                .last_verified()
+                .is_some_and(|last| last.data.cas != loaded.data.cas)
+            {
+                return Err(AccessError::CaRowsChanged);
+            }
+            check_ca_set(&loaded.data.cas).map_err(AccessError::CaSetDamaged)?;
             let generation = current.max(self.memory_generation()) + 1;
             let set = set_mac(&key, generation, &loaded.data.macs(&key)?)?;
             rewrite_all_macs(&tx, &loaded.data, &key)?;
@@ -647,18 +710,31 @@ impl Store {
             ] {
                 tx.execute(&format!("DELETE FROM {}", table.name()), [])?;
             }
-            let failed_cas: HashSet<&String> = loaded
+            let mut failed_cas: HashSet<String> = loaded
                 .report
                 .failed_rows
                 .iter()
                 .filter(|(t, _)| *t == Table::CertificateAuthorities)
-                .map(|(_, k)| k)
+                .map(|(_, k)| k.clone())
                 .collect();
-            let (kept, dropped): (BTreeMap<u32, CaRow>, BTreeMap<u32, CaRow>) = loaded
+            // CA rows that differ from the last verified copy are dropped like failed ones.
+            if let Some(last) = self.last_verified() {
+                for (id, row) in &loaded.data.cas {
+                    if last.data.cas.get(id) != Some(row) {
+                        failed_cas.insert(format!("ca {id}"));
+                    }
+                }
+            }
+            let (mut kept, mut dropped): (BTreeMap<u32, CaRow>, BTreeMap<u32, CaRow>) = loaded
                 .data
                 .cas
                 .into_iter()
                 .partition(|(id, _)| !failed_cas.contains(&format!("ca {id}")));
+            // What is left must still be a valid CA set (for example, not a next CA without
+            // an active one); otherwise drop every CA, and `serafd ca init` starts over.
+            if check_ca_set(&kept).is_err() {
+                dropped.append(&mut kept);
+            }
             // Rows that could not be read into a typed row are not in `loaded.data`.
             let stored: Vec<i64> = {
                 let mut stmt = tx.prepare("SELECT ca_id FROM certificate_authorities")?;
@@ -1156,6 +1232,19 @@ impl Store {
                 );
                 return Err(unknown(true));
             };
+            // The certificate must come from the CA its record names: a certificate from
+            // another CA that carries this serial is refused like an unknown one.
+            let issued_by_record_ca = snap.data.cas.get(&record.ca_id).is_some_and(|ca| {
+                bool::from(ca_certificate_fingerprint(&ca.cert_der).ct_eq(&cert.issuer_fingerprint))
+            });
+            if !issued_by_record_ca {
+                tracing::error!(
+                    "certificate {} was not issued by the CA its record names (ca {}): run `serafd access verify`; if the CA key leaked, run `serafd rekey`, then `serafd ca replace`",
+                    hex(&cert.serial),
+                    record.ca_id
+                );
+                return Err(unknown(true));
+            }
             let standing = match evaluate(&snap.data, record, identity, now) {
                 Ok(s) => s,
                 Err(failure) => {

@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use blake2::digest::typenum::U32;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use seraf_core::{IdentityId, IdentityKind, IdentityName, format_utc};
 use zeroize::Zeroize;
@@ -489,8 +488,7 @@ fn opt_utc(t: Option<i64>) -> String {
 }
 
 fn cert_fingerprint(der: &[u8]) -> String {
-    use blake2::Digest;
-    hex(&blake2::Blake2b::<U32>::digest(der))
+    hex(&super::ca::ca_certificate_fingerprint(der))
 }
 
 fn describe_ca(r: &CaRow) -> String {

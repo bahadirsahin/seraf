@@ -10,6 +10,7 @@ use rcgen::{
     Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P384_SHA384, PublicKeyData, SanType, SerialNumber,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -87,6 +88,50 @@ impl CaCertificate {
             spki: x.public_key().raw.to_vec(),
             point: point.to_vec(),
         })
+    }
+
+    /// Whether this CA issued `leaf`: the leaf's issuer name is this CA's subject, its
+    /// authority key identifier (if it has one) is this CA's subject key identifier (if
+    /// it has one), and its signature verifies under this CA's key. Anything that does not
+    /// parse is `false`. The time is not checked.
+    #[must_use]
+    pub fn issued(&self, leaf: &CertificateDer<'_>) -> bool {
+        let Ok((rest, ca)) = X509Certificate::from_der(self.der.as_ref()) else {
+            return false;
+        };
+        let Ok((leaf_rest, x)) = X509Certificate::from_der(leaf.as_ref()) else {
+            return false;
+        };
+        if !rest.is_empty()
+            || !leaf_rest.is_empty()
+            || x.tbs_certificate.issuer.as_raw() != ca.tbs_certificate.subject.as_raw()
+        {
+            return false;
+        }
+        let key_id = |cert: &X509Certificate<'_>, authority: bool| -> Option<Vec<u8>> {
+            cert.extensions()
+                .iter()
+                .find_map(|e| match e.parsed_extension() {
+                    ParsedExtension::AuthorityKeyIdentifier(a) if authority => {
+                        a.key_identifier.as_ref().map(|k| k.0.to_vec())
+                    }
+                    ParsedExtension::SubjectKeyIdentifier(s) if !authority => Some(s.0.to_vec()),
+                    _ => None,
+                })
+        };
+        if let (Some(aki), Some(ski)) = (key_id(&x, true), key_id(&ca, false))
+            && aki != ski
+        {
+            return false;
+        }
+        is_ecdsa_sha384(&x.signature_algorithm)
+            && is_ecdsa_sha384(&x.tbs_certificate.signature)
+            && x.signature_value.unused_bits == 0
+            && verify_p384(
+                &self.point,
+                x.tbs_certificate.as_ref(),
+                &x.signature_value.data,
+            )
     }
 
     /// The certificate in DER form.

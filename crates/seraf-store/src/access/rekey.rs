@@ -8,12 +8,13 @@ use std::sync::Arc;
 use rusqlite::Transaction;
 use seraf_core::IdentityName;
 
+use super::ca::check_ca_set;
 use super::integrity::{AccessKey, set_mac};
 use super::ops::{ca_key_context, prune};
 use super::snapshot::{
     AccessData, AccessSnapshot, hex, read_integrity, rewrite_all_macs, write_diff, write_integrity,
 };
-use super::{AccessError, AccessState};
+use super::{AccessError, AccessState, CaState};
 use crate::crypto::{MasterKey, open_value, reseal_value};
 use crate::error::StoreError;
 use crate::rekey::RekeyBlocker;
@@ -61,7 +62,19 @@ pub(crate) fn plan_access(snap: &AccessSnapshot, mk: &MasterKey) -> AccessPlan {
         unused_tokens: unused_tokens(&snap.data),
         ..AccessPlan::default()
     };
-    for row in snap.data.cas.values() {
+    // A set that breaks a rule (key presence included) blocks the rekey: the state alone
+    // does not say which blobs are keys.
+    if check_ca_set(&snap.data.cas).is_err() {
+        plan.blockers.push(RekeyBlocker::CaSet);
+        return plan;
+    }
+    // A retired CA holds no key (ADR 0023): there is nothing to open or to re-seal.
+    for row in snap
+        .data
+        .cas
+        .values()
+        .filter(|r| r.state != CaState::Retired)
+    {
         if open_value(mk, &ca_key_context(row.ca_id), &row.key_blob).is_ok() {
             plan.cas = plan.cas.saturating_add(1);
         } else {
@@ -97,9 +110,15 @@ pub(crate) fn rekey_access(
         return Err(AccessError::AccessIntegrity);
     }
 
+    check_ca_set(&snap.data.cas)
+        .map_err(|_| AccessError::Store(StoreError::RekeyRefused(RekeyBlocker::CaSet)))?;
     let mut data = snap.data.clone();
     let mut cas = 0_u32;
-    for row in data.cas.values_mut() {
+    for row in data
+        .cas
+        .values_mut()
+        .filter(|r| r.state != CaState::Retired)
+    {
         row.key_blob = match reseal_value(old, new, &ca_key_context(row.ca_id), &row.key_blob) {
             Ok(blob) => blob,
             Err(StoreError::Random) => return Err(StoreError::Random.into()),
