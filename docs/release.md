@@ -131,6 +131,14 @@ xattr -d com.apple.quarantine ./seraf-X.Y.Z-aarch64-macos/seraf
 
 `run.sh install-cli` downloads with `curl`, which does not set the mark.
 
+The signature is ad-hoc and uses the hardened runtime (`codesign --options runtime`). The release build checks the `flags=` field of `codesign -d --verbose=2` and fails without `runtime`. To look at it yourself (it shows `flags=0x10002(adhoc,runtime)`):
+
+```bash
+codesign -d --verbose=2 ./seraf-X.Y.Z-aarch64-macos/seraf 2>&1 | grep -o 'flags=[^ ]*'
+```
+
+The line shows `adhoc,runtime`. An ad-hoc signature proves nothing about who built the file; verify the archive as in section 3.
+
 # Part 2. For maintainers
 
 ## 8. One-time setup

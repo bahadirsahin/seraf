@@ -77,13 +77,39 @@ jobs:
       # The default feature set (no `ui`), which --all-features alone never tests.
       - run: cargo nextest run --workspace --locked --no-tests=pass
 
-  root-tests:
-    name: Root-only tests
-    runs-on: ubuntu-26.04
+  # The seraf CLI on macOS (ADR 0021). Pinned runner label, never macos-latest. harden-runner is Linux-only.
+  test-macos:
+    name: Test (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-nextest
+      - run: cargo clippy -p seraf --all-targets --locked -- -D warnings
+      - run: cargo nextest run -p seraf --locked --no-tests=pass
+
+  root-tests:
+    name: Root-only tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26]
+    steps:
+      # harden-runner supports Linux runners only.
+      - if: runner.os == 'Linux'
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,7 +119,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Built as the normal user; only the finished test binary runs as root. These tests (`root_*`, ignored
-      # elsewhere) cover `seraf enroll --owner` and the refusal of symlinks that root would
+      # elsewhere) cover `seraf enroll --owner` (on macOS through the `/private/etc` symlink) and the refusal of symlinks that root would
       # otherwise follow while giving files to another user.
       - name: Build the test binary, then run only that binary as root
         run: |
@@ -339,7 +365,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [fmt, clippy, test, root-tests, msrv, deny, machete, typos, workflows, dockerfile, image, ui, secrets]
+    needs: [fmt, clippy, test, test-macos, root-tests, msrv, deny, machete, typos, workflows, dockerfile, image, ui, secrets]
     runs-on: ubuntu-26.04
     permissions: {}
     steps:
