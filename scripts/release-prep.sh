@@ -2,8 +2,9 @@
 # `just release-prep [VERSION]` (ADR 0013, ADR 0021). Runs on the maintainer's machine.
 # Checks: clean tree, on main, main equals origin/main, "CI OK" is green on that commit (from the
 # ci.yml push run). Then runs release-plz on a new release/vX.Y.Z branch: `release-plz update` picks the
-# version from the Conventional Commits; with VERSION (needed for X.Y.Z-rc.N) it runs
-# `release-plz set-version VERSION`. Commits the result and prints the push and PR commands.
+# version from the Conventional Commits; with VERSION (needed for X.Y.Z-rc.N) it runs `release-plz
+# update` for the changelog and then `release-plz set-version VERSION`. Config: release-plz.toml.
+# Commits the result and prints the push and PR commands.
 # Needs: git, gh (logged in), cargo, release-plz. Must work with macOS's bash 3.2.
 set -euo pipefail
 
@@ -18,6 +19,10 @@ if [ -n "$wanted" ]; then is_release_version "$wanted" || fail "'$wanted' is not
 for tool in git gh cargo release-plz; do
     command -v "$tool" >/dev/null 2>&1 || fail "'$tool' is not installed"
 done
+# release-plz.toml is written for this exact version; a newer one may change its defaults.
+release_plz_version="0.5.0"
+[ "$(release-plz --version)" = "release-plz $release_plz_version" ] ||
+    fail "need release-plz $release_plz_version: cargo install --locked release-plz@$release_plz_version"
 
 [ -z "$(git status --porcelain)" ] || fail "the working tree is not clean; commit or stash your changes"
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || fail "switch to main first"
@@ -29,12 +34,15 @@ ci_ok "$repo" "$head" || fail "'CI OK' is not green on $head yet; wait for the C
 
 if [ -n "$wanted" ]; then
     git switch -c "release/v$wanted"
+    # update writes the CHANGELOG.md section; set-version then sets the exact version and renames it.
+    release-plz update
     release-plz set-version "$wanted"
 else
     git switch -c release/next
     release-plz update
 fi
 cargo update --workspace
+git diff --quiet HEAD -- Cargo.toml && fail "release-plz left the workspace version unchanged; pass the version, e.g. just release-prep 0.1.0"
 version="$(workspace_version)"
 is_release_version "$version" || fail "release-plz left version '$version' in Cargo.toml"
 if [ -n "$wanted" ] && [ "$version" != "$wanted" ]; then fail "Cargo.toml says $version, expected $wanted"; fi

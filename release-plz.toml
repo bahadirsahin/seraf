@@ -1,0 +1,22 @@
+# release-plz runs only on the maintainer's machine, through `just release-prep` (ADR 0013, ADR 0021).
+# It bumps the workspace version and writes CHANGELOG.md. It publishes nothing: no crates.io,
+# no git tags, no forge releases. The signed tag comes from `just release-tag`, the release
+# from .github/workflows/release.yml. Never run `release-plz release-pr` or `release-plz release`:
+# with a token they push branches and open pull requests around the release-prep checks.
+[workspace]
+publish = false
+git_tag_enable = false
+git_release_enable = false
+semver_check = false
+# The last release is the newest signed vX.Y.Z tag, not a crates.io version.
+git_only = true
+git_tag_name = "v{{ version }}"
+# One changelog for the whole project, at the repository root (see [[package]] below).
+# A new crate must be added to changelog_include, or its commits are left out.
+changelog_update = false
+
+[[package]]
+name = "serafd"
+changelog_update = true
+changelog_path = "./CHANGELOG.md"
+changelog_include = ["seraf", "seraf-auth", "seraf-core", "seraf-pki", "seraf-proto", "seraf-store", "seraf-web"]
