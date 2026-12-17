@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-16
-- Supersedes [ADR 0008](0008-bitbucket-style-variables-and-scopes.md)
+- Supersedes [ADR 0008](0008-ci-style-variables-and-scopes.md)
 
 ## Context
 

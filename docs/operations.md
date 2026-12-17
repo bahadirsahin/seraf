@@ -116,6 +116,12 @@ Changing the passphrase (`passphrase change`) re-wraps the same master key, and 
 
 Exit codes: 0 done; 1 refused or failed (the message says what to do); 3 wrong passphrase three times or the key was not confirmed (the new recovery key was not installed: discard it); 4 the daemon is not running. If the connection breaks after the request was sent, run `serafd recovery status`: if it shows the new recovery key ID, the rekey finished; if not, discard the new key, because the old credentials still work.
 
+### Limits of a rekey
+
+- A rekey stops the old master key from opening any copy taken **later**. It changes nothing in a copy taken before it: that copy's values, CA key, password hashes and TOTP keys stay compromised. Rotate the values at their source and run `serafd user reset NAME` for each UI user.
+- It does not replace the CA private key. If a copy that holds it leaked, someone may be able to issue runner certificates. Today the only complete recovery is a new store (`init` on an empty `/data` volume) and enrolling the runners again. A `serafd ca replace` command is planned as the first step of the CA rotation that [ADR 0018](adr/0018-internal-ca-and-runner-enrollment.md) requires before v1.0.0.
+- Backups taken before a rekey still open with the old credentials. After a leak, delete them.
+
 ## 8. Memory and swap
 
 Unsealing and `init` use about 128 MiB of extra memory for a second or two (Argon2). The container limit in [container.md](container.md) (256 MiB) has room for it. Memory is not locked, so run the host without swap or with encrypted swap; the documented `--memory-swap` equal to `--memory` keeps the container itself out of swap.

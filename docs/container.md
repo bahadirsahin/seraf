@@ -71,6 +71,16 @@ docker exec -it serafd /serafd unseal
 
 Port 8443 accepts connections only while the store is unsealed, so a sealed container refuses runners until you unseal it. After the first unseal, create identities, rules and tokens as described in [operations](operations.md), then enroll each runner as described in [runners](runners.md).
 
+### Backup and restore
+
+The image needs no change for backup or restore: `/data` already belongs to uid 65532 with mode 0700, and a new named volume copies that ownership. The steps are in [operations](operations.md#9-backups). What is specific to the container:
+
+- `serafd backup` writes to standard output by default (`docker exec serafd /serafd backup > file`), because the image has no shell or tools to list or delete files in the container.
+- For `--dir`, mount a host directory with `--mount type=bind,source=DIR,target=/backup`, not `-v`: `-v` creates a missing source as `root:root`. The directory must be owned by `65532:65532` with mode `0700`.
+- A backup stages a copy on `/data` first, so keep free space there about equal to the size of the database. `/tmp` is a small tmpfs and is not used.
+- `status` and `health` wait for a moment while the copy is made.
+- `serafd restore` runs in a one-off container with `--network none`, reads the file from standard input, and writes only into an empty volume. Use a new volume and keep the old one until you are sure.
+
 ### Admin UI socket
 
 The admin UI is part of the image from v0.2.0 and is closed unless `serve` is given `--ui`. An image or build without the `ui` feature refuses `serve --ui` with exit code 2 and says so. The UI listens on a Unix socket in a directory that the **host creates**; serafd never does, because a directory inside the container's `/run` tmpfs could not be reached from the host.
