@@ -41,7 +41,8 @@ RUN --mount=type=cache,id=serafd-cargo-registry,target=/usr/local/cargo/registry
     cargo fetch --locked
 
 # Compile with no network. serafd gets the `ui` feature (ADR 0020): the admin UI's assets are
-# embedded in the binary, so nothing else is copied; the UI stays closed unless `serve --ui`. target/ is a per-arch cache mount (empty on CI and release builders),
+# embedded in the binary, so nothing else is copied; the UI stays closed unless `serve --ui`.
+# target/ is a per-arch cache mount (empty on CI and release builders),
 # so the results are copied out into /out/rootfs: the files the image gets, with final owners/modes.
 ARG SOURCE_DATE_EPOCH
 ARG TARGETARCH
