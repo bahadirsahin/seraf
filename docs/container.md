@@ -18,8 +18,7 @@ The base is `gcr.io/distroless/static-debian13:nonroot`. It provides CA certific
 
 - `USER 65532:65532`.
 - `ENTRYPOINT ["/serafd"]` and `CMD ["serve"]`.
-- `EXPOSE 8443` only. Port 9443 (admin UI) is not exposed, so `docker run -P` can never publish it.
-  Publishing it on the host's loopback (`-p 127.0.0.1:9443:9443`) is **not** enough on its own: inside the container serafd would have to listen on `0.0.0.0`, so other containers on the same Docker network could reach the UI without the SSH tunnel that ADR 0007 requires. How the UI is reached (for example a Unix socket forwarded with `ssh -L`, or a dedicated network with inter-container traffic disabled) is decided before the UI lands.
+- `EXPOSE 8443` only. The admin UI has no TCP port at all: it listens on a Unix socket that the host mounts and reaches through an SSH tunnel (see "Admin UI socket" below and [ADR 0020](adr/0020-admin-ui-and-operator-authentication.md)). So `docker run -P` can never publish it.
 - No `VOLUME` instruction. If you forget `-v`, `/data` is read-only and the server fails to start. Without this, Docker would create an anonymous volume that is lost at the next upgrade.
 - Health check: `["/serafd", "health"]`, in exec form because there is no shell. Interval 30 s, timeout 5 s, start period 30 s, 3 retries. `serafd health` exits 0 whenever the daemon answers, in any seal state, so a sealed container stays healthy and can be unsealed. Use `serafd status` to check for unsealed (exit 4 when sealed or uninitialized). The image runs `serafd serve`; `init`, `unseal`, `seal`, `status` and `health` are run with `docker exec -it`. See [operations](operations.md) for the commands and exit codes.
 - OCI labels: title, description, source, licenses, version, revision and created.
@@ -71,6 +70,46 @@ docker exec -it serafd /serafd unseal
 ```
 
 Port 8443 accepts connections only while the store is unsealed, so a sealed container refuses runners until you unseal it. After the first unseal, create identities, rules and tokens as described in [operations](operations.md), then enroll each runner as described in [runners](runners.md).
+
+### Admin UI socket
+
+The admin UI is part of the image from v0.2.0 and is closed unless `serve` is given `--ui`. An image or build without the `ui` feature refuses `serve --ui` with exit code 2 and says so. The UI listens on a Unix socket in a directory that the **host creates**; serafd never does, because a directory inside the container's `/run` tmpfs could not be reached from the host.
+
+On the host, once, with a group for the people who may open the UI (they are members and are never in the `docker` group):
+
+```bash
+groupadd seraf-tunnel
+# /etc/tmpfiles.d/serafd-ui.conf: the host's /run is a tmpfs, so this recreates the directory at every boot
+d /run/serafd-ui 2710 65532 seraf-tunnel -
+```
+
+Then start the container with the directory mounted and `--ui`:
+
+```bash
+docker run -d --name serafd ... \
+  --mount type=bind,source=/run/serafd-ui,target=/run/serafd-ui \
+  "$IMAGE" serve --server-name ci.example.org --ui
+```
+
+- **Use `--mount`, not `-v`.** `-v` creates a missing source as `root:root` with mode 0755, which serafd refuses at every restart. `--mount type=bind` fails instead when the directory is missing.
+- **What serafd checks at start**, on the directory itself (a symlink is refused): a real directory, owned by serafd's user (65532), with the setgid bit, no group write and nothing for others. Mode `2710` is intended; `2750` passes. If a check fails, serafd exits 1 and prints the command to run on the host (for example `chmod 2710 /run/serafd-ui`).
+- **The socket** is `/run/serafd-ui/ui.sock` (`--ui-socket PATH` changes it), mode `0660`, and gets the directory's group through the setgid bit. serafd reads each peer's uid with `SO_PEERCRED`. `--ui-allow-uid UID` (repeatable) additionally closes every connection from another uid before reading a byte; use it if the group is wider than the people who should connect.
+- **User namespaces.** With remapping (rootless Docker or `userns-remap`) every peer shows the overflow uid, so `--ui-allow-uid` is refused and the uid binding of sessions has no effect.
+- **sshd** for the tunnel accounts, in `sshd_config`:
+
+  ```
+  Match Group seraf-tunnel
+      AllowStreamLocalForwarding local
+      AllowTcpForwarding no
+      PermitTTY no
+      X11Forwarding no
+      AllowAgentForwarding no
+      ForceCommand /usr/sbin/nologin
+  ```
+
+- Open it with `seraf ui --host <tunnel account>@<host>`. See [operations](operations.md#13-the-admin-ui).
+- Sealing the store, or stopping the container, ends every UI session. While the store is sealed the UI shows a page with the command to run: `docker exec -it serafd /serafd unseal`.
+- The UI runs on its own thread inside the same process, so the memory limit still covers it: unsealing (128 MiB) plus one password check (64 MiB) fit `--memory 256m`.
 
 ## 4. Building locally
 
