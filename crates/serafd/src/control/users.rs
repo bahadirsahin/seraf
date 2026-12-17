@@ -213,10 +213,14 @@ fn set_role(admin: &UserAdmin, name: &Username, role: Role) -> Reply {
         .auth
         .set_role(name, role)
         .map_err(|e| refuse(&e, Some(name), false))?;
-    Ok(ok(format!(
-        "user `{name}` is now {}; their sessions were ended",
-        role.as_str()
-    )))
+    Ok(with_admin_flag(
+        admin,
+        ok(format!(
+            "user `{name}` is now {}; their sessions were ended",
+            role.as_str()
+        )),
+        role != Role::Admin,
+    ))
 }
 
 fn set_disabled(admin: &UserAdmin, name: &Username, disabled: bool) -> Reply {

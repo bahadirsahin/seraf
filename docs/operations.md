@@ -300,6 +300,6 @@ docker exec serafd /serafd user remove alice
 - **Sessions end** with every `reset`, `set-role`, `disable` and `remove`: the user is signed out at their next request.
 - **`disable` is not enough for a compromised account.** The disabled flag is not covered by the credential encryption, so someone who can write the volume could clear it. Use `user reset` or `user remove`.
 - **Memory.** With the `ui` feature, every `serve` start runs one Argon2 hash (64 MiB, briefly), even without `--ui`. Keep that in mind under a tight memory limit.
-- **The last admin.** `user remove` or `user disable` that leaves no enabled admin still succeeds, and prints a warning on standard error: recover with `serafd user add NAME --role admin`.
+- **The last admin.** A `user remove`, `user disable` or `user set-role` that leaves no enabled admin still succeeds, and prints a warning on standard error: recover with `serafd user add NAME --role admin`.
 - **Audit.** Each change is written to the audit log in its own transaction with the actor `container` and the action `user.add`, `user.reset`, `user.role`, `user.disable`, `user.enable` or `user.remove`. Only the name and, for `add` and `set-role`, the role are recorded, never a password.
 - **Errors.** An unknown name exits 1 and points to `serafd user list`; adding a name that exists exits 1 and points to `serafd user reset NAME`; a hash that is already running exits 1 and says to try again in a few seconds.

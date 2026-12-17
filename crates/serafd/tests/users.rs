@@ -658,18 +658,13 @@ fn removing_or_disabling_the_last_admin_succeeds_with_a_warning() {
     password_of(&d.user(&["add", "root2", "--role", "admin"]));
     password_of(&d.user(&["add", "viewer", "--role", "viewer"]));
     let warned = |o: &Output| err(o).contains("no enabled admin is left");
-    for args in [
-        &["disable", "root1"][..],
-        &["remove", "viewer"],
-        &["set-role", "root2", "editor"],
-    ] {
+    for args in [&["disable", "root1"][..], &["remove", "viewer"]] {
         let r = d.user(args);
         assert_eq!(r.status.code(), Some(0), "{args:?}");
         assert!(!warned(&r), "{args:?}: another admin is still enabled");
     }
     let r = d.user(&["disable", "root2"]);
     assert_eq!(r.status.code(), Some(0), "{}", err(&r));
-    // root2 became an editor, so root1 (disabled) was the last admin already.
     assert!(warned(&r), "{}", err(&r));
     assert!(
         err(&r).contains("serafd user add NAME --role admin"),
@@ -679,4 +674,18 @@ fn removing_or_disabling_the_last_admin_succeeds_with_a_warning() {
     let r = d.user(&["remove", "root1"]);
     assert_eq!(r.status.code(), Some(0));
     assert!(warned(&r));
+}
+
+#[test]
+fn demoting_the_last_admin_warns_but_demoting_one_of_two_does_not() {
+    let d = Daemon::start(true);
+    password_of(&d.user(&["add", "root1", "--role", "admin"]));
+    password_of(&d.user(&["add", "root2", "--role", "admin"]));
+    let r = d.user(&["set-role", "root1", "viewer"]);
+    assert_eq!(r.status.code(), Some(0));
+    assert!(!err(&r).contains("no enabled admin"), "{}", err(&r));
+    let r = d.user(&["set-role", "root2", "editor"]);
+    assert_eq!(r.status.code(), Some(0));
+    assert!(err(&r).contains("no enabled admin is left"), "{}", err(&r));
+    assert!(err(&r).contains("serafd user add NAME --role admin"));
 }
