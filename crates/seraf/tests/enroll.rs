@@ -855,3 +855,39 @@ fn root_a_planted_lock_symlink_or_hardlink_is_refused() {
     );
     assert!(!dir.join("credentials.pem").exists());
 }
+
+/// Removes a directory when dropped, even if the test fails.
+#[cfg(target_os = "macos")]
+struct RemoveOnDrop(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// macOS: `/etc` is a symlink to `/private/etc`, which root owns. Root enrolls into a
+// directory under it, which is how a runner gets `/etc/seraf`. A unique name is used so a
+// real `/etc/seraf` is never touched, and it is removed afterwards.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs root"]
+fn root_enrolls_into_etc_seraf_on_macos() {
+    let uid = root_owner();
+    let server = start_server();
+    let token = server.token_for("runner-etc");
+    let dir = PathBuf::from(format!("/etc/seraf-test-{}", std::process::id()));
+    assert!(!dir.exists(), "the test directory does not exist yet");
+    let _cleanup = RemoveOnDrop(dir.clone());
+    let r = enroll(&server, &dir, &token, &["--owner", "nobody"]);
+    assert!(r.code == 0, "root enrolls into /etc through /private/etc");
+    for name in ["", "ca.pem", "client.toml", "credentials.pem", LOCK] {
+        assert!(
+            std::fs::metadata(dir.join(name)).unwrap().uid() == uid.as_raw(),
+            "the files belong to the owner"
+        );
+    }
+    assert!(mode(&dir) == 0o700);
+    assert!(mode(&dir.join("credentials.pem")) == 0o600);
+}
