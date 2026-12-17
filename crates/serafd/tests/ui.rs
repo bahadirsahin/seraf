@@ -89,6 +89,34 @@ fn wait_exit(child: &mut Child) -> std::process::ExitStatus {
     }
 }
 
+/// Waits until the UI's accept loop runs. The socket file appears at `bind`, before its
+/// `chmod` to 0660 (owner-only until then, under serafd's umask 077); the accept loop starts
+/// only after the `chmod`. A connection ends in an orderly close only once it has been
+/// accepted, with an answer or, for a peer the allowlist refuses, without a byte.
+fn wait_until_serving(socket: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(mut s) = UnixStream::connect(socket) {
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let _ = s.write_all(
+                b"GET /static/seraf.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            // A refused peer's unread request can turn the close into a reset (Linux).
+            match s.read_to_end(&mut Vec::new()) {
+                Ok(_) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return,
+                Err(_) => {}
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} never answered",
+            socket.display()
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
 /// One HTTP request over the UI socket. Empty if the server closed without a byte.
 fn http(socket: &Path, path: &str) -> String {
     let mut s = UnixStream::connect(socket).unwrap();
@@ -137,6 +165,8 @@ impl Daemon {
             _dir: dir,
         };
         wait_for(&d.ui);
+        wait_for(&d.control);
+        wait_until_serving(&d.ui);
         d
     }
 
