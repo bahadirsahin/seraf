@@ -199,3 +199,60 @@ Command substitution puts a secret into a shell variable; use it only where `ser
 - A copied `credentials.pem` works until it is revoked or until an hour after the real holder's next renewal. If a copy renews first, the real runner is refused, and the audit log shows both. Revoke the identity and enroll again.
 - Anyone who can write a variable that a job reads can influence that job. See "Refused names" above, and grant write access accordingly.
 - `seraf` never accepts a token or a value as an argument, and never reads a token from the environment.
+
+## 13. macOS
+
+`seraf` runs on macOS (Apple silicon and Intel) the same way as on Linux: the commands, flags, exit codes and file checks in this page apply unchanged. This section lists only what differs.
+
+**Install.** Download the archive for your CPU and verify it as described in [release](release.md) (the `SHA256SUMS` file is signed with cosign). The binary is ad-hoc signed and not notarized. Files fetched with `curl` carry no quarantine mark. A browser download does, and Gatekeeper then blocks the first run: after you have verified the signature and the hash, remove the mark with `xattr -d com.apple.quarantine /usr/local/bin/seraf`, as in "macOS: one-time Gatekeeper step" in [release](release.md). Never do this before verifying.
+
+**Paths.**
+- As root, the default directory is `/etc/seraf`. On macOS `/etc` is a link to `/private/etc`, which belongs to root and is closed to group and others, so `seraf enroll --owner ci` works there (`--owner` is required as root, as on Linux).
+- Otherwise it is `~/.config/seraf`, also for a laptop.
+- Root refuses directories that a user owns. That includes `/opt/homebrew/etc` and any `/usr/local/etc` that Homebrew owns (`... a directory above it can be changed by other users`). Use `/etc/seraf`. `/Library/Application Support` belongs to root and works with `--config-dir`.
+
+**Renewal with launchd.** As on Linux, `seraf enroll` installs no timer; these units are documentation. launchd runs a missed calendar job after the machine wakes. It has no randomized delay, so give each runner a different minute.
+
+A runner (files owned by `ci`) uses a LaunchDaemon, `/Library/LaunchDaemons/local.seraf.renew.plist` (root:wheel, mode 0644). `UserName` makes launchd run `seraf renew` as that account:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.seraf.renew</string>
+  <key>UserName</key><string>ci</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/seraf</string>
+    <string>renew</string>
+    <string>--config-dir</string>
+    <string>/etc/seraf</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>17</integer></dict>
+  <key>StandardErrorPath</key><string>/Users/ci/Library/Logs/seraf-renew.log</string>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
+```
+
+```sh
+sudo chown root:wheel /Library/LaunchDaemons/local.seraf.renew.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/local.seraf.renew.plist
+```
+
+A laptop uses a LaunchAgent in the user's own account: the same keys, no `UserName`, and no `--config-dir` if you enrolled into `~/.config/seraf`:
+
+```sh
+# ~/Library/LaunchAgents/local.seraf.renew.plist: the plist above without UserName
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.seraf.renew.plist
+```
+
+Use `launchctl bootout` with the same domain and path to stop it.
+
+**Hardening differences.** The umask 077 and the core limit of 0 are the same. macOS has no `PR_SET_DUMPABLE`. The release binary is instead signed with the hardened runtime. With System Integrity Protection on, a non-root process then cannot attach a debugger to `seraf`, and `DYLD_*` variables cannot inject code into it. This is defence in depth: a process of the same user can still read `credentials.pem` and ask the server itself (ADR 0019 accepts this). Root, or a machine with SIP turned off, is out of scope.
+
+**ACLs are not checked.** `seraf` checks the owner and the mode bits. A macOS access control list that gives another user access to a file does not show in the mode bits and is not checked. Only the owner or root can add one, but do not set ACLs on the configuration directory (`ls -le` shows them).
+
+**Swap.** macOS always encrypts swap, so the advice to run runners without swap (see "Notes on security") applies to Linux only.

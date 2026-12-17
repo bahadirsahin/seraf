@@ -788,12 +788,19 @@ pub fn unsafe_directory(path: &Path, why: &str) -> Failure {
     Failure::new(
         exit::ERROR,
         format!(
-            "{} cannot be used ({}): use a directory that only you control, with --config-dir, and remove anything that is not yours",
+            "{} cannot be used ({}): use a directory that only you control, with --config-dir, and remove anything that is not yours{}",
             show(path),
-            clean(why, 120)
+            clean(why, 120),
+            MACOS_DIRECTORY_HINT
         ),
     )
 }
+
+/// On macOS, directories under Homebrew's prefix belong to a user, so root refuses them.
+#[cfg(target_os = "macos")]
+const MACOS_DIRECTORY_HINT: &str = " (on macOS, directories under /opt/homebrew or /usr/local that Homebrew owns do not qualify: use /etc/seraf as root)";
+#[cfg(not(target_os = "macos"))]
+const MACOS_DIRECTORY_HINT: &str = "";
 
 /// C49: the token entry was cancelled with a control key.
 #[must_use]

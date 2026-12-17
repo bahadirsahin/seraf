@@ -506,6 +506,35 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_etc_resolves_to_a_root_directory_that_check_parents_accepts() {
+        // `/etc` is a symlink to `/private/etc`; both are root's and closed to others.
+        let etc = Path::new("/private/etc");
+        let real = std::fs::canonicalize("/etc").unwrap();
+        assert!(real == etc, "/etc is /private/etc");
+        let meta = std::fs::metadata(etc).unwrap();
+        assert!(meta.uid() == 0 && meta.mode() & 0o022 == 0);
+        // Root's directories are fine for root and for any other user.
+        assert!(check_parents(etc, &etc.join("seraf"), None).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_a_parent_that_others_can_change_is_refused() {
+        // A directory like a Homebrew prefix: made by a user, open to its group.
+        let tmp = tempfile::tempdir().unwrap();
+        let brew = tmp.path().join("homebrew");
+        std::fs::create_dir(&brew).unwrap();
+        std::fs::set_permissions(&brew, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let target = brew.join("etc").join("seraf");
+        let refused = check_parents(&brew, &target, None).is_err();
+        assert!(refused, "a group-writable parent is refused");
+        std::fs::set_permissions(&brew, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Owned by a user and closed: fine for that user, refused for root.
+        assert!(check_parents(&brew, &target, None).is_ok() != geteuid().is_root());
+    }
+
     #[test]
     fn files_are_written_with_mode_0600_and_no_temporary_files_stay() {
         let tmp = tempfile::tempdir().unwrap();
