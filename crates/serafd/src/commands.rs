@@ -13,7 +13,7 @@ use crate::control::{
 };
 use crate::interactive::{
     Attempts, MAX_ATTEMPTS, confirm_new_recovery_key, enter_recovery_key, existing_passphrase,
-    new_passphrase,
+    give_up, new_passphrase,
 };
 
 /// Success. For `status` only when unsealed; for `recovery status` only when a key is present.
@@ -234,9 +234,9 @@ fn recovery_warning(recovery: WireRecovery) -> Option<&'static str> {
         WireRecovery::Missing => {
             Some("warning: this store has no recovery key; create one with: serafd recovery rotate")
         }
-        WireRecovery::Damaged => {
-            Some("warning: the recovery key record is damaged; see the daemon log")
-        }
+        WireRecovery::Damaged => Some(
+            "warning: the recovery key record is damaged: see the daemon log, then restore the database from a backup",
+        ),
         WireRecovery::NotReported | WireRecovery::Present(_) => None,
     }
 }
@@ -285,7 +285,7 @@ fn init_inner(socket: &Path) -> Result<u8, u8> {
     let state = probe(socket)?.state;
     if state != WireState::Uninitialized {
         return Err(fail(&format!(
-            "already initialized (the store is {})",
+            "already initialized (the store is {}): see `serafd status`, or run `serafd unseal` if it is sealed",
             state.as_str()
         )));
     }
@@ -369,13 +369,21 @@ fn recover(kind: Kind, socket: &Path, allow_unsealed: bool) -> Result<u8, u8> {
     }
     let id = match probed.recovery {
         WireRecovery::Present(id) => RecoveryKeyId::from_bytes(id),
-        WireRecovery::Missing => return Err(fail("this store has no recovery key")),
-        WireRecovery::Damaged => {
+        WireRecovery::Missing => {
             return Err(fail(
-                "the recovery key record is damaged; see the daemon log",
+                "this store has no recovery key: unseal it with the passphrase, then run `serafd recovery rotate`",
             ));
         }
-        WireRecovery::NotReported => return Err(fail("the recovery state is unknown")),
+        WireRecovery::Damaged => {
+            return Err(fail(
+                "the recovery key record is damaged: see the daemon log, then restore the database from a backup",
+            ));
+        }
+        WireRecovery::NotReported => {
+            return Err(fail(
+                "the recovery state is unknown: run `serafd status`, then try again",
+            ));
+        }
     };
     let mut key = enter_recovery_key(id)?;
     let new_passphrase = new_passphrase()?;
@@ -389,7 +397,7 @@ fn recover(kind: Kind, socket: &Path, allow_unsealed: bool) -> Result<u8, u8> {
             Ok(resp) if resp.status == Status::WrongRecoveryKey => {
                 eprintln!("serafd: {}", resp.message);
                 if !attempts.fail() {
-                    return Ok(EXIT_DENIED);
+                    return Ok(give_up());
                 }
                 key = enter_recovery_key(id)?;
             }
@@ -432,7 +440,7 @@ fn change(socket: &Path) -> Result<u8, u8> {
             {
                 eprintln!("serafd: {}", resp.message);
                 if !attempts.fail() {
-                    return Ok(EXIT_DENIED);
+                    return Ok(give_up());
                 }
                 current = existing_passphrase(prompt)?;
             }
@@ -444,7 +452,7 @@ fn change(socket: &Path) -> Result<u8, u8> {
 fn rotate(socket: &Path) -> Result<u8, u8> {
     match probe(socket)?.state {
         WireState::Unsealed => {}
-        WireState::Sealed => return Err(fail("the store is sealed; unseal it first")),
+        WireState::Sealed => return Err(fail("the store is sealed: run `serafd unseal` first")),
         _ => return Err(fail("not initialized; run `serafd init` first")),
     }
     let prompt = "Unseal passphrase: ";
@@ -473,7 +481,7 @@ fn rotate(socket: &Path) -> Result<u8, u8> {
                     })?;
                 } else {
                     eprintln!("serafd: the new recovery key was not installed; discard it");
-                    return Ok(EXIT_DENIED);
+                    return Ok(give_up());
                 }
             }
             other => {

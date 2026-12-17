@@ -99,7 +99,7 @@ pub(crate) fn handle_with(
         _ => Err(Response::new(
             Status::BadRequest,
             state,
-            "not an access request",
+            "not an access request: use the `serafd` command of the same version as the daemon",
         )),
     };
     reply.unwrap_or_else(|refusal| refusal)

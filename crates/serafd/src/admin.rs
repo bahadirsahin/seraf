@@ -76,7 +76,9 @@ fn print_message(resp: &Response) -> u8 {
 
 /// A bad answer from the daemon.
 fn bad_answer(e: &impl std::fmt::Display) -> u8 {
-    fail(&format!("bad answer from serafd: {e}"))
+    fail(&format!(
+        "bad answer from serafd: {e}: use the `serafd` command of the same version as the daemon, then try again"
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -502,7 +504,11 @@ fn reset_with(args: &AccessResetArgs, ask: impl FnOnce(&str) -> Result<String, T
                     every runner must enroll again. [y/N] ";
     match confirmation(args.yes, || ask(question)) {
         Ok(Confirmation::Confirmed) => {}
-        Ok(Confirmation::Declined) => return fail("cancelled; nothing was changed"),
+        Ok(Confirmation::Declined) => {
+            return fail(
+                "cancelled; nothing was changed: run the command again and answer y, or pass --yes",
+            );
+        }
         Ok(Confirmation::NoTerminal) => {
             return fail("no terminal to ask on; pass --yes to reset without asking");
         }

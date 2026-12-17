@@ -27,8 +27,7 @@ use crate::commands::{
 };
 use crate::control::protocol::decode_list;
 use crate::control::{
-    ClientError, Request, Response, Secret, Selector, Status, Timeouts, VarEntry, WireState,
-    call_with,
+    ClientError, Request, Response, Secret, Selector, Status, Timeouts, VarEntry, call_with,
 };
 use crate::interactive::{Attempts, MAX_ATTEMPTS, tty_exit};
 use crate::tty::{TtyError, prompt_line, prompt_value};
@@ -69,10 +68,12 @@ impl std::fmt::Display for ValueProblem {
             ),
             Self::TooLong => write!(
                 f,
-                "the value is too long; the maximum is {MAX_VALUE_LEN} bytes"
+                "the value is too long: the maximum is {MAX_VALUE_LEN} bytes; shorten it and try again"
             ),
-            Self::Nul => f.write_str("the value contains a NUL character"),
-            Self::NotUtf8 => f.write_str("the value is not valid UTF-8"),
+            Self::Nul => f.write_str("the value contains a NUL character: remove it and try again"),
+            Self::NotUtf8 => {
+                f.write_str("the value is not valid UTF-8: use a UTF-8 text value and try again")
+            }
         }
     }
 }
@@ -103,7 +104,7 @@ pub(crate) fn check_value_pair(
     allow_empty: bool,
 ) -> Result<(), String> {
     if first != second {
-        return Err("the two entries do not match".into());
+        return Err("the two entries do not match: type the same value twice".into());
     }
     check_value(first, allow_empty).map_err(|p| p.to_string())
 }
@@ -263,7 +264,7 @@ fn parse_name(raw: &OsStr) -> Result<VariableName, u8> {
         .ok_or_else(|| {
             eprintln!(
                 "serafd: the variable name is not valid; use ASCII letters, digits and '_', \
-                 not starting with a digit, at most 128 bytes"
+                 not starting with a digit, at most 128 bytes; check the name and try again"
             );
             EXIT_USAGE
         })
@@ -279,16 +280,8 @@ enum Listing {
 
 /// Prints a refusal of the daemon and returns the exit code for it.
 fn refused(kind: Kind, resp: &Response) -> u8 {
+    // The daemon's message already says what to do next.
     eprintln!("serafd: {}", resp.message);
-    if resp.status == Status::InvalidState {
-        match resp.state {
-            WireState::Sealed => eprintln!("serafd: unseal the store first: serafd unseal"),
-            WireState::Uninitialized => {
-                eprintln!("serafd: initialize the store first: serafd init");
-            }
-            _ => {}
-        }
-    }
     exit_code_for_response(kind, resp)
 }
 
@@ -302,7 +295,7 @@ fn list(socket: &Path, kind: Kind, selector: &Selector) -> Result<Listing, u8> {
         Ok(resp) if resp.status == Status::Ok => match decode_list(&resp.body) {
             Ok(entries) => Ok(Listing::Found(entries)),
             Err(e) => {
-                eprintln!("serafd: bad answer from serafd: {e}");
+                eprintln!("serafd: {}", ClientError::Protocol(e));
                 Err(EXIT_ERROR)
             }
         },
@@ -341,7 +334,8 @@ fn set(args: &VarSetArgs) -> Result<u8, u8> {
         eprintln!(
             "serafd: values are never taken from the command line; nothing was set. \
              If that was a real secret, it is now in your shell history and the process \
-             list: rotate it."
+             list: rotate it. Run `serafd var set` without the value and type it when asked, \
+             or pass --stdin."
         );
         return Err(EXIT_USAGE);
     }
@@ -370,11 +364,8 @@ fn set(args: &VarSetArgs) -> Result<u8, u8> {
             .map(|e| (e.version, e.secured)),
         Listing::Missing(why) => {
             if !args.create {
+                // The daemon's words already say what to do next.
                 eprintln!("serafd: {why}");
-                eprintln!(
-                    "serafd: names are case-sensitive; check the spelling, or add --create \
-                     to create it"
-                );
                 return Err(EXIT_ERROR);
             }
             notes.extend(missing_parts(socket, &target)?);
@@ -431,11 +422,19 @@ fn missing_parts(socket: &Path, target: &Selector) -> Result<Vec<String>, u8> {
 fn stdin_value(allow_empty: bool) -> Result<Secret, u8> {
     // A duplicate of fd 0 read directly: the standard library's stdin keeps an
     // internal buffer that is not zeroized.
-    let fd = nix::unistd::dup(io::stdin()).map_err(|e| fail(&format!("cannot read stdin: {e}")))?;
+    let fd = nix::unistd::dup(io::stdin()).map_err(|e| {
+        fail(&format!(
+            "cannot read stdin: {e}: check the pipe or file and try again"
+        ))
+    })?;
     let value = match read_value_limited(File::from(fd)) {
         Ok(v) => v,
         Err(ValueReadError::TooLong) => return Err(fail(&ValueProblem::TooLong.to_string())),
-        Err(ValueReadError::Io(e)) => return Err(fail(&format!("cannot read stdin: {e}"))),
+        Err(ValueReadError::Io(e)) => {
+            return Err(fail(&format!(
+                "cannot read stdin: {e}: check the pipe or file and try again"
+            )));
+        }
     };
     check_value(&value, allow_empty).map_err(|p| fail(&p.to_string()))?;
     if let Some(note) = trailing_newline_note(&value) {
@@ -490,7 +489,7 @@ pub fn run_ls(args: &VarLsArgs) -> u8 {
     let selector = args.scope.selector();
     match list(&args.socket, Kind::VarList, &selector) {
         Ok(Listing::Found(entries)) if entries.is_empty() => {
-            eprintln!("no variables");
+            eprintln!("no variables: add one with `serafd var set`");
             EXIT_OK
         }
         Ok(Listing::Found(entries)) => {
@@ -521,7 +520,9 @@ fn rm(args: &VarRmArgs) -> Result<u8, u8> {
         .iter()
         .find(|e| lives_at(e, &target) && e.name == name)
     else {
-        return Err(fail(&format!("{name} does not exist in {words}")));
+        return Err(fail(&format!(
+            "{name} does not exist in {words}: see `serafd var ls`"
+        )));
     };
     if !args.yes {
         let question = format!(
@@ -532,7 +533,9 @@ fn rm(args: &VarRmArgs) -> Result<u8, u8> {
         match prompt_line(&question, 16) {
             Ok(answer) if is_yes(&answer) => {}
             Ok(_) | Err(TtyError::TooLong) => {
-                return Err(fail("cancelled; nothing was deleted"));
+                return Err(fail(
+                    "cancelled; nothing was deleted: run the command again and answer y, or pass --yes",
+                ));
             }
             Err(TtyError::NoTerminal) => {
                 return Err(fail(
@@ -580,7 +583,7 @@ mod tests {
         assert_eq!(check_value_pair(b"abc", b"abc", false), Ok(()));
         assert_eq!(
             check_value_pair(b"abc", b"abx", false),
-            Err("the two entries do not match".into())
+            Err("the two entries do not match: type the same value twice".into())
         );
         assert!(
             check_value_pair(b"", b"", false)

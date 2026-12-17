@@ -38,7 +38,7 @@ pub enum CaError {
     )]
     Damaged(PkiError),
     /// A CA could not be generated.
-    #[error("{0}")]
+    #[error("{0}: see the serafd log, then run `serafd ca init` again")]
     Generate(PkiError),
     /// The store has no active CA.
     #[error("no CA yet: run `serafd ca init`")]
@@ -251,7 +251,10 @@ pub fn check_after_unseal(store: &Store) {
 /// Logs the technical reason a CA was refused. Server side only.
 pub fn log_damage(err: &CaError) {
     if let CaError::Damaged(pki) = err {
-        warn!(reason = %pki, "the stored CA was refused");
+        warn!(
+            reason = %pki,
+            "the stored CA was refused: restore the database from a backup"
+        );
     }
 }
 

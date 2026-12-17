@@ -23,16 +23,16 @@ pub enum TtyError {
     #[error("no terminal available; run this with `docker exec -it`")]
     NoTerminal,
     /// The line is longer than the limit.
-    #[error("the input is too long")]
+    #[error("the input is too long: type a shorter one and try again")]
     TooLong,
     /// The user pressed Ctrl-C or Ctrl-\ at the prompt.
-    #[error("cancelled")]
+    #[error("cancelled: run the command again when you are ready")]
     Cancelled,
     /// More input followed the line, so the value is not a single line.
     #[error("the value has more than one line; use --stdin for multi-line values")]
     MultiLine,
     /// Reading or writing the terminal failed.
-    #[error("terminal error: {0}")]
+    #[error("terminal error: {0}: check the terminal, then run the command again")]
     Io(#[from] io::Error),
 }
 
@@ -294,7 +294,11 @@ mod tests {
 
     #[test]
     fn too_long_has_a_neutral_message() {
-        assert_eq!(TtyError::TooLong.to_string(), "the input is too long");
+        assert!(
+            TtyError::TooLong
+                .to_string()
+                .starts_with("the input is too long: ")
+        );
     }
 
     #[test]
@@ -375,7 +379,7 @@ mod tests {
         for input in [&b"abc\x03def\n"[..], b"\x03", b"ab\x1c", b"\x1c\n"] {
             let err = read(input, 16).unwrap_err();
             assert!(matches!(err, TtyError::Cancelled), "{input:?}");
-            assert_eq!(err.to_string(), "cancelled");
+            assert!(err.to_string().starts_with("cancelled: "));
         }
     }
 
