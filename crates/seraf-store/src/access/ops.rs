@@ -72,7 +72,7 @@ fn peer_detail(peer: SocketAddr, serial: Option<&[u8; 16]>) -> String {
 }
 
 /// The encryption context of a CA key: `lp8("ca-key") | ca_id (u32)`.
-fn ca_key_context(ca_id: u32) -> Vec<u8> {
+pub(super) fn ca_key_context(ca_id: u32) -> Vec<u8> {
     let mut ctx = vec![6];
     ctx.extend_from_slice(b"ca-key");
     ctx.extend_from_slice(&ca_id.to_be_bytes());
@@ -121,7 +121,7 @@ pub(crate) fn write_initial_ca(
 }
 
 /// Deletes certificate and token records long after they expired.
-fn prune(data: &mut AccessData, now: i64) {
+pub(super) fn prune(data: &mut AccessData, now: i64) {
     data.certs
         .retain(|_, c| c.not_after.saturating_add(RETENTION_SECS) >= now);
     data.tokens
@@ -270,7 +270,7 @@ impl Store {
     // ---- plumbing ----
 
     /// The verified copy, or why there is none.
-    fn ready(&self) -> Result<Arc<AccessSnapshot>, AccessError> {
+    pub(super) fn ready(&self) -> Result<Arc<AccessSnapshot>, AccessError> {
         match &*self
             .access
             .read()
@@ -355,7 +355,12 @@ impl Store {
 
     /// Re-reads the database after the integrity row no longer matched the copy in
     /// memory, and stops using the access data.
-    fn fail_from_database(&self, conn: &Connection, key: &AccessKey, snap: &AccessSnapshot) {
+    pub(super) fn fail_from_database(
+        &self,
+        conn: &Connection,
+        key: &AccessKey,
+        snap: &AccessSnapshot,
+    ) {
         let report = match load(conn, key) {
             Ok(mut loaded) => {
                 loaded.report.differences_from_memory = Some(loaded.data.differences(&snap.data));

@@ -8,6 +8,7 @@ use rusqlite::ErrorCode;
 
 use crate::passphrase::PassphraseError;
 use crate::recovery::RecoveryKeyError;
+use crate::rekey::RekeyBlocker;
 
 /// Everything that can go wrong in the store.
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +110,9 @@ pub enum StoreError {
         "not enough memory for the key derivation: free memory or raise the container memory limit, then try again"
     )]
     KdfMemory,
+    /// A rekey cannot go ahead; the text says why and what to do next.
+    #[error("{0}")]
+    RekeyRefused(RekeyBlocker),
     /// A SQLite error.
     #[error(
         "database error: {0}: check free space on the volume and the serafd log, then try again"
@@ -167,6 +171,7 @@ mod tests {
             | StoreError::DatabaseLocked
             | StoreError::Random
             | StoreError::KdfMemory
+            | StoreError::RekeyRefused(_)
             | StoreError::Database(_)
             | StoreError::Io(_) => {}
         }
@@ -204,6 +209,26 @@ mod tests {
             StoreError::DatabaseLocked,
             StoreError::Random,
             StoreError::KdfMemory,
+            StoreError::RekeyRefused(RekeyBlocker::AccessNotVerified),
+            StoreError::RekeyRefused(RekeyBlocker::Value {
+                description: "X (global, version 1)".to_owned(),
+                remove: Some("serafd var rm --global X".to_owned()),
+            }),
+            StoreError::RekeyRefused(RekeyBlocker::Value {
+                description: "\"X\" (scope 9, version 1)".to_owned(),
+                remove: None,
+            }),
+            StoreError::RekeyRefused(RekeyBlocker::RecoveryKeyReused),
+            StoreError::RekeyRefused(RekeyBlocker::Credential {
+                username: "alice".to_owned(),
+                resettable: true,
+            }),
+            StoreError::RekeyRefused(RekeyBlocker::CaKey { ca_id: 1 }),
+            StoreError::RekeyRefused(RekeyBlocker::NoSpace {
+                needed: 2_000_000,
+                available: 1,
+            }),
+            StoreError::RekeyRefused(RekeyBlocker::MasterKeyIdExhausted),
             StoreError::Database(rusqlite::Error::InvalidQuery),
             StoreError::Io(std::io::Error::other("x")),
         ]

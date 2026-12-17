@@ -62,6 +62,10 @@ fn configure(mut conn: Connection, is_file: bool) -> Result<Connection, StoreErr
     conn.pragma_update(None, "trusted_schema", "OFF")?;
     migrate(&mut conn)?;
     verify_schema(&conn, MIGRATIONS)?;
+    if is_file {
+        // A crashed rekey can leave spilled pages in the log.
+        crate::store::checkpoint(&conn);
+    }
     Ok(conn)
 }
 

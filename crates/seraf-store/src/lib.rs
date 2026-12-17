@@ -8,6 +8,7 @@ mod aad;
 mod access;
 mod audit;
 mod auth;
+mod auth_rekey;
 mod crypto;
 mod db;
 mod error;
@@ -15,6 +16,7 @@ mod kdf;
 mod keystore;
 mod passphrase;
 mod recovery;
+mod rekey;
 mod store;
 mod variables;
 
@@ -30,6 +32,9 @@ pub use error::StoreError;
 pub use kdf::KdfParams;
 pub use passphrase::{Passphrase, PassphraseError};
 pub use recovery::{RecoveryKey, RecoveryKeyError, RecoveryKeyId, RecoveryKeyText};
+#[cfg(any(test, feature = "test-util"))]
+pub use rekey::RekeyFault;
+pub use rekey::{RekeyBlocker, RekeyOutcome, RekeyPlan};
 pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
 pub use variables::{
     EnvironmentId, ListedVariable, RepositoryId, RepositoryListing, SecuredChoice, SetOutcome,
