@@ -88,3 +88,10 @@ Linux builds keep ADR 0014's inputs: pinned BuildKit and builder, `SOURCE_DATE_E
 - A broken release is never re-tagged or edited. The fix is the next patch version.
 - New tools: cosign and ORAS (official binaries pinned by SHA-256), GitHub's artifact and attestation actions, and a macOS runner. trivy, cargo-auditable and BuildKit get new uses. release-plz stays on the maintainer's machine (ADR 0013).
 - A dry run cannot test signing or publishing, so `v0.1.0` is preceded by `v0.1.0-rc.1`.
+
+## Amendments
+
+### Amendment 2026-12-17: hardened runtime and the macOS CI job
+
+- The macOS binaries are still ad-hoc signed and not notarized, but now with the hardened runtime: `codesign --force --sign - --options runtime --timestamp=none`. `scripts/release-macos.sh` then reads `codesign -d --verbose=2` and fails unless its `flags=` field contains `runtime`. Notarization would need a paid Developer ID and long-lived secrets, which this ADR rejected; revisit it with the Homebrew tap.
+- `ci.yml` gains the job `Test (macos-26)` (clippy and tests for `-p seraf` on the pinned `macos-26` label, never `macos-latest`), and `Root-only tests` also runs on `macos-26`. Both are part of "CI OK" (`ci-ok.needs`), so a release cannot be cut from a commit whose macOS CLI tests failed. `harden-runner` supports Linux only and is skipped there.
