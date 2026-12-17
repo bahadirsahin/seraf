@@ -19,6 +19,7 @@ aes-gcm.workspace = true
 argon2.workspace = true
 blake2.workspace = true
 getrandom.workspace = true
+nix.workspace = true
 rusqlite.workspace = true
 secrecy.workspace = true
 subtle.workspace = true

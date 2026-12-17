@@ -58,7 +58,7 @@ use crate::store::Store;
 const CONTEXT_LABEL: &[u8] = b"operator-credential";
 const FIELD_PASSWORD: &str = "password";
 const FIELD_TEMP_PASSWORD: &str = "temp-password";
-const FIELD_TOTP: &str = "totp";
+pub(crate) const FIELD_TOTP: &str = "totp";
 
 impl From<StoreError> for StorageError {
     fn from(e: StoreError) -> Self {
@@ -114,7 +114,7 @@ fn state_str(s: UserState) -> &'static str {
     s.as_str()
 }
 
-fn parse_state(s: &str) -> Result<UserState, StorageError> {
+pub(crate) fn parse_state(s: &str) -> Result<UserState, StorageError> {
     [
         UserState::PendingSetup,
         UserState::RecoveryCodesPending,
@@ -126,7 +126,7 @@ fn parse_state(s: &str) -> Result<UserState, StorageError> {
 }
 
 /// The password field a hash is stored under in `state`.
-const fn password_field(state: UserState) -> &'static str {
+pub(crate) const fn password_field(state: UserState) -> &'static str {
     match state {
         UserState::PendingSetup => FIELD_TEMP_PASSWORD,
         UserState::RecoveryCodesPending | UserState::Active => FIELD_PASSWORD,

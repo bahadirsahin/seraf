@@ -19,6 +19,7 @@ pub(crate) mod action {
     pub(crate) const RECOVERY_UNSEAL: &str = "recovery.unseal";
     pub(crate) const PASSPHRASE_RESET: &str = "passphrase.reset";
     pub(crate) const PASSPHRASE_CHANGE: &str = "passphrase.change";
+    pub(crate) const KEYSTORE_REKEY: &str = "keystore.rekey";
     pub(crate) const RECOVERY_ROTATE: &str = "recovery.rotate";
     pub(crate) const VARIABLE_SET: &str = "variable.set";
     pub(crate) const VARIABLE_DELETE: &str = "variable.delete";

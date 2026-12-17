@@ -5,6 +5,7 @@
 mod integrity;
 mod ops;
 mod policy;
+mod rekey;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,7 @@ use seraf_core::{
 use zeroize::Zeroizing;
 
 pub(crate) use ops::write_initial_ca;
+pub(crate) use rekey::{AccessPlan, plan_access, rekey_access};
 
 pub use integrity::Table;
 pub use policy::{DenyReason, Pattern, Rule};
@@ -27,7 +29,7 @@ pub use snapshot::{IntegrityReport, TokenVerifier};
 use crate::crypto::MasterKey;
 use crate::error::StoreError;
 use crate::store::Store;
-use snapshot::AccessSnapshot;
+pub(crate) use snapshot::AccessSnapshot;
 
 /// How long a replaced certificate keeps working after the new one is first used.
 pub(crate) const GRACE_SECS: i64 = 3600;

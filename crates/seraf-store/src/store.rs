@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 
 use rusqlite::{Connection, TransactionBehavior};
 use seraf_core::IdentityId;
+use subtle::ConstantTimeEq;
 
-use crate::access::{AccessState, CaKey, CaRecord};
+use crate::access::{AccessError, AccessSnapshot, AccessState, CaKey, CaRecord};
 
 use crate::audit::{self, AuditEvent, AuditOutcome, action};
+use crate::auth_rekey::{check_credentials, rekey_credentials};
 use crate::crypto::{
     MasterKey, random, unwrap_master_key, unwrap_master_key_for_recovery, wrap_master_key,
     wrap_master_key_for_recovery,
@@ -22,6 +24,10 @@ use crate::kdf::{KdfParams, Kek, SALT_LEN, derive_kek, derive_recovery_kek};
 use crate::keystore::{KeystoreRecord, RecoveryRecord, now};
 use crate::passphrase::Passphrase;
 use crate::recovery::{RecoveryKey, RecoveryKeyId};
+use crate::rekey::{
+    RekeyBlocker, RekeyOutcome, RekeyPlan, Stage, check_values, disk_numbers, reencrypt_values,
+    space_blocker, stored_recovery_id,
+};
 
 /// The master key id of a new keystore.
 const INITIAL_MASTER_KEY_ID: u32 = 1;
@@ -106,6 +112,9 @@ pub struct Store {
     pub(crate) throttle: Mutex<HashMap<(IdentityId, &'static str), i64>>,
     /// A value the daemon keeps with the unsealed store (the state of the CA). Dropped at seal.
     pub(crate) note: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+    /// A fault to inject into the next rekey, and whether it aborts the process (tests only).
+    #[cfg(any(test, feature = "test-util"))]
+    rekey_fault: Mutex<Option<(crate::rekey::RekeyFault, bool)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -152,6 +161,8 @@ impl Store {
             access: RwLock::new(AccessState::Sealed),
             throttle: Mutex::new(HashMap::new()),
             note: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            rekey_fault: Mutex::new(None),
         })
     }
 
@@ -517,6 +528,294 @@ impl Store {
         Ok(RecoveryRotation { previous, current })
     }
 
+    /// Replaces the master key: every encrypted item is re-encrypted under a new key (id + 1)
+    /// in one transaction, and the passphrase and recovery key wraps are replaced.
+    ///
+    /// Needs an unsealed store and the current passphrase (ADR 0016: anything that installs a
+    /// new way to open the master key needs an existing one). `new` may equal `current`;
+    /// `recovery` must be a freshly generated key, which replaces the old one. Argon2 runs
+    /// before any data lock is taken, so runners wait only for the transaction itself.
+    ///
+    /// Everything happens in one `BEGIN IMMEDIATE` transaction: values, CA keys, operator
+    /// credentials, the access data (MACs recomputed, generation + 1, unused enrollment
+    /// tokens deleted), the keystore row, the recovery row and the audit entry. A crash or
+    /// any failure before the commit leaves the old state exactly as it was. After the
+    /// commit the write-ahead log is truncated and the new key replaces the old one in memory.
+    /// After a failure the log is truncated too (spilled pages hold the new key's ciphertext).
+    /// Truncation does not scrub filesystem blocks the files gave up.
+    /// Operator recovery codes are deleted and their users signed out (see `auth_rekey`).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotInitialized`], [`StoreError::Sealed`], [`StoreError::WrongPassphrase`],
+    /// [`StoreError::Passphrase`] if `new` is too short (before Argon2 runs),
+    /// [`StoreError::KeystoreCorrupt`] if the master key does not match the one in memory,
+    /// and [`StoreError::RekeyRefused`] with the reason if an item does not decrypt, the
+    /// access data is not verified or there is not enough disk space. Nothing is changed
+    /// after an error.
+    pub fn rekey(
+        &self,
+        current: &Passphrase,
+        new: &Passphrase,
+        recovery: &RecoveryKey,
+        params: KdfParams,
+    ) -> Result<RekeyOutcome, StoreError> {
+        let _gate = lock(&self.kdf_gate);
+        match self.state() {
+            SealState::Uninitialized => return Err(StoreError::NotInitialized),
+            SealState::Sealed => return Err(StoreError::Sealed),
+            SealState::Unsealed => {}
+        }
+        let (old_mk, _old_record) = match self.open_keystore(current) {
+            Ok(opened) => opened,
+            Err(e) => return Err(self.audit_failure(action::KEYSTORE_REKEY, e)),
+        };
+        let same = matches!(&*self.keys_read(), KeyState::Unsealed(mk) if mk.same_key(&old_mk));
+        if !same {
+            audit::record_best_effort(
+                &lock(&self.conn),
+                action::KEYSTORE_REKEY,
+                AuditOutcome::Error,
+                "master key mismatch",
+            );
+            return Err(StoreError::KeystoreCorrupt);
+        }
+        new.check_new()?;
+        let new_id = old_mk
+            .id()
+            .checked_add(1)
+            .ok_or(StoreError::RekeyRefused(RekeyBlocker::MasterKeyIdExhausted))?;
+        let previous_recovery = {
+            let conn = lock(&self.conn);
+            let (size, free) = disk_numbers(&conn);
+            if let Some(blocker) = space_blocker(size, free) {
+                return Err(StoreError::RekeyRefused(blocker));
+            }
+            stored_recovery_id(&conn)
+        };
+        let passphrase_kept = bool::from(current.as_bytes().ct_eq(new.as_bytes()));
+
+        // All slow work is done before any data lock is taken.
+        let new_mk = MasterKey::generate(new_id)?;
+        let salt: [u8; SALT_LEN] = random()?;
+        let kek = derive_kek(new, &salt, params)?;
+        let record = wrap_record(&kek, &new_mk, params, &salt)?;
+        let recovery_record = wrap_recovery_record(recovery, &new_mk)?;
+
+        let mut keys = self.keys_write();
+        let mut conn = lock(&self.conn);
+        let result = self.rekey_transaction(
+            &mut conn,
+            &old_mk,
+            &new_mk,
+            (&record, &recovery_record),
+            previous_recovery,
+            passphrase_kept,
+        );
+        match result {
+            Ok((outcome, snapshot)) => {
+                drop(conn);
+                self.install_access(snapshot);
+                *keys = KeyState::Unsealed(new_mk);
+                Ok(outcome)
+            }
+            Err(e) => {
+                // The transaction is rolled back. Pages it spilled to the write-ahead log are
+                // still there, and they hold the new key's ciphertext: write the audit row,
+                // then truncate, while the connection is still ours.
+                let (outcome, detail) = failure_entry(&e);
+                audit::record_best_effort(&conn, action::KEYSTORE_REKEY, outcome, detail);
+                checkpoint(&conn);
+                Err(e)
+            }
+        }
+    }
+
+    /// The transaction of [`Store::rekey`]. Dropping it before the commit rolls everything back.
+    fn rekey_transaction(
+        &self,
+        conn: &mut Connection,
+        old: &MasterKey,
+        new: &MasterKey,
+        records: (&KeystoreRecord, &RecoveryRecord),
+        previous_recovery: Option<RecoveryKeyId>,
+        passphrase_kept: bool,
+    ) -> Result<(RekeyOutcome, Option<AccessSnapshot>), StoreError> {
+        let (record, recovery_record) = records;
+        let hook = |stage: Stage| self.fault(stage);
+        let at = now();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A recovery key that did not change would leave the old (possibly exposed) key valid.
+        if let Ok(Some(stored)) = RecoveryRecord::load(&tx)
+            && bool::from(stored.check_value.ct_eq(&recovery_record.check_value))
+        {
+            return Err(StoreError::RekeyRefused(RekeyBlocker::RecoveryKeyReused));
+        }
+
+        let (snapshot, access) =
+            crate::access::rekey_access(self, &tx, old, new, at).map_err(|e| match e {
+                AccessError::Sealed => StoreError::Sealed,
+                AccessError::AccessIntegrity => {
+                    StoreError::RekeyRefused(RekeyBlocker::AccessNotVerified)
+                }
+                AccessError::Store(e) => e,
+                _ => StoreError::Integrity,
+            })?;
+        hook(Stage::Access)?;
+        let values = reencrypt_values(&tx, old, new, &hook)?;
+        let creds = rekey_credentials(&tx, old, new)?;
+        hook(Stage::Credentials)?;
+        record.update(&tx)?;
+        recovery_record.upsert(&tx)?;
+        hook(Stage::Keystore)?;
+
+        let mut tokens_deleted: Vec<_> = access
+            .tokens_deleted
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        tokens_deleted.sort();
+        tokens_deleted.dedup();
+        let outcome = RekeyOutcome {
+            previous_master_key_id: old.id(),
+            master_key_id: new.id(),
+            previous_recovery_key: previous_recovery,
+            recovery_key: recovery_record.key_id(),
+            passphrase_kept,
+            values,
+            credentials: creds.blobs,
+            ca_keys: access.cas,
+            generation: access.generation,
+            tokens_deleted,
+            users_signed_out: creds.signed_out,
+            recovery_codes_deleted: creds.codes_deleted,
+        };
+        let recovery_text = match previous_recovery {
+            Some(old_id) => format!("recovery key {old_id} replaced by {}", outcome.recovery_key),
+            None => format!("recovery key {} created", outcome.recovery_key),
+        };
+        let generation_text = if access.generation == 0 {
+            String::new()
+        } else {
+            format!("; generation {}", access.generation)
+        };
+        audit::record(
+            &tx,
+            action::KEYSTORE_REKEY,
+            AuditOutcome::Success,
+            &format!(
+                "master key {} replaced by {}; {recovery_text}; passphrase {}; {} values, {} credentials, {} CA keys; {} unused enrollment tokens deleted; {} users need new recovery codes; {} access rows re-MACed{generation_text}",
+                old.id(),
+                new.id(),
+                if passphrase_kept { "kept" } else { "replaced" },
+                outcome.values,
+                outcome.credentials,
+                outcome.ca_keys,
+                access.tokens_deleted.len(),
+                outcome.users_signed_out.len(),
+                access.rows,
+            ),
+        )?;
+        hook(Stage::Commit)?;
+        tx.commit()?;
+        checkpoint(conn);
+        Ok((outcome, snapshot))
+    }
+
+    /// What a rekey would do and what stops it, without any secret. Decrypts every stored
+    /// item with the current master key and throws the plaintext away.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sealed`] or [`StoreError::NotInitialized`], and database errors. Items
+    /// that do not decrypt are reported as blockers, not as errors.
+    pub fn rekey_plan(&self) -> Result<RekeyPlan, StoreError> {
+        self.with_unsealed(|mk, conn| {
+            let mut blockers = Vec::new();
+            if mk.id().checked_add(1).is_none() {
+                blockers.push(RekeyBlocker::MasterKeyIdExhausted);
+            }
+            let (values, found) = check_values(conn, mk)?;
+            blockers.extend(found);
+            let (credentials, found, users_signed_out) = check_credentials(conn, mk)?;
+            blockers.extend(found);
+            let access = match &*self.access.read().unwrap_or_else(PoisonError::into_inner) {
+                AccessState::Ready(snap) => crate::access::plan_access(snap, mk),
+                AccessState::Failed(_) => {
+                    blockers.push(RekeyBlocker::AccessNotVerified);
+                    crate::access::AccessPlan::default()
+                }
+                AccessState::Sealed => return Err(StoreError::Sealed),
+            };
+            blockers.extend(access.blockers);
+            let (database_bytes, free_bytes) = disk_numbers(conn);
+            blockers.extend(space_blocker(database_bytes, free_bytes));
+            let mut token_identities: Vec<_> = access
+                .unused_tokens
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect();
+            token_identities.sort();
+            token_identities.dedup();
+            Ok(RekeyPlan {
+                master_key_id: mk.id(),
+                values,
+                credentials,
+                ca_keys: access.cas,
+                generation: access.generation,
+                unused_tokens: u32::try_from(access.unused_tokens.len()).unwrap_or(u32::MAX),
+                token_identities,
+                users_signed_out,
+                database_bytes,
+                free_bytes,
+                blockers,
+            })
+        })
+    }
+
+    /// Injects `fault` into the next rekey: it fails with an i/o error there, or aborts the
+    /// process if `abort` is set. Tests only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_rekey_fault(&self, fault: Option<crate::rekey::RekeyFault>, abort: bool) {
+        *lock(&self.rekey_fault) = fault.map(|f| (f, abort));
+    }
+
+    /// Shrinks the page cache to `pages` and lets it spill uncommitted pages to the
+    /// write-ahead log early, so that a large transaction leaves frames behind. Tests only.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn shrink_page_cache(&self, pages: u32) -> Result<(), StoreError> {
+        let conn = lock(&self.conn);
+        conn.pragma_update(None, "cache_size", pages)?;
+        conn.pragma_update(None, "cache_spill", 1)?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn fault(&self, stage: Stage) -> Result<(), StoreError> {
+        let armed = *lock(&self.rekey_fault);
+        match armed {
+            Some((fault, abort)) if fault.hits(stage) => {
+                if abort {
+                    std::process::abort();
+                }
+                Err(StoreError::Io(std::io::Error::other(
+                    "injected rekey fault",
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-util")))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    fn fault(&self, _stage: Stage) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Whether the store has a recovery key. Works while sealed; needs no key.
     ///
     /// # Errors
@@ -553,13 +852,7 @@ impl Store {
 
     /// Records a failed attempt (best effort) and hands the error back.
     fn audit_failure(&self, audit_action: &str, err: StoreError) -> StoreError {
-        let (outcome, detail) = match &err {
-            StoreError::WrongPassphrase => (AuditOutcome::Denied, "wrong passphrase"),
-            StoreError::WrongRecoveryKey => (AuditOutcome::Denied, "wrong recovery key"),
-            StoreError::NoRecoveryKey => (AuditOutcome::Error, "no recovery key"),
-            StoreError::KeystoreCorrupt => (AuditOutcome::Error, "keystore corrupt"),
-            _ => (AuditOutcome::Error, "database error"),
-        };
+        let (outcome, detail) = failure_entry(&err);
         audit::record_best_effort(&lock(&self.conn), audit_action, outcome, detail);
         err
     }
@@ -595,7 +888,7 @@ impl Store {
     }
 
     /// Loads the keystore row, checks the passphrase and unwraps the master key.
-    fn open_keystore(
+    pub(crate) fn open_keystore(
         &self,
         passphrase: &Passphrase,
     ) -> Result<(MasterKey, KeystoreRecord), StoreError> {
@@ -657,10 +950,38 @@ fn wrap_recovery_record(
     })
 }
 
+/// The audit outcome and fixed detail text of a failed operation.
+fn failure_entry(err: &StoreError) -> (AuditOutcome, &'static str) {
+    match err {
+        StoreError::WrongPassphrase => (AuditOutcome::Denied, "wrong passphrase"),
+        StoreError::WrongRecoveryKey => (AuditOutcome::Denied, "wrong recovery key"),
+        StoreError::NoRecoveryKey => (AuditOutcome::Error, "no recovery key"),
+        StoreError::KeystoreCorrupt => (AuditOutcome::Error, "keystore corrupt"),
+        StoreError::RekeyRefused(_) => (AuditOutcome::Error, "rekey refused"),
+        _ => (AuditOutcome::Error, "database error"),
+    }
+}
+
 /// Folds the write-ahead log into the database and truncates it, so a replaced
-/// wrap does not stay in the live files. Best effort; a no-op in memory.
+/// wrap does not stay in the live files. Best effort; a no-op in memory. Truncating
+/// does not scrub the filesystem blocks the file gave up. If SQLite reports that the
+/// checkpoint was blocked or incomplete, that is logged (no secrets) and nothing else happens.
 pub(crate) fn checkpoint(conn: &Connection) {
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let result = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    });
+    match result {
+        // In memory, `log` and `checkpointed` are -1.
+        Ok((busy, log, done)) if busy != 0 || (log >= 0 && log != done) => tracing::warn!(
+            "the write-ahead log could not be fully truncated (busy {busy}, {done} of {log} frames): old key material may remain in the -wal file until the next checkpoint"
+        ),
+        Ok(_) => {}
+        Err(_) => tracing::warn!("the write-ahead log checkpoint failed"),
+    }
 }
 
 impl fmt::Debug for Store {
@@ -730,6 +1051,81 @@ mod tests {
         // The stored record is untouched: the old passphrase still opens it.
         store.seal();
         store.unseal(&old).unwrap();
+    }
+
+    fn rekey_store() -> (Store, Passphrase) {
+        let store = Store::open_in_memory().unwrap();
+        let old = Passphrase::from_bytes(b"the original passphrase").unwrap();
+        store
+            .initialize(
+                &old,
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        (store, old)
+    }
+
+    #[test]
+    fn rekey_refuses_when_the_memory_key_differs_from_the_stored_one() {
+        let (store, old) = rekey_store();
+        let new = Passphrase::from_bytes(b"the replacement passphrase").unwrap();
+        *store.keys_write() = KeyState::Unsealed(MasterKey::generate(1).unwrap());
+        assert!(matches!(
+            store.rekey(
+                &old,
+                &new,
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests()
+            ),
+            Err(StoreError::KeystoreCorrupt)
+        ));
+        // Nothing changed: the old passphrase still opens the stored key at id 1.
+        store.seal();
+        store.unseal(&old).unwrap();
+        let record = KeystoreRecord::load(&lock(&store.conn)).unwrap().unwrap();
+        assert_eq!(record.master_key_id, 1);
+    }
+
+    #[test]
+    fn after_a_rekey_the_old_master_key_opens_no_value() {
+        use crate::crypto::open_value;
+        use seraf_core::{SecretValue, VariableName};
+
+        let (store, old) = rekey_store();
+        for (i, secured) in [false, true].into_iter().enumerate() {
+            store
+                .set_variable(
+                    &crate::variables::Target::Global,
+                    &VariableName::new(format!("VAR_{i}")).unwrap(),
+                    &SecretValue::new("value".to_owned()).unwrap(),
+                    secured,
+                )
+                .unwrap();
+        }
+        let (old_mk, _) = store.open_keystore(&old).unwrap();
+        store
+            .rekey(
+                &old,
+                &old,
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        let conn = lock(&store.conn);
+        let (_, blockers) = check_values(&conn, &old_mk).unwrap();
+        assert_eq!(blockers.len(), 2, "the old key must open nothing");
+        let blob: Vec<u8> = conn
+            .query_row(
+                "SELECT value_blob FROM variable_versions LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(matches!(
+            open_value(&old_mk, b"any context", &blob),
+            Err(StoreError::UnknownMasterKey(2))
+        ));
     }
 
     #[test]

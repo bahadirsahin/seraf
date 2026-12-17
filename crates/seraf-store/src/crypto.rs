@@ -341,6 +341,24 @@ pub(crate) fn open_value(
     Ok(value)
 }
 
+/// Re-encrypts a value blob from `old` to `new` under the same `context`: the plaintext is
+/// opened, then sealed under a fresh data key. The associated data binds the master key id, so
+/// re-wrapping the data key alone would not authenticate (ADR 0015). The plaintext lives in a
+/// zeroizing buffer for the duration of the call only.
+///
+/// # Errors
+///
+/// As [`open_value`] for the old blob, and [`StoreError::Random`] if no fresh key is available.
+pub(crate) fn reseal_value(
+    old: &MasterKey,
+    new: &MasterKey,
+    context: &[u8],
+    blob: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let plain = open_value(old, context, blob)?;
+    seal_value(new, context, &plain)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -721,6 +739,38 @@ mod tests {
             open_value(&c, &ctx, &blob),
             Err(StoreError::UnknownMasterKey(1))
         ));
+    }
+
+    #[test]
+    fn reseal_moves_a_value_to_the_new_key_with_a_fresh_data_key() {
+        let old = MasterKey::generate(1).unwrap();
+        let new = MasterKey::generate(2).unwrap();
+        let ctx = ctx_bytes(true, 3, "TOKEN");
+        let blob = seal_value(&old, &ctx, b"secret").unwrap();
+        let fresh = reseal_value(&old, &new, &ctx, &blob).unwrap();
+        assert_eq!(&fresh[1..5], &2_u32.to_be_bytes());
+        assert_eq!(&*open_value(&new, &ctx, &fresh).unwrap(), b"secret");
+        assert!(matches!(
+            open_value(&old, &ctx, &fresh),
+            Err(StoreError::UnknownMasterKey(2))
+        ));
+        // A fresh data key and nonces: nothing but the layout is shared.
+        assert_ne!(&blob[5..49], &fresh[5..49]);
+        assert_eq!(blob.len(), fresh.len());
+    }
+
+    #[test]
+    fn reseal_refuses_a_blob_that_does_not_open() {
+        let old = MasterKey::generate(1).unwrap();
+        let new = MasterKey::generate(2).unwrap();
+        let ctx = ctx_bytes(false, 1, "X");
+        let mut blob = seal_value(&old, &ctx, b"v").unwrap();
+        let last = blob.len() - 1;
+        blob[last] ^= 1;
+        assert!(reseal_value(&old, &new, &ctx, &blob).is_err());
+        let other = ctx_bytes(false, 2, "X");
+        let good = seal_value(&old, &ctx, b"v").unwrap();
+        assert!(reseal_value(&old, &new, &other, &good).is_err());
     }
 
     #[test]

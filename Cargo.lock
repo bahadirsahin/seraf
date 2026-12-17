@@ -1763,6 +1763,7 @@ dependencies = [
  "argon2",
  "blake2",
  "getrandom 0.4.4",
+ "nix",
  "proptest",
  "rusqlite",
  "secrecy",
