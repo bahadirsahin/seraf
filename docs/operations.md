@@ -32,7 +32,7 @@ docker exec -it serafd /serafd unseal
 
 | Command | What it does |
 |---|---|
-| `docker exec serafd /serafd status` | Prints `uninitialized`, `sealed` or `unsealed`; once unsealed, it also shows the access data (state and generation), the CA (pin and expiry, or what is wrong with it) and whether the runner API listens (section 12). Exits 1 if the access data failed its check |
+| `docker exec serafd /serafd status` | Prints `uninitialized`, `sealed` or `unsealed`; once unsealed, it also shows the access data (state, generation and the time of the last change), the CA (pin and expiry, or what is wrong with it) and whether the runner API listens (section 12). Exits 1 if the access data failed its check |
 | `docker exec serafd /serafd health` | Exits 0 if the daemon answers, in any seal state. The image's health check runs this |
 | `docker exec serafd /serafd seal` | Forgets the master key; the server is sealed until the next `unseal` |
 | `docker exec -it serafd /serafd init` | First start only (see above) |
@@ -43,6 +43,9 @@ docker exec -it serafd /serafd unseal
 | `docker exec -it serafd /serafd recovery rotate` | Creates or replaces the recovery key; needs an unsealed store and the passphrase |
 | `docker exec -it serafd /serafd rekey` | Replaces the master key and re-encrypts everything under it: shows a plan, asks `Continue? Type yes:`, then the current passphrase, a new passphrase (the current one keeps it) and a new recovery key to write down. Needs an unsealed store and a terminal; there is no `--yes`. See section 7 |
 | `docker exec serafd /serafd recovery status` | Prints the recovery key's ID, `none`, `uninitialized` or `damaged` |
+| `docker exec serafd /serafd backup > FILE` | Writes a consistent copy of the database to standard output while the server runs, in any seal state except uninitialized; prints a summary on standard error. Always redirect it. Section 9 |
+| `docker exec serafd /serafd backup --dir DIR` | Writes `seraf-<UTC>-g<generation>.db` into a directory inside the container instead (a host directory you mounted); section 9 |
+| `docker run --rm -i ... restore < FILE` | Restores a backup from standard input into an empty `/data` volume, before the server starts on it. Never talks to a running server. Section 9 |
 | `docker exec serafd /serafd ca init` | Creates the internal CA of a store made before M2 (`serafd init` creates it for new stores); does nothing if there is one. Needs an unsealed store |
 | `docker exec serafd /serafd identity`, `rule`, `token`, `env`, `access` | Identities, access rules, enrollment tokens, protected environments and the integrity check of the access data: section 12 |
 | `docker exec serafd /serafd user add\|reset\|disable\|enable\|remove\|set-role\|list` | Operator accounts of the admin UI: section 13. Needs an unsealed store and a build with the `ui` feature |
@@ -62,10 +65,10 @@ Always run these as the image's own user (the default for `docker exec`). Do not
 | Code | Meaning |
 |---|---|
 | 0 | Success, including "already unsealed". For `status`: unsealed. For `recovery status`: a key is present. For `health`: the daemon answered |
-| 1 | Error or invalid state (for example `init` on an initialized store, `recovery rotate` on a sealed store, a store without a recovery key, an uninitialized store), cancelled, no terminal, bad request, the socket belongs to another user. For `var`: also not found, a conflict, an invalid or empty value, a listing that is too large. For `user`: not found, already exists, busy (try again in a few seconds). For `identity`, `rule`, `token`, `env` and `access`: not found, already exists, a stale generation or fingerprint, a failed integrity check (`status` and `access verify` too), no terminal to confirm on. For `recovery status`: the record is damaged. For `health`: the daemon did not answer in time |
-| 2 | Usage error (unknown command or option; for `var`: a missing or conflicting scope, an invalid name, or a value on the command line; for `rule`: not exactly one scope; for `token create`: a `--ttl` outside 1m to 24h; for `user`: an invalid name or role, an `--expires` outside 5m to 24h, or a build without the `ui` feature) |
+| 1 | Error or invalid state (for example `init` on an initialized store, `recovery rotate` on a sealed store, a store without a recovery key, an uninitialized store), cancelled, no terminal, bad request, the socket belongs to another user. For `var`: also not found, a conflict, an invalid or empty value, a listing that is too large. For `user`: not found, already exists, busy (try again in a few seconds). For `identity`, `rule`, `token`, `env` and `access`: not found, already exists, a stale generation or fingerprint, a failed integrity check (`status` and `access verify` too), no terminal to confirm on. For `recovery status`: the record is damaged. For `health`: the daemon did not answer in time. For `backup`: not initialized, standard output is a terminal, an unsafe or missing `--dir`, the copy failed its check, the disk is full, writing to standard output failed. For `restore`: the input is not a usable backup, it was written by a newer serafd, or the target is not empty |
+| 2 | Usage error (unknown command or option; for `restore`: standard input is a terminal; for `var`: a missing or conflicting scope, an invalid name, or a value on the command line; for `rule`: not exactly one scope; for `token create`: a `--ttl` outside 1m to 24h; for `user`: an invalid name or role, an `--expires` outside 5m to 24h, or a build without the `ui` feature) |
 | 3 | Wrong passphrase or recovery key, passphrase rejected, entries did not match (for `var set`: the two value entries), the recovery key was not confirmed, or the connection was refused for the caller's user |
-| 4 | The daemon is not running. For `status`, `var`, `identity`, `rule`, `token`, `env`, `access` and `user`: also sealed or uninitialized (unlike `recovery rotate`, which exits 1 for those states). For `recovery status`: no key, or uninitialized |
+| 4 | The daemon is not running (also for `backup`). For `status`, `var`, `identity`, `rule`, `token`, `env`, `access` and `user`: also sealed or uninitialized (unlike `recovery rotate`, which exits 1 for those states). For `recovery status`: no key, or uninitialized |
 
 A sealed server is healthy: the container stays up so that you can unseal it.
 
@@ -119,7 +122,132 @@ Unsealing and `init` use about 128 MiB of extra memory for a second or two (Argo
 
 ## 9. Backups
 
-Only one process can open the database. Until a backup command exists, stop the container before copying `/data/seraf.db`. A backup opens with the passphrase and the recovery key that were valid when it was taken. A backup holds both wrapped copies of the master key, so keep it apart from the recovery key.
+A backup is a consistent copy of the whole database, made while the server runs, in any seal state except uninitialized. It needs no passphrase, because the database is already encrypted: a sealed server can be backed up. It opens with the passphrase and the recovery key that were valid when it was taken. Restoring never migrates or changes the keys.
+
+### What a backup holds
+
+Everything in the database: the wrapped master keys (one under the passphrase, one under the recovery key), the encrypted values, CA keys and operator credentials, and the readable metadata: variable, repository and environment names, identities, rules and the audit log. The secrets are protected by the passphrase (Argon2id) or the 256-bit recovery key, so a strong passphrase matters: anyone who gets the file can guess against it offline. Keep backups apart from the recovery key sheet. If the names and the audit log are sensitive, encrypt the file on the host as well (below).
+
+A passphrase change, a recovery key rotation or a rekey made later does **not** protect older backups: they still open with the credentials that were valid when they were taken. After a leak, delete them.
+
+### Taking a backup
+
+```sh
+umask 077
+docker exec serafd /serafd backup > /srv/backups/seraf-$(date -u +%Y%m%dT%H%M%SZ).db
+```
+
+- The file goes to standard output and the summary to standard error, so the redirect holds the backup and nothing else. Always redirect: `serafd` refuses a terminal only when the command has one (`docker exec -t`). Without `-t`, `docker exec` has no way to tell, and a backup you forgot to redirect is printed to your screen as binary data.
+- Set `umask 077` first: the redirect creates the file with your umask, not with mode 0600.
+- The summary shows the schema version, the master key ID, the access generation (`verified` while the server is unsealed, `as stored` while it is sealed), the time of the last access change, the recovery key ID, the time the passphrase was set and the row counts. Keep it with the file: the generation is what you compare against after a restore (below).
+- Free space: the server writes a temporary copy next to the database (`/data/.seraf-backup-*.tmp`, about the size of the database), streams it to your command and deletes it. `/tmp` is not used. A leftover (for example after a crash) is removed at the next start of serafd, or by a backup more than an hour later; the image has no shell, so there is nothing to delete by hand.
+- While the copy is made, `status` and `health` wait for it (the control socket serves one request at a time). On a large database, schedule backups away from busy hours.
+- If the command fails, the file on the host may be partial. The message says so: delete it and run the backup again. Check the exit code: 0 done, 1 failed, 4 the server is not running.
+
+`--dir` is for operators who start the container with `docker run` themselves: `run.sh` cannot add the mount. To write into a directory inside the container instead, mount a host directory with `--mount` (not `-v`, which creates a missing source as root) and create it first, owned by the container's user:
+
+```sh
+install -d -m 0700 -o 65532 -g 65532 /srv/serafd-backups
+# start the container with: --mount type=bind,source=/srv/serafd-backups,target=/backup
+docker exec serafd /serafd backup --dir /backup
+```
+
+`--dir` must be an absolute path to an existing directory owned by the container's user with no group or other access; `serafd` never creates it. The file is named `seraf-<UTC>-g<generation>.db`, written under a temporary name, synced and then renamed, and an existing file is never replaced. On the host the files belong to uid 65532, so read them with `sudo`.
+
+### Schedule, encrypt, keep
+
+Run a backup from the host's cron or a systemd timer. Put the work in a small script, so that the quoting and the exit status are right:
+
+```sh
+#!/usr/bin/env bash
+# /usr/local/bin/serafd-backup: encrypted nightly backup of serafd.
+set -euo pipefail
+umask 077
+# Never let a terminal run this by hand and print the backup on screen.
+[ -t 1 ] && { echo 'standard output is a terminal' >&2; exit 1; }
+out="/srv/backups/seraf-$(date -u +%Y%m%dT%H%M%SZ).db.age"
+trap 'rm -f "$out.partial"' ERR
+docker exec serafd /serafd backup | age -r AGE_PUBLIC_KEY > "$out.partial"
+mv "$out.partial" "$out"
+```
+
+`pipefail` makes a failed `serafd backup` fail the script even though `age` succeeds, and the file only gets its final name when everything worked. Then a timer (or a cron line, `30 2 * * * /usr/local/bin/serafd-backup` in a user's crontab; a line in `/etc/crontab` or `/etc/cron.d` also needs a user field: `30 2 * * * root /usr/local/bin/serafd-backup`):
+
+```ini
+# /etc/systemd/system/serafd-backup.service
+[Unit]
+Description=Back up serafd
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/serafd-backup
+
+# /etc/systemd/system/serafd-backup.timer
+[Unit]
+Description=Back up serafd every night
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable it with `systemctl enable --now serafd-backup.timer`. To encrypt with `gpg` instead of `age`, pipe through `gpg -e -r KEY_ID`. Keep the private key somewhere other than the backup storage, and restore by decrypting into the restore command (below).
+
+Keep as many backups as you need and delete the rest, for example the ones older than 30 days:
+
+```sh
+find /srv/backups -name 'seraf-*.db*' -mtime +30 -delete
+```
+
+Keep at least one backup from before each upgrade (see [release.md](release.md)), and test a restore from time to time: a backup you have never restored is a guess.
+
+### Restoring
+
+A restore writes only into an **empty** `/data` volume, so it can never destroy a live database and needs no confirmation. Create a new volume, run the restore with the backup on standard input, and start the server on the new volume. The old volume stays untouched until you remove it.
+
+```sh
+docker volume create serafd-data-restored
+docker run --rm -i --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --user 65532:65532 --ulimit core=0 \
+  -v serafd-data-restored:/data "$IMAGE" restore < seraf-backup.db
+```
+
+`$IMAGE` is the image you run, the same one (or an older one, see below). For an encrypted backup, decrypt into the command: `age -d -i KEY FILE.age | docker run --rm -i ... restore`. A new named volume gets the right owner and mode; a bind mount must be created for uid 65532 with mode 0700.
+
+The restore checks the whole input before it writes anything: it must be a Seraf database, not from a newer serafd, uncorrupted, with exactly the schema serafd creates, and with readable keys. The database appears by one atomic rename, so a failure leaves nothing behind. A refusal says why and what to do:
+
+- `the backup was written by a newer serafd`: restore it with that version or newer;
+- `the backup is not usable`: it is not a Seraf backup, or it is damaged or was modified: check the file or use another one;
+- `already holds an initialized database`: restore into a new volume.
+
+It prints a summary and the next steps. Then:
+
+1. Start serafd on the new volume: `SERAF_VOLUME=serafd-data-restored bash run.sh deploy --server-name NAME`, or your own `docker run ... -v serafd-data-restored:/data`. `SERAF_VOLUME` must be set on **every** later `deploy` too: without it `run.sh` uses `serafd-data` and starts an empty server there.
+2. Unseal with the passphrase that was valid **when the backup was taken**, or with `unseal --recovery` and the recovery key whose ID the summary names. If the passphrase was changed since, the old one still works for this backup.
+3. Review the access data. A restore deliberately fails the access check once: the server unseals, the admin UI works, but the runner API stays closed and enrollment is refused until you accept the data. Run `serafd identity ls` and `serafd rule ls`, and **revoke again** whatever was revoked after the backup and remove what was added: a restore brings back identities, rules and tokens as they were then. Then `serafd access verify` and `serafd access accept --generation N --fingerprint FINGERPRINT` (section 12). If you did not run a restore and see this, someone changed the database: prefer `serafd access reset`.
+4. Remove the old volume when you are satisfied: `docker volume rm serafd-data`.
+
+The restore does not migrate the database, so a backup taken before an upgrade can be restored with the older image, and `serve` migrates it later when a newer image opens it. That is how you roll back (see [release.md](release.md)): migrations only go forward.
+
+What a restore cannot bring back: tokens, identities, rules, UI users and variable changes made after the backup, and runner certificates issued after it (those runners get `unknown-certificate` and must enroll again). The old server's audit log, if it survived, lists what was lost.
+
+### A new host
+
+Use the same command on the new host with its own new volume. The CA is part of the database, so its pin and `ca.pem` stay valid and runners still trust the server. `serve --server-name` must list the names runners use for the new host; point the DNS name at it, or enroll the runners again if they use an address. Runners enrolled or renewed after the backup enroll again.
+
+### Checking that the database is the newest one
+
+Nothing in the volume can prove that it is the latest copy: someone with access to the volume could put an older database back. `serafd status` and the unseal log line show `access: verified, generation N, last change <UTC>`. Only the **generation** is authenticated (it is covered by the access data's MACs, and it only rises). The last-change time is informational: a writer of the volume can change it, so it is not evidence. After an unexpected restart, compare the generation in `status` with the **highest** generation the server has ever logged:
+
+```sh
+docker exec serafd /serafd status
+docker logs serafd 2>&1 | grep -o 'generation [0-9]*' | awk '{print $2}' | sort -n | tail -n1
+```
+
+A lower generation in `status` than the highest logged one means the database is older than the one serafd last ran with: revoke again what was revoked since. A deliberate `serafd restore` lowers the generation on purpose, so after one you expect that difference; use it to see how much the restore lost. A container's log is lost when the container is re-created (`run.sh deploy` does that), so send the log to journald or syslog if this check matters to you. The backup summary shows the generation too, so you can tell which backup is newer.
 
 ## 10. Audit
 
@@ -227,13 +355,13 @@ docker exec serafd /serafd access accept --generation N --fingerprint FINGERPRIN
 docker exec -it serafd /serafd access reset
 ```
 
-`reset` deletes all identities, rules, protected environments, certificates and tokens, keeps the variables and the CA, and starts a new generation; every machine must enroll again. It asks first (`--yes` skips the question; without a terminal and without `--yes` it does nothing). The reset is sent for the generation that `status` showed, so a reset that races with another change is refused: run it again. A restore of a whole older database passes the check: revoke again whatever was revoked since the backup.
+`reset` deletes all identities, rules, protected environments, certificates and tokens, keeps the variables and the CA, and starts a new generation; every machine must enroll again. It asks first (`--yes` skips the question; without a terminal and without `--yes` it does nothing). The reset is sent for the generation that `status` showed, so a reset that races with another change is refused: run it again. Copying an older database file back by hand passes the check, so revoke again whatever was revoked since it was taken (section 9 shows how to compare generations). `serafd restore` is different on purpose: it clears the set MAC, so the first unseal after a restore fails the check, `verify` says the data was restored from a backup, and you review it and `accept` it before the runner API opens.
 
 ### Status
 
 `serafd status` prints the seal state and, when unsealed:
 
-- `access: empty (nothing stored yet)`, `access: verified, generation N`, or `access: failed its integrity check ...: run serafd access verify`;
+- `access: empty (nothing stored yet)`, `access: verified, generation N, last change <UTC>`, or `access: failed its integrity check ...: run serafd access verify`;
 - `ca: sha256:... (expires ...)`, or what is wrong with the CA;
 - `runner API: listening`, or `runner API: closed: <reason>`: the store is sealed, there is no CA, the CA is damaged, the access data failed its check, or the address could not be bound (see the next part).
 

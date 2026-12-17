@@ -2,12 +2,14 @@
 //!
 //! `serafd serve` runs the daemon; with `--ui` (and a build that has the `ui` feature) it also
 //! serves the admin UI on its own Unix socket (ADR 0020). `init`, `unseal`, `seal`, `status`,
-//! `health`, `passphrase`, `recovery`, `rekey`, `ca`, `var`, `identity`, `rule`, `token`, `env`,
+//! `health`, `passphrase`, `recovery`, `rekey`, `backup`, `ca`, `var`, `identity`, `rule`, `token`, `env`,
 //! `access` and `user` are clients of its control socket
-//! (see ADRs 0015 and 0016).
+//! (see ADRs 0015 and 0016). `restore` reads a backup from standard input and never talks to the
+//! daemon (ADR 0022).
 
 pub mod admin;
 pub mod api;
+pub mod backup;
 pub mod ca;
 pub mod cli;
 pub mod commands;
@@ -113,6 +115,8 @@ pub fn run(cli: &Cli) -> ExitCode {
             }
         },
         Command::Rekey(a) => commands::run_client(commands::Kind::Rekey, &a.socket),
+        Command::Backup(a) => backup::run_backup(a),
+        Command::Restore(a) => backup::run_restore(a),
         Command::Ca { command } => match command {
             CaCommand::Init(a) => commands::run_client(commands::Kind::CaInit, &a.socket),
             CaCommand::Show(a) => commands::run_client(commands::Kind::CaShow, &a.socket),

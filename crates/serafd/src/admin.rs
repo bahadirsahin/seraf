@@ -472,7 +472,7 @@ pub fn access_reset(args: &AccessResetArgs) -> u8 {
 /// The generation of the access data as `status` reports it; 0 when there is none yet.
 fn generation_of(resp: &Response) -> u64 {
     match StatusInfo::decode(&resp.body).map(|i| i.access) {
-        Ok(AccessWire::Verified(g) | AccessWire::Failed(g)) => g,
+        Ok(AccessWire::Verified { generation: g, .. } | AccessWire::Failed(g)) => g,
         _ => 0,
     }
 }

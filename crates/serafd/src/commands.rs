@@ -49,6 +49,8 @@ pub enum Kind {
     RecoveryRotate,
     /// `rekey`
     Rekey,
+    /// `backup`
+    Backup,
     /// `recovery status`
     RecoveryStatus,
     /// `ca init`
@@ -122,7 +124,9 @@ pub fn exit_code_for_response(kind: Kind, resp: &Response) -> u8 {
         | Kind::PassphraseChange
         | Kind::PassphraseReset
         | Kind::RecoveryRotate
-        | Kind::Rekey => match resp.status {
+        // `backup`: 0, 1, 3 for a refused peer, or (from the call itself) 4.
+        | Kind::Rekey
+        | Kind::Backup => match resp.status {
             Status::Ok => EXIT_OK,
             other => denied_or_error(other),
         },
@@ -169,7 +173,8 @@ pub fn run_client(kind: Kind, socket: &Path) -> u8 {
         Kind::RecoveryRotate => rotate(socket).unwrap_or_else(|code| code),
         Kind::Rekey => rekey(socket).unwrap_or_else(|code| code),
         // The `var` commands carry their own arguments: see `crate::var`.
-        Kind::VarSet | Kind::VarList | Kind::VarDelete | Kind::Access => EXIT_ERROR,
+        // `backup` carries its own arguments: see `crate::backup`.
+        Kind::VarSet | Kind::VarList | Kind::VarDelete | Kind::Access | Kind::Backup => EXIT_ERROR,
     }
 }
 
@@ -999,6 +1004,23 @@ mod tests {
         assert_eq!(exit_code_for_error(Kind::Seal, &other), 1);
     }
 
+    #[test]
+    fn backup_exits_0_1_or_4() {
+        let code = |s, st| exit_code_for_response(Kind::Backup, &resp(s, st));
+        assert_eq!(code(Status::Ok, WireState::Sealed), EXIT_OK);
+        assert_eq!(code(Status::Ok, WireState::Unsealed), EXIT_OK);
+        for status in [Status::Error, Status::InvalidState, Status::BadRequest] {
+            assert_eq!(code(status, WireState::Uninitialized), EXIT_ERROR);
+        }
+        assert_eq!(code(Status::Forbidden, WireState::Unknown), EXIT_DENIED);
+        let down = ClientError::NotRunning("x".into());
+        assert_eq!(exit_code_for_error(Kind::Backup, &down), EXIT_DOWN);
+        assert_eq!(
+            exit_code_for_error(Kind::Backup, &ClientError::TimedOut),
+            EXIT_ERROR
+        );
+    }
+
     // Test 39: `status` exits 1 when the access data failed its check.
     #[test]
     fn status_exits_1_only_for_a_failed_access_check() {
@@ -1013,7 +1035,10 @@ mod tests {
         };
         for access in [
             AccessWire::Empty,
-            AccessWire::Verified(4),
+            AccessWire::Verified {
+                generation: 4,
+                changed_at: Some(1_800_000_000),
+            },
             AccessWire::Sealed,
         ] {
             assert_eq!(

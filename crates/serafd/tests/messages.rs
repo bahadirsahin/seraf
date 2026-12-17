@@ -8,6 +8,7 @@ use clap::CommandFactory;
 use seraf_pki::PkiError;
 use seraf_store::{PassphraseError, RecoveryKeyError, RekeyBlocker, StoreError};
 use serafd::Cli;
+use serafd::backup;
 use serafd::ca::CaError;
 use serafd::control::{ClientError, ProtocolError, ServeError};
 use serafd::tty::TtyError;
@@ -101,6 +102,17 @@ fn catalogue() -> Vec<String> {
         }),
         StoreError::RekeyRefused(RekeyBlocker::RecoveryKeyReused),
         StoreError::RekeyRefused(RekeyBlocker::MasterKeyIdExhausted),
+        StoreError::BackupDirMissing("/backup".into()),
+        StoreError::BackupDirUnsafe("/backup".into()),
+        StoreError::RestoreTargetNotEmpty("/data/seraf.db".into()),
+        StoreError::BackupAccessUnverified,
+        StoreError::DataDirUnusable("/data".into()),
+        StoreError::BackupInvalid("it is not a Seraf database"),
+        StoreError::BackupTooNew {
+            found: 99,
+            supported: 4,
+        },
+        StoreError::BackupCheckFailed("integrity check".to_owned()),
     ];
     all.extend(store.iter().map(ToString::to_string));
     let client = [
@@ -150,8 +162,25 @@ fn catalogue() -> Vec<String> {
         CaError::Generate(PkiError::CaKeyMismatch),
     ];
     all.extend(ca.iter().map(ToString::to_string));
+    // `backup` and `restore` (ADR 0022).
+    let io = std::io::Error::other("x");
+    let path = std::path::Path::new("/data/.seraf-backup-0123456789abcdef.tmp");
+    all.extend([
+        backup::STDOUT_IS_TERMINAL.to_owned(),
+        backup::DIR_NOT_ABSOLUTE.to_owned(),
+        backup::STDIN_IS_TERMINAL.to_owned(),
+        backup::unexpected_staging_file(path),
+        backup::cannot_read_staging_file(path, &io),
+        backup::cannot_write_backup(&io),
+        backup::wrong_size(1, 2),
+        backup::bad_summary(&ProtocolError::BadBody),
+        backup::staging_file_left(path, &io),
+    ]);
     all
 }
+
+/// Flags of other programs that a message may name (`docker run --mount`).
+const OTHER_PROGRAMS_FLAGS: [&str; 1] = ["--mount"];
 
 /// Every flag name of the command tree.
 fn flags(cmd: &clap::Command, out: &mut Vec<String>) {
@@ -170,6 +199,7 @@ fn named_things_exist(text: &str) {
     let root = Cli::command();
     let mut known = Vec::new();
     flags(&root, &mut known);
+    known.extend(OTHER_PROGRAMS_FLAGS.map(str::to_owned));
     for (i, part) in text.split('`').enumerate() {
         if i % 2 == 0 {
             continue;
@@ -232,5 +262,35 @@ fn messages_never_end_without_the_step() {
             text.contains(": ") || text.contains("; "),
             "no separator before the step in: {text}"
         );
+    }
+}
+
+/// The next steps a restore prints name commands and flags that exist.
+#[test]
+fn the_restore_next_steps_name_real_commands() {
+    let summary = seraf_store::RestoreSummary {
+        schema_version: 4,
+        master_key_id: 1,
+        recovery_key: None,
+        passphrase_set_at: 1_800_000_000,
+        generation: Some(7),
+        access_changed_at: Some(1_800_000_100),
+        newest_audit_at: None,
+        counts: seraf_store::StoreCounts::default(),
+        bytes: 4096,
+        access_review_required: true,
+    };
+    for review in [true, false] {
+        let summary = seraf_store::RestoreSummary {
+            access_review_required: review,
+            ..summary.clone()
+        };
+        let lines = backup::restore_lines(&summary, std::path::Path::new("/data/seraf.db"));
+        let steps = lines.iter().filter(|l| l.starts_with("  ")).count();
+        assert_eq!(steps, 5, "{lines:?}");
+        for line in lines {
+            // The generation is a number in the text and a placeholder in the checker.
+            named_things_exist(&line.replace("--generation 7", "--generation GEN"));
+        }
     }
 }

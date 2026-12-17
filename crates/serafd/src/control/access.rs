@@ -598,8 +598,8 @@ fn access_accept(store: &Store, generation: u64, fingerprint: &str) -> Reply {
 }
 
 fn access_reset(store: &Store, generation: u64) -> Reply {
-    let current = match access_wire(&store.access_status()) {
-        AccessWire::Verified(g) | AccessWire::Failed(g) => g,
+    let current = match access_wire(store, &store.access_status()) {
+        AccessWire::Verified { generation: g, .. } | AccessWire::Failed(g) => g,
         AccessWire::Empty | AccessWire::Sealed => 0,
     };
     if generation != current {
@@ -630,11 +630,15 @@ fn access_reset(store: &Store, generation: u64) -> Reply {
 // Status
 // ---------------------------------------------------------------------------
 
-fn access_wire(status: &AccessStatus) -> AccessWire {
+fn access_wire(store: &Store, status: &AccessStatus) -> AccessWire {
     match status {
         AccessStatus::Sealed => AccessWire::Sealed,
         AccessStatus::Empty => AccessWire::Empty,
-        AccessStatus::Verified { generation } => AccessWire::Verified(*generation),
+        AccessStatus::Verified { generation } => AccessWire::Verified {
+            generation: *generation,
+            // The time is read from the database; a failure only leaves it out.
+            changed_at: store.access_changed_at().ok().flatten(),
+        },
         AccessStatus::Failed(report) => AccessWire::Failed(report.generation.unwrap_or(0)),
     }
 }
@@ -681,7 +685,7 @@ fn listener(
 /// It reads what the store and the CA check keep in memory and decrypts nothing.
 /// [`status`] with the state of the runner API.
 pub(crate) fn status_with(store: &Store, api: Option<&ListenerStatus>) -> Response {
-    let access = access_wire(&store.access_status());
+    let access = access_wire(store, &store.access_status());
     let ca = ca_wire(store);
     let listener = listener(store, api, access, &ca);
     let info = StatusInfo {
@@ -1437,7 +1441,13 @@ mod tests {
         init(&store);
         let info = status_info(&store);
         // The CA is the first thing in the access data.
-        assert_eq!(info.access, AccessWire::Verified(1));
+        assert!(matches!(
+            info.access,
+            AccessWire::Verified {
+                generation: 1,
+                changed_at: Some(_)
+            }
+        ));
         assert!(matches!(info.ca, CaWire::Ready { .. }));
         assert_eq!(info.listener, Listener::Closed(ListenerReason::NotStarted));
         let lines = info.lines(ca::now_secs()).join("\n");
@@ -1446,10 +1456,10 @@ mod tests {
         assert!(lines.contains("runner API:"), "{lines}");
 
         add(&store, "ci-1", false);
-        assert_eq!(
+        assert!(matches!(
             status_info(&store).access,
-            AccessWire::Verified(generation(&store))
-        );
+            AccessWire::Verified { generation: g, changed_at: Some(_) } if g == generation(&store)
+        ));
         assert!(
             status_info(&store)
                 .lines(0)
