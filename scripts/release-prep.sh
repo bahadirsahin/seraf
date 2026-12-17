@@ -3,7 +3,8 @@
 # Checks: clean tree, on main, main equals origin/main, "CI OK" is green on that commit (from the
 # ci.yml push run). Then runs release-plz on a new release/vX.Y.Z branch: `release-plz update` picks the
 # version from the Conventional Commits; with VERSION (needed for X.Y.Z-rc.N) it runs `release-plz
-# update` for the changelog and then `release-plz set-version VERSION`. Config: release-plz.toml.
+# update` for the changelog and then `release-plz set-version VERSION`. scripts/release-changelog.sh
+# merges the per-crate changelog sections. Config: release-plz.toml.
 # Commits the result and prints the push and PR commands.
 # Needs: git, gh (logged in), cargo, release-plz. Must work with macOS's bash 3.2.
 set -euo pipefail
@@ -32,15 +33,12 @@ head="$(git rev-parse HEAD)"
 repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 ci_ok "$repo" "$head" || fail "'CI OK' is not green on $head yet; wait for the CI run on main"
 
-if [ -n "$wanted" ]; then
-    git switch -c "release/v$wanted"
-    # update writes the CHANGELOG.md section; set-version then sets the exact version and renames it.
-    release-plz update
-    release-plz set-version "$wanted"
-else
-    git switch -c release/next
-    release-plz update
-fi
+if [ -n "$wanted" ]; then git switch -c "release/v$wanted"; else git switch -c release/next; fi
+# update writes one CHANGELOG.md section per crate; release-changelog.sh merges them into one.
+# With VERSION, set-version then sets the exact version and renames that section.
+release-plz update
+scripts/release-changelog.sh "$(workspace_version)"
+if [ -n "$wanted" ]; then release-plz set-version "$wanted"; fi
 cargo update --workspace
 git diff --quiet HEAD -- Cargo.toml && fail "release-plz left the workspace version unchanged; pass the version, e.g. just release-prep 0.1.0"
 version="$(workspace_version)"
