@@ -44,6 +44,7 @@ docker exec -it serafd /serafd unseal
 | `docker exec serafd /serafd recovery status` | Prints the recovery key's ID, `none`, `uninitialized` or `damaged` |
 | `docker exec serafd /serafd ca init` | Creates the internal CA of a store made before M2 (`serafd init` creates it for new stores); does nothing if there is one. Needs an unsealed store |
 | `docker exec serafd /serafd identity`, `rule`, `token`, `env`, `access` | Identities, access rules, enrollment tokens, protected environments and the integrity check of the access data: section 12 |
+| `docker exec serafd /serafd user add\|reset\|disable\|enable\|remove\|set-role\|list` | Operator accounts of the admin UI: section 13. Needs an unsealed store and a build with the `ui` feature |
 | `docker exec serafd /serafd ca show` | Prints the CA's pin (`sha256:` and 64 hex digits, the SHA-256 of its public key as `openssl` computes it) and its expiry |
 | `docker exec -it serafd /serafd var set (--global \| --repo SLUG [--env NAME]) NAME` | Sets a variable; asks for the value twice (section 11). `docker exec -i ... --stdin` reads it from standard input |
 | `docker exec serafd /serafd var ls [--global \| --repo SLUG [--env NAME]]` | Lists variables (names and metadata, never values); alias `var list` |
@@ -60,10 +61,10 @@ Always run these as the image's own user (the default for `docker exec`). Do not
 | Code | Meaning |
 |---|---|
 | 0 | Success, including "already unsealed". For `status`: unsealed. For `recovery status`: a key is present. For `health`: the daemon answered |
-| 1 | Error or invalid state (for example `init` on an initialized store, `recovery rotate` on a sealed store, a store without a recovery key, an uninitialized store), cancelled, no terminal, bad request, the socket belongs to another user. For `var`: also not found, a conflict, an invalid or empty value, a listing that is too large. For `identity`, `rule`, `token`, `env` and `access`: not found, already exists, a stale generation or fingerprint, a failed integrity check (`status` and `access verify` too), no terminal to confirm on. For `recovery status`: the record is damaged. For `health`: the daemon did not answer in time |
-| 2 | Usage error (unknown command or option; for `var`: a missing or conflicting scope, an invalid name, or a value on the command line; for `rule`: not exactly one scope; for `token create`: a `--ttl` outside 1m to 24h) |
+| 1 | Error or invalid state (for example `init` on an initialized store, `recovery rotate` on a sealed store, a store without a recovery key, an uninitialized store), cancelled, no terminal, bad request, the socket belongs to another user. For `var`: also not found, a conflict, an invalid or empty value, a listing that is too large. For `user`: not found, already exists, busy (try again in a few seconds). For `identity`, `rule`, `token`, `env` and `access`: not found, already exists, a stale generation or fingerprint, a failed integrity check (`status` and `access verify` too), no terminal to confirm on. For `recovery status`: the record is damaged. For `health`: the daemon did not answer in time |
+| 2 | Usage error (unknown command or option; for `var`: a missing or conflicting scope, an invalid name, or a value on the command line; for `rule`: not exactly one scope; for `token create`: a `--ttl` outside 1m to 24h; for `user`: an invalid name or role, an `--expires` outside 5m to 24h, or a build without the `ui` feature) |
 | 3 | Wrong passphrase or recovery key, passphrase rejected, entries did not match (for `var set`: the two value entries), the recovery key was not confirmed, or the connection was refused for the caller's user |
-| 4 | The daemon is not running. For `status`, `var`, `identity`, `rule`, `token`, `env` and `access`: also sealed or uninitialized (unlike `recovery rotate`, which exits 1 for those states). For `recovery status`: no key, or uninitialized |
+| 4 | The daemon is not running. For `status`, `var`, `identity`, `rule`, `token`, `env`, `access` and `user`: also sealed or uninitialized (unlike `recovery rotate`, which exits 1 for those states). For `recovery status`: no key, or uninitialized |
 
 A sealed server is healthy: the container stays up so that you can unseal it.
 
@@ -268,7 +269,35 @@ Every change to the access data (for example `identity.create`, `token.create`, 
 - **It listens from the start**, also while the store is sealed or not set up. Then every page says so and names the command: `docker exec -it serafd /serafd unseal`, or `docker exec -it serafd /serafd init`. Nobody can sign in while the store is sealed, because the TOTP keys need the master key.
 - **Sealing ends every session**, whether you run `serafd seal`, stop the container or restart it. After an unseal everyone signs in again.
 - **Start errors** exit 1 and print what to run on the host: the directory is missing, is not owned by serafd's user, lacks the setgid bit, has group write or has access for others (`chmod 2710 /run/serafd-ui`). If `status` works but tunnel accounts cannot connect, check the socket's group: serafd warns at start when it is its own group.
-- **Accounts.** Operators are created with `serafd user add`, which comes in a later change. Until then the sign-in page is served, but nobody can sign in.
+- **Accounts.** Operators are created and managed with `serafd user`, described below. Nobody can sign in until you have added one.
 - **Audit.** Changes made in the UI are written to the audit log with the actor `user:<name>`; commands run in the container keep the actor `container`.
 - **Stopping.** SIGTERM seals the store, ends the sessions, removes both sockets and exits 0.
 
+### Managing operators: `serafd user`
+
+```sh
+docker exec serafd /serafd user add alice --role admin       # prints the temporary password
+docker exec serafd /serafd user list
+docker exec serafd /serafd user set-role alice editor
+docker exec serafd /serafd user disable alice
+docker exec serafd /serafd user enable alice
+docker exec serafd /serafd user reset alice                  # a lost password or authenticator
+docker exec serafd /serafd user remove alice
+```
+
+| Command | What it does |
+|---|---|
+| `user add NAME --role admin\|editor\|viewer [--expires DURATION]` | Creates the account in the state `pending_setup` and shows its temporary password once. Names are a lowercase letter, then lowercase letters, digits, `.`, `_` or `-`, 32 characters at most |
+| `user reset NAME [--expires DURATION]` | Issues a new temporary password and deletes the password, the authenticator and the recovery codes. It covers a lost password and a lost authenticator |
+| `user set-role NAME ROLE` | Changes the role |
+| `user disable NAME`, `user enable NAME` | Blocks or allows sign-in |
+| `user remove NAME` | Deletes the account; alias `rm` |
+| `user list` | NAME, ROLE, STATE, DISABLED, LAST SIGN-IN and TEMP EXPIRES (UTC); alias `ls` |
+
+- **Through the daemon only.** The commands talk to the running `serafd serve` over its control socket and never open the database, because the daemon holds it and keeps the UI's sessions in memory. They do not unseal: a sealed or uninitialized store gives exit 4 and says to unseal (or init) first, then to run the command again. Work with a build that has the `ui` feature; one that has not exits 2 and names the feature. `serve` does not need `--ui` for these commands.
+- **The temporary password** is 24 characters in six groups of four. It goes to standard output, alone on its line; everything else, including the advice below, goes to standard error. It is never logged or audited and cannot be shown again: if it is lost or expires, run `user reset`. `--expires` takes `5m` to `24h` (`Ns`, `Nm` or `Nh`) and defaults to 24 hours. Capture it without a terminal log, for example `PASSWORD="$(docker exec serafd /serafd user add alice --role admin)"`, and give it to the person over a separate, secure channel.
+- **Handing over.** The person opens the UI with `seraf ui --host <tunnel account>@<host>` and signs in with the name and the temporary password. It works once: the first sign-in sets a new password, an authenticator and ten recovery codes. An account whose setup was abandoned needs `user reset`.
+- **Sessions end** with every `reset`, `set-role`, `disable` and `remove`: the user is signed out at their next request.
+- **`disable` is not enough for a compromised account.** The disabled flag is not covered by the credential encryption, so someone who can write the volume could clear it. Use `user reset` or `user remove`.
+- **Audit.** Each change is written to the audit log in its own transaction with the actor `container` and the action `user.add`, `user.reset`, `user.role`, `user.disable`, `user.enable` or `user.remove`. Only the name and, for `add` and `set-role`, the role are recorded, never a password.
+- **Errors.** An unknown name exits 1 and points to `serafd user list`; adding a name that exists exits 1 and points to `serafd user reset NAME`; a hash that is already running exits 1 and says to try again in a few seconds.
