@@ -1,5 +1,6 @@
 //! Opening the SQLite database: connection settings and forward-only migrations.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -91,7 +92,7 @@ fn schema_of(conn: &Connection) -> Result<Vec<SchemaEntry>, StoreError> {
 /// say) could make name lookups ambiguous; the value contexts bind names, but
 /// this refuses such a database outright. The comparison is exact, with no
 /// normalisation, against a fresh in-memory database.
-fn verify_schema(conn: &Connection, migrations: &[&str]) -> Result<(), StoreError> {
+pub(crate) fn verify_schema(conn: &Connection, migrations: &[&str]) -> Result<(), StoreError> {
     let mut reference = Connection::open_in_memory()?;
     migrate_with(&mut reference, migrations)?;
     if schema_of(conn)? == schema_of(&reference)? {
@@ -99,6 +100,45 @@ fn verify_schema(conn: &Connection, migrations: &[&str]) -> Result<(), StoreErro
     } else {
         Err(StoreError::SchemaMismatch)
     }
+}
+
+/// Opens an existing file read-only and immutable, with the same defensive
+/// settings as the live connection, for inspecting a file that is not trusted yet.
+pub(crate) fn open_readonly_immutable(path: &Path) -> Result<Connection, StoreError> {
+    let absolute = std::path::absolute(path)?;
+    let text = absolute
+        .to_str()
+        .ok_or(StoreError::BackupInvalid("its path is not valid UTF-8"))?;
+    let mut uri = String::from("file:");
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri.push_str("?immutable=1");
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.pragma_update(None, "cell_size_check", "ON")?;
+    conn.pragma_update(None, "trusted_schema", "OFF")?;
+    Ok(conn)
+}
+
+/// Runs `PRAGMA foreign_key_check` and returns the number of violations.
+pub(crate) fn validate_foreign(conn: &Connection) -> Result<usize, StoreError> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = stmt.query([])?;
+    let mut n = 0_usize;
+    while rows.next()?.is_some() {
+        n = n.saturating_add(1);
+    }
+    Ok(n)
 }
 
 /// Applies all pending migrations in one transaction.

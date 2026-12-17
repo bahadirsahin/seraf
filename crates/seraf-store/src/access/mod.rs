@@ -629,7 +629,15 @@ impl Store {
                         .and_then(|m| integrity::set_mac(&key, generation, &m))
                     {
                         Ok(set_mac) => {
-                            tracing::info!("access data verified, generation {generation}");
+                            let changed = snapshot::read_integrity_changed_at(conn)
+                                .ok()
+                                .flatten()
+                                .map_or_else(String::new, |t| {
+                                    format!(", last changed {} UTC", format_utc(t))
+                                });
+                            tracing::info!(
+                                "access data verified, generation {generation}{changed}"
+                            );
                             AccessState::Ready(Arc::new(AccessSnapshot {
                                 data: loaded.data,
                                 generation,
@@ -673,6 +681,16 @@ impl Store {
             .clear();
     }
 
+    /// When the access data was last changed (`access_integrity.updated_at`), Unix
+    /// seconds; `None` if nothing has been stored yet. Needs no key.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub fn access_changed_at(&self) -> Result<Option<i64>, StoreError> {
+        self.with_conn_raw(snapshot::read_integrity_changed_at)
+    }
+
     /// The state of the access data.
     pub fn access_status(&self) -> AccessStatus {
         match &*self
@@ -704,4 +722,25 @@ fn log_failure(report: &IntegrityReport) {
         },
         report.advice()
     );
+}
+
+/// Stored generation, whether it was verified (needs the key), and when it last changed.
+pub(crate) type SummaryFacts = (Option<u64>, Option<bool>, Option<i64>);
+
+/// What a backup or restore summary says about the access data of the database in
+/// `conn`: the stored generation, whether it was verified (only with the access key) and
+/// when it last changed.
+pub(crate) fn summary_facts(
+    conn: &rusqlite::Connection,
+    mk: Option<&MasterKey>,
+) -> Result<SummaryFacts, StoreError> {
+    let stored = snapshot::read_integrity(conn)?.map(|(g, _)| g);
+    let verified = match mk {
+        Some(mk) => {
+            let key = integrity::AccessKey::derive(mk)?;
+            Some(snapshot::load(conn, &key)?.report.is_ok())
+        }
+        None => None,
+    };
+    Ok((stored, verified, snapshot::read_integrity_changed_at(conn)?))
 }
