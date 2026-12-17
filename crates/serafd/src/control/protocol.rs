@@ -2708,7 +2708,7 @@ mod tests {
 
         #[test]
         fn read_request_never_panics_with_a_valid_header(
-            op in 0_u8..16,
+            op in 0_u8..=31,
             len in 0_u32..6000,
             body in proptest::collection::vec(any::<u8>(), 0..6000),
         ) {
@@ -2727,6 +2727,18 @@ mod tests {
         ) {
             let len = u32::try_from(body.len()).unwrap();
             let _ = read(&frame(VERSION, op, len, &body));
+        }
+
+        #[test]
+        fn decode_users_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
+            let _ = crate::control::decode_users(&bytes);
+        }
+
+        #[test]
+        fn temp_password_reply_decode_never_panics(
+            bytes in proptest::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let _ = crate::control::TempPasswordReply::decode(&bytes);
         }
 
         #[test]

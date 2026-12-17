@@ -25,8 +25,8 @@ use crate::admin::{render_rows, write_stdout};
 use crate::cli::UserCommand;
 use crate::commands::{EXIT_ERROR, EXIT_OK, Kind, exit_code_for_error, exit_code_for_response};
 use crate::control::{
-    ClientError, Request, Response, Status, TempPasswordReply, Timeouts, UserEntry, call_with,
-    decode_users,
+    ClientError, NO_ADMIN_LEFT, Request, Response, Status, TempPasswordReply, Timeouts, UserEntry,
+    call_with, decode_users,
 };
 use crate::serve::UI_COMPILED_IN;
 use crate::var::EXIT_USAGE;
@@ -113,6 +113,13 @@ fn message(socket: &Path, req: &Request) -> u8 {
         Ok(resp) if resp.status == Status::Ok => {
             // A closed stdout must not turn into a panic or a different exit code.
             let _ = writeln!(io::stdout(), "{}", resp.message);
+            if resp.body.as_slice() == [NO_ADMIN_LEFT] {
+                eprintln!(
+                    "serafd: warning: no enabled admin is left. The UI has no one who can manage \
+                     runners or read the audit log; to recover, run \
+                     `serafd user add NAME --role admin`"
+                );
+            }
             EXIT_OK
         }
         Ok(resp) => refused(&resp),

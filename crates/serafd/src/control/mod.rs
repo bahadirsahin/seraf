@@ -16,5 +16,6 @@ pub use protocol::{
 };
 pub use server::{ControlServer, ServeError};
 pub use users::{
-    EXPIRES_MESSAGE, TempPasswordReply, UserAdmin, UserEntry, decode_users, encode_users,
+    EXPIRES_MESSAGE, NO_ADMIN_LEFT, TempPasswordReply, UserAdmin, UserEntry, decode_users,
+    encode_users,
 };

@@ -159,13 +159,12 @@ fn refuse(err: &AuthError, name: Option<&Username>, adding: bool) -> Response {
 }
 
 fn add(admin: &UserAdmin, name: &Username, role: Role, expires_secs: u32) -> Reply {
-    let (_, temp) = admin
+    let (_, temp, expires_at) = admin
         .auth
-        .add_user(name, role, i64::from(expires_secs))
+        .add_user_expiring(name, role, i64::from(expires_secs))
         .map_err(|e| refuse(&e, Some(name), true))?;
-    let expires_at = temp_expiry(admin, name)?;
     let reply = TempPasswordReply {
-        password: Zeroizing::new(temp.to_string()),
+        password: temp.grouped(),
         expires_at,
     };
     Ok(temp_reply(
@@ -179,13 +178,12 @@ fn add(admin: &UserAdmin, name: &Username, role: Role, expires_secs: u32) -> Rep
 }
 
 fn reset(admin: &UserAdmin, name: &Username, expires_secs: u32) -> Reply {
-    let temp = admin
+    let (temp, expires_at) = admin
         .auth
-        .reset_user(name, i64::from(expires_secs))
+        .reset_user_expiring(name, i64::from(expires_secs))
         .map_err(|e| refuse(&e, Some(name), false))?;
-    let expires_at = temp_expiry(admin, name)?;
     let reply = TempPasswordReply {
-        password: Zeroizing::new(temp.to_string()),
+        password: temp.grouped(),
         expires_at,
     };
     Ok(temp_reply(
@@ -196,16 +194,6 @@ fn reset(admin: &UserAdmin, name: &Username, expires_secs: u32) -> Reply {
             format_utc(expires_at)
         ),
     ))
-}
-
-/// When the temporary password just issued stops working.
-fn temp_expiry(admin: &UserAdmin, name: &Username) -> Result<i64, Response> {
-    admin
-        .users
-        .find(name)
-        .map_err(|e| refuse(&e.into(), Some(name), false))?
-        .and_then(|u| u.temp_expires_at)
-        .ok_or_else(|| refuse(&AuthError::Internal, Some(name), false))
 }
 
 fn temp_reply(reply: &TempPasswordReply, message: String) -> Response {
@@ -236,16 +224,37 @@ fn set_disabled(admin: &UserAdmin, name: &Username, disabled: bool) -> Reply {
         .auth
         .set_disabled(name, disabled)
         .map_err(|e| refuse(&e, Some(name), false))?;
-    Ok(ok(if disabled {
-        format!(
-            "user `{name}` disabled; their sessions were ended. A disabled flag is not covered by \
+    Ok(with_admin_flag(
+        admin,
+        ok(if disabled {
+            format!(
+                "user `{name}` disabled; their sessions were ended. A disabled flag is not covered by \
              the credential encryption: if the account may be compromised, run \
              `serafd user reset {name}` or `serafd user remove {name}`"
-        )
-    } else {
-        format!("user `{name}` enabled")
-    }))
+            )
+        } else {
+            format!("user `{name}` enabled")
+        }),
+        disabled,
+    ))
 }
+
+/// Marks an answer to `remove` or `disable` with a one-byte body: 1 if no enabled admin is
+/// left, so the client can warn. The change itself is not refused.
+fn with_admin_flag(admin: &UserAdmin, response: Response, check: bool) -> Response {
+    if !check {
+        return response;
+    }
+    match admin.users.list() {
+        Ok(users) if !users.iter().any(|u| u.role == Role::Admin && !u.disabled) => {
+            response.with_body(vec![NO_ADMIN_LEFT])
+        }
+        _ => response,
+    }
+}
+
+/// The body of an answer to `remove` or `disable` after which no enabled admin exists.
+pub const NO_ADMIN_LEFT: u8 = 1;
 
 fn remove(admin: &UserAdmin, name: &Username) -> Reply {
     let existed = admin
@@ -253,9 +262,11 @@ fn remove(admin: &UserAdmin, name: &Username) -> Reply {
         .remove_user(name)
         .map_err(|e| refuse(&e, Some(name), false))?;
     if existed {
-        Ok(ok(format!(
-            "user `{name}` removed; their sessions were ended"
-        )))
+        Ok(with_admin_flag(
+            admin,
+            ok(format!("user `{name}` removed; their sessions were ended")),
+            true,
+        ))
     } else {
         Err(refuse(
             &AuthError::Storage(StorageError::NotFound),

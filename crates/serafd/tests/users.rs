@@ -650,3 +650,33 @@ fn a_daemon_without_accounts_says_so() {
     assert_eq!(r.status, Status::Error);
     assert!(r.message.contains("`ui` feature"), "{}", r.message);
 }
+
+#[test]
+fn removing_or_disabling_the_last_admin_succeeds_with_a_warning() {
+    let d = Daemon::start(true);
+    password_of(&d.user(&["add", "root1", "--role", "admin"]));
+    password_of(&d.user(&["add", "root2", "--role", "admin"]));
+    password_of(&d.user(&["add", "viewer", "--role", "viewer"]));
+    let warned = |o: &Output| err(o).contains("no enabled admin is left");
+    for args in [
+        &["disable", "root1"][..],
+        &["remove", "viewer"],
+        &["set-role", "root2", "editor"],
+    ] {
+        let r = d.user(args);
+        assert_eq!(r.status.code(), Some(0), "{args:?}");
+        assert!(!warned(&r), "{args:?}: another admin is still enabled");
+    }
+    let r = d.user(&["disable", "root2"]);
+    assert_eq!(r.status.code(), Some(0), "{}", err(&r));
+    // root2 became an editor, so root1 (disabled) was the last admin already.
+    assert!(warned(&r), "{}", err(&r));
+    assert!(
+        err(&r).contains("serafd user add NAME --role admin"),
+        "{}",
+        err(&r)
+    );
+    let r = d.user(&["remove", "root1"]);
+    assert_eq!(r.status.code(), Some(0));
+    assert!(warned(&r));
+}

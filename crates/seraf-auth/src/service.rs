@@ -1293,7 +1293,20 @@ impl Authenticator {
         role: Role,
         valid_secs: i64,
     ) -> Result<(UserId, TempPassword), AuthError> {
+        self.add_user_expiring(name, role, valid_secs)
+            .map(|(id, temp, _)| (id, temp))
+    }
+
+    /// [`Self::add_user`], also returning when the temporary password expires (Unix
+    /// seconds), the value that was stored.
+    pub fn add_user_expiring(
+        &self,
+        name: &Username,
+        role: Role,
+        valid_secs: i64,
+    ) -> Result<(UserId, TempPassword, i64), AuthError> {
         let (temp, cred) = self.temp_credential(valid_secs)?;
+        let expires_at = cred.expires_at;
         let audit = self.record(
             Actor::Container,
             action::USER_ADD,
@@ -1312,13 +1325,25 @@ impl Authenticator {
             },
             &audit,
         )?;
-        Ok((id, temp))
+        Ok((id, temp, expires_at))
     }
 
     /// Issues a new temporary password and deletes the password, TOTP key and codes.
     pub fn reset_user(&self, name: &Username, valid_secs: i64) -> Result<TempPassword, AuthError> {
+        self.reset_user_expiring(name, valid_secs)
+            .map(|(temp, _)| temp)
+    }
+
+    /// [`Self::reset_user`], also returning when the temporary password expires (Unix
+    /// seconds), the value that was stored.
+    pub fn reset_user_expiring(
+        &self,
+        name: &Username,
+        valid_secs: i64,
+    ) -> Result<(TempPassword, i64), AuthError> {
         let user = self.user_named(name)?;
         let (temp, cred) = self.temp_credential(valid_secs)?;
+        let expires_at = cred.expires_at;
         let audit = self.record(
             Actor::Container,
             action::USER_RESET,
@@ -1327,7 +1352,7 @@ impl Authenticator {
         );
         self.users.reset(user.id, &cred, &audit)?;
         self.sessions.remove_user(user.id, None)?;
-        Ok(temp)
+        Ok((temp, expires_at))
     }
 
     /// Changes a role and ends the user's sessions.
