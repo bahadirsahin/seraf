@@ -74,7 +74,7 @@ pub enum StoreError {
     )]
     CannotUnsecure,
     /// There is no such variable (a write that keeps the current value needs one).
-    #[error("no such variable")]
+    #[error("no such variable: check its name and scope, or set it with a value first")]
     VariableNotFound,
     /// The database was written by a newer version of Seraf.
     #[error(
@@ -160,6 +160,7 @@ mod tests {
             | StoreError::UnsupportedFormat(_)
             | StoreError::UnknownMasterKey(_)
             | StoreError::CannotUnsecure
+            | StoreError::VariableNotFound
             | StoreError::SchemaTooNew { .. }
             | StoreError::SchemaMismatch
             | StoreError::NotASerafDatabase
@@ -193,6 +194,7 @@ mod tests {
             StoreError::UnsupportedFormat(9),
             StoreError::UnknownMasterKey(2),
             StoreError::CannotUnsecure,
+            StoreError::VariableNotFound,
             StoreError::SchemaTooNew {
                 found: 9,
                 supported: 1,
