@@ -1,6 +1,6 @@
 # 20. Admin UI and operator authentication
 
-- Status: Accepted (amends ADR 0007)
+- Status: Accepted (amends ADR 0007); amended by [ADR 0022](0022-master-key-rotation-backup-and-restore.md)
 - Date: 2026-12-16
 
 ## Context
@@ -322,3 +322,11 @@ Every POST, successful or denied, and every sign-in attempt is audited. Page loa
 - **Audit.** Variable changes made in the UI carry the actor `user:<name>`: the store has write methods that take the actor, and a missing repository or environment is created and audited as the same actor in the same transaction. Commands in the container keep the actor `container`.
 - **Not prevented, as accepted above:** root and `docker` group members on the host, the container's own user, hostile local processes on the operator's computer, a stolen cookie until it expires, and the uid binding under a remapped user namespace.
 - **The `user` commands.** They go only through the running daemon's control socket (protocol version 5, opcodes 26 to 31; older versions are refused like earlier ones were), never to the database: `serve` holds its exclusive lock and the sessions live in its memory, which a reset, a role change, a disable or a remove must end. The daemon builds the accounts whenever the feature is compiled in, so `user add` works before `--ui` is given. The commands do not unseal: a sealed or uninitialized store gives exit 4 and the next step. Exit codes are those of `identity`: 1 not found, already exists, busy or a bad answer; 2 usage, including a build without the feature, which says so and names the `ui` feature; 3 the peer was refused; 4 the daemon is down, or the store is sealed or uninitialized. `add` and `reset` print the temporary password alone on standard output, written straight to file descriptor 1 from zeroizing memory like `token create`, and put the hand-over advice on standard error. The password travels only in the answer's body: it is not in the message, which the daemon logs, nor in the audit. Removing or disabling the last admin is not refused: an operator who locks everyone out runs `user add` again, because the commands need no sign-in.
+
+### Amendment (2026-12-17, ADR 0022)
+
+- **Rekey and accounts.** `serafd rekey` re-wraps `operator_users.password_blob` and `totp_blob` under the new master key with the same context, so passwords and TOTP keys keep working.
+- **Recovery codes.** The keyed recovery-code hashes cannot be re-keyed without the plaintext codes. Rekey deletes all `operator_recovery_codes` rows. Users who were `active` become `recovery_codes_pending`. At their next sign-in, with password and TOTP, they get a new set of ten codes (step 4 of the first sign-in).
+- **Epochs.** Rekey raises `auth_epoch` for every user who is not in `pending_setup`, so their sessions end. Users in `pending_setup` keep their temporary password, which is re-encrypted.
+- **Sign-out text.** The text shown after such a sign-out should be general, for example "your account changed", not "your password or role changed".
+- **Backups.** A restore brings back the accounts, epochs and recovery-code hashes of the backup. Sessions live only in memory, so every user signs in again. After a leak-driven rekey, run `serafd user reset NAME` for each user: old hashes and TOTP keys in a leaked copy stay compromised.

@@ -1,6 +1,6 @@
 # 15. Encrypted store: key hierarchy, sealing and database layout
 
-- Status: Accepted (amends ADR 0005); recovery key added by [ADR 0016](0016-recovery-key-for-the-encrypted-store.md); scope names updated by [ADR 0017](0017-ci-neutral-variables-scopes-and-platform-presets.md)
+- Status: Accepted (amends ADR 0005); recovery key added by [ADR 0016](0016-recovery-key-for-the-encrypted-store.md); scope names updated by [ADR 0017](0017-ci-neutral-variables-scopes-and-platform-presets.md); master-key rotation, backup and restore by [ADR 0022](0022-master-key-rotation-backup-and-restore.md)
 - Date: 2026-12-16
 
 ## Context
@@ -131,3 +131,14 @@ The minimum supported Rust version rises to 1.89, because `rusqlite` 0.41 and la
 - **Operator-credential context.** The accounts of ADR 0020 are encrypted with the value format above. Their context bytes are `lp8("operator-credential") | user id (u64, big-endian) | lp8(username) | lp8(role) | lp8(field)`, with `field` one of `password`, `temp-password` or `totp`.
 - **Recovery-code subkey.** Recovery-code hashes are keyed with a subkey of the master key, derived with the PRF above and the info string `seraf/ui-recovery-code`. The old subkey is not kept.
 - **Rotation.** A master-key rotation must re-wrap `operator_users.password_blob` and `totp_blob` under the new key. It must also regenerate the recovery codes, because a keyed hash cannot be re-keyed without the plaintext code: rotation deletes the `operator_recovery_codes` rows and sets every affected active user to the state `recovery_codes_pending`, so each gets a new set of codes at their next sign-in.
+
+### Amendment (2026-12-17, ADR 0022)
+
+[ADR 0022](0022-master-key-rotation-backup-and-restore.md) decides master-key rotation, backup and restore. It changes this ADR as follows.
+
+- **Rotation re-encrypts every value.** The sentence "rotating the master key rewraps data keys without re-encrypting values" is wrong. The associated data of a value contains `master_key_id`, so a value whose data key was only re-wrapped would fail to authenticate under the new key. `serafd rekey` opens every value with the old master key and seals it again, under a fresh data key, with the new key and its new id.
+- **Key ids increase.** Each rekey gives the new master key the next id. A row from a copy older than the rekey is refused by its id (`UnknownMasterKey`).
+- **Carry-over.** Rekey also re-wraps `operator_users.password_blob` and `totp_blob`; deletes the recovery-code hashes, which are keyed with `HKDF(mk, "seraf/ui-recovery-code")`, and sets `active` users to `recovery_codes_pending`; recomputes the MAC of every access row and the set MAC; and re-seals the CA key blobs. It does all of this in one transaction, so a crash leaves the old state.
+- **The Consequences change.** "M1 has no master-key rotation" no longer holds. After a leak of the passphrase or the recovery key together with a copy of the database, run `serafd rekey`. It protects later copies only. The CA key is not replaced; see ADR 0022, "Limits of a rekey".
+- **Online backups.** "Until a backup command exists, take backups with the container stopped" is replaced by `serafd backup`, which works while the server runs. Backups taken before a rekey still open with the old credentials.
+- **Restore never migrates.** `serafd restore` writes only into an empty volume and leaves the schema version as it is. `serve` migrates later. This also makes a restore a way back from an upgrade.
