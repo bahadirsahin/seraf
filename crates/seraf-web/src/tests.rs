@@ -1499,8 +1499,7 @@ async fn runners_page_lists_identities_for_admins() {
     );
     // The pending row has em dashes for the certificate, expiry and last seen.
     assert!(r.body.matches("&mdash;").count() >= 3);
-    // Read only: no forms, no enrollment button, no M2 tag or notice.
-    // Actions: a new token for every row, revoke except on revoked ones; no M2 tag.
+    // Actions: a new token for every row, revoke except on revoked ones.
     assert!(r.body.contains("New enrollment token"));
     assert!(
         r.body
@@ -1510,7 +1509,11 @@ async fn runners_page_lists_identities_for_admins() {
         r.body
             .contains("href=\"/runners/revoke?name=alice-laptop\"")
     );
-    assert!(!r.body.contains("M2"));
+    // The placeholder's M2 tag and notices are gone. Match them exactly: the page carries a
+    // random CSRF token, which can contain "M2" by chance.
+    assert!(!r.body.contains("<span class=\"tag\">M2</span>"));
+    assert!(!r.body.contains("Depends on M2"));
+    assert!(!r.body.contains("runner API (M2)"));
 }
 
 #[tokio::test]
