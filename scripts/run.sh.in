@@ -262,7 +262,21 @@ cmd_deploy() {
         -v "$volume:/data" \
         "$image_ref" serve "${name_args[@]}" >/dev/null
     echo "started $container from $image_ref"
-    echo "next: docker exec -it $container /serafd unseal"
+    # The next step depends on the volume: a new one needs init, an existing one unseal. Ask the
+    # daemon with `health` (same state word as `status`, but a 3 s timeout and exit 0 in every seal
+    # state); it needs a moment to start: 10 tries, each at most about 4 s.
+    local state="" _
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        state="$(docker exec "$container" /serafd health 2>/dev/null | head -n 1 || true)"
+        case "$state" in uninitialized|sealed|unsealed) break ;; esac
+        sleep 1
+    done
+    case "$state" in
+        uninitialized) echo "next: docker exec -it $container /serafd init   (a new volume: creates the keystore and the recovery key)" ;;
+        sealed) echo "next: docker exec -it $container /serafd unseal" ;;
+        unsealed) echo "serafd is unsealed" ;;
+        *) echo "next: check 'docker logs $container'; then 'docker exec -it $container /serafd init' on a new volume, or '... /serafd unseal' on an existing one" ;;
+    esac
 }
 
 cmd_install_cli() {
