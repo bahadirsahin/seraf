@@ -147,7 +147,28 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
 }
 
 /// Applies `migrations` to `conn` atomically; see [`migrate`].
+///
+/// Foreign-key enforcement is switched off for the duration, as SQLite's
+/// guide to schema changes requires: with it on, `DROP TABLE` of a rebuilt
+/// parent table runs an implicit `DELETE` that cascades to its children.
+/// The pragma cannot change inside a transaction, so it is set around it
+/// and restored afterwards, on every path. Because enforcement is off, the
+/// migrations are checked instead: if they add rows that break a foreign key,
+/// they are rolled back. Violations that were there before do not block.
 pub(crate) fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    let foreign_keys: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let result = migrate_unchecked(conn, migrations);
+    // Restore even when the migration failed; a failure here must not hide it.
+    let restored = conn.pragma_update(None, "foreign_keys", foreign_keys);
+    result?;
+    Ok(restored?)
+}
+
+/// The transactional part of [`migrate_with`]; foreign keys must already be off.
+fn migrate_unchecked(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    // Renames of a rebuilt table must not rewrite references in other tables.
+    conn.pragma_update(None, "legacy_alter_table", "OFF")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let app_id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -165,10 +186,22 @@ pub(crate) fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result
             supported: migrations.len(),
         });
     }
+    let violations_before = if applied < migrations.len() {
+        Some(validate_foreign(&tx)?)
+    } else {
+        None
+    };
     for (index, sql) in migrations.iter().enumerate().skip(applied) {
         tx.execute_batch(sql)?;
         let new_version = i64::try_from(index + 1).map_err(|_| StoreError::NotASerafDatabase)?;
         tx.pragma_update(None, "user_version", new_version)?;
+    }
+    if let Some(before) = violations_before
+        && validate_foreign(&tx)? > before
+    {
+        // Dropping `tx` rolls everything back.
+        let to = i64::try_from(migrations.len()).map_err(|_| StoreError::NotASerafDatabase)?;
+        return Err(StoreError::MigrationBrokeForeignKeys { from: version, to });
     }
     tx.commit()?;
     Ok(())
@@ -338,5 +371,108 @@ mod tests {
                 .unwrap();
             assert_eq!(n, 1, "{table}");
         }
+    }
+
+    fn foreign_keys_on(conn: &Connection) -> bool {
+        conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap()
+    }
+
+    const PARENT_AND_CHILD: &str =
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+         CREATE TABLE child (id INTEGER PRIMARY KEY,
+             parent_id INTEGER NOT NULL REFERENCES parent (id) ON DELETE CASCADE);
+         INSERT INTO parent (id, label) VALUES (1, 'a'), (2, 'b');
+         INSERT INTO child (id, parent_id) VALUES (10, 1), (11, 1), (12, 2);";
+
+    #[test]
+    fn rebuilding_a_parent_table_keeps_its_children() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate_with(&mut conn, &[PARENT_AND_CHILD]).unwrap();
+        migrate_with(
+            &mut conn,
+            &[
+                PARENT_AND_CHILD,
+                "CREATE TABLE parent_new (id INTEGER PRIMARY KEY, label TEXT NOT NULL,
+                     extra INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO parent_new (id, label) SELECT id, label FROM parent;
+                 DROP TABLE parent;
+                 ALTER TABLE parent_new RENAME TO parent;",
+            ],
+        )
+        .unwrap();
+        assert_eq!(user_version(&conn), 2);
+        let children: i64 = conn
+            .query_row("SELECT count(*) FROM child", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(children, 3);
+        // The child still points at `parent`, not at the dropped table's new name.
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name = 'child'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("REFERENCES parent (id)"), "{sql}");
+        assert_eq!(validate_foreign(&conn).unwrap(), 0);
+        assert!(foreign_keys_on(&conn));
+    }
+
+    #[test]
+    fn a_migration_that_dangles_a_reference_is_refused_and_rolled_back() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate_with(&mut conn, &[PARENT_AND_CHILD]).unwrap();
+        let err = migrate_with(
+            &mut conn,
+            &[
+                PARENT_AND_CHILD,
+                "INSERT INTO child (id, parent_id) VALUES (13, 99);",
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::MigrationBrokeForeignKeys { from: 1, to: 2 }
+        ));
+        assert_eq!(user_version(&conn), 1);
+        let children: i64 = conn
+            .query_row("SELECT count(*) FROM child", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(children, 3);
+        assert!(foreign_keys_on(&conn));
+    }
+
+    #[test]
+    fn existing_violations_do_not_block_a_migration() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, &[PARENT_AND_CHILD]).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch("INSERT INTO child (id, parent_id) VALUES (13, 99);")
+            .unwrap();
+        migrate_with(
+            &mut conn,
+            &[PARENT_AND_CHILD, "CREATE TABLE other (x INTEGER);"],
+        )
+        .unwrap();
+        assert_eq!(user_version(&conn), 2);
+        // The original setting (off) is restored too.
+        assert!(!foreign_keys_on(&conn));
+    }
+
+    #[test]
+    fn a_failing_migration_restores_foreign_keys() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate_with(&mut conn, &["THIS IS NOT SQL;"]).unwrap_err();
+        assert!(foreign_keys_on(&conn));
+    }
+
+    #[test]
+    fn foreign_keys_are_on_after_a_normal_open() {
+        let conn = open_in_memory().unwrap();
+        assert!(foreign_keys_on(&conn));
     }
 }

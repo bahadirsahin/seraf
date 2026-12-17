@@ -73,6 +73,7 @@ fn catalogue() -> Vec<String> {
             supported: 1,
         },
         StoreError::SchemaMismatch,
+        StoreError::MigrationBrokeForeignKeys { from: 4, to: 5 },
         StoreError::NotASerafDatabase,
         StoreError::DatabaseLocked,
         StoreError::Random,
