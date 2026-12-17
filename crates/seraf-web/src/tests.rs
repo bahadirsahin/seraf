@@ -2487,7 +2487,13 @@ fn seraf_css_has_no_raw_colours_or_sizes() {
     for f in ["rgb(", "rgba(", "hsl(", "hsla("] {
         assert!(!css.contains(f), "{f}");
     }
-    // A number followed by a length unit: only tokens.css may have those.
+    // A number followed by a length unit: only tokens.css may have those. A media query
+    // cannot use a token, so its prelude (up to its `{`) is the one exception.
+    let mut css = css;
+    while let Some(i) = css.find("@media") {
+        let end = css[i..].find('{').map_or(css.len(), |e| i + e);
+        css.replace_range(i..end, "");
+    }
     for unit in ["px", "em", "rem", "pt", "ch", "vw"] {
         for (i, _) in css.match_indices(unit) {
             let before = css[..i].chars().last();

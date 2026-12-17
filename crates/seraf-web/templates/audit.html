@@ -1,12 +1,12 @@
 <main id="main" class="content">
 <div class="head"><div><h1>Audit log</h1><p class="muted">Values are never logged.</p></div></div>
-<form class="filters" method="get" action="/audit">
+<details class="mfilter"><summary>Filters</summary><div class="mfilter-body"><form class="filters" method="get" action="/audit">
 <div class="field"><label for="a">Actor</label><input id="a" name="actor" type="text" value="{{ actor }}" autocomplete="off"></div>
 <div class="field"><label for="ac">Action</label><input id="ac" name="action" type="text" value="{{ action }}" autocomplete="off" placeholder="variable.set"></div>
 <div class="field"><label for="f">From (UTC)</label><input id="f" name="from" type="text" value="{{ from }}" placeholder="2026-12-01" autocomplete="off"></div>
 <div class="field"><label for="t">To (UTC)</label><input id="t" name="to" type="text" value="{{ to }}" placeholder="2026-12-16" autocomplete="off"></div>
-<button class="btn primary" type="submit">Filter</button></form>
-<div id="log">{% if rows.is_empty() %}<div class="empty"><h2>No entries</h2><p class="muted">Nothing matches these filters.</p></div>{% else %}<table><caption class="sr-only">Audit events, newest first</caption><thead><tr><th scope="col">Time (UTC)</th><th scope="col">Actor</th><th scope="col">Action</th><th scope="col">Details</th><th scope="col">Result</th></tr></thead><tbody>{% for r in rows %}<tr><td class="num">{{ r.time }}</td><td>{{ r.actor }}</td><td class="num">{{ r.action }}</td><td class="num">{{ r.detail }}</td><td>{{ r.outcome }}</td></tr>
+<button class="btn primary" type="submit">Filter</button></form></div></details>
+<div id="log">{% if rows.is_empty() %}<div class="empty"><h2>No entries</h2><p class="muted">Nothing matches these filters.</p></div>{% else %}<table role="table"><caption class="sr-only">Audit events, newest first</caption><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Time (UTC)</th><th role="columnheader" scope="col">Actor</th><th role="columnheader" scope="col">Action</th><th role="columnheader" scope="col">Details</th><th role="columnheader" scope="col">Result</th></tr></thead><tbody role="rowgroup">{% for r in rows %}<tr role="row"><td role="cell" class="num" data-label="Time (UTC)">{{ r.time }}</td><td role="cell" data-label="Actor">{{ r.actor }}</td><td role="cell" class="num title">{{ r.action }}</td><td role="cell" class="num" data-label="Details">{{ r.detail }}</td><td role="cell" data-label="Result">{{ r.outcome }}</td></tr>
 {% endfor %}</tbody></table>{% endif %}</div>
 <p class="hint">Shows the newest {{ shown }} matching entries.</p>
 </main>
