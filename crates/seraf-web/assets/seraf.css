@@ -128,3 +128,129 @@ legend{font-weight:var(--weight-semibold,600);font-size:var(--text-15);line-heig
 fieldset .check{margin-bottom:var(--space-8)}
 fieldset .field,fieldset .row{margin-left:var(--space-24)}
 #runners td.act .btn+.btn{margin-left:var(--space-8)}
+
+/* mobile header: hidden on wide screens, where the sidebar is shown */
+.mhead{display:none}
+
+/* wide screens: the collapsible filters stay open and flow as before. A browser without ::details-content shows a
+   closed "Filters" disclosure instead, which still opens with one click. */
+@media (min-width:641px){@supports selector(::details-content){
+.mfilter{display:contents}
+.mfilter>summary{display:none}
+.mfilter::details-content{display:contents;content-visibility:visible}
+.mfilter-body{display:contents}
+}}
+
+/* mobile layout: up to 640px (a media query cannot use a token, so its width is the one raw size here). Patterns from the approved mobile mockups: a header with a native disclosure menu (no script),
+   stacked 44px buttons, one-column forms, tables as summary cards, collapsible filters. */
+@media (max-width:640px){
+body{font-size:var(--text-16);line-height:var(--leading-15)}
+p{margin-bottom:var(--space-16)}
+h1{font-size:var(--text-24);line-height:var(--leading-28)}
+code,.mono{font-size:var(--text-14)}
+.hint,.small{font-size:var(--text-14);line-height:var(--leading-13)}
+.app{display:block;min-height:0}
+.sidebar{display:none}
+
+/* app header: mark and a disclosure menu */
+.mhead{position:relative;display:flex;justify-content:space-between;align-items:center;gap:var(--space-16);padding:var(--space-8) var(--space-16);background:var(--surface);border-bottom:var(--border-width) solid var(--border)}
+.mhead .brand{display:flex;align-items:center;min-height:var(--tap-min)}
+.mhead .brand img{height:var(--brand-height);width:auto;display:block}
+.menu{margin:var(--space-0)}
+.menu>summary{font-size:var(--text-16);line-height:var(--leading-15);font-weight:var(--weight-semibold);min-height:var(--tap-min);min-width:var(--tap-min);padding:var(--space-9) var(--space-16);border:var(--border-width) solid var(--border);border-radius:var(--radius-sm);list-style:none;display:flex;align-items:center}
+.menu>summary::-webkit-details-marker{display:none}
+.menu[open]>summary{background:var(--subtle)}
+.menu-panel{position:absolute;left:var(--space-0);right:var(--space-0);top:100%;z-index:var(--z-menu);background:var(--surface);border-bottom:var(--border-width) solid var(--border);padding:var(--space-8) var(--space-16) var(--space-16)}
+.menu-panel .nav{gap:var(--space-4);margin-bottom:var(--space-8)}
+.menu-panel .nav a{min-height:var(--tap-min);padding:var(--space-8);color:var(--text)}
+.menu-panel .user{font-size:var(--text-16);line-height:var(--leading-15);padding-top:var(--space-16)}
+.menu-panel .user a.account{display:flex;align-items:center;min-height:var(--tap-min);padding:var(--space-0) var(--space-8)}
+.menu-panel .user .btn{width:100%}
+
+/* content */
+main.content{padding:var(--space-24) var(--space-16) var(--space-40);max-width:none}
+.center{min-height:0;padding:var(--space-32) var(--space-16);justify-content:flex-start}
+.center .logo img{height:var(--space-40)}
+.card,.card.wide{max-width:none;padding:var(--space-24) var(--space-16)}
+.foot{max-width:none}
+.head{display:block}
+.head p{margin-top:var(--space-8)}
+.head>.btn,.head .btn.primary{width:100%;margin-top:var(--space-16)}
+.gap{margin-top:var(--space-24)}
+
+/* buttons: 44px touch targets, stacked, primary first */
+.btn{min-height:var(--tap-min);padding:var(--space-9) var(--space-16);font-size:var(--text-16);display:flex;align-items:center;justify-content:center;text-align:center}
+.btn.sm{min-height:var(--tap-min);padding:var(--space-9) var(--space-12);font-size:var(--text-16);font-weight:var(--weight-semibold);display:inline-flex}
+.actions{flex-direction:column;align-items:stretch;gap:var(--space-12);margin-top:var(--space-24)}
+.actions .btn,form>.btn.primary,.card form>.btn{width:100%}
+.btn.outline{border-color:var(--muted)}
+p>.btn,.gap>.btn{width:100%}
+
+/* forms */
+label,.label{font-size:var(--text-16);line-height:var(--leading-15)}
+legend{font-size:var(--text-16)}
+input[type=text],input[type=password],input[type=search],select,textarea{font-size:var(--text-16);line-height:var(--leading-15);min-height:var(--tap-min);padding:var(--space-9) var(--space-12)}
+input.mono{font-size:var(--text-16)}
+input.code{max-width:none}
+.row{flex-direction:column;gap:var(--space-0)}
+.row .field{width:100%;flex:none}
+.check{min-height:var(--tap-min);align-items:center;gap:var(--space-12)}
+.check input{width:var(--space-24);height:var(--space-24);margin:var(--space-0);flex:none}
+.field.check{align-items:flex-start}
+.check label{font-size:var(--text-16)}
+.inline .btn.sm{flex:none;border-color:var(--muted)}
+fieldset .field,fieldset .row{margin-left:var(--space-0)}
+.form-narrow{max-width:none}
+.notice{font-size:var(--text-16)}
+.confirm{padding:var(--space-16);max-width:none}
+
+/* first sign-in */
+.stepper{gap:var(--space-8)}
+.stepper li{font-size:var(--text-14);line-height:var(--leading-13)}
+.qr-row{flex-direction:column;align-items:center;gap:var(--space-16)}
+.qr-row>div:last-child{width:100%}
+.secret{word-spacing:var(--space-0);overflow-wrap:anywhere}
+.otpauth{overflow-wrap:anywhere}
+summary{font-size:var(--text-16);min-height:var(--tap-min);display:flex;align-items:center}
+.codes{grid-template-columns:1fr;gap:var(--space-12)}
+.codes li{overflow-wrap:anywhere}
+.token{overflow-wrap:anywhere;font-size:var(--text-14)}
+
+/* tabs */
+.tabs{gap:var(--space-0)}
+.tabs a{flex:1;text-align:center;min-height:var(--tap-min);padding:var(--space-12) var(--space-4);font-size:var(--text-16)}
+
+/* collapsible filters: the first (search) field stays visible, the rest opens with the Filters summary */
+.mfilter{border:var(--border-width) solid var(--border);border-radius:var(--radius-sm);background:var(--surface);margin:var(--space-0) var(--space-0) var(--space-16)}
+.mfilter>summary{font-weight:var(--weight-semibold);padding:var(--space-9) var(--space-16)}
+.mfilter>.mfilter-body{padding:var(--space-8) var(--space-16) var(--space-16);border-top:var(--border-width) solid var(--border)}
+.filters{display:flex;flex-direction:column;align-items:stretch;gap:var(--space-0);margin:var(--space-0) var(--space-0) var(--space-16)}
+.filters .field{min-width:0;margin:var(--space-0) var(--space-0) var(--space-16)}
+.filters .grow{order:-1}
+.filters .btn{width:100%}
+.mfilter>.mfilter-body>.filters{margin-bottom:var(--space-0)}
+
+/* tables become summary cards: the first cell is the title, the others show their data-label */
+/* block display drops table semantics in some screen readers: the templates set explicit roles */
+table,tbody,tr,td{display:block}
+thead{position:absolute;width:var(--border-width);height:var(--border-width);overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+tr{display:flex;flex-direction:column;background:var(--surface);border:var(--border-width) solid var(--border);border-radius:var(--radius-lg);padding:var(--space-16);margin-bottom:var(--space-16)}
+td{border:0;padding:var(--space-0);overflow-wrap:anywhere;min-width:0}
+td:empty,td[data-label]:empty{display:none}
+td[data-label]{display:grid;grid-template-columns:var(--label-width) 1fr;gap:var(--space-8) var(--space-12);padding:var(--space-4) var(--space-0);align-items:baseline}
+td[data-label]::before{content:attr(data-label);font-family:var(--font-sans);color:var(--muted);font-size:var(--text-14);line-height:var(--leading-15)}
+td.key,td.title{order:-1;font-size:var(--text-18);line-height:var(--leading-15);font-weight:var(--weight-semibold);margin-bottom:var(--space-12)}
+td.title{font-family:var(--font-mono);font-size:var(--text-16)}
+td.act{display:flex;flex-wrap:wrap;gap:var(--space-8);margin-top:var(--space-12);padding-top:var(--space-12);border-top:var(--border-width) solid var(--border);text-align:left;white-space:normal}
+td.act form,td form.i{display:block;flex:1 1 auto}
+td.act .btn{flex:1 1 auto;border-color:var(--muted)}
+td.act .btn.danger{border-color:var(--danger)}
+#runners td.act .btn+.btn{margin-left:var(--space-0)}
+td.num{font-size:var(--text-14)}
+td.title.num{font-size:var(--text-16)}
+
+/* pager */
+.pager{flex-direction:column;align-items:flex-start;gap:var(--space-8);font-size:var(--text-16)}
+.pager ul{flex-wrap:wrap;gap:var(--space-4) var(--space-8)}
+.pager a{display:inline-flex;align-items:center;min-height:var(--tap-min);padding:var(--space-0) var(--space-8)}
+}
