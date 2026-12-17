@@ -26,6 +26,8 @@ use super::{
     ProtectedEnvironmentInfo, RETENTION_SECS, ResetOutcome, Rule, RuleChange, RuleInfo, Standing,
     StoredTokenRecord, TokenKey, TokenRefusal, derive_token_key,
 };
+use seraf_auth::audit::Actor;
+
 use crate::audit::{self, AuditOutcome, action};
 use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
@@ -408,23 +410,25 @@ impl Store {
         self.set_state(AccessState::Failed(report, Some(Arc::clone(snap))));
     }
 
-    /// A change made by a control-socket command. The builder answers `Ok(Ok(..))` with
+    /// A change made by `actor`. The builder answers `Ok(Ok(..))` with
     /// the result, the action and the audit detail, or `Ok(Err(..))` with the result if
     /// there is nothing to write.
     fn container_change<T>(
         &self,
+        actor: &Actor,
         build: impl FnOnce(
             &mut AccessData,
             i64,
         ) -> Result<Result<(T, &'static str, String), T>, AccessError>,
     ) -> Result<T, AccessError> {
+        let actor = actor.to_string();
         self.with_unsealed_as(|mk, conn| {
             let now = wall_clock();
             self.change(mk, conn, now, |data| {
                 Ok(match build(data, now)? {
                     Ok((value, action, detail)) => Step::Change(Done {
                         value,
-                        actor: CONTAINER.to_owned(),
+                        actor: actor.clone(),
                         action,
                         outcome: AuditOutcome::Success,
                         detail,
@@ -610,11 +614,13 @@ impl Store {
     /// [`AccessError::GenerationMismatch`] if the database is at another generation,
     /// [`AccessError::InvalidFingerprint`] / [`AccessError::FingerprintMismatch`], and
     /// [`StoreError::Integrity`] if some row cannot be read at all (use `reset_access`).
-    pub fn accept_access(
+    pub fn accept_access_as(
         &self,
+        actor: &Actor,
         reviewed_generation: u64,
         fingerprint: &str,
     ) -> Result<u64, AccessError> {
+        let actor = actor.to_string();
         let reviewed_fingerprint = parse_fingerprint(fingerprint)?;
         self.with_unsealed_as(|mk, conn| {
             let key = AccessKey::derive(mk)?;
@@ -666,7 +672,7 @@ impl Store {
             write_integrity(&tx, generation, &set, now)?;
             audit::record_as(
                 &tx,
-                CONTAINER,
+                &actor,
                 action::ACCESS_ACCEPT,
                 AuditOutcome::Success,
                 &format!(
@@ -685,6 +691,19 @@ impl Store {
         })
     }
 
+    /// [`Store::accept_access_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accept_access_as`].
+    pub fn accept_access(
+        &self,
+        reviewed_generation: u64,
+        fingerprint: &str,
+    ) -> Result<u64, AccessError> {
+        self.accept_access_as(&Actor::Container, reviewed_generation, fingerprint)
+    }
+
     /// Deletes all identities, rules, protections, and certificate and token records.
     /// The variables are kept, and so are the CAs whose row check passed (with new
     /// MACs); a CA that failed its check is deleted, and the outcome says to create a
@@ -693,7 +712,8 @@ impl Store {
     /// # Errors
     ///
     /// The usual refusals while sealed, or a database error.
-    pub fn reset_access(&self) -> Result<ResetOutcome, AccessError> {
+    pub fn reset_access_as(&self, actor: &Actor) -> Result<ResetOutcome, AccessError> {
+        let actor = actor.to_string();
         self.with_unsealed_as(|mk, conn| {
             let key = AccessKey::derive(mk)?;
             let now = wall_clock();
@@ -762,7 +782,7 @@ impl Store {
             write_integrity(&tx, generation, &set, now)?;
             audit::record_as(
                 &tx,
-                CONTAINER,
+                &actor,
                 action::ACCESS_RESET,
                 AuditOutcome::Success,
                 &format!(
@@ -788,6 +808,15 @@ impl Store {
         })
     }
 
+    /// [`Store::reset_access_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::reset_access_as`].
+    pub fn reset_access(&self) -> Result<ResetOutcome, AccessError> {
+        self.reset_access_as(&Actor::Container)
+    }
+
     // ---- administration ----
 
     /// Creates an identity with no rules.
@@ -795,13 +824,14 @@ impl Store {
     /// # Errors
     ///
     /// [`AccessError::IdentityExists`] if the name is taken.
-    pub fn create_identity(
+    pub fn create_identity_as(
         &self,
+        actor: &Actor,
         name: &IdentityName,
         kind: IdentityKind,
     ) -> Result<IdentityInfo, AccessError> {
         let id = IdentityId::generate().map_err(|_| AccessError::Store(StoreError::Random))?;
-        self.container_change(|data, now| {
+        self.container_change(actor, |data, now| {
             if data.identities.values().any(|i| &i.name == name) {
                 return Err(AccessError::IdentityExists);
             }
@@ -822,6 +852,19 @@ impl Store {
                 format!("identity {name} ({kind}) id {id}"),
             )))
         })
+    }
+
+    /// [`Store::create_identity_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::create_identity_as`].
+    pub fn create_identity(
+        &self,
+        name: &IdentityName,
+        kind: IdentityKind,
+    ) -> Result<IdentityInfo, AccessError> {
+        self.create_identity_as(&Actor::Container, name, kind)
     }
 
     /// The access data to show an operator: the verified copy, or after a failed check
@@ -889,8 +932,12 @@ impl Store {
     /// # Errors
     ///
     /// [`AccessError::NoSuchIdentity`].
-    pub fn revoke_identity(&self, name: &IdentityName) -> Result<(), AccessError> {
-        self.container_change(|data, now| {
+    pub fn revoke_identity_as(
+        &self,
+        actor: &Actor,
+        name: &IdentityName,
+    ) -> Result<(), AccessError> {
+        self.container_change(actor, |data, now| {
             let id = find_identity(data, name)?.id;
             revoke_identity_in(data, id, now);
             Ok(Ok((
@@ -901,13 +948,26 @@ impl Store {
         })
     }
 
+    /// [`Store::revoke_identity_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::revoke_identity_as`].
+    pub fn revoke_identity(&self, name: &IdentityName) -> Result<(), AccessError> {
+        self.revoke_identity_as(&Actor::Container, name)
+    }
+
     /// Deletes an identity with its rules, certificates and tokens.
     ///
     /// # Errors
     ///
     /// [`AccessError::NoSuchIdentity`].
-    pub fn delete_identity(&self, name: &IdentityName) -> Result<(), AccessError> {
-        self.container_change(|data, _| {
+    pub fn delete_identity_as(
+        &self,
+        actor: &Actor,
+        name: &IdentityName,
+    ) -> Result<(), AccessError> {
+        self.container_change(actor, |data, _| {
             let id = find_identity(data, name)?.id;
             data.tokens.retain(|_, t| t.identity_id != id);
             data.certs.retain(|_, c| c.identity_id != id);
@@ -921,6 +981,15 @@ impl Store {
         })
     }
 
+    /// [`Store::delete_identity_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::delete_identity_as`].
+    pub fn delete_identity(&self, name: &IdentityName) -> Result<(), AccessError> {
+        self.delete_identity_as(&Actor::Container, name)
+    }
+
     /// Deletes an identity only if the name still belongs to `expected` and the identity has
     /// no rules and no certificates; tokens go with it. One transaction, so a rollback of a
     /// just-created identity can never remove another one or one that already has access.
@@ -929,12 +998,13 @@ impl Store {
     ///
     /// [`AccessError::NoSuchIdentity`]; [`AccessError::IdentityInUse`] if the name now maps to
     /// another identity, or the identity has a rule or a certificate (nothing is deleted).
-    pub fn delete_identity_if(
+    pub fn delete_identity_if_as(
         &self,
+        actor: &Actor,
         name: &IdentityName,
         expected: IdentityId,
     ) -> Result<(), AccessError> {
-        self.container_change(|data, _| {
+        self.container_change(actor, |data, _| {
             let id = find_identity(data, name)?.id;
             if id != expected
                 || data.rules.keys().any(|k| k.0 == id)
@@ -952,13 +1022,31 @@ impl Store {
         })
     }
 
+    /// [`Store::delete_identity_if_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::delete_identity_if_as`].
+    pub fn delete_identity_if(
+        &self,
+        name: &IdentityName,
+        expected: IdentityId,
+    ) -> Result<(), AccessError> {
+        self.delete_identity_if_as(&Actor::Container, name, expected)
+    }
+
     /// Adds a rule, or changes `allow_protected` of an existing one.
     ///
     /// # Errors
     ///
     /// [`AccessError::NoSuchIdentity`].
-    pub fn add_rule(&self, name: &IdentityName, rule: &Rule) -> Result<RuleChange, AccessError> {
-        self.container_change(|data, now| {
+    pub fn add_rule_as(
+        &self,
+        actor: &Actor,
+        name: &IdentityName,
+        rule: &Rule,
+    ) -> Result<RuleChange, AccessError> {
+        self.container_change(actor, |data, now| {
             let id = find_identity(data, name)?.id;
             let key = rule_key(id, rule);
             let change = match data.rules.get(&key) {
@@ -982,14 +1070,28 @@ impl Store {
         })
     }
 
+    /// [`Store::add_rule_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::add_rule_as`].
+    pub fn add_rule(&self, name: &IdentityName, rule: &Rule) -> Result<RuleChange, AccessError> {
+        self.add_rule_as(&Actor::Container, name, rule)
+    }
+
     /// Removes a rule (the `allow_protected` flag is not part of its identity). Returns
     /// whether it existed.
     ///
     /// # Errors
     ///
     /// [`AccessError::NoSuchIdentity`].
-    pub fn remove_rule(&self, name: &IdentityName, rule: &Rule) -> Result<bool, AccessError> {
-        self.container_change(|data, _| {
+    pub fn remove_rule_as(
+        &self,
+        actor: &Actor,
+        name: &IdentityName,
+        rule: &Rule,
+    ) -> Result<bool, AccessError> {
+        self.container_change(actor, |data, _| {
             let id = find_identity(data, name)?.id;
             if data.rules.remove(&rule_key(id, rule)).is_none() {
                 return Ok(Err(false));
@@ -1000,6 +1102,15 @@ impl Store {
                 format!("identity {name}: {rule}"),
             )))
         })
+    }
+
+    /// [`Store::remove_rule_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::remove_rule_as`].
+    pub fn remove_rule(&self, name: &IdentityName, rule: &Rule) -> Result<bool, AccessError> {
+        self.remove_rule_as(&Actor::Container, name, rule)
     }
 
     /// The rules of one identity, or of all, sorted by identity name and rule. Works
@@ -1039,13 +1150,14 @@ impl Store {
     /// # Errors
     ///
     /// The usual refusals.
-    pub fn set_environment_protected(
+    pub fn set_environment_protected_as(
         &self,
+        actor: &Actor,
         repository: &RepositorySlug,
         environment: &EnvironmentName,
         protected: bool,
     ) -> Result<bool, AccessError> {
-        self.container_change(|data, now| {
+        self.container_change(actor, |data, now| {
             let key = (repository.to_string(), environment.to_string());
             if data.protected.contains_key(&key) == protected {
                 return Ok(Err(false));
@@ -1069,6 +1181,20 @@ impl Store {
             };
             Ok(Ok((true, act, format!("{repository}/{environment}"))))
         })
+    }
+
+    /// [`Store::set_environment_protected_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::set_environment_protected_as`].
+    pub fn set_environment_protected(
+        &self,
+        repository: &RepositorySlug,
+        environment: &EnvironmentName,
+        protected: bool,
+    ) -> Result<bool, AccessError> {
+        self.set_environment_protected_as(&Actor::Container, repository, environment, protected)
     }
 
     /// The protected environments, sorted. Works after a failed integrity check too,
@@ -1107,6 +1233,27 @@ impl Store {
     ///
     /// [`AccessError::NoSuchIdentity`]; [`StoreError::Integrity`] if the kind is not the
     /// identity's or the id is taken.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_enrollment_token_as(
+        &self,
+        actor: &Actor,
+        name: &IdentityName,
+        id: [u8; 10],
+        verifier: &[u8; 32],
+        kind: IdentityKind,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<IdentityInfo, AccessError> {
+        self.put_token(
+            actor, name, None, id, verifier, kind, created_at, expires_at,
+        )
+    }
+
+    /// [`Store::put_enrollment_token_as`] as the container. Kept until the M6 API cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_enrollment_token_as`].
     pub fn put_enrollment_token(
         &self,
         name: &IdentityName,
@@ -1116,7 +1263,15 @@ impl Store {
         created_at: i64,
         expires_at: i64,
     ) -> Result<IdentityInfo, AccessError> {
-        self.put_token(name, None, id, verifier, kind, created_at, expires_at)
+        self.put_enrollment_token_as(
+            &Actor::Container,
+            name,
+            id,
+            verifier,
+            kind,
+            created_at,
+            expires_at,
+        )
     }
 
     /// As [`Store::put_enrollment_token`], for the identity `expected` only: if `name` now
@@ -1126,6 +1281,36 @@ impl Store {
     ///
     /// As [`Store::put_enrollment_token`]; [`AccessError::NoSuchIdentity`] if `name` is not
     /// `expected` any more.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_enrollment_token_for_as(
+        &self,
+        actor: &Actor,
+        name: &IdentityName,
+        expected: IdentityId,
+        id: [u8; 10],
+        verifier: &[u8; 32],
+        kind: IdentityKind,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<IdentityInfo, AccessError> {
+        self.put_token(
+            actor,
+            name,
+            Some(expected),
+            id,
+            verifier,
+            kind,
+            created_at,
+            expires_at,
+        )
+    }
+
+    /// [`Store::put_enrollment_token_for_as`] as the container. Kept until the M6 API
+    /// cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_enrollment_token_for_as`].
     #[allow(clippy::too_many_arguments)]
     pub fn put_enrollment_token_for(
         &self,
@@ -1137,9 +1322,10 @@ impl Store {
         created_at: i64,
         expires_at: i64,
     ) -> Result<IdentityInfo, AccessError> {
-        self.put_token(
+        self.put_enrollment_token_for_as(
+            &Actor::Container,
             name,
-            Some(expected),
+            expected,
             id,
             verifier,
             kind,
@@ -1151,6 +1337,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     fn put_token(
         &self,
+        actor: &Actor,
         name: &IdentityName,
         expected: Option<IdentityId>,
         id: [u8; 10],
@@ -1159,7 +1346,8 @@ impl Store {
         created_at: i64,
         expires_at: i64,
     ) -> Result<IdentityInfo, AccessError> {
-        self.container_change(|data, _| {
+        let created_by = actor.to_string();
+        self.container_change(actor, |data, _| {
             let identity = find_identity(data, name)?.clone();
             if expected.is_some_and(|e| e != identity.id) {
                 return Err(AccessError::NoSuchIdentity);
@@ -1179,7 +1367,7 @@ impl Store {
                     created_at,
                     expires_at,
                     used_at: None,
-                    created_by: CONTAINER.to_owned(),
+                    created_by,
                 },
             );
             let info = to_info(data, &identity, None, true);
