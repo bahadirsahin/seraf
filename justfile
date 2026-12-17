@@ -24,11 +24,13 @@ fmt-check:
 # Lint with clippy (warnings are errors)
 clippy:
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Run unit, integration and doc tests
 test:
     cargo nextest run --workspace --all-features --locked --no-tests=pass
     cargo test --workspace --all-features --locked --doc
+    cargo nextest run --workspace --locked --no-tests=pass
 
 # Check that the minimum supported Rust version (rust-version in Cargo.toml) still builds
 msrv:

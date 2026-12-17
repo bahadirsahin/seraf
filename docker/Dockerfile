@@ -40,7 +40,8 @@ RUN --mount=type=cache,id=serafd-cargo-registry,target=/usr/local/cargo/registry
     --mount=type=cache,id=serafd-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     cargo fetch --locked
 
-# Compile with no network. target/ is a per-arch cache mount (empty on CI and release builders),
+# Compile with no network. serafd gets the `ui` feature (ADR 0020): the admin UI's assets are
+# embedded in the binary, so nothing else is copied; the UI stays closed unless `serve --ui`. target/ is a per-arch cache mount (empty on CI and release builders),
 # so the results are copied out into /out/rootfs: the files the image gets, with final owners/modes.
 ARG SOURCE_DATE_EPOCH
 ARG TARGETARCH
@@ -48,7 +49,7 @@ RUN --network=none \
     --mount=type=cache,id=serafd-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=serafd-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=serafd-target-${TARGETARCH},target=/src/target,sharing=locked \
-    CARGO_NET_OFFLINE=true cargo auditable build --release --frozen --package serafd; \
+    CARGO_NET_OFFLINE=true cargo auditable build --release --frozen --package serafd --features ui; \
     install -d -m 0755 /out/rootfs; \
     install -m 0555 target/release/serafd /out/rootfs/serafd; \
     install -d -m 0700 -o 65532 -g 65532 /out/rootfs/data

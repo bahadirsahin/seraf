@@ -75,6 +75,10 @@ smoke() {
     out="$(docker run "${hardened[@]}" --user 65532:65532 "$image" --version)"
     [[ "$out" == "serafd $version"* ]] || fail "smoke: --version as 65532 printed '$out'"
 
+    # The ui feature is compiled in (off at runtime unless `serve --ui`).
+    out="$(docker run "${hardened[@]}" "$image" serve --help)"
+    [[ "$out" == *"--ui"* ]] || fail "smoke: 'serve --help' does not list --ui (image built without the ui feature?)"
+
     local rc=0   # no shell: docker run exits 127 when the command can't be found
     docker run --rm --network none --entrypoint /bin/sh "$image" -c true >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 127 ] || fail "smoke: expected exit 127 for /bin/sh, got $rc"
