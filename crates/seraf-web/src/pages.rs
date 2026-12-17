@@ -198,6 +198,24 @@ pub fn internal(cx: &ErrCtx) -> Response {
     )
 }
 
+/// A POST without `HX-Request`: the page's script did not send it (scripts off, or another
+/// client). Not an expired form, so it says what to do instead.
+pub fn script_needed(cx: &ErrCtx) -> Response {
+    error_response(
+        StatusCode::FORBIDDEN,
+        cx,
+        "Script needed",
+        Notice::text(
+            "This form is sent by the page's script, and this request came without it. \
+             Turn on JavaScript for this page, reload it and submit again.",
+        ),
+        Some(Link {
+            href: "/".to_owned(),
+            label: "Reload",
+        }),
+    )
+}
+
 pub fn form_expired(cx: &ErrCtx) -> Response {
     error_response(
         StatusCode::FORBIDDEN,

@@ -478,7 +478,12 @@ pub async fn post_guard(State(st): State<AppState>, req: Request, next: Next) ->
         if sess.authed.is_some() {
             audit_denied(&st, &info, sess.authed.as_ref(), reason).await;
         }
-        return pages::form_expired(&ErrCtx::new(info.htmx, sess.authed.as_ref()));
+        let cx = ErrCtx::new(info.htmx, sess.authed.as_ref());
+        return if reason == "not_htmx" {
+            pages::script_needed(&cx)
+        } else {
+            pages::form_expired(&cx)
+        };
     }
     next.run(req).await
 }

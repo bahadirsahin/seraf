@@ -143,7 +143,7 @@ A backup is a consistent copy of the whole database, made while the server runs,
 
 ### What a backup holds
 
-Everything in the database: the wrapped master keys (one under the passphrase, one under the recovery key), the encrypted values, CA keys and operator credentials, and the readable metadata: variable, repository and environment names, identities, rules and the audit log. The secrets are protected by the passphrase (Argon2id) or the 256-bit recovery key, so a strong passphrase matters: anyone who gets the file can guess against it offline. Keep backups apart from the recovery key sheet. If the names and the audit log are sensitive, encrypt the file on the host as well (below).
+Everything in the database: the wrapped master keys (one under the passphrase, one under the recovery key), the encrypted values, CA keys and operator credentials, and the readable metadata: variable, repository and environment names, identities, rules and the audit log (with runner network addresses, section 10). The secrets are protected by the passphrase (Argon2id) or the 256-bit recovery key, so a strong passphrase matters: anyone who gets the file can guess against it offline. Keep backups apart from the recovery key sheet. If the names and the audit log are sensitive, encrypt the file on the host as well (below).
 
 A passphrase change, a recovery key rotation or a rekey made later does **not** protect older backups: they still open with the credentials that were valid when they were taken. After a leak, delete them.
 
@@ -271,6 +271,8 @@ A lower generation in `status` than the highest logged one means the database is
 `init`, `unseal --recovery`, `passphrase reset`, `passphrase change` and `recovery rotate` (and failed attempts at them) are recorded in the `audit_log` table of the database and in the container log. Entries hold times, actions, outcomes and key IDs, never passphrases or keys.
 
 Variable changes are recorded too, in the same transaction as the change: `variable.set` and `variable.delete` (the detail names the scope, repository, environment and variable name, plus the version and whether it is secured), and `repository.create` and `environment.create` (written only when something was created). Values are never recorded, and neither are failed attempts, which only reach the container log. Changes to the access data are recorded as well (section 12). There is no reader before the admin UI; if you need one, copy the database and use `sqlite3`.
+
+**Network addresses and names in the log.** The runner API records the address and port a runner connected from (`peer 192.0.2.10:51234`) and the certificate serial, in `identity.enroll`, `identity.unenroll`, `certificate.renew`, `certificate.first_use`, `certificate.reuse`, `variable.read` and `access.denied`. They show which machine used an identity, which is what you need when a certificate may have been copied. The UI records the operator's name (`user:<name>`) and the local user id of the tunnel process, never a browser address. These addresses are usually build machines, not people; if a personal identity runs on a laptop, its entries hold that laptop's address, which may count as personal data where you are. seraf keeps every entry until the database is deleted: there is no retention period and no command that removes entries yet. Backups hold the log too (section 9), so keep them under the same rules.
 
 ## 11. Variables
 
