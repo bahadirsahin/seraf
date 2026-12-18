@@ -30,6 +30,7 @@ zeroize.workspace = true
 # The end-to-end test runs a real runner API server in process. `seraf-store` is a
 # dev-dependency only: the binary never links it.
 serafd.workspace = true
+seraf-auth.workspace = true
 seraf-store = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
 # For a test server that speaks only TLS 1.2.

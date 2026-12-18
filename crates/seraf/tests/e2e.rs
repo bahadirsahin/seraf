@@ -36,6 +36,7 @@ use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime}
 use seraf::client::{Headers, Target};
 use seraf::config::ServerAddr;
 use seraf::{Env, Memory, Options, RetryPolicy, run};
+use seraf_auth::audit::Actor;
 use seraf_core::{
     EnvironmentName, IdentityKind, IdentityName, RepositorySlug, SecretValue, VariableName,
 };
@@ -45,7 +46,10 @@ use seraf_pki::{
 };
 use seraf_proto::v1::EnrollRequest;
 use seraf_proto::v1::enrollment_service_client::EnrollmentServiceClient;
-use seraf_store::{KdfParams, Passphrase, Pattern, RecoveryKey, Rule, Store, Target as VarTarget};
+use seraf_store::{
+    ExpirySpec, KdfParams, LifecycleChange, Passphrase, Pattern, RecoveryKey, Rule, Store,
+    Target as VarTarget, TargetName,
+};
 use serafd::api::{ApiConfig, RunnerApi, start};
 use serafd::ca;
 use serafd::control::records::Listener;
@@ -264,6 +268,127 @@ fn seraf_with(dir: &Path, env: &Env, terminal: bool, options: &Options, args: &[
 
 fn no_env() -> Env {
     Env::default()
+}
+
+/// Gives repository `web` variables with an expiry, and one that is disabled, through the
+/// store, which is the only way to create them until the lifecycle commands exist.
+fn put_lifecycle(server: &Server) -> i64 {
+    let now = ca::now_secs();
+    let repo = server
+        .store
+        .ensure_repository(&RepositorySlug::new("web").unwrap())
+        .unwrap();
+    let target = VarTarget::Repository(repo);
+    let day = 86_400;
+    for (name, expires) in [
+        ("LATER_90D", Some(now + 90 * day)),
+        ("SOON_5D", Some(now + 5 * day)),
+        ("MID_10D", Some(now + 10 * day)),
+        ("OFF_5D", Some(now + 5 * day)),
+        ("NO_EXPIRY", None),
+    ] {
+        server
+            .store
+            .set_variable(
+                &target,
+                &VariableName::new(name).unwrap(),
+                &SecretValue::new("value".to_owned()).unwrap(),
+                false,
+            )
+            .unwrap();
+        let change = LifecycleChange {
+            enabled: (name == "OFF_5D").then_some(false),
+            expiry: expires.map_or(ExpirySpec::Keep, ExpirySpec::At),
+            ..LifecycleChange::default()
+        };
+        if !change.is_empty() {
+            server
+                .store
+                .set_variable_lifecycle_as(
+                    &Actor::Container,
+                    &TargetName::Repository(RepositorySlug::new("web").unwrap()),
+                    &VariableName::new(name).unwrap(),
+                    &change,
+                )
+                .unwrap();
+        }
+    }
+    now
+}
+
+#[test]
+fn ls_shows_expiry_and_expiring_lists_only_served_variables_soonest_first() {
+    let server = start_server();
+    let now = put_lifecycle(&server);
+    let guard = server.enroll("runner-1", &server.addr());
+    let dir = guard.path();
+    let env = no_env();
+    let names_of = |r: &Ran| -> Vec<String> {
+        String::from_utf8(r.out.clone())
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|l| l.split_whitespace().next().unwrap().to_owned())
+            .collect()
+    };
+
+    // The plain listing has the column; the disabled variable is not there.
+    let r = seraf_in(dir, &env, false, &["--repo", "web", "ls"]);
+    assert!(r.code == 0 && r.err.is_empty());
+    let table = String::from_utf8(r.out.clone()).unwrap();
+    assert!(table.lines().next().unwrap().ends_with("EXPIRES (UTC)"));
+    let names = names_of(&r);
+    assert!(
+        !names.iter().any(|n| n == "OFF_5D"),
+        "a disabled name is not listed"
+    );
+    assert!(names.iter().any(|n| n == "NO_EXPIRY"));
+
+    // Default window: 30 days.
+    let r = seraf_in(dir, &env, false, &["--repo", "web", "ls", "--expiring"]);
+    assert!(r.code == 0 && r.err.is_empty());
+    assert!(names_of(&r) == ["SOON_5D", "MID_10D"]);
+    let r = seraf_in(
+        dir,
+        &env,
+        false,
+        &["--repo", "web", "ls", "--expiring", "--within", "100"],
+    );
+    assert!(names_of(&r) == ["SOON_5D", "MID_10D", "LATER_90D"]);
+    let r = seraf_in(
+        dir,
+        &env,
+        false,
+        &["--repo", "web", "ls", "--expiring", "--within", "1"],
+    );
+    assert!(r.code == 0 && names_of(&r).is_empty());
+
+    // JSON carries Unix seconds, or null.
+    let r = seraf_in(dir, &env, false, &["--repo", "web", "ls", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&r.out).unwrap();
+    let list = json.as_array().unwrap();
+    let get = |n: &str| list.iter().find(|v| v["name"] == n).unwrap();
+    assert!(get("NO_EXPIRY")["expires_at"].is_null());
+    assert!(get("SOON_5D")["expires_at"].as_i64().unwrap() == now + 5 * 86_400);
+    let r = seraf_in(
+        dir,
+        &env,
+        false,
+        &["--repo", "web", "ls", "--json", "--expiring"],
+    );
+    let json: serde_json::Value = serde_json::from_slice(&r.out).unwrap();
+    assert!(json.as_array().unwrap().len() == 2);
+
+    // Bad windows are usage errors.
+    for bad in [
+        ["--within", "7"].as_slice(),
+        &["--expiring", "--within", "0"],
+    ] {
+        let mut args = vec!["--repo", "web", "ls"];
+        args.extend_from_slice(bad);
+        let r = seraf_in(dir, &env, false, &args);
+        assert!(r.code == 64 && r.out.is_empty());
+    }
 }
 
 // Test 68.

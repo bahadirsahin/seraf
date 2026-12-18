@@ -221,6 +221,17 @@ pub struct LsArgs {
     /// Print JSON instead of a table.
     #[arg(long)]
     pub json: bool,
+    /// List only the variables that expire within `--within` days, soonest first.
+    #[arg(long)]
+    pub expiring: bool,
+    /// With `--expiring`: the window in days, 1 to 365 (default 30).
+    #[arg(
+        long,
+        value_name = "DAYS",
+        requires = "expiring",
+        value_parser = clap::value_parser!(u32).range(1..=365)
+    )]
+    pub within: Option<u32>,
 }
 
 /// Arguments of `seraf ui`.
@@ -252,6 +263,25 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    #[test]
+    fn ls_expiring_takes_a_window_of_one_to_365_days() {
+        let Command::Ls(ls) = parse(&["ls", "--expiring"]).unwrap().command else {
+            panic!("ls");
+        };
+        assert!(ls.expiring && ls.within.is_none());
+        let Command::Ls(ls) = parse(&["ls", "--expiring", "--within", "365"])
+            .unwrap()
+            .command
+        else {
+            panic!("ls");
+        };
+        assert!(ls.within == Some(365));
+        assert!(parse(&["ls", "--within", "7"]).is_err());
+        assert!(parse(&["ls", "--expiring", "--within", "0"]).is_err());
+        assert!(parse(&["ls", "--expiring", "--within", "366"]).is_err());
+        assert!(parse(&["ls", "--expiring", "--within", "x"]).is_err());
+    }
 
     #[test]
     fn the_command_line_is_consistent() {

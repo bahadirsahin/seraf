@@ -39,18 +39,27 @@ impl Variables {
     }
 }
 
-/// What one variable adds to an answer at most beyond its name and value: the field tags
-/// and length prefixes of the message and of the list, the flags, the scope, the version
-/// and the time stamp. Names and this count toward the size limit too, so that an answer
-/// of many small variables is refused with the catalogue's error and is not a message
-/// that is too large to send.
+/// What one variable adds to a `ListVariables` answer at most beyond its name and value:
+/// the field tags and length prefixes of the message and of the list, the flags, the scope,
+/// the version and the time stamp. Names and this count toward the size limit too, so that
+/// an answer of many small variables is refused with the catalogue's error and is not a
+/// message that is too large to send.
 const PER_VARIABLE_OVERHEAD: usize = 40;
 
-/// The size that a variable counts for in the answer limit.
+/// The same for one entry of `ListVariableNames`: also the update time and the optional
+/// expiry (ADR 0024), each a tag and a varint of up to ten bytes.
+const PER_INFO_OVERHEAD: usize = 52;
+
+/// The size that a variable counts for in the answer limit of `ListVariables`.
 fn answer_bytes(name_len: usize, value_len: usize) -> usize {
     name_len
         .saturating_add(value_len)
         .saturating_add(PER_VARIABLE_OVERHEAD)
+}
+
+/// The size that a name counts for in the answer limit of `ListVariableNames`.
+fn info_bytes(name_len: usize) -> usize {
+    name_len.saturating_add(PER_INFO_OVERHEAD)
 }
 
 fn bad(field: &'static str, value: &str, rule: &'static str) -> ApiError {
@@ -225,28 +234,32 @@ impl Variables {
         let store = Arc::clone(&self.shared.store);
         let found = self
             .shared
-            .blocking(move || store.read_variable_names(&principal, &context, peer))
+            .blocking(move || store.read_variable_names_with_expiry(&principal, &context, peer))
             .await?
             .map_err(|e| ApiError::from_access(&e, "ListVariableNames", &who, Some(&shown)))?;
         let total: usize = found
             .iter()
-            .map(|v| answer_bytes(v.name.as_str().len(), 0))
+            .map(|(v, _)| info_bytes(v.name.as_str().len()))
             .sum();
         if total > MAX_VALUE_BYTES_PER_LIST {
             return Err(ApiError::TooLarge);
         }
         let mut variables: Vec<VariableInfo> = found
             .iter()
-            .map(|v| VariableInfo {
+            .map(|(v, expires_at)| VariableInfo {
                 name: v.name.as_str().to_owned(),
                 secured: v.secured,
                 scope: wire_scope(v.scope),
                 version: v.current_version,
                 updated_at: v.updated_at,
+                expires_at: *expires_at,
             })
             .collect();
         variables.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Response::new(ListVariableNamesResponse { variables }))
+        Ok(Response::new(ListVariableNamesResponse {
+            variables,
+            reports_expiry: true,
+        }))
     }
 }
 
@@ -277,17 +290,19 @@ mod tests {
             scope: i32::MAX,
             version: u32::MAX,
             updated_at: i64::MAX,
+            expires_at: Some(i64::MIN),
         };
         let names = ListVariableNamesResponse {
             variables: vec![info.clone(), info],
+            reports_expiry: true,
         };
-        assert!(names.encoded_len() <= 2 * answer_bytes(name.len(), 0));
+        assert!(names.encoded_len() <= 2 * info_bytes(name.len()));
     }
 
     #[test]
     fn names_alone_can_pass_the_limit() {
         // 30 000 variables with 128-character names and no value: 4.7 million bytes.
-        let total: usize = (0..30_000).map(|_| answer_bytes(128, 0)).sum();
+        let total: usize = (0..30_000).map(|_| info_bytes(128)).sum();
         assert!(total > MAX_VALUE_BYTES_PER_LIST);
     }
 }

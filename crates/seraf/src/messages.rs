@@ -284,6 +284,15 @@ pub fn server_too_old(server_revision: u32, needed: u32) -> Failure {
     )
 }
 
+/// `ls --expiring` against a server that does not report expiry dates.
+#[must_use]
+pub fn server_reports_no_expiry() -> Failure {
+    Failure::new(
+        exit::INCOMPATIBLE,
+        "the server does not report expiry dates: upgrade serafd to 0.3.0 or later, or run `serafd var ls --expiring` in its container",
+    )
+}
+
 /// C26: a reason this build does not know, or none: the server's message.
 #[must_use]
 pub fn unknown_reason(code: tonic::Code, server_message: &str) -> Failure {

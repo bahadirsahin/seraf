@@ -2656,3 +2656,6 @@ async fn a_ca_replace_restarts_the_cycle_and_old_runner_certificates_are_refused
     let channel = fx.channel_with(config).await.unwrap();
     assert!(answer(fx.identities(channel).get_status(GetStatusRequest {}).await) == Answer::Ok);
 }
+
+// Variable lifecycle: a withheld variable is answered as a missing one (ADR 0024).
+mod lifecycle;
