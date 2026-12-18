@@ -300,7 +300,7 @@ Variable changes are recorded too, in the same transaction as the change: `varia
 
 ## 11. Variables
 
-`var set`, `var ls` and `var rm` manage variables in the three scopes: global, one repository, or one environment of a repository. The store must be unsealed.
+`var set`, `var ls`, `var rm`, `var expire`, `var enable` and `var disable` manage variables in the three scopes: global, one repository, or one environment of a repository. The store must be unsealed.
 
 ```sh
 # Type the value (asked twice, never shown):
@@ -324,6 +324,64 @@ docker exec -it serafd /serafd var rm --repo myapp --env production DB_PASSWORD
 - **Before the prompt,** `var set` and `var rm` ask the daemon about the target, so a stopped daemon, a sealed store or a typo is reported before you type anything, and it prints what it is about to do (new or replacing version N, secured or plain).
 - **Delete temporary files** that held a value (`key.pem` above) when you are done; `shred` is not reliable on modern file systems, so prefer a `tmpfs` or a pipe.
 
+### Expiry, disable and enable (ADR 0024)
+
+A variable can have an end date, and it can be switched off without deleting its value. Both are settings of the variable, not new versions: a change adds no version.
+
+```sh
+# Set an expiry with the value (30d, 90d, 365d, never, or a UTC time):
+docker exec -it serafd /serafd var set --repo myapp --env production --expires 90d DB_PASSWORD
+# Change only the expiry, without a new value:
+docker exec serafd /serafd var expire --repo myapp --env production --in 90d DB_PASSWORD
+docker exec serafd /serafd var expire --repo myapp --env production --at 2027-03-18T14:00Z DB_PASSWORD
+docker exec serafd /serafd var expire --repo myapp --env production --never DB_PASSWORD
+# Switch off and on (no question is asked; you can undo it at once):
+docker exec serafd /serafd var disable --repo myapp --env production DB_PASSWORD
+docker exec serafd /serafd var enable --repo myapp --env production DB_PASSWORD
+```
+
+- **Time.** All times are UTC, judged by the clock of the host that runs serafd. A runner's clock is never used. `--expires` and `--at` take `30d`, `90d` or `365d` (counted from now, `--in` takes the same three), `never` (`--expires` and `--never`), or an RFC 3339 time such as `2027-03-18T14:00Z`. A new or changed expiry must be in the future and at most 10 years ahead. An expiry you do not change is kept, even if it has passed.
+- **`var expire`** needs exactly one of `--in`, `--at` or `--never`.
+- **`var set`** keeps the expiry and the on/off state of an existing variable unless you pass `--expires` or `--disabled`. `--disabled` creates a variable switched off, or switches an existing one off; to switch one on, use `var enable`.
+- **Enable on an expired variable** is allowed, but the variable stays withheld until you set a new expiry. The answer says so.
+- **While the access data fails its integrity check,** creating, deleting, enabling, disabling and changing an expiry are refused (section 12, `serafd access verify`). Updating the value of an existing variable still works.
+- **Lifecycle is protected like access data.** Someone who can only write the volume cannot re-enable a variable or extend an expiry without the runner API closing at the next check.
+
+**What runners see.** A disabled or expired variable is "not found": the same status, the same message and the same work as for a name that does not exist. It is also left out of name lists. A runner cannot tell the three apart. The name is hidden at its own scope and at every broader one (a disabled `S3_BUCKET` in `production` does not fall back to the repository or global `S3_BUCKET`). The audit log keeps the real reason as `variable.withheld`, written for names a runner asked for by name.
+
+**Reading the list.** `var ls` has two more columns, STATE and EXPIRES (UTC):
+
+```sh
+docker exec serafd /serafd var ls --repo myapp
+docker exec serafd /serafd var ls --expiring --within 14   # enabled, expiring within 14 days
+docker exec serafd /serafd var ls --expired
+docker exec serafd /serafd var ls --disabled
+```
+
+STATE is `enabled`, `expires in N days` (rounded up; `expires in 1 day` is the last 24 hours), `expired`, `disabled` or `disabled, expired`. `(unverified)` means the access data failed its check, so the state is not trusted. `--expiring`, `--expired` and `--disabled` cannot be combined. `--within` takes 1 to 3650 days and defaults to 30. `--expiring` shows only enabled variables that have not expired yet; `--expired` also shows expired ones that are disabled.
+
+**Reminders.** Choose any of 30, 14, 7, 3 and 1 days before the expiry with `--remind 30,7,1` (or `--remind none`). Reminders need an expiry. If you set a first expiry without `--remind`, you get 30, 7 and 1. Changing an expiry keeps the reminders you chose. When a reminder is due, serafd:
+- writes a line to the container log with the next step (set a new expiry or value);
+- sends a webhook message, if one is set (below);
+- writes an audit entry (`variable.reminder`, actor `system`).
+
+At the expiry time serafd sends one more notice, `variable.expired`, and writes a `variable.expired` audit entry. Things to know:
+- A reminder that was already past when the expiry was set is skipped (`reason=past`).
+- If serafd was sealed or down and several notices fell due, only the newest is sent and the older ones are skipped (`reason=missed`).
+- No reminders are sent while a variable is disabled (`reason=disabled`).
+- Nothing is checked or sent while the store is sealed. The first check after `unseal` catches up.
+- Checks run once a minute.
+
+**Status.** `serafd status` adds a line for the variables, for example:
+
+```
+variables: 3 expiring within 30 days, 1 expired, 1 disabled
+```
+
+If the system clock jumped, `status` also prints a `clock:` line that says by how many seconds and tells you to check time synchronisation on the host. The check compares the clock with a monotonic timer every minute and warns when they differ by more than 2 minutes. After an unseal, a clock more than 5 minutes behind the newest audit entry gives the same kind of warning. The line stays until the next unseal. serafd does not correct the clock: after a jump back, expired values can be served again, and after a jump forward, values are withheld early.
+
+**The runner side.** `seraf ls --expiring` is not available yet: `crates/seraf` has no expiry column or option. Use `var ls --expiring` on the server.
+
 ### The expiry webhook (ADR 0024)
 
 `serafd webhook` sends signed JSON messages (names and dates, never values) for expiry reminders and expiry notices to one URL.
@@ -331,16 +389,118 @@ docker exec -it serafd /serafd var rm --repo myapp --env production DB_PASSWORD
 ```sh
 # Type the URL at the prompt, without echo (note -it):
 docker exec -it serafd /serafd webhook set
-docker exec serafd /serafd webhook show
-docker exec serafd /serafd webhook test
 # From a script: a 0600 file on a tmpfs, read from standard input (note -i, not -it):
 docker exec -i serafd /serafd webhook set - < /dev/shm/url.txt
+
+docker exec serafd /serafd webhook show
+docker exec serafd /serafd webhook test
+docker exec serafd /serafd webhook disable
+docker exec serafd /serafd webhook enable
+docker exec serafd /serafd webhook rotate-secret
+docker exec -it serafd /serafd webhook clear
 ```
 
-- **Give the URL on standard input (`-`) or at the prompt, not as an argument.** A literal URL in a command line (an argument, or a `printf` or `echo` in front of a pipe) lands in your shell history and in the process list (`ps`), and it can carry a token. The argument form still works, and prints a reminder.
-- The first `set` creates the signing secret and prints it once, alone, on standard output (the advice goes to standard error). Put it into the receiver then; `rotate-secret` replaces it at once and prints the new one once. `show` never prints the secret or the URL's path.
-- The URL must be `https://`. `--allow-internal` (container only) allows private addresses and plain `http://`, for internal receivers only. Loopback, link-local and cloud metadata addresses are never allowed. Redirects are not followed.
-- `test` sends a `webhook.test` message now, at most once every 10 seconds, and says what the receiver answered.
+| Command | Does |
+|---|---|
+| `webhook set [-] [--allow-internal] [--quiet]` | Sets the URL. `-` reads it from standard input, one final line break is dropped; `-` refuses a terminal. With no URL, it asks at a prompt without echo and needs a terminal (`-it`). The first `set` creates the signing secret. `--quiet` leaves the advice text out of standard error |
+| `webhook show` | The host, on or off, internal targets allowed or not, the signing key id, the last delivery, and how many notices wait or were given up. Never the secret, and the URL's path and query are hidden |
+| `webhook test` | Sends a `webhook.test` message now, at most once every 10 seconds, and says what the receiver answered |
+| `webhook enable`, `webhook disable` | Switches delivery on or off. While it is off, notices that fall due are not queued |
+| `webhook rotate-secret` | Replaces the signing secret at once and prints the new one once |
+| `webhook clear [--yes]` | Deletes the URL and the secret after a question (`--yes` skips it; without a terminal and without `--yes` it does nothing). Notices that were waiting stay and are sent if you set a webhook again |
+
+- **Give the URL on standard input (`-`) or at the prompt, not as an argument.** A literal URL in a command line (an argument, or a `printf` or `echo` in front of a pipe) lands in your shell history and in the process list (`ps`), and it can carry a token. The argument form still works, and prints a reminder. A URL is at most 2048 bytes. The store must be unsealed.
+- **The signing secret** looks like `whsec_` followed by base64 text. The first `set` prints it once, alone, on standard output (the advice goes to standard error). Put it into the receiver then. `rotate-secret` replaces it **at once**: only one secret works at a time, so the old one stops working immediately and the receiver must switch to the new one. `show` and the audit log never hold the secret. If you lose it, rotate. After `serafd restore`, the URL and secret of the backup come back: rotate if the secret changed since the backup.
+- **The key id** is 8 hex characters that identify the secret. `show` and `set` print it and every message carries it, so a receiver with several secrets knows which one to use. It does not reveal the secret.
+- **Container only.** `--allow-internal` can be set only with `set` in the container; it is cleared when the URL changes in the admin UI.
+
+#### Verifying a message at the receiver
+
+Messages follow Standard Webhooks, signature version `v1`. A request looks like this:
+
+```
+POST /path HTTP/1.1
+Content-Type: application/json
+User-Agent: seraf/<release>
+webhook-id: evt_<26 characters>
+webhook-timestamp: <Unix seconds>
+webhook-signature: v1,<base64 HMAC-SHA256>
+seraf-key-id: <8 hex characters>
+```
+
+- **Signed content:** `webhook-id`, a dot, `webhook-timestamp`, a dot, and the body exactly as received: `<id>.<timestamp>.<body>`.
+- **Key:** the base64 text after `whsec_`, decoded to 32 bytes. The signature is `v1,` followed by the base64 of the HMAC-SHA256.
+- **The receiver must:**
+  - compare the signature in constant time;
+  - refuse a timestamp more than 5 minutes away from its own clock;
+  - drop a `webhook-id` it has seen already. The id is the same on every retry of one notice, and delivery is at least once, so duplicates can happen.
+- **Rotation.** `seraf-key-id` tells you which secret signed the message. Only one signature is sent.
+- Standard Webhooks libraries do all of this: pass them the secret including the `whsec_` prefix.
+
+A short check in Python (standard library only; the secret is a placeholder):
+
+```python
+import base64, hashlib, hmac, time
+
+SECRET = "whsec_REPLACE_WITH_THE_PRINTED_SECRET"
+KEY = base64.b64decode(SECRET.removeprefix("whsec_"))
+
+def verify(headers: dict, body: bytes) -> bool:
+    msg_id = headers["webhook-id"]
+    stamp = headers["webhook-timestamp"]
+    if abs(time.time() - int(stamp)) > 300:  # 5 minutes
+        return False
+    signed = msg_id.encode() + b"." + stamp.encode() + b"." + body
+    want = base64.b64encode(hmac.new(KEY, signed, hashlib.sha256).digest()).decode()
+    got = headers["webhook-signature"].removeprefix("v1,")
+    # Also check that you have not seen msg_id before.
+    return hmac.compare_digest(want, got)
+```
+
+The body is JSON with fields in a fixed order and at most 2 KiB. `type` is `variable.expiring`, `variable.expired` or `webhook.test`:
+
+```json
+{"type":"variable.expiring","timestamp":"2026-12-23T12:00:04Z","data":{"name":"DB_PASSWORD","scope":"repository","repository":"payments-service","environment":null,"expires_at":"2026-12-30T12:00:00Z","days_before":7,"due_at":"2026-12-23T12:00:00Z"}}
+```
+
+`scope` is `global`, `repository` or `environment`; `repository` and `environment` are `null` when they do not apply. `variable.expired` has no `days_before`. `webhook.test` has `"data":{}`. A message never holds a value, the secured flag, versions or the server's address.
+
+#### Address limits, redirects, timeouts and retries
+
+serafd resolves the host name at every attempt, checks every address that comes back, and connects only to those addresses. If one address is refused, nothing is sent. No proxy variable (`HTTP_PROXY` and similar) is read.
+
+- **URL rules.** `https://`, at most 2048 bytes, ASCII only, no user name or password, no `#` fragment. The host is a DNS name, or a normal IPv4 or `[IPv6]` address; forms such as `2130706433` or `0x7f.1` are refused.
+- **Always refused, even with `--allow-internal`:** loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), the cloud metadata addresses, the "this network" range `0.0.0.0/8`, multicast, documentation, benchmarking and other reserved ranges, and IPv6 site-local, 6to4 and discard ranges. An IPv4-mapped or NAT64 IPv6 address is judged by the IPv4 address inside it. **Loopback stays blocked: you cannot send a webhook to `localhost` or `127.0.0.1`.**
+- **Refused unless you pass `--allow-internal`:** `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7` and the local NAT64 range `64:ff9b:1::/48`. Every other address is public and allowed.
+- **`--allow-internal`** (container only) also allows plain `http://`, but only to internal addresses: `http://` to a public address is refused. Use it for receivers inside your network.
+- **TLS.** `https://` needs a certificate from a public CA that matches the host name (TLS 1.2 or 1.3). An internal receiver with a private CA cannot use `https://`; use `http://` with `--allow-internal`.
+- **Redirects are not followed.** Any 3xx answer is a failure, and its `Location` is not read or logged.
+- **Timeouts.** Name resolution 5 seconds. Connecting 5 seconds per address and 10 seconds in all. The TLS handshake, the request and the answer 15 seconds in all. At most 4 KiB of the answer body is read, and it is never stored or logged.
+- **Delivered** means a 2xx answer. Anything else fails.
+- **Retries.** After a failure serafd tries again after about 1 minute, 5 minutes, 30 minutes, 2 hours and 6 hours (each with 10 % jitter): six attempts over about 8.5 hours, then it gives up on that notice. A `Retry-After` header with a number of seconds replaces the wait, limited to 1 minute up to 6 hours. `webhook show` lists the notices that wait and the ones given up.
+
+**Audit row.** A delivery, or a give-up after the last attempt, writes one `webhook.delivery` row (actor `system`). Each attempt is also in the delivery history that `show` summarizes. The row detail has this form, and never holds a response body, a URL path or an address:
+
+```
+result=<delivered|failed> attempts=<N> http=<code|none> reason=<code>
+```
+
+`reason` is `none` for a delivery, or one of these fixed codes:
+
+| Code | Meaning |
+|---|---|
+| `blocked_address` | An address check refused the target; nothing was sent |
+| `dns_failed` | The host name did not resolve |
+| `connect_failed` | Nobody accepted a connection |
+| `timeout` | A timeout (above) |
+| `tls_failed` | The TLS handshake failed, for example the certificate does not verify |
+| `bad_response` | The answer was not valid HTTP, or its head was over 16 KiB |
+| `http_status` | The receiver answered with a status that is not 2xx or 3xx (`http=` has it) |
+| `redirect` | The receiver answered with a 3xx; it was not followed |
+| `url_invalid` | The stored URL no longer passes the URL rules |
+| `internal` | serafd could not build the request |
+
+A `webhook.test` is audited as well, with the outcome.
 
 ## 12. Access: identities, rules, tokens and the integrity check
 
