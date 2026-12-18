@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Back up first.** Take `docker exec serafd /serafd backup > seraf-before-upgrade.db` before you switch images (see `docs/release.md`, "Upgrading and rolling back"). This release adds database migration 0006 (variable expiry and the webhook), and migrations only go forward.
+- **Variables can expire and be disabled.** A runner gets "not found" for an expired or disabled variable. The answer is the same in every context where that name is withheld: it does not fall back to the repository or global value of the same name. A job that needs the variable fails until you set a new expiry or enable it (`serafd var expire`, `serafd var enable`; `docs/operations.md`, section 11). Existing variables are enabled and never expire. `serafd var ls --expiring` and `seraf ls --expiring` list what is due.
+- **Expiry webhook (opt-in).** Nothing is sent until you set a URL with `serafd webhook set -` (reads the URL from standard input). It is the first outbound network use of the container: allow TCP 443, or the port of the URL, out of it. Receivers verify each message as described in `docs/operations.md`, section 11. `serafd webhook set --allow-internal` is needed for an internal receiver.
+- **Control protocol v8.** The `serafd` CLI and the daemon must be the same version. This matters only inside the one container, where both come from the same image. A `serafd` v7 client is refused by a v8 daemon and the other way round. A restore or a rollback to an older image must change both.
+- **Planned CA rotation.** `serafd ca rotate` and `serafd ca activate` move to a new CA before the old one expires, without a leak and without runners enrolling again (`docs/operations.md`, section 7, "Plan a CA rollover"). **The enrollment pin changes at activation.** Update provisioning and any script that hard-codes the pin. Unused enrollment tokens are kept: give their holders the new pin. After a leak, still run `serafd rekey`, then `serafd ca replace`.
+- **Fixed audit detail formats.** `variable.enable`, `variable.disable`, `variable.reminder`, `variable.expired` and `webhook.delivery` now have machine-readable details that tools may parse (`docs/adr/0024-variable-expiry-disable-and-notifications.md`, "Audit" and its 2026-12-18 amendment). The other new entries are text for people and may change.
+
 ## [0.2.0](https://github.com/bahadirsahin/seraf/releases/tag/v0.2.0) - 2026-12-18
 
 ### Upgrade notes

@@ -413,3 +413,10 @@ JSON and shell output are written by hand into zeroizing buffers.
 - 2026-12-17: the TLS handshake timeout is 5 seconds, not the 10 seconds under "Limits". The code has always used 5 (`handshake_timeout` in `crates/serafd/src/api/mod.rs`), and a shorter time leaves less for a client that opens connections and does nothing. The 30 second request timeout is unchanged.
 
 - 2026-12-18 ([ADR 0024](0024-variable-expiry-disable-and-notifications.md)): variable lifecycle. `variable_lifecycle` is table 7 of the row and set MACs. A disabled or expired definition hides its name at its own and every broader scope, and answers "not found" like a missing name. `access reset` keeps lifecycle rows that pass and disables the ones that fail. `VariableInfo.expires_at` and `reports_expiry` are added, and `seraf ls --expiring` uses them.
+
+- 2026-12-18 (ADR 0023): the CA rollover.
+  - **Trust.** The server accepts a client certificate from the active CA or from a retired CA, only together with a certificate record that names that CA, and the issuer must match the record. A next CA is not trusted for client certificates, because it has signed nothing. This narrows "active or next" to "active or retired".
+  - **The bundle.** `Enroll` and `Renew` return the active and the next CA. A retired CA is never in the bundle, so runners drop it at their first renewal after activation. `seraf` keeps `ca.pem` only if the new bundle keeps at least one CA that it already trusts.
+  - **Records.** A new certificate record names the active CA. A request in flight across activation fails its transaction, and the client renews again at its next run.
+  - **`pending`** also covers identities that must enroll again after `serafd ca replace`.
+  - **Listener.** Every change of the CAs restarts the runner API cycle: open connections end, and clients retry.

@@ -194,3 +194,10 @@ The CLI verifies the server's chain, the server name and the pin before it sends
 - Binaries are about 1.4 MB larger. The backend has been built and tested on aarch64 only so far; x86_64 is not proven yet.
 - `rcgen`'s defaults must never be used for issuance. The explicit settings in `seraf-pki` are the single place where certificate contents are decided.
 - The identity types live in `seraf-pki` for now and may move to `seraf-core` later.
+
+## Amendments
+
+### 2026-12-18
+
+- **More than one CA (ADR 0023).** The server can hold up to three CAs: one active, one next and one retired. Only the active CA signs. A next CA is created by `serafd ca rotate` and becomes active with `serafd ca activate`. A retired CA no longer signs, its key is destroyed, and it is trusted only for the certificates it issued, until they end. It is deleted after their records are pruned.
+- **The enrollment pin changes.** The pin that `token create` prints is the pin of the active CA. It changes at activation and at `ca replace`. Scripts that hard-code a pin must be updated. Unused enrollment tokens are kept at activation, and deleted by a replace.
