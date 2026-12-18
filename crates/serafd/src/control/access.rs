@@ -554,9 +554,48 @@ fn report_text(report: &IntegrityReport) -> String {
     out
 }
 
+/// The CA rows with their pins, so that a restored backup from before a replace can be
+/// recognised by its old pin (ADR 0023, section 5). The certificates are read, never a key.
+/// While the check fails the rows cannot be trusted or read, and the text says so.
+fn ca_rows_text(store: &Store, verified: bool) -> String {
+    let mut out = String::new();
+    if !verified {
+        let _ = writeln!(
+            out,
+            "CAs: not listed while the check fails: after `serafd access accept` or `serafd access reset`, run `serafd access verify` again to see each CA with its pin"
+        );
+        return out;
+    }
+    match ca::list(store, ca::now_secs()) {
+        Ok(cas) if cas.is_empty() => {
+            let _ = writeln!(out, "CAs: none");
+        }
+        Ok(cas) => {
+            let _ = writeln!(out, "CAs:");
+            for c in cas {
+                let _ = writeln!(out, "  ca {} {} {}", c.ca_id, ca_state_word(c.state), c.pin);
+            }
+        }
+        Err(_) => {
+            let _ = writeln!(out, "CAs: not listed: run `serafd ca show`");
+        }
+    }
+    out
+}
+
+fn ca_state_word(state: seraf_store::CaState) -> &'static str {
+    match state {
+        seraf_store::CaState::Active => "active",
+        seraf_store::CaState::Next => "next",
+        seraf_store::CaState::Retired => "retired",
+    }
+}
+
 fn access_verify(store: &Store) -> Reply {
     let report = store.verify_access().map_err(|e| refuse_store(store, e))?;
-    let body = report_text(&report).into_bytes();
+    let mut text = report_text(&report);
+    text.push_str(&ca_rows_text(store, report.is_ok()));
+    let body = text.into_bytes();
     if report.is_ok() {
         let message = match report.generation {
             Some(g) => format!("access data verified: generation {g}"),
@@ -693,7 +732,11 @@ pub(crate) fn status_with(store: &Store, api: Option<&ListenerStatus>) -> Respon
     let listener = listener(store, api, access, &ca);
     // The list of CAs is read from the stored certificates; no key is decrypted.
     let cas = if store.state() == SealState::Unsealed {
-        ca::list(store).unwrap_or_default()
+        ca::list(store, ca::now_secs()).unwrap_or_else(|e| {
+            // Not an empty list: `status` then shows no CA lines, and the log says why.
+            error!("cannot list the CAs: {e}");
+            Vec::new()
+        })
     } else {
         Vec::new()
     };
@@ -1469,7 +1512,7 @@ mod tests {
         assert_eq!(info.listener, Listener::Closed(ListenerReason::NotStarted));
         let lines = info.lines(ca::now_secs()).join("\n");
         assert!(lines.contains("access:"), "{lines}");
-        assert!(lines.contains("ca: sha256:"), "{lines}");
+        assert!(lines.contains("ca: active   ca 1 sha256:"), "{lines}");
         assert!(lines.contains("runner API:"), "{lines}");
 
         add(&store, "ci-1", false);
@@ -1546,6 +1589,8 @@ mod tests {
         add(&store, "ci-1", false);
         let good = send_ok(&store, Request::AccessVerify);
         let text = String::from_utf8(good.body.to_vec()).unwrap();
+        // Each CA row is listed with its pin, so a restored backup can be recognised.
+        assert!(text.contains("CAs:\n  ca 1 active sha256:"), "{text}");
         assert!(
             good.message
                 .contains(&format!("generation {}", generation(&store)))
@@ -1557,6 +1602,12 @@ mod tests {
         let broken = tampered(dir.path());
         let bad = send(&broken, Request::AccessVerify);
         assert_eq!(bad.status, Status::AccessFailed);
+        // While the check fails the CA rows are not read, and the text says so.
+        let bad_text = String::from_utf8(bad.body.to_vec()).unwrap();
+        assert!(
+            bad_text.contains("CAs: not listed while the check fails"),
+            "{bad_text}"
+        );
         assert!(
             bad.message.contains("serafd access accept"),
             "unexpected response message"

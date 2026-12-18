@@ -483,8 +483,9 @@ async fn one_source_gets_three_enrolls_a_minute_and_cannot_drain_the_total() {
     // Calls that a source's limit refuses do not use up the total of 10 a minute: the
     // service is called directly, with the peer addresses of five sources.
     let shared = Arc::new(
-        super::super::Shared::new(Arc::clone(&fx.store), None)
-            .with_ca(Arc::new(crate::api::pki::load(&fx.store).unwrap())),
+        super::super::Shared::new(Arc::clone(&fx.store), None).with_ca(Arc::new(
+            crate::api::pki::load(&fx.store, crate::ca::now_secs()).unwrap(),
+        )),
     );
     let service = super::super::enrollment::Enrollment::new(shared);
     let call = |source: &str| {

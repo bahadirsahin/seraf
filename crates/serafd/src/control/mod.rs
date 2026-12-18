@@ -2,6 +2,7 @@
 
 mod access;
 mod ca_replace;
+mod ca_rollover;
 pub mod cas;
 pub mod client;
 pub mod peer;

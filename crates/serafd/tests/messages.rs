@@ -6,7 +6,9 @@
 
 use clap::CommandFactory;
 use seraf_pki::PkiError;
-use seraf_store::{PassphraseError, RecoveryKeyError, RekeyBlocker, StoreError};
+use seraf_store::{
+    AccessError, CaInvariant, PassphraseError, RecoveryKeyError, RekeyBlocker, StoreError,
+};
 use serafd::Cli;
 use serafd::backup;
 use serafd::ca::CaError;
@@ -192,6 +194,38 @@ fn catalogue() -> Vec<String> {
     );
     all.push(texts::too_many_rows(40));
     all.push(commands::ca_replace_unknown_outcome(Some("sha256:0123")));
+    // `ca rotate` and `ca activate` (ADR 0023, section 5): every row of the table.
+    for command in ["rotate", "activate"] {
+        all.extend([
+            texts::sealed(command),
+            texts::not_initialized(command),
+            texts::access_failed(command),
+            texts::plan_changed(command),
+            texts::failed(command),
+            texts::damaged(command),
+            texts::not_confirmed(command),
+        ]);
+    }
+    all.push(texts::CANNOT_GENERATE_NEXT.to_owned());
+    all.push(texts::not_ready(2, Some(1_999_000_000)));
+    all.push(texts::not_ready(1, None));
+    all.push(texts::rotate_unknown_outcome(2, &[pin("ab")]));
+    all.push(texts::activate_unknown_outcome(2, &pin("cd")));
+    for e in [
+        AccessError::NoCa,
+        AccessError::CaRolloverInProgress,
+        AccessError::CaRetiredPresent {
+            delete_after: Some(1_999_000_000),
+        },
+        AccessError::CaRetiredPresent { delete_after: None },
+        AccessError::CaNoNext,
+        AccessError::CaSetDamaged(CaInvariant::NoActive),
+        AccessError::CaSetDamaged(CaInvariant::KeyUnreadable),
+    ] {
+        all.push(e.to_string());
+    }
+    // `ca init` with CA rows but no active one says to replace.
+    all.push(CaError::Access(AccessError::CaSetDamaged(CaInvariant::NoActive)).to_string());
     // The variable lifecycle commands (ADR 0024).
     all.extend(lifecycle_messages());
     // The webhook (ADR 0024).
@@ -464,14 +498,10 @@ fn the_ca_replace_plan_and_outcome_name_real_commands() {
         state,
         pin: pin("ab"),
         not_after: 2_100_000_000,
+        detail: serafd::control::cas::CaDetail::None,
     };
     for (identities, tokens) in [(0_u32, 0_u32), (3, 2), (300, 250)] {
         let plan = CaPlanRecord {
-            cas: vec![
-                entry(1, seraf_store::CaState::Retired),
-                entry(2, seraf_store::CaState::Active),
-                entry(3, seraf_store::CaState::Next),
-            ],
             next_ca_id: 4,
             identities_count: identities,
             identities: (0..identities.min(200))
@@ -480,7 +510,14 @@ fn the_ca_replace_plan_and_outcome_name_real_commands() {
             unused_tokens: tokens,
             token_identities: (0..tokens.min(200)).map(|i| format!("ci-{i}")).collect(),
             certificates: 12,
-            generation: 9,
+            ..CaPlanRecord::new(
+                vec![
+                    entry(1, seraf_store::CaState::Retired),
+                    entry(2, seraf_store::CaState::Active),
+                    entry(3, seraf_store::CaState::Next),
+                ],
+                9,
+            )
         };
         let lines = commands::ca_plan_lines(&plan);
         assert!(lines[1].contains("`serafd rekey` first"), "{lines:?}");
@@ -519,6 +556,161 @@ fn the_ca_replace_plan_and_outcome_name_real_commands() {
             no_key_material(&line);
         }
     }
+}
+
+/// The plans and the outcomes of `ca rotate` and `ca activate` name commands and flags that
+/// exist, hold no key material, and carry the new pin and the next step.
+#[test]
+#[allow(clippy::too_many_lines)] // one scenario for every plan and outcome
+fn the_rotate_and_activate_plans_and_outcomes_name_real_commands() {
+    use serafd::control::cas::{BlockerEntry, CaActivateRecord, CaDetail, CaRotateRecord};
+    let entry = |id, state, byte: &str, detail| CaListEntry {
+        ca_id: id,
+        state,
+        pin: pin(byte),
+        not_after: 2_100_000_000,
+        detail,
+    };
+    let rotate_plan = CaPlanRecord {
+        next_ca_id: 3,
+        retired_to_delete: 1,
+        ..CaPlanRecord::new(
+            vec![
+                entry(
+                    1,
+                    seraf_store::CaState::Retired,
+                    "ab",
+                    CaDetail::Retired {
+                        trusted_until: None,
+                        delete_after: None,
+                    },
+                ),
+                entry(2, seraf_store::CaState::Active, "cd", CaDetail::None),
+            ],
+            9,
+        )
+    };
+    let lines = commands::ca_rotate_plan_lines(&rotate_plan);
+    assert!(lines.iter().any(|l| l.contains("ca 3")), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.contains("deleted: ca 1")),
+        "{lines:?}"
+    );
+    let done = CaRotateRecord {
+        ca_id: 3,
+        pin: pin("ef"),
+        not_after: 2_100_000_000,
+        rotated_at: 1_990_000_000,
+        activate_by: 1_999_000_000,
+        retired_deleted: 1,
+        generation: 11,
+    };
+    let outcome = commands::ca_rotate_outcome_lines(&done);
+    assert!(outcome.iter().any(|l| l.contains("next CA pin: sha256:")));
+    assert!(
+        outcome
+            .iter()
+            .any(|l| l.contains("their next renewal") || l.contains("next renewal"))
+    );
+    assert!(outcome.iter().any(|l| l.contains("possible from")));
+    for line in lines.iter().chain(&outcome) {
+        named_things_exist(line);
+        no_key_material(line);
+    }
+    for (ready, tokens) in [(true, 0_u32), (true, 3), (false, 0), (false, 300)] {
+        let plan = CaPlanRecord {
+            activate_ca_id: 3,
+            retire_ca_id: 2,
+            rotated_at: 1_990_000_000,
+            ready,
+            ready_by: (!ready).then_some(1_999_000_000),
+            blocking_count: u32::from(!ready) * 2,
+            blocking: if ready {
+                vec![]
+            } else {
+                vec![
+                    BlockerEntry {
+                        identity: "ci-1".into(),
+                        not_after: 1_998_000_000,
+                    },
+                    BlockerEntry {
+                        identity: "ci-2".into(),
+                        not_after: 1_999_000_000,
+                    },
+                ]
+            },
+            unused_tokens: tokens,
+            token_identities: (0..tokens.min(200)).map(|i| format!("ci-{i}")).collect(),
+            ..CaPlanRecord::new(
+                vec![
+                    entry(2, seraf_store::CaState::Active, "cd", CaDetail::None),
+                    entry(
+                        3,
+                        seraf_store::CaState::Next,
+                        "ef",
+                        CaDetail::Next {
+                            ready,
+                            ready_by: None,
+                            blocking: 0,
+                        },
+                    ),
+                ],
+                9,
+            )
+        };
+        let lines = commands::ca_activate_plan_lines(&plan);
+        assert!(lines.iter().any(|l| l.contains(&pin("ef"))), "{lines:?}");
+        assert_eq!(
+            lines
+                .iter()
+                .any(|l| l.contains("give their holders the new pin")),
+            tokens > 0,
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .any(|l| l.contains("ci-1 (its certificate ends")),
+            !ready,
+            "{lines:?}"
+        );
+        for line in lines {
+            named_things_exist(&line);
+            no_key_material(&line);
+        }
+    }
+    let done = CaActivateRecord {
+        activated_ca_id: 3,
+        retired_ca_id: 2,
+        pin: pin("ef"),
+        not_after: 2_100_000_000,
+        tokens_kept: 2,
+        token_identities: vec!["ci-1".into(), "ci-2".into()],
+        generation: 12,
+    };
+    let lines = commands::ca_activate_outcome_lines(&done);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(&format!("the new enrollment pin is {}", pin("ef")))),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("give their holders the new pin"))
+    );
+    for line in lines {
+        named_things_exist(&line);
+        no_key_material(&line);
+    }
+}
+
+/// `ca rotate`, `ca activate` and `--yes` are part of the command tree.
+#[test]
+fn ca_rotate_and_activate_exist_with_yes() {
+    named_things_exist("run `serafd ca rotate`, then `serafd ca activate --yes`");
+    named_things_exist("run `serafd ca replace`, or `serafd access verify`");
 }
 
 fn no_key_material(text: &str) {

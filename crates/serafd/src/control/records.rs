@@ -664,15 +664,22 @@ impl StatusInfo {
             Listener::Listening => "runner API: listening".to_owned(),
             Listener::Closed(reason) => format!("runner API: closed: {}", reason.describe()),
         };
-        let mut lines = vec![access, ca];
-        // The active CA has its line above; the others (a CA prepared for a rollover, a
-        // retired one) are listed with their state.
-        lines.extend(
-            self.cas
-                .iter()
-                .filter(|c| c.state != seraf_store::CaState::Active)
-                .map(|c| c.line(now)),
-        );
+        let mut lines = vec![access];
+        // One line per CA, active first (ADR 0023, section 5). If the CA cannot be used, its
+        // line says why, and the others follow.
+        let mut listed: Vec<&CaListEntry> = self.cas.iter().collect();
+        listed.sort_by_key(|c| (ca_order(c.state), c.ca_id));
+        if matches!(self.ca, CaWire::Ready { .. }) && !listed.is_empty() {
+            lines.extend(listed.iter().map(|c| c.line(now)));
+        } else {
+            lines.push(ca);
+            lines.extend(
+                listed
+                    .iter()
+                    .filter(|c| c.state != seraf_store::CaState::Active)
+                    .map(|c| c.line(now)),
+            );
+        }
         lines.push(listener);
         lines.extend(self.variables.map(VarCounts::line));
         lines.extend(self.clock_warning.iter().map(|w| format!("clock: {w}")));
@@ -680,8 +687,16 @@ impl StatusInfo {
     }
 }
 
+const fn ca_order(state: seraf_store::CaState) -> u8 {
+    match state {
+        seraf_store::CaState::Active => 0,
+        seraf_store::CaState::Next => 1,
+        seraf_store::CaState::Retired => 2,
+    }
+}
+
 /// `status` warns when less than this much of the CA's validity is left (ADR 0018).
-const EXPIRY_WARNING_SECS: i64 = 365 * 86_400;
+pub(super) const EXPIRY_WARNING_SECS: i64 = 365 * 86_400;
 
 /// The line `status` prints for a working CA; warns when less than a year is left.
 #[must_use]
@@ -692,7 +707,7 @@ pub fn ca_line(pin: &str, not_after: i64, now: i64) -> String {
     );
     if not_after.saturating_sub(now) < EXPIRY_WARNING_SECS {
         line.push_str(
-            " (warning: less than a year left: plan a new CA and re-enrollment before then)",
+            " (warning: less than a year left: run `serafd ca rotate`, at least 60 days before it expires)",
         );
     }
     line

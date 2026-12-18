@@ -35,7 +35,7 @@ pub enum CaError {
     Access(AccessError),
     /// The stored certificate or key is not a valid pair.
     #[error(
-        "the stored CA certificate or key is damaged: the runner API stays closed; restore the database from a backup"
+        "the stored CA certificate or key is damaged: the runner API stays closed; run `serafd ca replace`, or restore the database from a backup"
     )]
     Damaged(PkiError),
     /// A CA could not be generated.
@@ -207,17 +207,38 @@ pub fn certificate_pin(cert_der: &[u8]) -> Option<(CaPin, i64)> {
     Some((cert.pin(), not_after))
 }
 
-/// Every stored CA with its state, pin and expiry, by number. Decrypts nothing.
+/// Every stored CA with its state, pin and expiry, by number, and what the rows say about the
+/// rollover at `now` (how ready the next CA is, until when the retired CA is trusted and
+/// kept). Decrypts nothing.
 ///
 /// # Errors
 ///
 /// [`AccessError`] while sealed or after a failed integrity check.
-pub fn list(store: &Store) -> Result<Vec<CaListEntry>, AccessError> {
-    Ok(store
-        .ca_records()?
+pub fn list(store: &Store, now: i64) -> Result<Vec<CaListEntry>, AccessError> {
+    let records = store.ca_records()?;
+    let view = store.ca_rollover_view(now).unwrap_or_default();
+    Ok(records
         .iter()
-        .map(CaListEntry::from_record)
+        .map(|r| CaListEntry::from_record(r).with_view(&view))
         .collect())
+}
+
+/// The lines for every CA, active first, then the next, then the retired one (ADR 0023,
+/// section 5). Empty if the list cannot be read.
+#[must_use]
+pub fn lines(store: &Store, now: i64) -> Vec<String> {
+    let mut cas = list(store, now).unwrap_or_default();
+    cas.sort_by_key(|c| {
+        (
+            match c.state {
+                StoredState::Active => 0,
+                StoredState::Next => 1,
+                StoredState::Retired => 2,
+            },
+            c.ca_id,
+        )
+    });
+    cas.iter().map(|c| c.line(now)).collect()
 }
 
 /// The number for a new CA: one more than the highest stored. Reads no key.
@@ -263,7 +284,13 @@ pub fn cached(store: &Store) -> Option<CaState> {
 /// sees it in the log.
 pub fn check_after_unseal(store: &Store) {
     match refresh(store) {
-        CaState::Ready(summary) => info!(pin = %summary.pin, "CA loaded"),
+        CaState::Ready(summary) => {
+            info!(pin = %summary.pin, "CA loaded");
+            // One line per CA, from the stored certificates; no key is read.
+            for line in lines(store, now_secs()) {
+                info!("{line}");
+            }
+        }
         CaState::Missing => {
             error!("no CA in the store: the runner API stays closed; run `serafd ca init`");
         }
@@ -276,7 +303,7 @@ pub fn log_damage(err: &CaError) {
     if let CaError::Damaged(pki) = err {
         warn!(
             reason = %pki,
-            "the stored CA was refused: restore the database from a backup"
+            "the stored CA was refused: run `serafd ca replace`, or restore the database from a backup"
         );
     }
 }
@@ -543,7 +570,7 @@ mod tests {
         let now = summary.not_after - 364 * 86_400;
         let line = summary.one_line(now);
         assert!(line.contains("warning: less than a year left"), "{line}");
-        assert!(line.contains("re-enrollment"), "{line}");
+        assert!(line.contains("`serafd ca rotate`"), "{line}");
         // Expired counts too.
         assert!(summary.one_line(summary.not_after + 1).contains("warning"));
     }

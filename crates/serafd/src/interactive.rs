@@ -237,6 +237,34 @@ pub fn confirm_yes(prompt: &str, again: &str) -> Result<(), u8> {
     }
 }
 
+/// Whether a typed answer is a `y` or a `yes`, in any case. Anything else, Enter included,
+/// is a no.
+pub(crate) fn is_y(answer: &str) -> bool {
+    let answer = answer.trim();
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
+/// Asks `prompt` (ending in `[y/N]`) on the terminal and goes on only for a yes. `refusal` is
+/// the text for a no or for a missing terminal: it says what to do next.
+///
+/// # Errors
+///
+/// An exit code: 1 for a no, no terminal or a cancel; nothing was changed.
+pub fn confirm_yn(prompt: &str, refusal: &str) -> Result<(), u8> {
+    match prompt_line(prompt, 64) {
+        Ok(answer) if is_y(&answer) => Ok(()),
+        Ok(_) | Err(TtyError::TooLong) => {
+            eprintln!("serafd: cancelled; {refusal}");
+            Err(EXIT_ERROR)
+        }
+        Err(TtyError::NoTerminal) => {
+            eprintln!("serafd: no terminal to confirm on; {refusal}");
+            Err(EXIT_ERROR)
+        }
+        Err(e) => Err(tty_exit(&e)),
+    }
+}
+
 /// Asks for the existing passphrase once.
 ///
 /// # Errors

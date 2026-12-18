@@ -39,12 +39,13 @@
 //!   2 admin; 1 was the editor and is refused as malformed, never reused (ADR 0025). The answers of `USER_ADD` and `USER_RESET` carry the temporary
 //!   password in the body, and `USER_LIST` the accounts; see [`crate::control::users`].
 //!
-//! - Opcodes 36 and 37 (ADR 0023): `CA_PLAN` (one byte, the action: 3 replace; 1 rotate and 2
-//!   activate are reserved for the rollover; the answer's body is a
-//!   [`crate::control::cas::CaPlanRecord`]) and `CA_REPLACE` (a count `n` as u8, 1 to 16, then
-//!   `n` CA numbers as u32 big-endian, the ones the plan showed; the answer's body is a
-//!   [`crate::control::cas::CaReplaceRecord`]). The next opcodes, 38 and 39, are for
-//!   `CA_ROTATE` and `CA_ACTIVATE`.
+//! - Opcodes 36 to 39 (ADR 0023): `CA_PLAN` (one byte, the action: 1 rotate, 2 activate, 3
+//!   replace; the answer's body is a [`crate::control::cas::CaPlanRecord`]), `CA_REPLACE`,
+//!   `CA_ROTATE` and `CA_ACTIVATE`. The last three carry the same payload: a count `n` as
+//!   u8, 1 to 16, then `n` CA numbers as u32 big-endian, the ones the plan showed (the daemon
+//!   computes the pins itself and refuses a mismatch). The answers' bodies are a
+//!   [`crate::control::cas::CaReplaceRecord`], a [`crate::control::cas::CaRotateRecord`] and
+//!   a [`crate::control::cas::CaActivateRecord`].
 //!
 //! - Version 8 (ADR 0024, the variable lifecycle). `VAR_SET` (9) carries a lifecycle block
 //!   between its flags byte and the value, and the `VAR_LIST` (8) body lists each variable's
@@ -128,7 +129,8 @@ const OP_REKEY: u8 = 34;
 const OP_BACKUP: u8 = 35;
 const OP_CA_PLAN: u8 = 36;
 const OP_CA_REPLACE: u8 = 37;
-// 38 and 39 are reserved for `CA_ROTATE` and `CA_ACTIVATE`.
+const OP_CA_ROTATE: u8 = 38;
+const OP_CA_ACTIVATE: u8 = 39;
 const OP_VAR_EXPIRE: u8 = 40;
 const OP_VAR_ENABLE: u8 = 41;
 const OP_WEBHOOK_SHOW: u8 = 42;
@@ -368,6 +370,20 @@ pub enum Request {
         /// The CA numbers the plan showed.
         planned_ids: Vec<u32>,
     },
+    /// Create the next CA (ADR 0023, section 1). `planned_ids` are the CA numbers the plan
+    /// showed. The answer's body is a
+    /// [`CaRotateRecord`](crate::control::cas::CaRotateRecord).
+    CaRotate {
+        /// The CA numbers the plan showed.
+        planned_ids: Vec<u32>,
+    },
+    /// Promote the next CA (ADR 0023, section 1). `planned_ids` are the CA numbers the plan
+    /// showed. The answer's body is a
+    /// [`CaActivateRecord`](crate::control::cas::CaActivateRecord).
+    CaActivate {
+        /// The CA numbers the plan showed.
+        planned_ids: Vec<u32>,
+    },
     /// List variables (names and metadata, never values).
     VarList(Selector),
     /// Write a new version of a variable.
@@ -532,6 +548,8 @@ impl fmt::Debug for Request {
             Self::Backup { .. } => "Request::Backup",
             Self::CaPlan(_) => "Request::CaPlan",
             Self::CaReplace { .. } => "Request::CaReplace",
+            Self::CaRotate { .. } => "Request::CaRotate",
+            Self::CaActivate { .. } => "Request::CaActivate",
             Self::VarList(_) => "Request::VarList",
             Self::VarSet { .. } => "Request::VarSet([REDACTED])",
             Self::VarExpire { .. } => "Request::VarExpire",
@@ -739,7 +757,9 @@ impl PartialEq for Request {
             ) => d1 == d2 && s1 == s2,
             (Self::Webhook(a), Self::Webhook(b)) => a == b,
             (Self::CaPlan(a), Self::CaPlan(b)) => a == b,
-            (Self::CaReplace { planned_ids: a }, Self::CaReplace { planned_ids: b }) => a == b,
+            (Self::CaReplace { planned_ids: a }, Self::CaReplace { planned_ids: b })
+            | (Self::CaRotate { planned_ids: a }, Self::CaRotate { planned_ids: b })
+            | (Self::CaActivate { planned_ids: a }, Self::CaActivate { planned_ids: b }) => a == b,
             (Self::VarList(a), Self::VarList(b)) => a == b,
             (
                 Self::VarSet {
@@ -1133,7 +1153,10 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
         Request::Backup { dir, staging } => {
             return write_backup_request(w, dir.as_deref(), *staging);
         }
-        Request::CaPlan(_) | Request::CaReplace { .. } => return write_ca_request(w, req),
+        Request::CaPlan(_)
+        | Request::CaReplace { .. }
+        | Request::CaRotate { .. }
+        | Request::CaActivate { .. } => return write_ca_request(w, req),
         Request::Webhook(webhook) => return write_webhook_request(w, webhook),
         Request::VarList(_)
         | Request::VarSet { .. }
@@ -1235,10 +1258,13 @@ fn read_backup(r: &mut impl Read, len: usize) -> Result<Request, ProtocolError> 
     }
 }
 
-/// What a `CA_PLAN` asks about. Only the replace exists in this version; the codes 1
-/// (rotate) and 2 (activate) are reserved for the rollover and are refused until then.
+/// What a `CA_PLAN` asks about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaAction {
+    /// `ca rotate`.
+    Rotate,
+    /// `ca activate`.
+    Activate,
     /// `ca replace`.
     Replace,
 }
@@ -1246,12 +1272,16 @@ pub enum CaAction {
 impl CaAction {
     const fn code(self) -> u8 {
         match self {
+            Self::Rotate => 1,
+            Self::Activate => 2,
             Self::Replace => 3,
         }
     }
 
     const fn from_code(code: u8) -> Option<Self> {
         match code {
+            1 => Some(Self::Rotate),
+            2 => Some(Self::Activate),
             3 => Some(Self::Replace),
             _ => None,
         }
@@ -1270,12 +1300,19 @@ fn write_ca_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolErr
             write_header(w, OP_CA_PLAN, 1)?;
             w.write_all(&[action.code()])?;
         }
-        Request::CaReplace { planned_ids } => {
+        Request::CaReplace { planned_ids }
+        | Request::CaRotate { planned_ids }
+        | Request::CaActivate { planned_ids } => {
             if !(1..=MAX_CA_IDS).contains(&planned_ids.len()) {
                 return Err(ProtocolError::BadFields);
             }
             let count = u8::try_from(planned_ids.len()).map_err(|_| ProtocolError::BadFields)?;
-            write_header(w, OP_CA_REPLACE, 1 + 4 * planned_ids.len())?;
+            let op = match req {
+                Request::CaRotate { .. } => OP_CA_ROTATE,
+                Request::CaActivate { .. } => OP_CA_ACTIVATE,
+                _ => OP_CA_REPLACE,
+            };
+            write_header(w, op, 1 + 4 * planned_ids.len())?;
             w.write_all(&[count])?;
             for id in planned_ids {
                 w.write_all(&id.to_be_bytes())?;
@@ -1297,7 +1334,7 @@ fn read_ca(r: &mut impl Read, op: u8, len: usize) -> Result<Request, ProtocolErr
                 .ok_or(ProtocolError::BadFields)?;
             Ok(Request::CaPlan(action))
         }
-        OP_CA_REPLACE => {
+        OP_CA_REPLACE | OP_CA_ROTATE | OP_CA_ACTIVATE => {
             let payload = read_payload(r, len, MIN_CA_REPLACE..=MAX_CA_REPLACE)?;
             let (count, ids) = payload.split_first().ok_or(ProtocolError::BadFields)?;
             let count = usize::from(*count);
@@ -1306,7 +1343,11 @@ fn read_ca(r: &mut impl Read, op: u8, len: usize) -> Result<Request, ProtocolErr
             }
             let (chunks, _) = ids.as_chunks::<4>();
             let planned_ids = chunks.iter().map(|c| u32::from_be_bytes(*c)).collect();
-            Ok(Request::CaReplace { planned_ids })
+            Ok(match op {
+                OP_CA_ROTATE => Request::CaRotate { planned_ids },
+                OP_CA_ACTIVATE => Request::CaActivate { planned_ids },
+                _ => Request::CaReplace { planned_ids },
+            })
         }
         other => Err(ProtocolError::BadOpcode(other)),
     }
@@ -2173,7 +2214,7 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
             })
         }
         OP_BACKUP => read_backup(r, len),
-        OP_CA_PLAN | OP_CA_REPLACE => read_ca(r, op, len),
+        OP_CA_PLAN | OP_CA_REPLACE | OP_CA_ROTATE | OP_CA_ACTIVATE => read_ca(r, op, len),
         OP_WEBHOOK_SHOW..=OP_WEBHOOK_CLEAR => read_webhook(r, op, len),
         OP_VAR_LIST => read_var_list(r, len),
         OP_VAR_SET => read_var_set(r, len),
@@ -2491,6 +2532,14 @@ mod tests {
             Request::CaReplace {
                 planned_ids: vec![1, 2, 3],
             },
+            Request::CaPlan(CaAction::Rotate),
+            Request::CaPlan(CaAction::Activate),
+            Request::CaRotate {
+                planned_ids: vec![1],
+            },
+            Request::CaActivate {
+                planned_ids: vec![1, 2],
+            },
             Request::Rekey {
                 passphrase: secret(b"pass stand-in"),
                 new_passphrase: secret(b"new pass stand-in"),
@@ -2688,7 +2737,7 @@ mod tests {
                 Err(ProtocolError::BadVersion(v)) if v == old
             ));
         }
-        for op in [0, 32, 38, 39, 48, 255] {
+        for op in [0, 32, 48, 255] {
             assert!(matches!(
                 read(&frame(VERSION, op, 0, b"")),
                 Err(ProtocolError::BadOpcode(o)) if o == op
@@ -3062,13 +3111,11 @@ mod tests {
             wire(&WebhookRequest::Clear),
             b"SRFC\x08\x2f\x00\x00\x00\x00"
         );
-        // 38 and 39 stay reserved, 48 is not served.
-        for op in [38, 39, 48] {
-            assert!(matches!(
-                read(&frame(VERSION, op, 0, b"")),
-                Err(ProtocolError::BadOpcode(o)) if o == op
-            ));
-        }
+        // 48 is not served.
+        assert!(matches!(
+            read(&frame(VERSION, 48, 0, b"")),
+            Err(ProtocolError::BadOpcode(48))
+        ));
         // Payload rules: no payload where none is defined, a flag of 0 or 1, 1 to 2048 bytes
         // of URL, valid UTF-8.
         for (op, payload) in [
@@ -3140,7 +3187,7 @@ mod tests {
 
     #[test]
     fn the_ca_requests_have_their_own_opcodes_and_layout() {
-        // Opcodes 36 and 37 (ADR 0023); 32 stays reserved and 38 is not served yet.
+        // Opcodes 36 to 39 (ADR 0023); 32 stays reserved.
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::CaPlan(CaAction::Replace)).unwrap();
         assert_eq!(wire, b"SRFC\x08\x24\x00\x00\x00\x01\x03");
@@ -3156,10 +3203,57 @@ mod tests {
             wire,
             b"SRFC\x08\x25\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x01\x02"
         );
-        for op in [32, 38, 39] {
+        // The rollover: the same payload as the replace, its own opcodes, and the plan
+        // actions 1 (rotate) and 2 (activate).
+        let mut wire = Vec::new();
+        write_request(&mut wire, &Request::CaPlan(CaAction::Rotate)).unwrap();
+        assert_eq!(wire, b"SRFC\x08\x24\x00\x00\x00\x01\x01");
+        let mut wire = Vec::new();
+        write_request(&mut wire, &Request::CaPlan(CaAction::Activate)).unwrap();
+        assert_eq!(wire, b"SRFC\x08\x24\x00\x00\x00\x01\x02");
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &Request::CaRotate {
+                planned_ids: vec![1],
+            },
+        )
+        .unwrap();
+        assert_eq!(wire, b"SRFC\x08\x26\x00\x00\x00\x05\x01\x00\x00\x00\x01");
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &Request::CaActivate {
+                planned_ids: vec![1, 2],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            wire,
+            b"SRFC\x08\x27\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x00\x02"
+        );
+        assert_eq!(
+            read(&wire).unwrap(),
+            Request::CaActivate {
+                planned_ids: vec![1, 2]
+            }
+        );
+        assert_ne!(
+            Request::CaRotate {
+                planned_ids: vec![1]
+            },
+            Request::CaActivate {
+                planned_ids: vec![1]
+            }
+        );
+        assert!(matches!(
+            read(&frame(VERSION, 32, 0, b"")),
+            Err(ProtocolError::BadOpcode(32))
+        ));
+        for op in [OP_CA_ROTATE, OP_CA_ACTIVATE] {
             assert!(matches!(
-                read(&frame(VERSION, op, 0, b"")),
-                Err(ProtocolError::BadOpcode(o)) if o == op
+                read(&frame(7, op, 5, b"\x01\0\0\0\x01")),
+                Err(ProtocolError::BadVersion(7))
             ));
         }
         // A version 7 client (the control protocol before the variable lifecycle) is refused
@@ -3176,9 +3270,9 @@ mod tests {
 
     #[test]
     fn malformed_ca_requests_are_refused() {
-        // CA_PLAN: the rollover actions are reserved, and so is every other byte; no
-        // payload and a long payload are length errors.
-        for payload in [&b"\x00"[..], b"\x01", b"\x02", b"\x04", b"\xff"] {
+        // CA_PLAN: 1, 2 and 3 are the actions and every other byte is refused; no payload and
+        // a long payload are length errors.
+        for payload in [&b"\x00"[..], b"\x04", b"\xff"] {
             assert!(matches!(
                 read(&frame(VERSION, OP_CA_PLAN, 1, payload)),
                 Err(ProtocolError::BadFields)
@@ -3190,52 +3284,52 @@ mod tests {
                 Err(ProtocolError::BadLength(_))
             ));
         }
-        // CA_REPLACE: a count of zero, a count that does not match the bytes, trailing
-        // bytes, a short id, and too many ids.
+        // CA_REPLACE, CA_ROTATE and CA_ACTIVATE: a count of zero, a count that does not
+        // match the bytes, trailing bytes, a short id, and too many ids.
         let mut seventeen = vec![17_u8];
         seventeen.extend_from_slice(&[0, 0, 0, 1].repeat(17));
-        for payload in [
-            &b"\x00\0\0\0\x01"[..],
-            b"\x02\0\0\0\x01",
-            b"\x01\0\0\0\x01\0",
-            b"\x01\0\0\x01",
-            &seventeen,
-        ] {
-            let len = u32::try_from(payload.len()).unwrap();
-            assert!(
-                read(&frame(VERSION, OP_CA_REPLACE, len, payload)).is_err(),
-                "{payload:?}"
-            );
-        }
-        for len in [0_u32, 4, u32::try_from(MAX_CA_REPLACE + 1).unwrap()] {
-            assert!(matches!(
-                read(&frame(VERSION, OP_CA_REPLACE, len, b"")),
-                Err(ProtocolError::BadLength(_))
-            ));
+        for op in [OP_CA_REPLACE, OP_CA_ROTATE, OP_CA_ACTIVATE] {
+            for payload in [
+                &b"\x00\0\0\0\x01"[..],
+                b"\x02\0\0\0\x01",
+                b"\x01\0\0\0\x01\0",
+                b"\x01\0\0\x01",
+                &seventeen,
+            ] {
+                let len = u32::try_from(payload.len()).unwrap();
+                assert!(
+                    read(&frame(VERSION, op, len, payload)).is_err(),
+                    "{op} {payload:?}"
+                );
+            }
+            for len in [0_u32, 4, u32::try_from(MAX_CA_REPLACE + 1).unwrap()] {
+                assert!(matches!(
+                    read(&frame(VERSION, op, len, b"")),
+                    Err(ProtocolError::BadLength(_))
+                ));
+            }
         }
         // The writer refuses what the reader would.
-        for ids in [vec![], (1..=17).collect::<Vec<u32>>()] {
+        let makers: [fn(Vec<u32>) -> Request; 3] = [
+            |planned_ids| Request::CaReplace { planned_ids },
+            |planned_ids| Request::CaRotate { planned_ids },
+            |planned_ids| Request::CaActivate { planned_ids },
+        ];
+        for make in makers {
+            for ids in [vec![], (1..=17).collect::<Vec<u32>>()] {
+                let mut wire = Vec::new();
+                assert!(matches!(
+                    write_request(&mut wire, &make(ids)),
+                    Err(ProtocolError::BadFields)
+                ));
+                assert!(wire.is_empty());
+            }
+            // 16 ids are the most.
+            let max: Vec<u32> = (1..=16).collect();
             let mut wire = Vec::new();
-            assert!(matches!(
-                write_request(&mut wire, &Request::CaReplace { planned_ids: ids }),
-                Err(ProtocolError::BadFields)
-            ));
-            assert!(wire.is_empty());
+            write_request(&mut wire, &make(max.clone())).unwrap();
+            assert_eq!(read(&wire).unwrap(), make(max));
         }
-        // 16 ids are the most.
-        let max: Vec<u32> = (1..=16).collect();
-        let mut wire = Vec::new();
-        write_request(
-            &mut wire,
-            &Request::CaReplace {
-                planned_ids: max.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            read(&wire).unwrap(),
-            Request::CaReplace { planned_ids: max }
-        );
     }
 
     #[test]
@@ -3254,6 +3348,8 @@ mod tests {
                     | Request::RekeyPlan
                     | Request::CaPlan(_)
                     | Request::CaReplace { .. }
+                    | Request::CaRotate { .. }
+                    | Request::CaActivate { .. }
                     | Request::Backup { .. }
                     | Request::VarList(_)
                     | Request::VarDelete { .. }

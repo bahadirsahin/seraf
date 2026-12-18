@@ -11,9 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use seraf_store::{
-    AccessError, CaState as StoredState, KdfParams, Passphrase, PassphraseError, RecoveryKey,
-    RecoveryKeyError, RecoveryOutcome, RecoveryStatus, RoleMergeReport, SealState, Store,
-    StoreError,
+    AccessError, KdfParams, Passphrase, PassphraseError, RecoveryKey, RecoveryKeyError,
+    RecoveryOutcome, RecoveryStatus, RoleMergeReport, SealState, Store, StoreError,
 };
 use tracing::{debug, error, info, warn};
 
@@ -23,7 +22,7 @@ use super::protocol::{
 };
 use super::records::{BackupSummaryRecord, RekeyOutcomeRecord, RekeyPlanRecord};
 use super::users::{self, UserAdmin};
-use super::{access, ca_replace, vars, webhook};
+use super::{access, ca_replace, ca_rollover, vars, webhook};
 use crate::api::{ApiControl, ListenerStatus};
 use crate::ca::{self, CaError, CaSummary};
 use crate::webhook::Service as WebhookService;
@@ -295,9 +294,15 @@ impl ControlServer {
                         | Request::Seal
                         | Request::Recover { .. }
                 );
-                // A replace changes the CAs: the cycle restarts with the new one, and
-                // every connection under the old one ends (ADR 0023).
-                let replaces_cas = matches!(req, Request::CaReplace { .. });
+                // A replace, a rotate and an activation change the CAs: the cycle restarts
+                // with the new set (an activation also with a server certificate from the
+                // new active CA), and every connection under the old one ends (ADR 0023).
+                let changes_cas = matches!(
+                    req,
+                    Request::CaReplace { .. }
+                        | Request::CaRotate { .. }
+                        | Request::CaActivate { .. }
+                );
                 let was_open = self.store.state() == SealState::Unsealed;
                 let response = if let Request::Webhook(webhook_req) = req {
                     // Needs the delivery service, which `dispatch_with` does not carry.
@@ -327,7 +332,7 @@ impl ControlServer {
                 }
                 if let Some(api) = &self.api {
                     api.notifier
-                        .poke(key_change || (replaces_cas && response.status == Status::Ok));
+                        .poke(key_change || (changes_cas && response.status == Status::Ok));
                 }
                 log_outcome(&response, peer);
                 response
@@ -429,8 +434,10 @@ pub(crate) fn dispatch_with(
             new_recovery_key,
         } => rekey_reply(store, kdf, &passphrase, &new_passphrase, &new_recovery_key),
         Request::Backup { dir, staging } => backup_reply(store, data_dir, dir.as_deref(), staging),
-        Request::CaPlan(action) => ca_replace::plan(store, action),
+        Request::CaPlan(action) => ca_rollover::plan(store, action),
         Request::CaReplace { planned_ids } => ca_replace::replace(store, &planned_ids),
+        Request::CaRotate { planned_ids } => ca_rollover::rotate(store, &planned_ids),
+        Request::CaActivate { planned_ids } => ca_rollover::activate(store, &planned_ids),
         Request::CaInit => ca_reply(store, ca_init(store)),
         Request::CaShow => ca_reply(store, ca_show(store)),
         req => match apply(store, kdf, req) {
@@ -528,16 +535,12 @@ fn ca_show(store: &Store) -> Result<CaOutcome, Failure> {
     ca::remember(store, &found);
     let loaded = found?.ok_or(CaError::Missing)?;
     let summary = ca::summarize(&loaded.ca);
-    // Any other CA (prepared for a rollover, retired) is listed with its state.
+    // Then one line per CA (ADR 0023): in phase 1 both pins are there, the active one for
+    // `token create` and the next one for the activation.
     let mut message = summary.describe();
-    let now = ca::now_secs();
-    for other in ca::list(store)
-        .unwrap_or_default()
-        .iter()
-        .filter(|c| c.state != StoredState::Active)
-    {
+    for line in ca::lines(store, ca::now_secs()) {
         message.push('\n');
-        message.push_str(&other.line(now));
+        message.push_str(&line);
     }
     Ok((message, Some(summary)))
 }
@@ -826,6 +829,8 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         | Request::Backup { .. }
         | Request::CaPlan(_)
         | Request::CaReplace { .. }
+        | Request::CaRotate { .. }
+        | Request::CaActivate { .. }
         | Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }

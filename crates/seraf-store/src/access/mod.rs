@@ -25,8 +25,9 @@ pub(crate) use ops::write_initial_ca;
 pub(crate) use rekey::{AccessPlan, plan_access, rekey_access};
 
 pub use ca::{
-    CaActivateOutcome, CaActivatePins, CaActivatePlan, CaBlocker, CaInvariant, CaReplaceOutcome,
-    CaReplacePins, CaReplacePlan, CaRotateOutcome, CaRotatePlan, ca_certificate_fingerprint,
+    CaActivateOutcome, CaActivatePins, CaActivatePlan, CaBlocker, CaInvariant, CaNextView,
+    CaReplaceOutcome, CaReplacePins, CaReplacePlan, CaRetiredView, CaRolloverView, CaRotateOutcome,
+    CaRotatePlan, ca_certificate_fingerprint,
 };
 pub use integrity::Table;
 pub use policy::{DenyReason, Pattern, Rule};
