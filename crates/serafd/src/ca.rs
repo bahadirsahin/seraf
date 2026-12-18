@@ -20,6 +20,7 @@ use seraf_store::{AccessError, CaKey, CaRecord, CaState as StoredState, Store, S
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
+use crate::control::cas::CaListEntry;
 use crate::control::records::ca_line;
 
 /// The number of the first CA.
@@ -195,6 +196,28 @@ pub fn summarize(ca: &Ca) -> CaSummary {
         pin: cert.pin(),
         not_after: i64::try_from(cert.validity().not_after.as_secs()).unwrap_or(i64::MAX),
     }
+}
+
+/// The pin and expiry of a stored CA certificate, or `None` if it cannot be parsed. Reads
+/// no key.
+#[must_use]
+pub fn certificate_pin(cert_der: &[u8]) -> Option<(CaPin, i64)> {
+    let cert = CaCertificate::from_der(cert_der).ok()?;
+    let not_after = i64::try_from(cert.validity().not_after.as_secs()).unwrap_or(i64::MAX);
+    Some((cert.pin(), not_after))
+}
+
+/// Every stored CA with its state, pin and expiry, by number. Decrypts nothing.
+///
+/// # Errors
+///
+/// [`AccessError`] while sealed or after a failed integrity check.
+pub fn list(store: &Store) -> Result<Vec<CaListEntry>, AccessError> {
+    Ok(store
+        .ca_records()?
+        .iter()
+        .map(CaListEntry::from_record)
+        .collect())
 }
 
 /// The number for a new CA: one more than the highest stored. Reads no key.

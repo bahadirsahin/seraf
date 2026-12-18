@@ -10,6 +10,8 @@ use seraf_store::{PassphraseError, RecoveryKeyError, RekeyBlocker, StoreError};
 use serafd::Cli;
 use serafd::backup;
 use serafd::ca::CaError;
+use serafd::commands;
+use serafd::control::cas::{CaListEntry, CaPlanRecord, CaReplaceRecord, texts};
 use serafd::control::{ClientError, ProtocolError, ServeError};
 use serafd::tty::TtyError;
 
@@ -140,6 +142,7 @@ fn catalogue() -> Vec<String> {
     let protocol = [
         ProtocolError::BadMagic,
         ProtocolError::BadVersion(5),
+        ProtocolError::BadVersion(6),
         ProtocolError::BadOpcode(99),
         ProtocolError::BadCode,
         ProtocolError::BadLength(7),
@@ -164,6 +167,23 @@ fn catalogue() -> Vec<String> {
         CaError::Generate(PkiError::CaKeyMismatch),
     ];
     all.extend(ca.iter().map(ToString::to_string));
+    // `ca replace` (ADR 0023).
+    all.extend(
+        [
+            texts::SEALED,
+            texts::NOT_INITIALIZED,
+            texts::ACCESS_FAILED,
+            texts::NO_CA,
+            texts::PLAN_CHANGED,
+            texts::FAILED,
+            texts::CANNOT_GENERATE,
+            texts::PLAN_TOO_LARGE,
+            texts::MALFORMED_PLAN,
+        ]
+        .map(str::to_owned),
+    );
+    all.push(texts::too_many_rows(40));
+    all.push(commands::ca_replace_unknown_outcome(&[1, 2]));
     // `backup` and `restore` (ADR 0022).
     let io = std::io::Error::other("x");
     let path = std::path::Path::new("/data/.seraf-backup-0123456789abcdef.tmp");
@@ -182,7 +202,7 @@ fn catalogue() -> Vec<String> {
 }
 
 /// Flags of other programs that a message may name (`docker run --mount`).
-const OTHER_PROGRAMS_FLAGS: [&str; 1] = ["--mount"];
+const OTHER_PROGRAMS_FLAGS: [&str; 2] = ["--mount", "--ca-pin"];
 
 /// Every flag name of the command tree.
 fn flags(cmd: &clap::Command, out: &mut Vec<String>) {
@@ -295,4 +315,89 @@ fn the_restore_next_steps_name_real_commands() {
             named_things_exist(&line.replace("--generation 7", "--generation GEN"));
         }
     }
+}
+
+fn pin(byte: &str) -> String {
+    format!("sha256:{}", byte.repeat(32))
+}
+
+/// The plan and the outcome of `ca replace` name commands and flags that exist, hold no
+/// key material, and the plan opens with the advice to rekey first after a leak.
+#[test]
+fn the_ca_replace_plan_and_outcome_name_real_commands() {
+    let entry = |id, state| CaListEntry {
+        ca_id: id,
+        state,
+        pin: pin("ab"),
+        not_after: 2_100_000_000,
+    };
+    for (identities, tokens) in [(0_u32, 0_u32), (3, 2), (300, 250)] {
+        let plan = CaPlanRecord {
+            cas: vec![
+                entry(1, seraf_store::CaState::Retired),
+                entry(2, seraf_store::CaState::Active),
+                entry(3, seraf_store::CaState::Next),
+            ],
+            next_ca_id: 4,
+            identities_count: identities,
+            identities: (0..identities.min(200))
+                .map(|i| format!("ci-{i}"))
+                .collect(),
+            unused_tokens: tokens,
+            token_identities: (0..tokens.min(200)).map(|i| format!("ci-{i}")).collect(),
+            certificates: 12,
+            generation: 9,
+        };
+        let lines = commands::ca_plan_lines(&plan);
+        assert!(lines[1].contains("`serafd rekey` first"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("ca 4")), "{lines:?}");
+        for line in lines {
+            named_things_exist(&line);
+            no_key_material(&line);
+        }
+    }
+    for identities in [0_u32, 5] {
+        let done = CaReplaceRecord {
+            old_ca_ids: vec![1, 2],
+            new_ca_id: 3,
+            new_pin: pin("cd"),
+            new_not_after: 2_100_000_000,
+            identities_reset: identities,
+            certificates_deleted: 7,
+            tokens_deleted: 1,
+            generation: 11,
+        };
+        let lines = commands::ca_outcome_lines(&done);
+        // The new pin is printed, and the steps follow it.
+        assert!(lines.iter().any(|l| l.contains(&pin("cd"))), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("`serafd token create NAME`"))
+                || identities == 0
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("`serafd rekey`")),
+            "the order after a leak is named: {lines:?}"
+        );
+        for line in lines {
+            named_things_exist(&line);
+            no_key_material(&line);
+        }
+    }
+}
+
+fn no_key_material(text: &str) {
+    for marker in ["BEGIN", "PRIVATE KEY", "PKCS8", "PKCS#8"] {
+        assert!(!text.contains(marker), "{text}");
+    }
+}
+
+/// `ca replace` and the CA list are part of the command tree, and the rekey blocker for a
+/// broken CA set names the command as available.
+#[test]
+fn ca_replace_exists_and_the_rekey_blocker_names_it() {
+    named_things_exist("run `serafd ca replace`, then `serafd ca show`");
+    let text = StoreError::RekeyRefused(RekeyBlocker::CaSet).to_string();
+    assert!(text.contains("`serafd ca replace`"), "{text}");
 }

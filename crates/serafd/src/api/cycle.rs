@@ -126,6 +126,17 @@ fn still_valid(store: &Store, changes: &watch::Receiver<Signal>, session: u64) -
         && !matches!(store.access_status(), AccessStatus::Failed(_))
 }
 
+/// Whether the stored CAs are still the ones this cycle was built from. A store that
+/// cannot be read counts as changed: the next round looks at it again.
+async fn cas_unchanged(store: &Arc<Store>, epoch: &pki::CaEpoch) -> bool {
+    let store = Arc::clone(store);
+    let seen = epoch.clone();
+    matches!(
+        tokio::task::spawn_blocking(move || pki::epoch(&store)).await,
+        Ok(Ok(now)) if now == seen
+    )
+}
+
 /// Checks the store and builds everything the open port needs.
 async fn open(store: &Arc<Store>, config: &ApiConfig) -> Result<Session, ListenerReason> {
     if store.state() != SealState::Unsealed {
@@ -167,7 +178,7 @@ async fn open(store: &Arc<Store>, config: &ApiConfig) -> Result<Session, Listene
     })?;
     let resolver = Arc::new(CertResolver::new(key));
     let log = Arc::new(LogLimiter::per_minute());
-    let tls_config = tls::server_config(&ca.trust, Arc::clone(&resolver), Arc::clone(&log))
+    let tls_config = tls::server_config(&ca.roots, Arc::clone(&resolver), Arc::clone(&log))
         .map_err(|why| {
             error!("cannot set up TLS: {why}: the runner API stays closed");
             ListenerReason::CaDamaged
@@ -252,6 +263,7 @@ async fn run(
     let (accepting, incoming) = spawn_accept(listener, acceptor, limits, &cut_rx, log);
     drop(cut_rx);
     let (stop_server, stop_signal) = oneshot::channel();
+    let epoch = ca.epoch.clone();
     let ca = Arc::new(ca);
     let shared = Arc::new(
         Shared::new(Arc::clone(store), Some(control.notifier.clone()))
@@ -269,6 +281,8 @@ async fn run(
             woke = changes.changed() => {
                 if woke.is_err() { break Ended::Stop; }
                 if !still_valid(store, changes, session_id) { break Ended::Cycle; }
+                // Any change of the CAs ends the cycle, whoever made it (ADR 0023).
+                if !cas_unchanged(store, &epoch).await { break Ended::Cycle; }
             }
             _ = refresh.tick() => {
                 let now = (config.clock)();

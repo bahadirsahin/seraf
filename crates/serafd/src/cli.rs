@@ -539,8 +539,11 @@ fn parse_fingerprint(text: &str) -> Result<String, String> {
 pub enum CaCommand {
     /// Create the CA of a store from before M2; does nothing if there already is one.
     Init(SocketArgs),
-    /// Print the CA's pin (SHA-256 of its public key) and expiry.
+    /// Print the CA's pin (SHA-256 of its public key) and expiry, and list every CA with its state.
     Show(SocketArgs),
+    /// Replace every CA after a leak (ADR 0023): shows a plan, then asks you to type yes. Every
+    /// runner must enroll again. Needs a terminal. After a leak run `serafd rekey` first.
+    Replace(SocketArgs),
 }
 
 /// The `var` subcommands.
@@ -947,6 +950,28 @@ mod tests {
             &["rekey", "--yes"][..],
             &["rekey", "--passphrase", "X"],
             &["rekey", "--key", "X"],
+        ] {
+            let mut full = vec!["serafd"];
+            full.extend_from_slice(args);
+            assert!(try_parse_from(full).is_err(), "{args:?}");
+        }
+    }
+
+    // ADR 0023: like `rekey`, `ca replace` needs a terminal and has no `--yes`, no
+    // passphrase and no key option.
+    #[test]
+    fn ca_replace_takes_only_the_socket() {
+        let command = try_parse_from(["serafd", "ca", "replace", "--socket", "/x"])
+            .unwrap()
+            .command;
+        assert!(matches!(
+            command,
+            Command::Ca { command: CaCommand::Replace(a) } if a.socket.as_os_str() == "/x"
+        ));
+        for args in [
+            &["ca", "replace", "--yes"][..],
+            &["ca", "replace", "--passphrase", "X"],
+            &["ca", "replace", "--force"],
         ] {
             let mut full = vec!["serafd"];
             full.extend_from_slice(args);

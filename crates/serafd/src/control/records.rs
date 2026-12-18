@@ -13,6 +13,8 @@
 //! | environment list | count, then per environment: `lp8(repository)`, `lp8(environment)`, verified |
 //! | status | access state, generation (u64), last change (`i64`, zero without one), CA state, `lp8(pin or reason)`, `not_after`, listening, reason |
 //! | CA | `lp8(pin)`, `not_after` |
+//!
+//! The status body ends with the list of every CA (see [`crate::control::cas`]).
 //! | token | `lp8(token text)`, `expires_at`, `lp8(pin)`, `lp8(first server name)` |
 //! | rule change | change (0 added, 1 updated, 2 unchanged), warned (0 or 1) |
 //! | generation | u64 |
@@ -33,22 +35,23 @@ use seraf_store::{
 };
 use zeroize::Zeroizing;
 
+use super::cas::{CaListEntry, get_cas, put_cas};
 use super::protocol::{Cursor, ProtocolError, put_lp8, put_rule};
 
 /// A body that does not parse, whatever the cursor called the problem.
-fn bad<T>(result: Result<T, ProtocolError>) -> Result<T, ProtocolError> {
+pub(super) fn bad<T>(result: Result<T, ProtocolError>) -> Result<T, ProtocolError> {
     result.map_err(|_| ProtocolError::BadBody)
 }
 
-fn put_i64(out: &mut Vec<u8>, value: i64) {
+pub(super) fn put_i64(out: &mut Vec<u8>, value: i64) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-fn get_i64(cursor: &mut Cursor<'_>) -> Result<i64, ProtocolError> {
+pub(super) fn get_i64(cursor: &mut Cursor<'_>) -> Result<i64, ProtocolError> {
     Ok(i64::from_be_bytes(cursor.array()?))
 }
 
-fn put_count(out: &mut Vec<u8>, count: usize) -> Result<(), ProtocolError> {
+pub(super) fn put_count(out: &mut Vec<u8>, count: usize) -> Result<(), ProtocolError> {
     let count = u32::try_from(count).map_err(|_| ProtocolError::BadBody)?;
     out.extend_from_slice(&count.to_be_bytes());
     Ok(())
@@ -67,7 +70,7 @@ fn get_count(body: &[u8], min_entry: usize) -> Result<(usize, Cursor<'_>), Proto
     Ok((count, Cursor { rest }))
 }
 
-fn get_bool(cursor: &mut Cursor<'_>) -> Result<bool, ProtocolError> {
+pub(super) fn get_bool(cursor: &mut Cursor<'_>) -> Result<bool, ProtocolError> {
     match bad(cursor.u8())? {
         0 => Ok(false),
         1 => Ok(true),
@@ -75,7 +78,7 @@ fn get_bool(cursor: &mut Cursor<'_>) -> Result<bool, ProtocolError> {
     }
 }
 
-fn get_text(cursor: &mut Cursor<'_>) -> Result<String, ProtocolError> {
+pub(super) fn get_text(cursor: &mut Cursor<'_>) -> Result<String, ProtocolError> {
     let bytes = bad(cursor.lp8())?;
     String::from_utf8(bytes.to_vec()).map_err(|_| ProtocolError::BadBody)
 }
@@ -437,6 +440,9 @@ pub struct StatusInfo {
     pub ca: CaWire,
     /// The runner API.
     pub listener: Listener,
+    /// Every stored CA with its state, read without decrypting anything (ADR 0023). Empty
+    /// while sealed.
+    pub cas: Vec<CaListEntry>,
 }
 
 /// The longest pin or reason text in a status body.
@@ -481,6 +487,11 @@ impl StatusInfo {
         put_i64(&mut out, not_after);
         out.push(listening);
         out.push(reason);
+        let mark = out.len();
+        if put_cas(&mut out, &self.cas).is_err() {
+            out.truncate(mark);
+            out.extend_from_slice(&0_u32.to_be_bytes());
+        }
         out
     }
 
@@ -528,11 +539,13 @@ impl StatusInfo {
             }
             _ => return Err(ProtocolError::BadBody),
         };
+        let cas = get_cas(&mut cursor)?;
         bad(cursor.finish())?;
         Ok(Self {
             access,
             ca,
             listener,
+            cas,
         })
     }
 
@@ -568,7 +581,17 @@ impl StatusInfo {
             Listener::Listening => "runner API: listening".to_owned(),
             Listener::Closed(reason) => format!("runner API: closed: {}", reason.describe()),
         };
-        vec![access, ca, listener]
+        let mut lines = vec![access, ca];
+        // The active CA has its line above; the others (a CA prepared for a rollover, a
+        // retired one) are listed with their state.
+        lines.extend(
+            self.cas
+                .iter()
+                .filter(|c| c.state != seraf_store::CaState::Active)
+                .map(|c| c.line(now)),
+        );
+        lines.push(listener);
+        lines
     }
 }
 
@@ -778,13 +801,17 @@ pub fn decode_generation(body: &[u8]) -> Result<u64, ProtocolError> {
 // ---------------------------------------------------------------------------
 
 /// Most names of one list that an answer carries. The counts are always complete.
-const MAX_LISTED: usize = 200;
+pub(super) const MAX_LISTED: usize = 200;
 /// Most blockers an answer carries.
 const MAX_BLOCKERS: usize = 50;
 /// Longest text of a list, in bytes (a blocker's text is a few hundred).
 const MAX_TEXT: usize = 2000;
 
-fn put_texts(out: &mut Vec<u8>, texts: &[String], max: usize) -> Result<(), ProtocolError> {
+pub(super) fn put_texts(
+    out: &mut Vec<u8>,
+    texts: &[String],
+    max: usize,
+) -> Result<(), ProtocolError> {
     let texts = &texts[..texts.len().min(max)];
     put_count(out, texts.len())?;
     for text in texts {
@@ -796,7 +823,7 @@ fn put_texts(out: &mut Vec<u8>, texts: &[String], max: usize) -> Result<(), Prot
     Ok(())
 }
 
-fn get_texts(cursor: &mut Cursor<'_>) -> Result<Vec<String>, ProtocolError> {
+pub(super) fn get_texts(cursor: &mut Cursor<'_>) -> Result<Vec<String>, ProtocolError> {
     let count = usize::try_from(u32::from_be_bytes(bad(cursor.array())?))
         .map_err(|_| ProtocolError::BadBody)?;
     // Every text takes at least its two length bytes.
@@ -816,15 +843,15 @@ fn get_texts(cursor: &mut Cursor<'_>) -> Result<Vec<String>, ProtocolError> {
     Ok(out)
 }
 
-fn get_u32(cursor: &mut Cursor<'_>) -> Result<u32, ProtocolError> {
+pub(super) fn get_u32(cursor: &mut Cursor<'_>) -> Result<u32, ProtocolError> {
     Ok(u32::from_be_bytes(bad(cursor.array())?))
 }
 
-fn get_u64(cursor: &mut Cursor<'_>) -> Result<u64, ProtocolError> {
+pub(super) fn get_u64(cursor: &mut Cursor<'_>) -> Result<u64, ProtocolError> {
     Ok(u64::from_be_bytes(bad(cursor.array())?))
 }
 
-fn finished(cursor: &Cursor<'_>) -> Result<(), ProtocolError> {
+pub(super) fn finished(cursor: &Cursor<'_>) -> Result<(), ProtocolError> {
     if cursor.rest.is_empty() {
         Ok(())
     } else {
@@ -1374,6 +1401,7 @@ mod tests {
                         access,
                         ca: ca.clone(),
                         listener,
+                        cas: Vec::new(),
                     });
                 }
             }
@@ -1395,6 +1423,7 @@ mod tests {
             access: AccessWire::Sealed,
             ca: CaWire::Missing,
             listener: Listener::Listening,
+            cas: Vec::new(),
         };
         let body = base.encode();
         // A generation while sealed.
@@ -1406,7 +1435,8 @@ mod tests {
         sealed_change[16] = 1;
         assert!(StatusInfo::decode(&sealed_change).is_err());
         // An unknown access state, an unknown CA state, a reason while listening.
-        for (at, value) in [(0, 9), (17, 9), (body.len() - 1, 1)] {
+        // The CA list (a u32 count) ends the body, so the reason is the fifth byte from the end.
+        for (at, value) in [(0, 9), (17, 9), (body.len() - 5, 1)] {
             let mut broken = body.clone();
             broken[at] = value;
             assert!(StatusInfo::decode(&broken).is_err(), "byte {at}");
@@ -1437,6 +1467,7 @@ mod tests {
             access: AccessWire::Failed(4),
             ca: CaWire::Missing,
             listener: Listener::Closed(ListenerReason::AccessFailed),
+            cas: Vec::new(),
         }
         .lines(0);
         assert!(lines[0].contains("`serafd access verify`"), "{lines:?}");
@@ -1452,6 +1483,7 @@ mod tests {
                 not_after: 400 * 86_400,
             },
             listener: Listener::Listening,
+            cas: Vec::new(),
         }
         .lines(0);
         assert_eq!(ready[0], "access: verified, generation 2");
@@ -1462,6 +1494,7 @@ mod tests {
             },
             ca: CaWire::Missing,
             listener: Listener::Listening,
+            cas: Vec::new(),
         }
         .lines(0);
         assert_eq!(
@@ -1485,6 +1518,7 @@ mod tests {
             access: AccessWire::Sealed,
             ca: CaWire::Damaged(why),
             listener: Listener::Closed(ListenerReason::CaDamaged),
+            cas: Vec::new(),
         };
         let CaWire::Damaged(text) = StatusInfo::decode(&info.encode()).unwrap().ca else {
             panic!("not damaged")

@@ -6,6 +6,8 @@ use std::path::Path;
 use seraf_store::{RecoveryKey, RecoveryKeyId};
 use zeroize::Zeroizing;
 
+use crate::control::cas::{CaPlanRecord, CaReplaceRecord, texts};
+use crate::control::protocol::CaAction;
 use crate::control::records::{RekeyOutcomeRecord, RekeyPlanRecord, StatusInfo};
 use crate::control::{
     ClientError, ProtocolError, Request, Response, Secret, Status, Timeouts, WireRecovery,
@@ -57,6 +59,8 @@ pub enum Kind {
     CaInit,
     /// `ca show`
     CaShow,
+    /// `ca replace`
+    CaReplace,
     /// `var set`
     VarSet,
     /// `var ls`
@@ -126,6 +130,7 @@ pub fn exit_code_for_response(kind: Kind, resp: &Response) -> u8 {
         | Kind::RecoveryRotate
         // `backup`: 0, 1, 3 for a refused peer, or (from the call itself) 4.
         | Kind::Rekey
+        | Kind::CaReplace
         | Kind::Backup => match resp.status {
             Status::Ok => EXIT_OK,
             other => denied_or_error(other),
@@ -172,6 +177,7 @@ pub fn run_client(kind: Kind, socket: &Path) -> u8 {
         Kind::PassphraseChange => change(socket).unwrap_or_else(|code| code),
         Kind::RecoveryRotate => rotate(socket).unwrap_or_else(|code| code),
         Kind::Rekey => rekey(socket).unwrap_or_else(|code| code),
+        Kind::CaReplace => ca_replace(socket),
         // The `var` commands carry their own arguments: see `crate::var`.
         // `backup` carries its own arguments: see `crate::backup`.
         Kind::VarSet | Kind::VarList | Kind::VarDelete | Kind::Access | Kind::Backup => EXIT_ERROR,
@@ -790,6 +796,208 @@ fn rekey(socket: &Path) -> Result<u8, u8> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ca replace (ADR 0023)
+// ---------------------------------------------------------------------------
+
+/// What the plan says, before the operator confirms.
+#[must_use]
+pub fn ca_plan_lines(plan: &CaPlanRecord) -> Vec<String> {
+    let mut lines = vec![
+        "CA replace plan".to_owned(),
+        "  If a copy of the database leaked with a passphrase or recovery key, cancel and run `serafd rekey` first, then `serafd ca replace`: the new CA key must never exist under the leaked master key."
+            .to_owned(),
+    ];
+    for ca in &plan.cas {
+        lines.push(format!(
+            "  deleted and distrusted at once: ca {} ({}) {}",
+            ca.ca_id,
+            ca_state_word(ca.state),
+            ca.pin
+        ));
+    }
+    lines.push(format!("  created: ca {}, with a new key", plan.next_ca_id));
+    lines.push(format!(
+        "  {} deleted: every runner certificate stops working, and the runner API restarts, so open connections end",
+        counted(plan.certificates, "certificate record", "certificate records")
+    ));
+    if plan.identities_count > 0 {
+        lines.push(format!(
+            "  {} become pending and must enroll again: {}",
+            counted(
+                plan.identities_count,
+                "active identity",
+                "active identities"
+            ),
+            names(&plan.identities, plan.identities_count)
+        ));
+    }
+    if plan.unused_tokens > 0 {
+        lines.push(format!(
+            "  {} deleted (for {}): create new ones afterwards with `serafd token create NAME`",
+            counted(
+                plan.unused_tokens,
+                "unused enrollment token",
+                "unused enrollment tokens"
+            ),
+            names(&plan.token_identities, plan.unused_tokens)
+        ));
+    }
+    lines.push("  kept: the rules, the revoked identities and the used tokens' records".to_owned());
+    lines.push(
+        "  a backup taken before the replace brings back the old CA: take a new one afterwards, and delete the older ones"
+            .to_owned(),
+    );
+    lines
+}
+
+fn ca_state_word(state: seraf_store::CaState) -> &'static str {
+    match state {
+        seraf_store::CaState::Active => "active",
+        seraf_store::CaState::Next => "next",
+        seraf_store::CaState::Retired => "retired",
+    }
+}
+
+/// What the replace did and what to do now: the new pin and the next steps.
+#[must_use]
+pub fn ca_outcome_lines(done: &CaReplaceRecord) -> Vec<String> {
+    let old = done
+        .old_ca_ids
+        .iter()
+        .map(|id| format!("ca {id}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut lines = vec![
+        format!(
+            "CA replaced: {old} deleted; the new CA is ca {}, access generation {}",
+            done.new_ca_id, done.generation
+        ),
+        format!("new CA pin: {}", done.new_pin),
+        format!(
+            "expires: {} UTC",
+            seraf_core::format_utc(done.new_not_after)
+        ),
+        format!(
+            "{} deleted, {} must enroll again, {} deleted",
+            counted(
+                done.certificates_deleted,
+                "certificate record",
+                "certificate records"
+            ),
+            counted(done.identities_reset, "identity", "identities"),
+            counted(done.tokens_deleted, "unused token", "unused tokens")
+        ),
+        "Next steps:".to_owned(),
+        "  1. take a new backup, and delete the older ones: a backup from before the replace brings back the old CA"
+            .to_owned(),
+        "  2. rotate every secret at its source, and run `serafd user reset NAME` for each UI user"
+            .to_owned(),
+        format!(
+            "  3. for each identity that must enroll again (see `serafd identity ls`): run `serafd token create NAME`, then give its holder the token and the new pin ({}) over a trusted channel, not through this server; on the runner run `seraf enroll --ca-pin {}` with the token",
+            done.new_pin, done.new_pin
+        ),
+        "  4. on a machine that cannot enroll again soon, delete the seraf config directory: its jobs then fail, instead of trusting a server that may be fake"
+            .to_owned(),
+        "  5. if you ran this before `serafd rekey` after a leak, run `serafd rekey` now, then `serafd ca replace` again: the new CA key must not exist under the leaked master key"
+            .to_owned(),
+    ];
+    if done.identities_reset == 0 {
+        lines.retain(|l| !l.starts_with("  3. "));
+    }
+    lines
+}
+
+/// What to tell the operator when the connection broke after the request was sent.
+pub fn ca_replace_unknown_outcome(old_ids: &[u32]) -> String {
+    let old = old_ids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "the outcome is unknown: the daemon may have finished the replace. Run `serafd ca show`: it finished if it shows a single active CA with a number above {}; if not, nothing was changed, so run `serafd ca replace` again",
+        old_ids
+            .iter()
+            .max()
+            .map_or_else(|| old.clone(), ToString::to_string)
+    )
+}
+
+/// `ca replace`: the plan, a confirmation on the terminal, then the request. Without a
+/// terminal nothing is sent (there is no `--yes`, as for `rekey`).
+fn ca_replace(socket: &Path) -> u8 {
+    ca_replace_with(socket, || {
+        confirm_yes("Continue? Type yes: ", "`serafd ca replace`")
+    })
+}
+
+/// [`ca_replace`] with the confirmation given, so that tests need no terminal. `confirm`
+/// returns an exit code when the operator declines or there is no terminal.
+pub fn ca_replace_with(socket: &Path, confirm: impl FnOnce() -> Result<(), u8>) -> u8 {
+    ca_replace_inner(socket, confirm).unwrap_or_else(|code| code)
+}
+
+fn ca_replace_inner(socket: &Path, confirm: impl FnOnce() -> Result<(), u8>) -> Result<u8, u8> {
+    match probe(socket)?.state {
+        WireState::Unsealed => {}
+        WireState::Sealed => {
+            return Err(fail(texts::SEALED));
+        }
+        _ => return Err(fail(texts::NOT_INITIALIZED)),
+    }
+    let planned = call(socket, &Request::CaPlan(CaAction::Replace)).map_err(|e| {
+        eprintln!("serafd: {e}");
+        exit_code_for_error(Kind::CaReplace, &e)
+    })?;
+    if planned.status != Status::Ok {
+        eprintln!("serafd: {}", planned.message);
+        return Err(exit_code_for_response(Kind::CaReplace, &planned).max(EXIT_ERROR));
+    }
+    let plan = CaPlanRecord::decode(&planned.body).map_err(|_| fail(texts::MALFORMED_PLAN))?;
+    for line in ca_plan_lines(&plan) {
+        say(&line);
+    }
+    confirm()?;
+    let old_ids = plan.ca_ids();
+    let result = call(
+        socket,
+        &Request::CaReplace {
+            planned_ids: old_ids.clone(),
+        },
+    );
+    match result {
+        Ok(resp) if resp.status == Status::Ok => {
+            if let Ok(done) = CaReplaceRecord::decode(&resp.body) {
+                for line in ca_outcome_lines(&done) {
+                    say(&line);
+                }
+            } else {
+                // The replace is done whatever the body says.
+                say(&resp.message);
+                say("run `serafd ca show` to read the new CA pin");
+            }
+            Ok(EXIT_OK)
+        }
+        Ok(resp) => {
+            eprintln!("serafd: {}", resp.message);
+            Ok(exit_code_for_response(Kind::CaReplace, &resp).max(EXIT_ERROR))
+        }
+        Err(e) => {
+            eprintln!("serafd: {e}");
+            if !matches!(
+                e,
+                ClientError::NotRunning(_)
+                    | ClientError::ServerUidMismatch
+                    | ClientError::NotSent(_)
+            ) {
+                eprintln!("serafd: {}", ca_replace_unknown_outcome(&old_ids));
+            }
+            Ok(exit_code_for_error(Kind::CaReplace, &e))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,6 +1238,7 @@ mod tests {
                 access,
                 ca: CaWire::Unknown,
                 listener: Listener::Closed(ListenerReason::NotStarted),
+                cas: Vec::new(),
             };
             Response::new(Status::Ok, WireState::Unsealed, "ok").with_body(info.encode())
         };
