@@ -167,13 +167,20 @@ The change is additive. The API revision stays 1.
     seraf get NAME [--version N] [--reveal] [--base64] [--to-file PATH [--force]]
 
 - **To a pipe:** Text and Multiline exactly as stored, as today. File as the decoded bytes.
-- **To a terminal:** a File value is always refused, even with `--reveal`. Binary output can garble a terminal and is never useful there. The message names `--to-file PATH` and piping. Text and Multiline keep today's rule: secured needs `--reveal`.
-- **`--base64`** (File only) writes the stored base64 text, for manifests and steps that want base64 (a Kubernetes `Secret`, an existing `| base64 -d`).
+- **To a terminal:** a File value is always refused, even with `--reveal`, unless `--base64` asks for its text form, which follows the rule for text: secured needs `--reveal`. Binary output can garble a terminal and is never useful there. The message names `--to-file PATH` and piping. Text and Multiline keep today's rule: secured needs `--reveal`.
+- **`--base64`** (File only) checks and writes the stored base64 text, for manifests and steps that want base64 (a Kubernetes `Secret`, an existing `| base64 -d`).
 - **`--to-file PATH`** writes the value (decoded for File) to PATH and nothing to standard output. Standard error gets one line: name, format, size, path and mode, never content.
   - **Atomic.** A temporary file with a random name is created in PATH's directory with `O_EXCL` and mode 0600, whatever the umask. It is written, synced and moved into place. A crash leaves the old file or none, never half a file.
   - **Without `--force`,** PATH must not exist. The last step cannot overwrite: a hard link, or `renameat2` with `RENAME_NOREPLACE`, fails if PATH appeared in the meantime.
   - **With `--force`,** an existing file or symlink at PATH is replaced with `rename`. A symlink is replaced, its target is never followed. A directory is refused.
-  - **The directory** must belong to the user or root. If group or others can write it, it must be sticky like `/tmp`; otherwise another user could swap the file before the tool reads it.
+  - **The whole path is checked,** not only the last directory, because the tool that reads the file follows the path again.
+    - Every directory on the path must belong to the user or root. If group or others can write it, it must be sticky like `/tmp`.
+    - Every symlink on the path must belong to the user or root, and the directories it leads to are checked the same way.
+    - Otherwise another user could swap the file before the tool reads it. The refusal names the directory or symlink, says why, and gives the way out: a private directory from `mktemp -d`.
+    - **The cost:** some common places are refused. A job that runs as root in a container, with a workspace owned by another user id, cannot write anywhere inside that workspace, not even in a subdirectory it made itself. Directories that are group-writable, as a umask of 002 creates them, are refused too. `/tmp` and `mktemp -d` work in both cases. The rule starts strict because it can be loosened later, but not tightened without breaking jobs.
+  - **The mode is read back** before anything is written. If the file system gives group or others access anyway, the command refuses.
+  - **Access control lists are not checked on macOS.** A directory there can have an ACL that gives other users access to new files whatever their mode, or lets them replace files. Mode 0600 does not prove that the file is private on such a directory.
+  - **An interrupted write** (SIGINT, SIGTERM, SIGKILL, a power cut) can leave the temporary file behind, with mode 0600. Step B3's signal handling covers SIGINT and SIGTERM for `get` too.
   - Secured values need no `--reveal`: a file is not a terminal.
   - PATH always comes from the command line, never from the server.
 
@@ -320,7 +327,7 @@ Every change shares a transaction with its entry (ADR 0016). Never content.
 | A writer of the volume, without the key | A value's format and file name | Relabelling either: the value no longer decrypts and the fetch fails, so no job gets content in another form | Wrong labels and sizes in listings; rolling back whole versions (ADR 0015) |
 | An admin or a stolen admin session | Secured values | Reading one back through a switch: it runs on the server, the browser gets only counts, and File ↔ text switches need new content | Switching Text ↔ Multiline, which is audited and changes nothing runners receive |
 | An admin or a stolen admin session | Runner hosts | Choosing where a file is written or its name (`seraf` picks the path and keeps only a checked extension); writing an executable file (mode 0600); any path coming from the server; a shell command through a file name in the runner hint (quoted) | Delivering any content up to 48 KiB into a job's private directory: any variable can influence a job (ADR 0019, 2026-12-17) |
-| Another local user on a runner | Files `seraf` writes | Reading them (0700 directory, 0600 files); swapping them (private directory; `--to-file` refuses shared non-sticky directories); planting names or symlinks (random names, `O_EXCL`, no symlink followed) | Root on the host |
+| Another local user on a runner | Files `seraf` writes | Reading them (0700 directory, 0600 files); swapping them (private directory; `--to-file` checks every directory and symlink on the path); planting names or symlinks (random names, `O_EXCL`, no symlink followed) | Root on the host; on macOS, users whom an access control list on the directory lets in (not checked) |
 | A job on the runner | Files | — | Reading them, as it reads values and the runner's key (ADR 0019) |
 | SIGKILL, a crash, a power cut | Files left behind | Leftovers are removed by the next `seraf run`; memory-backed places come first | A file stays until then, or until reboot |
 | Hostile upload content | serafd | Parser bugs: no multipart parser, no DER or JSON parsing, only line and base64 checks on bounded input | — |
@@ -383,7 +390,7 @@ The work is split into these steps. An Opus security review is required where ma
 |---|---|---|
 | B1 | `seraf-core` formats, rules, line counting and checks; migration 0007; per-version format and line count; context suffix; switches; `reencrypt_all`, rekey, backup and restore tests; audit detail; `created_at` in the read model | Yes |
 | B2 | Proto fields; `seraf get` (decode, terminal refusal, `--base64`, `--to-file`); `ls` FORMAT; `export` | Yes |
-| B3 | `seraf run` files, parent mode, signals, leftover sweep | Yes |
+| B3 | `seraf run` files, parent mode, signals, leftover sweep; `seraf get --to-file` removes its temporary file on SIGINT and SIGTERM | Yes |
 | B4 | Control protocol 9, `serafd var set --format/--file-name`, warnings, `var ls` | No |
 | D1 | UI list, variable page, form, hiding, switches, `value-field.js` with live checks and shared fixtures | Yes |
 | Docs | Docs, release notes, amendment lines in ADRs 0010, 0015, 0019 and 0020 | No |
