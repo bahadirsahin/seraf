@@ -56,10 +56,21 @@ fn entries(old: Lifecycle, new: Lifecycle, mode: Mode) -> Vec<(&'static str, Str
     }
     let mut out = Vec::new();
     if old.enabled != new.enabled {
+        // `<word> expires=<unix|none>`: the expiry in force after the change (the grammar of
+        // `AuditDetail`; the admin UI parses it).
+        let expires = new
+            .expires_at
+            .map_or_else(|| "none".to_owned(), |t| t.to_string());
         out.push(if new.enabled {
-            (action::VARIABLE_ENABLE, "enabled".to_owned())
+            (
+                action::VARIABLE_ENABLE,
+                format!("enabled expires={expires}"),
+            )
         } else {
-            (action::VARIABLE_DISABLE, "disabled".to_owned())
+            (
+                action::VARIABLE_DISABLE,
+                format!("disabled expires={expires}"),
+            )
         });
     }
     if old.expires_at != new.expires_at || old.reminders != new.reminders {

@@ -1509,3 +1509,66 @@ fn the_acting_detail_is_carried_into_every_lifecycle_audit_entry() {
         );
     }
 }
+
+#[test]
+fn enable_and_disable_entries_have_the_fixed_machine_readable_text() {
+    let f = fixture();
+    let at = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+        + 30 * 86_400;
+    let apply = |enabled: bool, expiry: ExpirySpec| {
+        change(
+            &f.store,
+            &t_global(),
+            "G_ONLY",
+            LifecycleChange {
+                enabled: Some(enabled),
+                expiry,
+                ..LifecycleChange::default()
+            },
+        )
+        .unwrap();
+    };
+    // The expiry in force right after the change: a time, or none.
+    apply(false, ExpirySpec::At(at));
+    apply(true, ExpirySpec::Never);
+    apply(false, ExpirySpec::Keep);
+
+    // The text is `<word> expires=<unix|none>`, then the store's own `; generation N`.
+    let texts = |name: &str| -> Vec<String> {
+        audit_actions(&f.store, name)
+            .into_iter()
+            .rev()
+            .map(|e| e.detail)
+            .collect()
+    };
+    let head = |d: &str| d.split_once("; generation ").unwrap().0.to_owned();
+    let disabled: Vec<_> = texts("variable.disable").iter().map(|d| head(d)).collect();
+    assert_eq!(
+        disabled,
+        vec![
+            format!("disabled expires={at}"),
+            "disabled expires=none".to_owned()
+        ]
+    );
+    let enabled: Vec<_> = texts("variable.enable").iter().map(|d| head(d)).collect();
+    assert_eq!(enabled, vec!["enabled expires=none".to_owned()]);
+
+    // The pairs after the word are valid under the rules of `AuditDetail`.
+    for text in disabled.iter().chain(&enabled) {
+        let (word, pairs) = text.split_once(' ').unwrap();
+        assert!(matches!(word, "enabled" | "disabled"));
+        let pairs: Vec<(&str, &str)> = pairs
+            .split(' ')
+            .map(|p| p.split_once('=').unwrap())
+            .collect();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, "expires");
+        crate::AuditDetail::new(pairs).unwrap();
+    }
+}
