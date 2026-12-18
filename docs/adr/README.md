@@ -29,3 +29,4 @@ Each file records one decision: the context, what was decided and what follows f
 | [0023](0023-ca-rotation-and-replace.md) | CA rotation and `ca replace` | Accepted (amends 0018, 0019 and 0022) |
 | [0024](0024-variable-expiry-disable-and-notifications.md) | Variable expiry, enable/disable and expiry notifications | Accepted (amends 0015, 0016, 0019, 0020, 0022 and 0025) |
 | [0025](0025-merge-editor-and-viewer-into-one-user-role.md) | Merge the editor and viewer roles into one user role | Accepted (supersedes the role table of 0020) |
+| [0026](0026-multiline-and-file-variables.md) | Multiline and file variables | Accepted (amends 0010, 0015, 0019 and 0020) |
