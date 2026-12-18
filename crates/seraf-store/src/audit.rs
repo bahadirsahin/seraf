@@ -212,17 +212,60 @@ pub(crate) fn recent(conn: &Connection, limit: u32) -> Result<Vec<AuditEvent>, S
         "SELECT id, created_at, actor, action, outcome, detail, subject FROM audit_log \
          ORDER BY id DESC LIMIT ?1",
     )?;
-    let rows = stmt.query_map([limit], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, Option<String>>(6)?,
-        ))
-    })?;
+    collect(stmt.query_map([limit], row_tuple)?)
+}
+
+/// The most `exclude_actions` honoured by [`for_subject`].
+const MAX_EXCLUDED_ACTIONS: usize = 16;
+
+/// The SQL of [`for_subject`] with `n` excluded actions.
+fn subject_sql(n: usize) -> String {
+    let excluded = if n == 0 {
+        String::new()
+    } else {
+        let marks = vec!["?"; n].join(",");
+        format!(" AND action NOT IN ({marks})")
+    };
+    format!(
+        "SELECT id, created_at, actor, action, outcome, detail, subject FROM audit_log \
+         WHERE subject = ?{excluded} ORDER BY id DESC LIMIT ?"
+    )
+}
+
+/// The newest `limit` entries about `subject` without the `exclude_actions`, newest first.
+pub(crate) fn for_subject(
+    conn: &Connection,
+    subject: &str,
+    exclude_actions: &[&str],
+    limit: u32,
+) -> Result<Vec<AuditEvent>, StoreError> {
+    let excluded = exclude_actions
+        .get(..MAX_EXCLUDED_ACTIONS)
+        .unwrap_or(exclude_actions);
+    let mut stmt = conn.prepare_cached(&subject_sql(excluded.len()))?;
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&subject];
+    params.extend(excluded.iter().map(|a| a as &dyn rusqlite::ToSql));
+    params.push(&limit);
+    collect(stmt.query_map(params.as_slice(), row_tuple)?)
+}
+
+type Row7 = (i64, i64, String, String, String, String, Option<String>);
+
+fn row_tuple(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row7> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
+}
+
+fn collect(
+    rows: impl Iterator<Item = rusqlite::Result<Row7>>,
+) -> Result<Vec<AuditEvent>, StoreError> {
     let mut events = Vec::new();
     for row in rows {
         let (id, created_at, actor, action, outcome, detail, subject) = row?;

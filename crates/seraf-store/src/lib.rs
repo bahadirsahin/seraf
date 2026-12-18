@@ -53,5 +53,5 @@ pub use role_merge::{FormerRole, RoleMergeReport};
 pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
 pub use variables::{
     EnvironmentId, ListedVariable, RepositoryId, RepositoryListing, SecuredChoice, SetOutcome,
-    Target, TargetName, Variable, VariableInfo,
+    Target, TargetName, Variable, VariableInfo, variable_audit_subject,
 };
