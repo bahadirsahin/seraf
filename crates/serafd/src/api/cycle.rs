@@ -128,11 +128,11 @@ fn still_valid(store: &Store, changes: &watch::Receiver<Signal>, session: u64) -
 
 /// Whether the stored CAs are still the ones this cycle was built from. A store that
 /// cannot be read counts as changed: the next round looks at it again.
-async fn cas_unchanged(store: &Arc<Store>, epoch: &pki::CaEpoch) -> bool {
+async fn cas_unchanged(store: &Arc<Store>, epoch: &pki::CaEpoch, now: i64) -> bool {
     let store = Arc::clone(store);
     let seen = epoch.clone();
     matches!(
-        tokio::task::spawn_blocking(move || pki::epoch(&store)).await,
+        tokio::task::spawn_blocking(move || pki::epoch(&store, now)).await,
         Ok(Ok(now)) if now == seen
     )
 }
@@ -146,7 +146,11 @@ async fn open(store: &Arc<Store>, config: &ApiConfig) -> Result<Session, Listene
         return Err(ListenerReason::AccessFailed);
     }
     let loading = Arc::clone(store);
-    let ca = match tokio::task::spawn_blocking(move || pki::load(&loading)).await {
+    // The daemon's clock, for the roots (which CA still has certificates in use) and for the
+    // server certificate.
+    let now = (config.clock)();
+    let now_secs = pki::unix_secs(now);
+    let ca = match tokio::task::spawn_blocking(move || pki::load(&loading, now_secs)).await {
         Ok(Ok(ca)) => ca,
         Ok(Err(LoadError::Missing)) => {
             error!("no CA in the store: the runner API stays closed; run `serafd ca init`");
@@ -154,7 +158,7 @@ async fn open(store: &Arc<Store>, config: &ApiConfig) -> Result<Session, Listene
         }
         Ok(Err(LoadError::Damaged)) => {
             error!(
-                "cannot use the CA: the runner API stays closed; run `serafd ca show` and restore the database from a backup if it fails"
+                "cannot use the CA: the runner API stays closed; run `serafd ca show`, then `serafd ca replace`, or restore the database from a backup"
             );
             return Err(ListenerReason::CaDamaged);
         }
@@ -171,7 +175,6 @@ async fn open(store: &Arc<Store>, config: &ApiConfig) -> Result<Session, Listene
             return Err(ListenerReason::CaDamaged);
         }
     };
-    let now = (config.clock)();
     let (key, validity) = new_certificate(&ca, config, now).map_err(|why| {
         error!("cannot make the runner API's certificate: {why}: the runner API stays closed; run `serafd ca show`");
         ListenerReason::CaDamaged
@@ -282,10 +285,16 @@ async fn run(
                 if woke.is_err() { break Ended::Stop; }
                 if !still_valid(store, changes, session_id) { break Ended::Cycle; }
                 // Any change of the CAs ends the cycle, whoever made it (ADR 0023).
-                if !cas_unchanged(store, &epoch).await { break Ended::Cycle; }
+                let now = pki::unix_secs((config.clock)());
+                if !cas_unchanged(store, &epoch, now).await { break Ended::Cycle; }
             }
             _ = refresh.tick() => {
                 let now = (config.clock)();
+                // A retired CA stops being a root when no certificate that names it is
+                // accepted any more, with no request to say so: look at it here too.
+                if !cas_unchanged(store, &epoch, pki::unix_secs(now)).await {
+                    break Ended::Cycle;
+                }
                 if validity.renewal_due(now) {
                     match new_certificate(&ca, config, now) {
                         Ok((key, fresh_validity)) => {

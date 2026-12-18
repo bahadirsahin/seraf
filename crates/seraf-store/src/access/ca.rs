@@ -208,3 +208,38 @@ pub struct CaActivateOutcome {
     /// The CA that was retired, and whose key was destroyed.
     pub retired_ca_id: u32,
 }
+
+/// How far the next CA is from activation, for `status` and `ca show`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaNextView {
+    /// The next CA's number.
+    pub ca_id: u32,
+    /// Whether an activation would be accepted now.
+    pub ready: bool,
+    /// The latest time the blocking identities all stop blocking, if any block.
+    pub ready_by: Option<i64>,
+    /// How many identities block.
+    pub blocking: u32,
+}
+
+/// What `status` says about the retired CA.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaRetiredView {
+    /// The retired CA's number.
+    pub ca_id: u32,
+    /// Until when a certificate that the server would still accept names it, Unix seconds;
+    /// `None` if none does, so it is no longer a root for client certificates.
+    pub trusted_until: Option<i64>,
+    /// When it is deleted at the latest (the last record that names it is pruned), if a
+    /// record names it.
+    pub delete_after: Option<i64>,
+}
+
+/// The rollover state of the CA set, read from the stored rows without decrypting any key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaRolloverView {
+    /// The next CA, if there is one.
+    pub next: Option<CaNextView>,
+    /// The retired CA, if there is one.
+    pub retired: Option<CaRetiredView>,
+}

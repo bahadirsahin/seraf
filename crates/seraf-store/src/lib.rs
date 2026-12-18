@@ -30,12 +30,12 @@ mod webhook;
 
 pub use access::{
     AccessError, AccessStatus, AuthFailure, CaActivateOutcome, CaActivatePins, CaActivatePlan,
-    CaBlocker, CaInvariant, CaKey, CaRecord, CaReplaceOutcome, CaReplacePins, CaReplacePlan,
-    CaRotateOutcome, CaRotatePlan, CaState, CertificateState, DenyReason, IdentityInfo,
-    IdentityStatus, IntegrityReport, NewCertificate, PERSONAL_LIFETIME_SECS, Pattern,
-    PresentedCertificate, Principal, PrincipalStatus, ProtectedEnvironmentInfo, ResetOutcome, Rule,
-    RuleChange, RuleInfo, StoredTokenRecord, Table, TokenKey, TokenRefusal, TokenVerifier,
-    ca_certificate_fingerprint,
+    CaBlocker, CaInvariant, CaKey, CaNextView, CaRecord, CaReplaceOutcome, CaReplacePins,
+    CaReplacePlan, CaRetiredView, CaRolloverView, CaRotateOutcome, CaRotatePlan, CaState,
+    CertificateState, DenyReason, IdentityInfo, IdentityStatus, IntegrityReport, NewCertificate,
+    PERSONAL_LIFETIME_SECS, Pattern, PresentedCertificate, Principal, PrincipalStatus,
+    ProtectedEnvironmentInfo, ResetOutcome, Rule, RuleChange, RuleInfo, StoredTokenRecord, Table,
+    TokenKey, TokenRefusal, TokenVerifier, ca_certificate_fingerprint,
 };
 pub use audit::{Acting, AuditDetail, AuditDetailError, AuditEvent, AuditOutcome};
 pub use auth::AuthStore;

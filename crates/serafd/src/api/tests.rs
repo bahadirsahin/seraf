@@ -2462,6 +2462,9 @@ fn the_logging_verifier_wraps_the_real_one_and_accepts_no_certificate() {
 // Tests 54 to 59: enrollment, renewal and unenrolling.
 mod enroll;
 
+// ADR 0023, section 1: the CA set and the cycle in each phase of a planned rollover.
+mod rollover;
+
 // ---------------------------------------------------------------------------
 // ADR 0023: the CA set, and the cycle after a CA change
 // ---------------------------------------------------------------------------
@@ -2548,10 +2551,10 @@ async fn wait_for_a_new_cycle(
 #[test]
 fn the_ca_set_has_roots_for_client_certificates_and_a_bundle_for_runners() {
     let fx = fixture();
-    let active = pki::load(&fx.store).unwrap();
+    let active = pki::load(&fx.store, ca::now_secs()).unwrap();
     assert!(active.issuer_id == ca::FIRST_CA_ID);
     assert!(active.roots.len() == 1 && active.bundle.len() == 1);
-    assert!(active.epoch == vec![(1, seraf_store::CaState::Active)]);
+    assert!(active.epoch == vec![(1, seraf_store::CaState::Active, true)]);
 
     // A CA that is prepared signs nothing yet: runners are told to trust it, and the
     // handshake does not.
@@ -2568,7 +2571,7 @@ fn the_ca_set_has_roots_for_client_certificates_and_a_bundle_for_runners() {
             },
         )
         .unwrap();
-    let set = pki::load(&fx.store).unwrap();
+    let set = pki::load(&fx.store, ca::now_secs()).unwrap();
     assert!(set.issuer_id == 1, "only the active CA signs");
     assert!(set.roots.len() == 1, "next is not a root");
     assert!(set.bundle.len() == 2, "the bundle is active + next");

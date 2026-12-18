@@ -9,7 +9,7 @@ use seraf_store::{AccessError, CaReplacePins, Store, StoreError};
 use tracing::error;
 
 use super::cas::{CaPlanRecord, CaReplaceRecord, UNREADABLE, texts};
-use super::protocol::{CaAction, MAX_CA_IDS, Response, Status, WireState};
+use super::protocol::{MAX_CA_IDS, Response, Status, WireState};
 use crate::ca;
 
 /// Every refusal says what to do next.
@@ -35,8 +35,7 @@ fn refuse(store: &Store, err: &AccessError) -> Response {
 }
 
 /// `CA_PLAN`: what a replace would do. Reads only; changes nothing.
-pub(super) fn plan(store: &Store, action: CaAction) -> Response {
-    let CaAction::Replace = action;
+pub(super) fn plan(store: &Store) -> Response {
     let state = WireState::from(store.state());
     let plan = match store.ca_replace_plan() {
         Ok(plan) => plan,
@@ -117,7 +116,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::control::protocol::Request;
+    use crate::control::protocol::{CaAction, Request};
     use crate::control::records::{CaWire, StatusInfo};
     use crate::control::server::dispatch;
 

@@ -17,8 +17,8 @@ use crate::audit::AuditOutcome;
 use crate::store::checkpoint;
 
 use super::super::ca::{
-    CaActivateOutcome, CaActivatePins, CaActivatePlan, CaBlocker, CaInvariant, CaReplacePins,
-    CaRotateOutcome, CaRotatePlan,
+    CaActivateOutcome, CaActivatePins, CaActivatePlan, CaBlocker, CaInvariant, CaNextView,
+    CaReplacePins, CaRetiredView, CaRolloverView, CaRotateOutcome, CaRotatePlan,
 };
 
 /// An activation waits until every certificate that the server would still accept was
@@ -416,6 +416,45 @@ impl Store {
         })
     }
 
+    /// The rollover state for `status` and `ca show` at `now`: how ready the next CA is and
+    /// when the retired CA stops being trusted and is deleted. It reads the stored rows
+    /// only: no key is decrypted, so it works while a key is damaged.
+    ///
+    /// # Errors
+    ///
+    /// The usual refusals while sealed or after a failed integrity check.
+    pub fn ca_rollover_view(&self, now: i64) -> Result<CaRolloverView, AccessError> {
+        self.with_unsealed_as(|_mk, _conn| {
+            let snap = self.ready()?;
+            let data = &snap.data;
+            let next = of_state(data, CaState::Next).map(|row| {
+                let ready = readiness(data, row, now);
+                CaNextView {
+                    ca_id: row.ca_id,
+                    ready: ready.blocking.is_empty(),
+                    ready_by: ready.ready_by,
+                    blocking: u32::try_from(ready.blocking.len()).unwrap_or(u32::MAX),
+                }
+            });
+            let retired = of_state(data, CaState::Retired).map(|row| CaRetiredView {
+                ca_id: row.ca_id,
+                trusted_until: data
+                    .certs
+                    .values()
+                    .filter(|c| c.ca_id == row.ca_id && c.not_after > now)
+                    .filter(|c| {
+                        data.identities
+                            .get(&c.identity_id)
+                            .is_some_and(|i| evaluate(data, c, i, now).is_ok())
+                    })
+                    .map(|c| c.not_after)
+                    .max(),
+                delete_after: retired_delete_after(data, row.ca_id),
+            });
+            Ok(CaRolloverView { next, retired })
+        })
+    }
+
     /// The numbers of the CAs that a certificate record names which the server would still
     /// accept at `now` (`evaluate`, and the certificate has not ended), sorted. A retired CA
     /// that is not in this list is not needed as a root for client certificates: it can
@@ -683,6 +722,30 @@ mod tests {
         store.create_identity(&name, IdentityKind::Runner).unwrap();
         assert_eq!(store.ca_records().unwrap().len(), 1);
         assert_eq!(actions(&store, "ca.delete"), 1);
+    }
+
+    #[test]
+    fn the_rollover_view_reads_the_rows_without_a_key() {
+        let store = open_new(None);
+        let ready = world(&store);
+        let view = store.ca_rollover_view(wall_clock()).unwrap();
+        let next = view.next.unwrap();
+        assert_eq!((next.ca_id, next.ready, next.blocking), (2, false, 1));
+        assert!(next.ready_by.is_some());
+        assert!(view.retired.is_none());
+        // Once the certificate has ended the store is ready, and after activation CA 1 is
+        // retired: its last record ends the trust and, after the retention, the row.
+        let view = store.ca_rollover_view(ready).unwrap();
+        assert!(view.next.unwrap().ready);
+        store.ca_activate_at(&[1, 2], &ap(&[1, 2]), ready).unwrap();
+        let view = store.ca_rollover_view(ready - DAY).unwrap();
+        let retired = view.retired.unwrap();
+        assert_eq!(retired.ca_id, 1);
+        assert!(retired.trusted_until.is_some());
+        assert!(retired.delete_after.unwrap() > retired.trusted_until.unwrap());
+        let later = store.ca_rollover_view(ready + DAY).unwrap();
+        assert!(later.retired.unwrap().trusted_until.is_none());
+        assert!(later.next.is_none());
     }
 
     #[test]

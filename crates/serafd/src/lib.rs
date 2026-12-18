@@ -207,6 +207,8 @@ pub fn run(cli: &Cli) -> ExitCode {
             CaCommand::Init(a) => commands::run_client(commands::Kind::CaInit, &a.socket),
             CaCommand::Show(a) => commands::run_client(commands::Kind::CaShow, &a.socket),
             CaCommand::Replace(a) => commands::run_client(commands::Kind::CaReplace, &a.socket),
+            CaCommand::Rotate(a) => commands::ca_rotate(&a.socket, a.yes),
+            CaCommand::Activate(a) => commands::ca_activate(&a.socket, a.yes),
         },
         Command::Var { command } => match command {
             VarCommand::Set(a) => var::run_set(a),

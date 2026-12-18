@@ -628,6 +628,24 @@ pub enum CaCommand {
     /// Replace every CA after a leak (ADR 0023): shows a plan, then asks you to type yes. Every
     /// runner must enroll again. Needs a terminal. After a leak run `serafd rekey` first.
     Replace(SocketArgs),
+    /// Create the next CA for a planned rollover (ADR 0023): shows a plan, then asks `[y/N]`.
+    /// Runners pick it up at their next renewal. Start at least 60 days before the CA expires.
+    Rotate(RolloverArgs),
+    /// Make the next CA the active one once it is ready (ADR 0023): shows a plan, then asks
+    /// `[y/N]`. The enrollment pin changes. Refused until every runner trusts the next CA.
+    Activate(RolloverArgs),
+}
+
+/// Options of `ca rotate` and `ca activate`.
+#[derive(Debug, Args)]
+pub struct RolloverArgs {
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// Do not ask: show the plan and go ahead (for a daily timer). Without it a terminal is
+    /// needed.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 /// The `var` subcommands.
@@ -1148,6 +1166,35 @@ mod tests {
             let mut full = vec!["serafd"];
             full.extend_from_slice(args);
             assert!(try_parse_from(full).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn ca_rotate_and_activate_take_the_socket_and_yes() {
+        for word in ["rotate", "activate"] {
+            let command = try_parse_from(["serafd", "ca", word, "--socket", "/x", "--yes"])
+                .unwrap()
+                .command;
+            assert!(matches!(
+                command,
+                Command::Ca { command: CaCommand::Rotate(a) | CaCommand::Activate(a) }
+                    if a.socket.as_os_str() == "/x" && a.yes
+            ));
+            let command = try_parse_from(["serafd", "ca", word]).unwrap().command;
+            assert!(matches!(
+                command,
+                Command::Ca { command: CaCommand::Rotate(a) | CaCommand::Activate(a) }
+                    if !a.yes && a.socket.as_os_str() == DEFAULT_SOCKET_PATH
+            ));
+            for args in [
+                &["--force"][..],
+                &["--passphrase", "X"],
+                &["--yes", "--yes"],
+            ] {
+                let mut full = vec!["serafd", "ca", word];
+                full.extend_from_slice(args);
+                assert!(try_parse_from(full).is_err(), "{word} {args:?}");
+            }
         }
     }
 

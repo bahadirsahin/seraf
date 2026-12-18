@@ -6,7 +6,7 @@ use std::path::Path;
 use seraf_store::{RecoveryKey, RecoveryKeyId};
 use zeroize::Zeroizing;
 
-use crate::control::cas::{CaPlanRecord, CaReplaceRecord, texts};
+use crate::control::cas::{CaActivateRecord, CaPlanRecord, CaReplaceRecord, CaRotateRecord, texts};
 use crate::control::protocol::CaAction;
 use crate::control::records::{RekeyOutcomeRecord, RekeyPlanRecord, StatusInfo};
 use crate::control::{
@@ -14,7 +14,7 @@ use crate::control::{
     WireState, call, call_with,
 };
 use crate::interactive::{
-    Attempts, MAX_ATTEMPTS, confirm_new_recovery_key, confirm_yes, enter_recovery_key,
+    Attempts, MAX_ATTEMPTS, confirm_new_recovery_key, confirm_yes, confirm_yn, enter_recovery_key,
     existing_passphrase, give_up, new_passphrase, new_passphrase_prompted,
 };
 
@@ -61,6 +61,10 @@ pub enum Kind {
     CaShow,
     /// `ca replace`
     CaReplace,
+    /// `ca rotate`
+    CaRotate,
+    /// `ca activate`
+    CaActivate,
     /// `var set`
     VarSet,
     /// `var ls`
@@ -131,6 +135,8 @@ pub fn exit_code_for_response(kind: Kind, resp: &Response) -> u8 {
         // `backup`: 0, 1, 3 for a refused peer, or (from the call itself) 4.
         | Kind::Rekey
         | Kind::CaReplace
+        | Kind::CaRotate
+        | Kind::CaActivate
         | Kind::Backup => match resp.status {
             Status::Ok => EXIT_OK,
             other => denied_or_error(other),
@@ -180,7 +186,14 @@ pub fn run_client(kind: Kind, socket: &Path) -> u8 {
         Kind::CaReplace => ca_replace(socket),
         // The `var` commands carry their own arguments: see `crate::var`.
         // `backup` carries its own arguments: see `crate::backup`.
-        Kind::VarSet | Kind::VarList | Kind::VarDelete | Kind::Access | Kind::Backup => EXIT_ERROR,
+        // `ca rotate` and `ca activate` carry `--yes`: see `ca_rotate` and `ca_activate`.
+        Kind::VarSet
+        | Kind::VarList
+        | Kind::VarDelete
+        | Kind::Access
+        | Kind::Backup
+        | Kind::CaRotate
+        | Kind::CaActivate => EXIT_ERROR,
     }
 }
 
@@ -1005,6 +1018,398 @@ fn ca_replace_inner(socket: &Path, confirm: impl FnOnce() -> Result<(), u8>) -> 
     }
 }
 
+// ---------------------------------------------------------------------------
+// ca rotate and ca activate (ADR 0023, section 1)
+// ---------------------------------------------------------------------------
+
+/// UTC text of a time for the plans and the outcomes.
+fn utc(secs: i64) -> String {
+    format!("{} UTC", seraf_core::format_utc(secs))
+}
+
+fn ca_pin_of(plan: &CaPlanRecord, id: u32) -> String {
+    plan.cas
+        .iter()
+        .find(|c| c.ca_id == id)
+        .map_or_else(|| "(unknown)".to_owned(), |c| c.pin.clone())
+}
+
+/// What the rotate plan says, before the operator confirms.
+#[must_use]
+pub fn ca_rotate_plan_lines(plan: &CaPlanRecord) -> Vec<String> {
+    let now = crate::ca::now_secs();
+    let mut lines = vec!["CA rotate plan".to_owned()];
+    for ca in &plan.cas {
+        lines.push(format!("  {}", ca.line(now)));
+    }
+    if plan.retired_to_delete != 0 {
+        lines.push(format!(
+            "  deleted: ca {} (retired): no certificate record names it any more",
+            plan.retired_to_delete
+        ));
+    }
+    lines.push(format!(
+        "  created: ca {} as the next CA, with a new key; the active CA keeps signing",
+        plan.next_ca_id
+    ));
+    lines.push(
+        "  the runner API restarts with the next CA in the bundle that runners get at their next renewal; open connections end"
+            .to_owned(),
+    );
+    lines.push(
+        "  an activation is refused until every certificate issued before the next CA was trusted has ended or was renewed; `serafd status` says when it is ready"
+            .to_owned(),
+    );
+    lines.push(
+        "  this is for the normal CA lifetime: after a leak run `serafd rekey`, then `serafd ca replace` instead"
+            .to_owned(),
+    );
+    lines
+}
+
+/// What the rotate did and what to do now.
+#[must_use]
+pub fn ca_rotate_outcome_lines(done: &CaRotateRecord) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "CA rotated: ca {} is the next CA, access generation {}",
+            done.ca_id, done.generation
+        ),
+        format!("next CA pin: {}", done.pin),
+        format!("expires: {}", utc(done.not_after)),
+    ];
+    if done.retired_deleted != 0 {
+        lines.push(format!(
+            "the retired ca {} was deleted",
+            done.retired_deleted
+        ));
+    }
+    lines.push(
+        "runners pick up the next CA at their next renewal: no action on any machine".to_owned(),
+    );
+    lines.push(format!(
+        "activation is possible from {} at the latest; `serafd status` says when it is ready",
+        utc(done.activate_by)
+    ));
+    lines.push(
+        "Next step: run `serafd ca activate` once `serafd status` says the next CA is ready (a daily timer can run `serafd ca activate --yes`)"
+            .to_owned(),
+    );
+    lines
+}
+
+/// What the activation plan says, before the operator confirms.
+#[must_use]
+pub fn ca_activate_plan_lines(plan: &CaPlanRecord) -> Vec<String> {
+    let now = crate::ca::now_secs();
+    let new_pin = ca_pin_of(plan, plan.activate_ca_id);
+    let old_pin = ca_pin_of(plan, plan.retire_ca_id);
+    let mut lines = vec!["CA activate plan".to_owned()];
+    for ca in &plan.cas {
+        lines.push(format!("  {}", ca.line(now)));
+    }
+    lines.push(format!(
+        "  ca {} becomes active: the server certificate comes from it, and the runner API restarts, so open connections end",
+        plan.activate_ca_id
+    ));
+    lines.push(format!(
+        "  ca {} is retired and its key is destroyed: it no longer signs, and stays trusted only for certificates it issued, until they end",
+        plan.retire_ca_id
+    ));
+    lines.push(format!(
+        "  the enrollment pin changes from {old_pin} to {new_pin}: update provisioning and any script that hard-codes the pin"
+    ));
+    if plan.unused_tokens > 0 {
+        lines.push(format!(
+            "  {} kept (for {}): give their holders the new pin",
+            counted(
+                plan.unused_tokens,
+                "unused enrollment token",
+                "unused enrollment tokens"
+            ),
+            names(&plan.token_identities, plan.unused_tokens)
+        ));
+    }
+    if plan.ready {
+        lines.push(
+            "  ready: yes, no certificate that the server accepts predates the next CA".to_owned(),
+        );
+    } else {
+        lines.push(format!(
+            "  ready: no, {} still use certificates issued before the next CA was trusted:",
+            counted(plan.blocking_count, "identity", "identities")
+        ));
+        for b in &plan.blocking {
+            lines.push(format!(
+                "    {} (its certificate ends {})",
+                b.identity,
+                utc(b.not_after)
+            ));
+        }
+        if let Some(by) = plan.ready_by {
+            lines.push(format!("  ready by {} at the latest", utc(by)));
+        }
+    }
+    lines
+}
+
+/// What the activation did and what to do now: the new pin.
+#[must_use]
+pub fn ca_activate_outcome_lines(done: &CaActivateRecord) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "CA activated: ca {} is active, ca {} is retired and its key was destroyed, access generation {}",
+            done.activated_ca_id, done.retired_ca_id, done.generation
+        ),
+        format!(
+            "the new enrollment pin is {}: update provisioning and any script that hard-codes the pin",
+            done.pin
+        ),
+        format!("expires: {}", utc(done.not_after)),
+    ];
+    if done.tokens_kept > 0 {
+        lines.push(format!(
+            "{} kept (for {}): give their holders the new pin {}",
+            counted(
+                done.tokens_kept,
+                "unused enrollment token",
+                "unused enrollment tokens"
+            ),
+            names(&done.token_identities, done.tokens_kept),
+            done.pin
+        ));
+    }
+    lines.push(
+        "runners drop the retired CA at their first renewal; it leaves the server's roots once no certificate it issued is accepted, and its row is deleted after their records are pruned (`serafd status` shows both times)"
+            .to_owned(),
+    );
+    lines
+}
+
+/// Which rollover command is running.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rollover {
+    Rotate,
+    Activate,
+}
+
+impl Rollover {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Rotate => "rotate",
+            Self::Activate => "activate",
+        }
+    }
+
+    const fn kind(self) -> Kind {
+        match self {
+            Self::Rotate => Kind::CaRotate,
+            Self::Activate => Kind::CaActivate,
+        }
+    }
+
+    const fn action(self) -> CaAction {
+        match self {
+            Self::Rotate => CaAction::Rotate,
+            Self::Activate => CaAction::Activate,
+        }
+    }
+}
+
+/// `ca rotate [--yes]`: the plan, a confirmation (unless `--yes`), then the request.
+#[must_use]
+pub fn ca_rotate(socket: &Path, yes: bool) -> u8 {
+    ca_rotate_with(socket, || confirm_for(Rollover::Rotate, yes))
+}
+
+/// `ca activate [--yes]`: the plan, a confirmation (unless `--yes`), then the request.
+#[must_use]
+pub fn ca_activate(socket: &Path, yes: bool) -> u8 {
+    ca_activate_with(socket, || confirm_for(Rollover::Activate, yes))
+}
+
+fn confirm_for(which: Rollover, yes: bool) -> Result<(), u8> {
+    if yes {
+        return Ok(());
+    }
+    confirm_yn("Continue? [y/N] ", &texts::not_confirmed(which.word()))
+}
+
+/// [`ca_rotate`] with the confirmation given, so that tests need no terminal.
+pub fn ca_rotate_with(socket: &Path, confirm: impl FnOnce() -> Result<(), u8>) -> u8 {
+    ca_rollover_inner(socket, Rollover::Rotate, confirm).unwrap_or_else(|code| code)
+}
+
+/// [`ca_activate`] with the confirmation given, so that tests need no terminal.
+pub fn ca_activate_with(socket: &Path, confirm: impl FnOnce() -> Result<(), u8>) -> u8 {
+    ca_rollover_inner(socket, Rollover::Activate, confirm).unwrap_or_else(|code| code)
+}
+
+/// The CAs as `status` lists them, to find out what happened after a lost connection.
+fn listed_cas(socket: &Path) -> Option<Vec<crate::control::cas::CaListEntry>> {
+    let resp = call_with(socket, &Request::Status, Timeouts::HEALTH).ok()?;
+    (resp.status == Status::Ok)
+        .then(|| status_info(&resp))
+        .flatten()
+        .map(|info| info.cas)
+        // An empty list is no evidence: the store may be sealed now, or the list unreadable.
+        .filter(|cas| !cas.is_empty())
+}
+
+/// What to tell the operator when the connection broke after the request was sent: a
+/// verdict from the CAs the daemon lists now, by pin, or the steps to check by hand.
+fn lost_connection_text(socket: &Path, which: Rollover, plan: &CaPlanRecord) -> String {
+    let old_pins: Vec<String> = plan.cas.iter().map(|c| c.pin.clone()).collect();
+    let next_entry = plan
+        .cas
+        .iter()
+        .find(|c| c.state == seraf_store::CaState::Next);
+    let by_hand = match which {
+        Rollover::Rotate => texts::rotate_unknown_outcome(plan.next_ca_id, &old_pins),
+        Rollover::Activate => texts::activate_unknown_outcome(
+            plan.activate_ca_id,
+            &ca_pin_of(plan, plan.activate_ca_id),
+        ),
+    };
+    let Some(listed) = listed_cas(socket) else {
+        return by_hand;
+    };
+    match which {
+        // Finished if a next CA with the planned number and a pin that was not there before.
+        Rollover::Rotate => {
+            if let Some(made) = listed.iter().find(|c| {
+                c.state == seraf_store::CaState::Next
+                    && c.ca_id == plan.next_ca_id
+                    && !old_pins.contains(&c.pin)
+            }) {
+                format!(
+                    "the rotate finished although the connection broke: ca {} (pin {}) is the next CA; see the steps above with `serafd ca show`",
+                    made.ca_id, made.pin
+                )
+            } else if unchanged(&listed, plan)
+                && !listed.iter().any(|c| c.state == seraf_store::CaState::Next)
+            {
+                format!(
+                    "the rotate did not finish and nothing was changed: run `serafd ca rotate` again. ({by_hand})"
+                )
+            } else {
+                by_hand
+            }
+        }
+        // Finished if the active pin is now the next CA's pin.
+        Rollover::Activate => {
+            let planned = next_entry.map(|c| c.pin.as_str());
+            if listed
+                .iter()
+                .any(|c| c.state == seraf_store::CaState::Active && Some(c.pin.as_str()) == planned)
+            {
+                format!(
+                    "the activation finished although the connection broke: the active pin is now {}; update provisioning",
+                    planned.unwrap_or_default()
+                )
+            } else if unchanged(&listed, plan)
+                && listed.iter().any(|c| {
+                    c.state == seraf_store::CaState::Next && Some(c.pin.as_str()) == planned
+                })
+            {
+                format!(
+                    "the activation did not finish and nothing was changed: run `serafd ca activate` again. ({by_hand})"
+                )
+            } else {
+                by_hand
+            }
+        }
+    }
+}
+
+/// Whether the listed CAs are exactly the plan's: the same numbers, states and pins.
+fn unchanged(listed: &[crate::control::cas::CaListEntry], plan: &CaPlanRecord) -> bool {
+    let key = |c: &crate::control::cas::CaListEntry| (c.ca_id, c.state as u8, c.pin.clone());
+    let mut a: Vec<_> = listed.iter().map(key).collect();
+    let mut b: Vec<_> = plan.cas.iter().map(key).collect();
+    a.sort();
+    b.sort();
+    a == b
+}
+
+fn ca_rollover_inner(
+    socket: &Path,
+    which: Rollover,
+    confirm: impl FnOnce() -> Result<(), u8>,
+) -> Result<u8, u8> {
+    let word = which.word();
+    match probe(socket)?.state {
+        WireState::Unsealed => {}
+        WireState::Sealed => return Err(fail(&texts::sealed(word))),
+        _ => return Err(fail(&texts::not_initialized(word))),
+    }
+    let planned = call(socket, &Request::CaPlan(which.action())).map_err(|e| {
+        eprintln!("serafd: {e}");
+        exit_code_for_error(which.kind(), &e)
+    })?;
+    if planned.status != Status::Ok {
+        eprintln!("serafd: {}", planned.message);
+        return Err(exit_code_for_response(which.kind(), &planned).max(EXIT_ERROR));
+    }
+    let plan = CaPlanRecord::decode(&planned.body).map_err(|_| fail(texts::MALFORMED_PLAN))?;
+    let lines = match which {
+        Rollover::Rotate => ca_rotate_plan_lines(&plan),
+        Rollover::Activate => ca_activate_plan_lines(&plan),
+    };
+    for line in lines {
+        say(&line);
+    }
+    // An activation that is not ready is refused here, before anything is asked: the plan
+    // above lists who blocks it.
+    if which == Rollover::Activate && !plan.ready {
+        return Err(fail(&texts::not_ready(plan.blocking_count, plan.ready_by)));
+    }
+    confirm()?;
+    let ids = plan.ca_ids();
+    let request = match which {
+        Rollover::Rotate => Request::CaRotate { planned_ids: ids },
+        Rollover::Activate => Request::CaActivate { planned_ids: ids },
+    };
+    match call(socket, &request) {
+        Ok(resp) if resp.status == Status::Ok => {
+            let printed = match which {
+                Rollover::Rotate => CaRotateRecord::decode(&resp.body)
+                    .ok()
+                    .map(|done| ca_rotate_outcome_lines(&done)),
+                Rollover::Activate => CaActivateRecord::decode(&resp.body)
+                    .ok()
+                    .map(|done| ca_activate_outcome_lines(&done)),
+            };
+            if let Some(lines) = printed {
+                for line in lines {
+                    say(&line);
+                }
+            } else {
+                // The change is done whatever the body says.
+                say(&resp.message);
+                say("run `serafd ca show` to read the CAs and their pins");
+            }
+            Ok(EXIT_OK)
+        }
+        Ok(resp) => {
+            eprintln!("serafd: {}", resp.message);
+            Ok(exit_code_for_response(which.kind(), &resp).max(EXIT_ERROR))
+        }
+        Err(e) => {
+            eprintln!("serafd: {e}");
+            if !matches!(
+                e,
+                ClientError::NotRunning(_)
+                    | ClientError::ServerUidMismatch
+                    | ClientError::NotSent(_)
+            ) {
+                eprintln!("serafd: {}", lost_connection_text(socket, which, &plan));
+            }
+            Ok(exit_code_for_error(which.kind(), &e).max(EXIT_ERROR))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1409,21 +1814,21 @@ mod tests {
     }
 
     fn ca_plan(identities: u32) -> CaPlanRecord {
-        CaPlanRecord {
-            cas: vec![crate::control::cas::CaListEntry {
+        let mut plan = CaPlanRecord::new(
+            vec![crate::control::cas::CaListEntry {
                 ca_id: 1,
                 state: seraf_store::CaState::Active,
                 pin: format!("sha256:{}", "ab".repeat(32)),
                 not_after: 0,
+                detail: crate::control::cas::CaDetail::None,
             }],
-            next_ca_id: 2,
-            identities_count: identities,
-            identities: (0..identities).map(|i| format!("r{i}")).collect(),
-            unused_tokens: 0,
-            token_identities: Vec::new(),
-            certificates: identities,
-            generation: 1,
-        }
+            1,
+        );
+        plan.next_ca_id = 2;
+        plan.identities_count = identities;
+        plan.identities = (0..identities).map(|i| format!("r{i}")).collect();
+        plan.certificates = identities;
+        plan
     }
 
     #[test]
@@ -1454,5 +1859,107 @@ mod tests {
             none.contains("the active CA pin from the plan above"),
             "{none}"
         );
+    }
+    /// After a lost connection the command reads the CAs again and decides by pin.
+    #[test]
+    fn a_lost_connection_is_judged_by_the_pins_the_daemon_lists_now() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use seraf_store::{KdfParams, Store};
+
+        use crate::control::ControlServer;
+
+        let dir = tempfile::Builder::new()
+            .prefix("s")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("seraf.db")).unwrap());
+        let socket = dir.path().join("c.sock");
+        let server =
+            ControlServer::bind(&socket, Arc::clone(&store), KdfParams::insecure_for_tests())
+                .unwrap();
+        std::thread::spawn(move || {
+            let _ = server.serve();
+        });
+        let key = RecoveryKey::generate().unwrap();
+        let init = call(
+            &socket,
+            &Request::Init {
+                passphrase: Zeroizing::new(b"a long enough test passphrase".to_vec()),
+                recovery_key: Zeroizing::new(key.to_text().expose_secret().as_bytes().to_vec()),
+            },
+        )
+        .unwrap();
+        assert_eq!(init.status, Status::Ok);
+        let plan_of = |action| {
+            let r = call(&socket, &Request::CaPlan(action)).unwrap();
+            assert_eq!(r.status, Status::Ok, "{}", r.message);
+            CaPlanRecord::decode(&r.body).unwrap()
+        };
+
+        // The rotate did not happen: the text says so and to run it again.
+        let rotate_plan = plan_of(CaAction::Rotate);
+        let text = lost_connection_text(&socket, Rollover::Rotate, &rotate_plan);
+        assert!(text.contains("did not finish"), "{text}");
+        assert!(text.contains("`serafd ca rotate`"), "{text}");
+        // It happened: a next CA with the planned number and a new pin is listed.
+        let r = call(
+            &socket,
+            &Request::CaRotate {
+                planned_ids: rotate_plan.ca_ids(),
+            },
+        )
+        .unwrap();
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        let text = lost_connection_text(&socket, Rollover::Rotate, &rotate_plan);
+        assert!(text.contains("the rotate finished"), "{text}");
+        assert!(text.contains("ca 2"), "{text}");
+
+        // The activation did not happen yet, then it did: the active pin is the next pin.
+        let activate_plan = plan_of(CaAction::Activate);
+        let text = lost_connection_text(&socket, Rollover::Activate, &activate_plan);
+        assert!(text.contains("did not finish"), "{text}");
+        assert!(text.contains("`serafd ca activate`"), "{text}");
+        let r = call(
+            &socket,
+            &Request::CaActivate {
+                planned_ids: activate_plan.ca_ids(),
+            },
+        )
+        .unwrap();
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        let text = lost_connection_text(&socket, Rollover::Activate, &activate_plan);
+        assert!(text.contains("the activation finished"), "{text}");
+        assert!(text.contains("update provisioning"), "{text}");
+
+        // A daemon that cannot be asked leaves the steps to check by hand.
+        let text = lost_connection_text(
+            &dir.path().join("none.sock"),
+            Rollover::Rotate,
+            &rotate_plan,
+        );
+        assert!(text.contains("`serafd ca show`"), "{text}");
+        assert!(text.contains("none of"), "{text}");
+        let text = lost_connection_text(
+            &dir.path().join("none.sock"),
+            Rollover::Activate,
+            &activate_plan,
+        );
+        assert!(text.contains("`serafd ca show`"), "{text}");
+
+        // A sealed daemon lists no CAs: the outcome is unknown, never "did not finish".
+        let sealed = call(&socket, &Request::Seal).unwrap();
+        assert_eq!(sealed.status, Status::Ok, "{}", sealed.message);
+        for (which, plan) in [
+            (Rollover::Rotate, &rotate_plan),
+            (Rollover::Activate, &activate_plan),
+        ] {
+            let text = lost_connection_text(&socket, which, plan);
+            assert!(text.starts_with("the outcome is unknown"), "{text}");
+            assert!(!text.contains("did not finish"), "{text}");
+            assert!(text.contains("`serafd ca show`"), "{text}");
+        }
     }
 }

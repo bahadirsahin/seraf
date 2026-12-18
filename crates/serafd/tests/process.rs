@@ -1392,7 +1392,7 @@ fn the_access_commands_against_a_running_daemon() {
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.starts_with("unsealed"), "{stdout}");
     assert!(stdout.contains("access: verified, generation "), "{stdout}");
-    assert!(stdout.contains("ca: sha256:"), "{stdout}");
+    assert!(stdout.contains("ca: active   ca 1 sha256:"), "{stdout}");
     assert!(stdout.contains("runner API: "), "{stdout}");
 
     // Verify, accept (nothing to accept) and reset.
@@ -1591,8 +1591,11 @@ fn ca_replace_is_refused_while_sealed_and_before_any_question() {
         .unwrap()
         .to_owned();
     let (_, status, _) = cmd(&["status"]);
-    assert!(status.contains(&format!("ca: {pin}, expires")), "{status}");
-    // One CA: the list adds nothing to the status.
+    assert!(
+        status.contains(&format!("ca: active   ca 1 {pin}, expires")),
+        "{status}"
+    );
+    // One CA: one line.
     assert_eq!(status.lines().filter(|l| l.starts_with("ca: ")).count(), 1);
     assert!(!stdout.contains("PRIVATE KEY"));
 
