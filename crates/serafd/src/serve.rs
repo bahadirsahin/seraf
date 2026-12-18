@@ -290,7 +290,7 @@ fn ui_prepare(
     args: &ServeArgs,
     store: &Arc<Store>,
     // The UI's settings page takes the service through its config (built in `crate::ui`).
-    _webhook: &Arc<WebhookService>,
+    webhook: &Arc<WebhookService>,
 ) -> Result<UiPrepared, ServeError> {
     use crate::control::own_euid;
     use crate::ui::{self, UiConfig, socket};

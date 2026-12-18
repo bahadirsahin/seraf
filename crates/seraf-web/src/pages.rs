@@ -2301,23 +2301,9 @@ fn webhook_phrase(detail: &str) -> String {
         Some("delivered") => format!("Webhook: delivered{}", http.unwrap_or_default()),
         // No approved wording for a failure: the facts, in words.
         Some("failed") => {
-            // The codes are written with `_`; accept `-` too.
-            let code = kv.get("reason").map(|r| r.replace('-', "_"));
-            let reason = match code.as_deref() {
-                Some("timeout") => "it timed out",
-                Some("connect_failed") => "it could not connect",
-                Some("dns_failed") => "the name was not found",
-                Some("tls_failed") => "the TLS handshake failed",
-                Some("blocked_address") => "the address is not allowed",
-                Some("redirect") => "it answered with a redirect",
-                Some("http_status") => "it answered with an error status",
-                Some("bad_response") => "the response was not readable",
-                Some("url_invalid") => "the URL is not valid",
-                Some("internal") => "an internal error",
-                Some("none") | None => "no reason recorded",
-                // Not a reason this page knows.
-                Some(_) => "another reason",
-            };
+            // `none` is the store's "no reason"; the rest is the shared wording.
+            let code = kv.get("reason").copied().filter(|r| *r != "none");
+            let reason = reason_phrase(code, None);
             let attempts = kv
                 .get("attempts")
                 .and_then(|a| a.parse::<u32>().ok())
