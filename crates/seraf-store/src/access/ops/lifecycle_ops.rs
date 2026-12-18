@@ -20,6 +20,7 @@ use crate::lifecycle::{
     Drained, Lifecycle, LifecycleChange, LifecycleEntry, LifecycleOutcome, QueuedEntry, Reminders,
     Withheld,
 };
+use crate::notices;
 use crate::variables::{Hit, TargetName, named_variable_exists};
 
 /// What a variable write does to the variable's existence.
@@ -183,6 +184,16 @@ impl Store {
                         &subject,
                     )?;
                 }
+                // A new expiry: the old notices go, and the reminders already past are
+                // recorded as such, in this same transaction.
+                notices::record_expiry_change(
+                    tx,
+                    key.parts(),
+                    old.expires_at,
+                    &new,
+                    mode == Mode::Delete,
+                    now,
+                )?;
                 result = Some(work(tx)?);
                 Ok(())
             },
@@ -232,35 +243,40 @@ impl Store {
     /// As [`Store::variable_lifecycle`], and [`StoreError::Integrity`] for a name that does
     /// not validate.
     pub fn list_variable_lifecycles(&self) -> Result<Vec<LifecycleEntry>, AccessError> {
-        self.with_unsealed_as(|_, _| {
-            let snap = self.ready()?;
-            snap.data
-                .lifecycle
-                .values()
-                .map(|row| {
-                    let scope = match row.key.scope {
-                        1 => Scope::Global,
-                        2 => Scope::Repository,
-                        _ => Scope::Environment,
-                    };
-                    let bad = || AccessError::Store(StoreError::Integrity);
-                    Ok(LifecycleEntry {
-                        scope,
-                        repository: (!row.key.repository.is_empty())
-                            .then(|| RepositorySlug::new(&row.key.repository))
-                            .transpose()
-                            .map_err(|_| bad())?,
-                        environment: (!row.key.environment.is_empty())
-                            .then(|| EnvironmentName::new(&row.key.environment))
-                            .transpose()
-                            .map_err(|_| bad())?,
-                        name: VariableName::new(&row.key.name).map_err(|_| bad())?,
-                        lifecycle: row.lifecycle(),
-                        updated_at: row.updated_at,
-                    })
+        self.with_unsealed_as(|_, _| self.lifecycle_entries_ready())
+    }
+
+    /// [`Store::list_variable_lifecycles`] for a caller that already holds the key and the
+    /// connection (inside `with_unsealed_as`), so that what it reads cannot change before it
+    /// writes. The scheduler plans its notices this way.
+    pub(crate) fn lifecycle_entries_ready(&self) -> Result<Vec<LifecycleEntry>, AccessError> {
+        let snap = self.ready()?;
+        snap.data
+            .lifecycle
+            .values()
+            .map(|row| {
+                let scope = match row.key.scope {
+                    1 => Scope::Global,
+                    2 => Scope::Repository,
+                    _ => Scope::Environment,
+                };
+                let bad = || AccessError::Store(StoreError::Integrity);
+                Ok(LifecycleEntry {
+                    scope,
+                    repository: (!row.key.repository.is_empty())
+                        .then(|| RepositorySlug::new(&row.key.repository))
+                        .transpose()
+                        .map_err(|_| bad())?,
+                    environment: (!row.key.environment.is_empty())
+                        .then(|| EnvironmentName::new(&row.key.environment))
+                        .transpose()
+                        .map_err(|_| bad())?,
+                    name: VariableName::new(&row.key.name).map_err(|_| bad())?,
+                    lifecycle: row.lifecycle(),
+                    updated_at: row.updated_at,
                 })
-                .collect()
-        })
+            })
+            .collect()
     }
 
     /// Changes a variable's lifecycle: the switch, the expiry, the reminders. It writes no
@@ -364,6 +380,21 @@ impl Store {
                 }
             });
         }
+    }
+
+    /// Queues one `variable.withheld` entry as if a runner had asked for `subject`'s variable,
+    /// so that a test of the flush timer needs no certificate and no fetch. Tests only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn queue_withheld_for_test(&self, identity: IdentityId, subject: &str, now: i64) {
+        self.withheld
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(identity, subject, "disabled", now, || QueuedEntry {
+                at: now,
+                actor: "identity:test".to_owned(),
+                subject: subject.to_owned(),
+                detail: "queued by a test; reason=disabled".to_owned(),
+            });
     }
 
     /// Writes the queued `variable.withheld` entries (outcome `denied`) and the container log

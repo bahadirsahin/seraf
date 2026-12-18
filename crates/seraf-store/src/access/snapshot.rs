@@ -133,6 +133,16 @@ pub(crate) struct LifecycleKey {
 }
 
 impl LifecycleKey {
+    /// The scope and the three names, for the notices of the variable.
+    pub(crate) fn parts(&self) -> (seraf_core::Scope, &str, &str, &str) {
+        let scope = match self.scope {
+            1 => seraf_core::Scope::Global,
+            2 => seraf_core::Scope::Repository,
+            _ => seraf_core::Scope::Environment,
+        };
+        (scope, &self.repository, &self.environment, &self.name)
+    }
+
     /// The audit subject of the variable: `variable:<scope>:<repository>:<environment>:<name>`.
     pub(crate) fn subject(&self) -> String {
         let scope = match self.scope {

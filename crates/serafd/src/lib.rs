@@ -17,6 +17,7 @@ pub mod control;
 pub mod expiry;
 pub mod harden;
 pub mod interactive;
+pub mod notify;
 pub mod serve;
 pub mod tty;
 #[cfg(feature = "ui")]

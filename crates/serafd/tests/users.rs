@@ -802,7 +802,11 @@ fn a_version_4_data_directory_is_upgraded_and_converted_at_the_first_unseal() {
 
     // Said once.
     assert_eq!(call(&d.control, &Request::Seal).unwrap().status, Status::Ok);
-    assert_eq!(unseal(&d).message, "unsealed");
+    // (The fixture's audit entries are dated after the real clock, so this answer may also
+    // carry the clock warning; the role note is what must not repeat.)
+    let again = unseal(&d).message;
+    assert!(again.starts_with("unsealed"), "{again}");
+    assert!(!again.contains("operator account"), "{again}");
     // The daemon's log has one line per fact, and no line breaks inside an entry.
     let log = d.log();
     let line = log

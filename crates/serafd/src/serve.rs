@@ -14,6 +14,7 @@ use tracing::{error, info, warn};
 use crate::api::{self, ApiConfig};
 use crate::cli::ServeArgs;
 use crate::control::{ControlServer, ServeError};
+use crate::notify::{self, NotifyHandle};
 
 /// What a build without the `ui` feature says to `serve --ui` (exit code 2).
 pub const UI_NOT_COMPILED_IN: &str = "this serafd was built without the admin UI. Use an image \
@@ -83,7 +84,16 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
     let runner_api = api::start(Arc::clone(&store), ApiConfig::new(args.listen, names))?;
     let server = server.with_runner_api(runner_api.control());
     let (server, ui_stop) = ui_start(server, ui)?;
-    spawn_signal_thread(signals, Arc::clone(&store), args.socket.clone(), ui_stop)?;
+    // The scheduler idles while the store is sealed, so it can run from the start. It is
+    // stopped before the seal on every way out.
+    let notifier = Arc::new(notify::start(Arc::clone(&store))?);
+    spawn_signal_thread(
+        signals,
+        Arc::clone(&store),
+        args.socket.clone(),
+        ui_stop,
+        Arc::clone(&notifier),
+    )?;
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -99,6 +109,7 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
     warn_about_recovery_key(&store);
     // The runner API opens after the first unseal; nothing to poke before then.
     let result = server.serve();
+    notifier.stop();
     drop(runner_api);
     result
 }
@@ -144,18 +155,19 @@ fn spawn_signal_thread(
     store: Arc<Store>,
     socket: std::path::PathBuf,
     ui: UiStop,
+    notifier: Arc<NotifyHandle>,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("signals".into())
         .spawn(move || match signals.wait() {
             Ok(signal) => {
                 info!("received {signal}, shutting down");
-                stop_all(&store, &socket, ui);
+                stop_all(&store, &socket, ui, &notifier);
                 std::process::exit(0);
             }
             Err(e) => {
                 error!("cannot wait for signals: {e}: shutting down; start serafd again");
-                stop_all(&store, &socket, ui);
+                stop_all(&store, &socket, ui, &notifier);
                 std::process::exit(1);
             }
         })
@@ -180,12 +192,14 @@ fn remove_socket(socket: &Path) {
 }
 
 /// The whole shutdown, in this order:
-/// 1. seal the store;
-/// 2. end the UI's sessions (after the seal, never before);
-/// 3. remove the UI socket;
-/// 4. stop the UI, waiting a few seconds at most;
-/// 5. remove the control socket.
-fn stop_all(store: &Store, socket: &Path, ui: UiStop) {
+/// 1. stop the notification scheduler, so that no pass runs during the seal;
+/// 2. seal the store (which writes the queued withheld-name audit entries);
+/// 3. end the UI's sessions (after the seal, never before);
+/// 4. remove the UI socket;
+/// 5. stop the UI, waiting a few seconds at most;
+/// 6. remove the control socket.
+fn stop_all(store: &Store, socket: &Path, ui: UiStop, notifier: &NotifyHandle) {
+    notifier.stop();
     store.seal();
     ui_stop(ui);
     remove_socket(socket);

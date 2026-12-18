@@ -1247,6 +1247,7 @@ mod tests {
                 listener: Listener::Closed(ListenerReason::NotStarted),
                 cas: Vec::new(),
                 variables: None,
+                clock_warning: None,
             };
             Response::new(Status::Ok, WireState::Unsealed, "ok").with_body(info.encode())
         };

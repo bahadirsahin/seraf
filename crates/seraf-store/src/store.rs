@@ -113,6 +113,8 @@ pub struct Store {
     pub(crate) throttle: Mutex<HashMap<(IdentityId, &'static str), i64>>,
     /// `variable.withheld` entries waiting to be written (ADR 0024). Dropped at seal, after a flush.
     pub(crate) withheld: Mutex<crate::lifecycle::WithheldQueue>,
+    /// The scheduler's note that the wall clock jumped (ADR 0024), until the next unseal.
+    clock_warning: Mutex<Option<String>>,
     /// A value the daemon keeps with the unsealed store (the state of the CA). Dropped at seal.
     pub(crate) note: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     /// What the role conversion of the last unseal did, until [`Store::take_role_merge_report`].
@@ -168,6 +170,7 @@ impl Store {
             withheld: Mutex::new(crate::lifecycle::WithheldQueue::default()),
             note: Mutex::new(None),
             role_merge_report: Mutex::new(None),
+            clock_warning: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             rekey_fault: Mutex::new(None),
         })
@@ -295,8 +298,46 @@ impl Store {
         self.load_access(&mk);
         // The same for the conversion of the operator roles (ADR 0025).
         self.merge_operator_roles(&mk);
+        // A clock warning is shown until the next unseal (ADR 0024).
+        *lock(&self.clock_warning) = None;
         *keys = KeyState::Unsealed(mk);
         Ok(())
+    }
+
+    /// Notes that the wall clock jumped, or clears the note. The scheduler calls this; `status`
+    /// shows the note until the next unseal. The text names the jump and the next step.
+    pub fn set_clock_warning(&self, warning: Option<String>) {
+        *lock(&self.clock_warning) = warning;
+    }
+
+    /// The check after an unseal (ADR 0024): if `now` is more than 5 minutes behind the newest
+    /// audit entry, the wall clock went back while serafd was down. Stores the warning (so
+    /// `status` shows it) and returns it for the unseal answer. Nothing is corrected.
+    pub fn check_clock_at_unseal(&self, now: i64) -> Option<String> {
+        const BEHIND_SECS: i64 = 300;
+        let newest: Option<i64> = self.with_conn_raw(|conn| {
+            conn.query_row("SELECT max(created_at) FROM audit_log", [], |r| r.get(0))
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "cannot read the audit log to check the clock: {e}: the unseal goes on; check the database volume and run `serafd status`"
+                    );
+                    None
+                })
+        });
+        let behind = newest
+            .map(|n| n.saturating_sub(now))
+            .filter(|d| *d > BEHIND_SECS)?;
+        let warning = format!(
+            "the system clock is {behind} s behind the newest audit entry: check time synchronisation (NTP) on the host; expiry and reminders follow this clock, so values may be served after they expired"
+        );
+        self.set_clock_warning(Some(warning.clone()));
+        Some(warning)
+    }
+
+    /// The note of the last clock jump, if there has been one since the last unseal.
+    #[must_use]
+    pub fn clock_warning(&self) -> Option<String> {
+        lock(&self.clock_warning).clone()
     }
 
     /// What the role conversion (ADR 0025) did at the last unseal, once. `None` if it had
@@ -506,6 +547,7 @@ impl Store {
         if prior_sealed {
             self.load_access(&mk);
             self.merge_operator_roles(&mk);
+            *lock(&self.clock_warning) = None;
             *keys = KeyState::Unsealed(mk);
             Ok(RecoveryOutcome::Unsealed)
         } else {

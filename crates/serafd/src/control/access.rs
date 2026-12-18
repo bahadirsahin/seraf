@@ -704,6 +704,8 @@ pub(crate) fn status_with(store: &Store, api: Option<&ListenerStatus>) -> Respon
         listener,
         cas,
         variables,
+        // A clock jump the scheduler or the unseal check saw, shown until the next unseal.
+        clock_warning: store.clock_warning(),
     };
     ok(store, "ok").with_body(info.encode())
 }

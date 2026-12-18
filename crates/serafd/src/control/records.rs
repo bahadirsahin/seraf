@@ -16,7 +16,9 @@
 //!
 //! The status body ends with the list of every CA (see [`crate::control::cas`]) and then the
 //! variable counts (ADR 0024): a flag (0 unknown, 1 known) and, with it, three `u32`: the
-//! variables expiring within 30 days, the expired ones and the disabled ones.
+//! variables expiring within 30 days, the expired ones and the disabled ones. After them comes
+//! the clock warning: a flag (0 none, 1 present) and, with it, a `u16` length and that many
+//! bytes of UTF-8 (1 to 256).
 //! | token | `lp8(token text)`, `expires_at`, `lp8(pin)`, `lp8(first server name)` |
 //! | rule change | change (0 added, 1 updated, 2 unchanged), warned (0 or 1) |
 //! | generation | u64 |
@@ -473,7 +475,12 @@ pub struct StatusInfo {
     /// The variables that are expiring, expired or disabled; `None` while the store is
     /// sealed or the access data failed its check, when the lifecycle is not known.
     pub variables: Option<VarCounts>,
+    /// The scheduler's note that the wall clock jumped, shown until the next unseal.
+    pub clock_warning: Option<String>,
 }
+
+/// The longest clock warning in a status body, in bytes.
+pub const MAX_CLOCK_WARNING: usize = 256;
 
 /// The longest pin or reason text in a status body.
 const MAX_STATUS_TEXT: usize = 255;
@@ -529,6 +536,16 @@ impl StatusInfo {
                 for n in [v.expiring, v.expired, v.disabled] {
                     out.extend_from_slice(&n.to_be_bytes());
                 }
+            }
+        }
+        // An empty text is no warning: the decoder refuses a flag with no text.
+        match self.clock_warning.as_deref().filter(|t| !t.is_empty()) {
+            None => out.push(0),
+            Some(text) => {
+                let text = truncated(text, MAX_CLOCK_WARNING);
+                out.push(1);
+                out.extend_from_slice(&u16::try_from(text.len()).unwrap_or(0).to_be_bytes());
+                out.extend_from_slice(text.as_bytes());
             }
         }
         out
@@ -591,6 +608,19 @@ impl StatusInfo {
             }
             _ => return Err(ProtocolError::BadBody),
         };
+        let clock_warning = match bad(cursor.u8())? {
+            0 => None,
+            1 => {
+                let len = usize::from(u16::from_be_bytes(bad(cursor.array())?));
+                if len == 0 || len > MAX_CLOCK_WARNING || len > cursor.rest.len() {
+                    return Err(ProtocolError::BadBody);
+                }
+                let (bytes, rest) = cursor.rest.split_at(len);
+                cursor.rest = rest;
+                Some(String::from_utf8(bytes.to_vec()).map_err(|_| ProtocolError::BadBody)?)
+            }
+            _ => return Err(ProtocolError::BadBody),
+        };
         bad(cursor.finish())?;
         Ok(Self {
             access,
@@ -598,6 +628,7 @@ impl StatusInfo {
             listener,
             cas,
             variables,
+            clock_warning,
         })
     }
 
@@ -644,6 +675,7 @@ impl StatusInfo {
         );
         lines.push(listener);
         lines.extend(self.variables.map(VarCounts::line));
+        lines.extend(self.clock_warning.iter().map(|w| format!("clock: {w}")));
         lines
     }
 }
@@ -1456,6 +1488,7 @@ mod tests {
                         listener,
                         cas: Vec::new(),
                         variables: None,
+                        clock_warning: None,
                     });
                 }
             }
@@ -1479,6 +1512,7 @@ mod tests {
             listener: Listener::Listening,
             cas: Vec::new(),
             variables: None,
+            clock_warning: None,
         };
         let body = base.encode();
         // A generation while sealed.
@@ -1490,9 +1524,9 @@ mod tests {
         sealed_change[16] = 1;
         assert!(StatusInfo::decode(&sealed_change).is_err());
         // An unknown access state, an unknown CA state, a reason while listening.
-        // The CA list (a u32 count) and the variables flag end the body, so the reason is the
-        // sixth byte from the end.
-        for (at, value) in [(0, 9), (17, 9), (body.len() - 6, 1)] {
+        // The CA list (a u32 count), the variables flag and the clock-warning flag end the
+        // body, so the reason is the seventh byte from the end.
+        for (at, value) in [(0, 9), (17, 9), (body.len() - 7, 1)] {
             let mut broken = body.clone();
             broken[at] = value;
             assert!(StatusInfo::decode(&broken).is_err(), "byte {at}");
@@ -1515,6 +1549,7 @@ mod tests {
             listener: Listener::Listening,
             cas: Vec::new(),
             variables: None,
+            clock_warning: None,
         };
         for counts in [
             VarCounts::default(),
@@ -1531,6 +1566,7 @@ mod tests {
         ] {
             let info = StatusInfo {
                 variables: Some(counts),
+                clock_warning: None,
                 ..base.clone()
             };
             assert_eq!(StatusInfo::decode(&info.encode()).unwrap(), info);
@@ -1552,7 +1588,7 @@ mod tests {
         // The flag is 0 or 1, the counts are all or nothing, and nothing follows them.
         let known = info.encode();
         let mut broken = known.clone();
-        let flag = broken.len() - 13;
+        let flag = broken.len() - 14;
         broken[flag] = 2;
         assert!(StatusInfo::decode(&broken).is_err());
         assert!(StatusInfo::decode(&known[..known.len() - 1]).is_err());
@@ -1575,6 +1611,74 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_warning_roundtrips_and_malformed_ones_are_refused() {
+        let base = StatusInfo {
+            access: AccessWire::Empty,
+            ca: CaWire::Missing,
+            listener: Listener::Listening,
+            cas: Vec::new(),
+            variables: None,
+            clock_warning: None,
+        };
+        let text = "the system clock jumped forward by 3600 s: check time synchronisation";
+        let info = StatusInfo {
+            clock_warning: Some(text.to_owned()),
+            ..base.clone()
+        };
+        assert_eq!(StatusInfo::decode(&info.encode()).unwrap(), info);
+        assert!(
+            info.lines(0)
+                .last()
+                .unwrap()
+                .starts_with("clock: the system clock")
+        );
+        assert!(base.lines(0).iter().all(|l| !l.starts_with("clock:")));
+        // A long one is cut to the cap on a character boundary, never refused on the way out.
+        let long = StatusInfo {
+            clock_warning: Some("ş".repeat(300)),
+            ..base.clone()
+        };
+        let back = StatusInfo::decode(&long.encode())
+            .unwrap()
+            .clock_warning
+            .unwrap();
+        assert!(back.len() <= MAX_CLOCK_WARNING && back.chars().all(|c| c == 'ş'));
+        // An empty text goes out as no warning, not as a body the decoder refuses.
+        let empty = StatusInfo {
+            clock_warning: Some(String::new()),
+            ..base.clone()
+        };
+        assert_eq!(StatusInfo::decode(&empty.encode()).unwrap(), base);
+        // Malformed: an unknown flag, an empty text, a text over the cap, a short text, bad
+        // UTF-8 and trailing bytes.
+        let none = base.encode();
+        let flag = none.len() - 1;
+        let with = |tail: &[u8]| {
+            let mut body = none[..flag].to_vec();
+            body.extend_from_slice(tail);
+            body
+        };
+        for tail in [
+            &[2][..],
+            &[1, 0, 0],
+            &[1, 1, 0],
+            &[1, 0, 5, b'a'],
+            &[1, 0, 2, 0xff, 0xfe],
+            &[0, 0],
+        ] {
+            assert!(StatusInfo::decode(&with(tail)).is_err(), "{tail:?}");
+        }
+        let mut over = vec![1];
+        over.extend_from_slice(&257_u16.to_be_bytes());
+        over.extend_from_slice(&[b'a'; 257]);
+        assert!(StatusInfo::decode(&with(&over)).is_err());
+        let mut at_cap = vec![1];
+        at_cap.extend_from_slice(&256_u16.to_be_bytes());
+        at_cap.extend_from_slice(&[b'a'; 256]);
+        assert!(StatusInfo::decode(&with(&at_cap)).is_ok());
+    }
+
+    #[test]
     fn status_lines_name_the_next_step() {
         let lines = StatusInfo {
             access: AccessWire::Failed(4),
@@ -1582,6 +1686,7 @@ mod tests {
             listener: Listener::Closed(ListenerReason::AccessFailed),
             cas: Vec::new(),
             variables: None,
+            clock_warning: None,
         }
         .lines(0);
         assert!(lines[0].contains("`serafd access verify`"), "{lines:?}");
@@ -1599,6 +1704,7 @@ mod tests {
             listener: Listener::Listening,
             cas: Vec::new(),
             variables: None,
+            clock_warning: None,
         }
         .lines(0);
         assert_eq!(ready[0], "access: verified, generation 2");
@@ -1611,6 +1717,7 @@ mod tests {
             listener: Listener::Listening,
             cas: Vec::new(),
             variables: None,
+            clock_warning: None,
         }
         .lines(0);
         assert_eq!(
@@ -1636,6 +1743,7 @@ mod tests {
             listener: Listener::Closed(ListenerReason::CaDamaged),
             cas: Vec::new(),
             variables: None,
+            clock_warning: None,
         };
         let CaWire::Damaged(text) = StatusInfo::decode(&info.encode()).unwrap().ca else {
             panic!("not damaged")
