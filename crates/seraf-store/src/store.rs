@@ -111,6 +111,8 @@ pub struct Store {
     pub(crate) access: RwLock<AccessState>,
     /// When a throttled audit entry was last written, per identity and reason.
     pub(crate) throttle: Mutex<HashMap<(IdentityId, &'static str), i64>>,
+    /// `variable.withheld` entries waiting to be written (ADR 0024). Dropped at seal, after a flush.
+    pub(crate) withheld: Mutex<crate::lifecycle::WithheldQueue>,
     /// A value the daemon keeps with the unsealed store (the state of the CA). Dropped at seal.
     pub(crate) note: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     /// What the role conversion of the last unseal did, until [`Store::take_role_merge_report`].
@@ -163,6 +165,7 @@ impl Store {
             kdf_gate: Mutex::new(()),
             access: RwLock::new(AccessState::Sealed),
             throttle: Mutex::new(HashMap::new()),
+            withheld: Mutex::new(crate::lifecycle::WithheldQueue::default()),
             note: Mutex::new(None),
             role_merge_report: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
@@ -339,6 +342,8 @@ impl Store {
     pub fn seal(&self) -> SealState {
         let _gate = lock(&self.kdf_gate);
         let mut keys = self.keys_write();
+        // Queued refusals are written before the access data is forgotten.
+        self.flush_withheld_now();
         if matches!(*keys, KeyState::Unsealed(_)) {
             *keys = KeyState::Sealed;
         }

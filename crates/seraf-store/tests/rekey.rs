@@ -1488,6 +1488,92 @@ const COLUMNS: &[(&str, &str, &str)] = &[
         "detail",
         "plain: the audit log is not key-protected (ADR 0016)",
     ),
+    (
+        "audit_log",
+        "subject",
+        "plain: the audit log is not key-protected (ADR 0016)",
+    ),
+    (
+        "variable_lifecycle",
+        "repository",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "variable_lifecycle",
+        "environment",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "variable_lifecycle",
+        "name",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    ("variable_lifecycle", "mac", "re-MACed: rewrite_all_macs"),
+    (
+        "variable_notices",
+        "repository",
+        "plain: reminder bookkeeping, bound to no key",
+    ),
+    (
+        "variable_notices",
+        "environment",
+        "plain: reminder bookkeeping, bound to no key",
+    ),
+    (
+        "variable_notices",
+        "name",
+        "plain: reminder bookkeeping, bound to no key",
+    ),
+    (
+        "variable_notices",
+        "state",
+        "plain: reminder bookkeeping, bound to no key",
+    ),
+    (
+        "variable_notices",
+        "reason",
+        "plain: reminder bookkeeping, bound to no key",
+    ),
+    (
+        "variable_notices",
+        "delivery",
+        "plain: reminder bookkeeping, bound to no key",
+    ),
+    (
+        "variable_notices",
+        "last_error",
+        "plain: reminder bookkeeping, bound to no key",
+    ),
+    (
+        "webhook",
+        "config_blob",
+        "empty until the webhook change; that change must re-seal it here (ADR 0024)",
+    ),
+    (
+        "webhook_deliveries",
+        "event",
+        "plain: delivery history, bound to no key",
+    ),
+    (
+        "webhook_deliveries",
+        "event_id",
+        "plain: delivery history, bound to no key",
+    ),
+    (
+        "webhook_deliveries",
+        "subject",
+        "plain: delivery history, bound to no key",
+    ),
+    (
+        "webhook_deliveries",
+        "outcome",
+        "plain: delivery history, bound to no key",
+    ),
+    (
+        "webhook_deliveries",
+        "error",
+        "plain: delivery history, bound to no key",
+    ),
 ];
 
 #[test]
@@ -1519,10 +1605,10 @@ fn every_blob_text_and_untyped_column_is_known_to_rekey() {
     );
 }
 
-/// Every table that holds a MAC column is re-MACed by `rewrite_all_macs`: the six access
-/// tables. A seventh needs `rewrite_all_macs` and this list.
+/// Every table that holds a MAC column is re-MACed by `rewrite_all_macs`: the seven access
+/// tables. An eighth needs `rewrite_all_macs` and this list.
 #[test]
-fn every_table_with_a_mac_is_one_of_the_six_access_tables() {
+fn every_table_with_a_mac_is_one_of_the_seven_access_tables() {
     let (_dir, path) = new_db();
     drop(Store::open(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
@@ -1545,7 +1631,8 @@ fn every_table_with_a_mac_is_one_of_the_six_access_tables() {
             "certificates",
             "enrollment_tokens",
             "identities",
-            "protected_environments"
+            "protected_environments",
+            "variable_lifecycle"
         ]
     );
 }

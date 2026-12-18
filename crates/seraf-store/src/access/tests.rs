@@ -29,6 +29,8 @@ use crate::passphrase::Passphrase;
 use crate::recovery::RecoveryKey;
 use crate::variables::{Target, Variable};
 
+mod lifecycle_cases;
+
 const T0: i64 = 1_800_000_000;
 const DAY: i64 = 86_400;
 const PASS: &[u8] = b"correct horse battery staple";

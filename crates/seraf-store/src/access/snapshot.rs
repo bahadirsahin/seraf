@@ -1,4 +1,4 @@
-//! The verified copy of the access data (ADR 0019): the rows of the six protected
+//! The verified copy of the access data (ADR 0019): the rows of the seven protected
 //! tables with their generation, how they are loaded and checked against their
 //! MACs, and how a change is written back.
 
@@ -6,12 +6,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
-use seraf_core::{IdentityId, IdentityKind, IdentityName, format_utc};
+use seraf_core::{
+    EnvironmentName, IdentityId, IdentityKind, IdentityName, RepositorySlug, VariableName,
+    format_utc,
+};
 use zeroize::Zeroize;
 
 use super::integrity::{
-    AccessKey, Mac, Table, ca_mac, cert_mac, identity_mac, macs_equal, protected_mac, rule_mac,
-    set_mac, token_mac,
+    AccessKey, Mac, Table, ca_mac, cert_mac, identity_mac, lifecycle_mac, macs_equal,
+    protected_mac, rule_mac, set_mac, token_mac,
 };
 use super::policy::Rule;
 use super::{CaState, CertificateState, IdentityStatus};
@@ -119,6 +122,93 @@ pub(crate) struct TokenRow {
     pub created_by: String,
 }
 
+/// Names a variable the way `access_rules` name repositories and environments: by text, so a
+/// row may outlive the variable (ADR 0024). `scope` is 1 global, 2 repository, 3 environment.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LifecycleKey {
+    pub scope: u8,
+    pub repository: String,
+    pub environment: String,
+    pub name: String,
+}
+
+impl LifecycleKey {
+    /// The audit subject of the variable: `variable:<scope>:<repository>:<environment>:<name>`.
+    pub(crate) fn subject(&self) -> String {
+        let scope = match self.scope {
+            1 => "global",
+            2 => "repository",
+            3 => "environment",
+            _ => "invalid",
+        };
+        // The columns of a planted row are raw text: control characters are escaped so that
+        // the subject is safe to print, log and put in a report. A valid key has none.
+        format!(
+            "variable:{scope}:{}:{}:{}",
+            escape_control(&self.repository),
+            escape_control(&self.environment),
+            escape_control(&self.name)
+        )
+    }
+
+    /// Whether the key names a possible variable: the repository and environment are filled
+    /// exactly as far as the scope says, and each is a valid slug, environment name and
+    /// variable name (so every field fits the MAC's length prefix). A row with another key
+    /// can never match a lookup.
+    pub(crate) fn is_valid(&self) -> bool {
+        let shape = match self.scope {
+            1 => self.repository.is_empty() && self.environment.is_empty(),
+            2 => {
+                RepositorySlug::new(self.repository.as_str()).is_ok() && self.environment.is_empty()
+            }
+            3 => {
+                RepositorySlug::new(self.repository.as_str()).is_ok()
+                    && EnvironmentName::new(self.environment.as_str()).is_ok()
+            }
+            _ => false,
+        };
+        shape && VariableName::new(self.name.as_str()).is_ok()
+    }
+}
+
+/// `text` with every control character written as an escape (`\\n`, `\\u{1b}`) and every
+/// backslash doubled, so two different texts never give the same output. Valid repository
+/// slugs, environment names and variable names have neither, so they come out unchanged.
+fn escape_control(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c == '\\' {
+                "\\\\".to_owned()
+            } else if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// A lifecycle row: only a variable that is disabled or has an expiry has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LifecycleRow {
+    pub key: LifecycleKey,
+    pub enabled: bool,
+    pub expires_at: Option<i64>,
+    pub remind_mask: u8,
+    pub updated_at: i64,
+}
+
+impl LifecycleRow {
+    /// Whether the fields are ones the table's `CHECK`s allow. A row that fails is
+    /// treated as unreadable, whatever its MAC says.
+    fn is_valid(&self) -> bool {
+        self.key.is_valid()
+            && (!self.enabled || self.expires_at.is_some())
+            && self.remind_mask <= 31
+            && (self.expires_at.is_some() || self.remind_mask == 0)
+    }
+}
+
 pub(crate) type RuleKey = (IdentityId, u8, String, String);
 
 pub(crate) fn rule_key(identity: IdentityId, rule: &Rule) -> RuleKey {
@@ -131,7 +221,7 @@ pub(crate) fn rule_key(identity: IdentityId, rule: &Rule) -> RuleKey {
     )
 }
 
-/// The rows of the six protected tables, by primary key.
+/// The rows of the seven protected tables, by primary key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AccessData {
     pub cas: BTreeMap<u32, CaRow>,
@@ -140,11 +230,12 @@ pub(crate) struct AccessData {
     pub protected: BTreeMap<(String, String), ProtectedRow>,
     pub certs: BTreeMap<[u8; 16], CertRow>,
     pub tokens: BTreeMap<[u8; 10], TokenRow>,
+    pub lifecycle: BTreeMap<LifecycleKey, LifecycleRow>,
 }
 
 impl AccessData {
     /// The row MACs of every table, as the set MAC needs them.
-    pub(crate) fn macs(&self, key: &AccessKey) -> Result<[Vec<Mac>; 6], StoreError> {
+    pub(crate) fn macs(&self, key: &AccessKey) -> Result<[Vec<Mac>; 7], StoreError> {
         Ok([
             self.cas
                 .values()
@@ -169,6 +260,10 @@ impl AccessData {
             self.tokens
                 .values()
                 .map(|r| token_mac(key, r))
+                .collect::<Result<_, _>>()?,
+            self.lifecycle
+                .values()
+                .map(|r| lifecycle_mac(key, r))
                 .collect::<Result<_, _>>()?,
         ])
     }
@@ -215,6 +310,13 @@ impl AccessData {
             &other.tokens,
             &mut out,
             |k| hex(k),
+        );
+        diff_maps(
+            "variable_lifecycle",
+            &self.lifecycle,
+            &other.lifecycle,
+            &mut out,
+            LifecycleKey::subject,
         );
         out
     }
@@ -277,7 +379,7 @@ pub struct IntegrityReport {
     /// Whether the set MAC matches (with no integrity row: whether the tables are empty).
     pub set_mac_ok: bool,
     /// Row counts in the database, in table order.
-    pub counts: [u32; 6],
+    pub counts: [u32; 7],
     /// How the database differs from the verified copy in memory, if there is one.
     pub differences_from_memory: Option<Vec<String>>,
     /// The decoded contents of each row in `failed_rows`, in the same order, so that
@@ -338,7 +440,7 @@ impl IntegrityReport {
             generation: None,
             failed_rows: Vec::new(),
             set_mac_ok: false,
-            counts: [0; 6],
+            counts: [0; 7],
             differences_from_memory: None,
             failed_details: Vec::new(),
             restored: false,
@@ -427,9 +529,12 @@ fn parse_rule(r: &Row<'_>) -> rusqlite::Result<Parsed<RuleRow>> {
 fn parse_protected(r: &Row<'_>) -> rusqlite::Result<Parsed<ProtectedRow>> {
     let (repository, environment): (String, String) = (r.get(0)?, r.get(1)?);
     let key = format!("{repository}/{environment}");
+    // Longer than the MAC's length prefix allows: a failed row, not a failed load.
+    let fits = repository.len() <= 255 && environment.len() <= 255;
     Ok(r.get::<_, i64>(2)
         .ok()
         .zip(r.get::<_, Vec<u8>>(3).ok())
+        .filter(|_| fits)
         .map(|(created_at, mac)| {
             (
                 ProtectedRow {
@@ -481,6 +586,40 @@ fn parse_token(r: &Row<'_>) -> rusqlite::Result<Parsed<TokenRow>> {
     })()
     .zip(r.get::<_, Vec<u8>>(8).ok())
     .ok_or(key))
+}
+
+fn parse_lifecycle(r: &Row<'_>) -> rusqlite::Result<Parsed<LifecycleRow>> {
+    let (scope, repository, environment, name): (i64, String, String, String) =
+        (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+    let key_text = LifecycleKey {
+        scope: u8::try_from(scope).unwrap_or(0),
+        repository: repository.clone(),
+        environment: environment.clone(),
+        name: name.clone(),
+    }
+    .subject();
+    let enabled: i64 = r.get(4)?;
+    Ok((|| {
+        let row = LifecycleRow {
+            key: LifecycleKey {
+                scope: u8::try_from(scope).ok()?,
+                repository,
+                environment,
+                name,
+            },
+            enabled: match enabled {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            expires_at: r.get(5).ok()?,
+            remind_mask: u8::try_from(r.get::<_, i64>(6).ok()?).ok()?,
+            updated_at: r.get(7).ok()?,
+        };
+        row.is_valid().then_some(row)
+    })()
+    .zip(r.get::<_, Vec<u8>>(8).ok())
+    .ok_or(key_text))
 }
 
 fn opt_utc(t: Option<i64>) -> String {
@@ -545,6 +684,19 @@ fn describe_token(r: &TokenRow) -> String {
     )
 }
 
+fn describe_lifecycle(r: &LifecycleRow) -> String {
+    format!(
+        "{}: {}, expires {}, reminders {}",
+        r.key.subject(),
+        if r.enabled { "enabled" } else { "disabled" },
+        opt_utc(r.expires_at),
+        crate::lifecycle::Reminders::from_bits(r.remind_mask).map_or_else(
+            || "invalid".to_owned(),
+            crate::lifecycle::Reminders::describe
+        ),
+    )
+}
+
 /// Reads the integrity row: generation and set MAC.
 pub(crate) fn read_integrity(conn: &Connection) -> Result<Option<(u64, Mac)>, StoreError> {
     let row: Option<(i64, Vec<u8>)> = conn
@@ -574,7 +726,7 @@ pub(crate) fn read_integrity_changed_at(conn: &Connection) -> Result<Option<i64>
         .optional()?)
 }
 
-/// Reads all six tables and the integrity row and checks
+/// Reads all seven tables and the integrity row and checks
 /// every row MAC and the set MAC. Rows that fail are still returned in `data`, so
 /// that an operator can accept them as they are; nothing uses them before that.
 /// The caller holds the connection lock, and the database is opened exclusively, so
@@ -585,7 +737,7 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
     let mut failed: Vec<(Table, String)> = Vec::new();
     let mut details: Vec<String> = Vec::new();
     let mut unreadable = false;
-    let mut counts = [0_u32; 6];
+    let mut counts = [0_u32; 7];
 
     macro_rules! read_table {
         ($table:expr, $sql:expr, $parse:ident, $mac:ident, $describe:ident, |$row:ident| $insert:expr) => {{
@@ -687,6 +839,18 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
         |row| {
             let k = hex(&row.id);
             data.tokens.insert(row.id, row);
+            k
+        }
+    );
+    read_table!(
+        Table::VariableLifecycle,
+        "SELECT scope, repository, environment, name, enabled, expires_at, remind_mask, updated_at, mac FROM variable_lifecycle",
+        parse_lifecycle,
+        lifecycle_mac,
+        describe_lifecycle,
+        |row| {
+            let k = row.key.subject();
+            data.lifecycle.insert(row.key.clone(), row);
             k
         }
     );
@@ -954,6 +1118,77 @@ pub(crate) fn write_diff(
             }
         }
     }
+    write_lifecycle(tx, old, new, key)?;
+    Ok(())
+}
+
+/// Lifecycle rows have no references to other tables, so any order works.
+fn write_lifecycle(
+    tx: &Transaction<'_>,
+    old: &AccessData,
+    new: &AccessData,
+    key: &AccessKey,
+) -> Result<(), StoreError> {
+    for k in old
+        .lifecycle
+        .keys()
+        .filter(|k| !new.lifecycle.contains_key(*k))
+    {
+        tx.execute(
+            "DELETE FROM variable_lifecycle WHERE scope = ?1 AND repository = ?2 \
+             AND environment = ?3 AND name = ?4",
+            params![k.scope, k.repository, k.environment, k.name],
+        )?;
+    }
+    for (k, row) in &new.lifecycle {
+        match old.lifecycle.get(k) {
+            Some(o) if o == row => {}
+            Some(_) => {
+                tx.execute(
+                    "UPDATE variable_lifecycle SET enabled = ?5, expires_at = ?6, remind_mask = ?7, \
+                     updated_at = ?8, mac = ?9 WHERE scope = ?1 AND repository = ?2 \
+                     AND environment = ?3 AND name = ?4",
+                    params![
+                        k.scope,
+                        k.repository,
+                        k.environment,
+                        k.name,
+                        i64::from(row.enabled),
+                        row.expires_at,
+                        row.remind_mask,
+                        row.updated_at,
+                        lifecycle_mac(key, row)?.as_slice()
+                    ],
+                )?;
+            }
+            None => insert_lifecycle(tx, row, key)?,
+        }
+    }
+    Ok(())
+}
+
+/// Inserts one lifecycle row with a fresh MAC.
+pub(crate) fn insert_lifecycle(
+    tx: &Transaction<'_>,
+    row: &LifecycleRow,
+    key: &AccessKey,
+) -> Result<(), StoreError> {
+    let k = &row.key;
+    tx.execute(
+        "INSERT INTO variable_lifecycle (scope, repository, environment, name, enabled, \
+         expires_at, remind_mask, updated_at, mac) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            k.scope,
+            k.repository,
+            k.environment,
+            k.name,
+            i64::from(row.enabled),
+            row.expires_at,
+            row.remind_mask,
+            row.updated_at,
+            lifecycle_mac(key, row)?.as_slice()
+        ],
+    )?;
     Ok(())
 }
 
@@ -1089,6 +1324,20 @@ pub(crate) fn rewrite_all_macs(
         tx.execute(
             "UPDATE enrollment_tokens SET mac = ?2 WHERE id = ?1",
             params![r.id.as_slice(), token_mac(key, r)?.as_slice()],
+        )?;
+    }
+    for r in data.lifecycle.values() {
+        let k = &r.key;
+        tx.execute(
+            "UPDATE variable_lifecycle SET mac = ?5 WHERE scope = ?1 AND repository = ?2 \
+             AND environment = ?3 AND name = ?4",
+            params![
+                k.scope,
+                k.repository,
+                k.environment,
+                k.name,
+                lifecycle_mac(key, r)?.as_slice()
+            ],
         )?;
     }
     Ok(())

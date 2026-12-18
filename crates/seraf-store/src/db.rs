@@ -19,6 +19,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0003_identities_and_access.sql"),
     include_str!("../migrations/0004_operator_accounts.sql"),
     include_str!("../migrations/0005_user_role.sql"),
+    include_str!("../migrations/0006_variable_lifecycle_and_webhook.sql"),
 ];
 
 /// Opens (creating if needed) the database file and migrates it.
@@ -357,7 +358,7 @@ mod tests {
     #[test]
     fn real_migrations_create_the_schema() {
         let conn = open_in_memory().unwrap();
-        assert_eq!(user_version(&conn), 5);
+        assert_eq!(user_version(&conn), 6);
         for table in [
             "keystore",
             "recovery_key",
@@ -376,6 +377,10 @@ mod tests {
             "operator_users",
             "operator_recovery_codes",
             "operator_role_merge",
+            "variable_lifecycle",
+            "variable_notices",
+            "webhook",
+            "webhook_deliveries",
         ] {
             let n: i64 = conn
                 .query_row(

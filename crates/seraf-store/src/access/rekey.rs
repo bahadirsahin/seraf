@@ -148,7 +148,8 @@ pub(crate) fn rekey_access(
         + data.rules.len()
         + data.protected.len()
         + data.certs.len()
-        + data.tokens.len();
+        + data.tokens.len()
+        + data.lifecycle.len();
     let rekey = AccessRekey {
         generation,
         cas,

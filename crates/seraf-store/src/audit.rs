@@ -14,6 +14,10 @@ use crate::keystore::now;
 /// Control-socket commands, i.e. the container. Runner API calls use `identity:NAME`.
 pub(crate) const ACTOR_CONTAINER: &str = "container";
 
+/// The expiry scheduler (ADR 0024): reminders and the like that nobody asked for just now.
+#[allow(dead_code)] // The scheduler that writes these entries is a later change.
+pub(crate) const ACTOR_SYSTEM: &str = "system";
+
 /// Action names.
 pub(crate) mod action {
     pub(crate) const KEYSTORE_INIT: &str = "keystore.init";
@@ -42,6 +46,10 @@ pub(crate) mod action {
     pub(crate) const ENVIRONMENT_PROTECT: &str = "environment.protect";
     pub(crate) const ENVIRONMENT_UNPROTECT: &str = "environment.unprotect";
     pub(crate) const VARIABLE_READ: &str = "variable.read";
+    pub(crate) const VARIABLE_ENABLE: &str = "variable.enable";
+    pub(crate) const VARIABLE_DISABLE: &str = "variable.disable";
+    pub(crate) const VARIABLE_EXPIRY: &str = "variable.expiry";
+    pub(crate) const VARIABLE_WITHHELD: &str = "variable.withheld";
     pub(crate) const ACCESS_DENIED: &str = "access.denied";
     pub(crate) const ACCESS_ACCEPT: &str = "access.accept";
     pub(crate) const ACCESS_RESET: &str = "access.reset";
@@ -94,6 +102,9 @@ pub struct AuditEvent {
     pub outcome: AuditOutcome,
     /// A short text with at most key ids, or a scope and names, in it; never a value.
     pub detail: String,
+    /// The variable the entry is about, as `variable:<global|repository|environment>:<repository
+    /// slug>:<environment name>:<name>`; `None` for everything else.
+    pub subject: Option<String>,
 }
 
 /// Writes an entry. Use inside the transaction of the change it records.
@@ -114,12 +125,64 @@ pub(crate) fn record_as(
     outcome: AuditOutcome,
     detail: &str,
 ) -> Result<(), StoreError> {
-    conn.execute(
-        "INSERT INTO audit_log (created_at, actor, action, outcome, detail) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![now(), actor, action, outcome.as_str(), detail],
-    )?;
+    record_full(conn, now(), actor, action, outcome, detail, None)
+}
+
+/// Writes an entry about one variable; `subject` is its [`subject`] text.
+pub(crate) fn record_subject_as(
+    conn: &Connection,
+    actor: &str,
+    action: &str,
+    outcome: AuditOutcome,
+    detail: &str,
+    subject: &str,
+) -> Result<(), StoreError> {
+    record_full(conn, now(), actor, action, outcome, detail, Some(subject))
+}
+
+/// Writes an entry with every column given.
+pub(crate) fn record_full(
+    conn: &Connection,
+    at: i64,
+    actor: &str,
+    action: &str,
+    outcome: AuditOutcome,
+    detail: &str,
+    subject: Option<&str>,
+) -> Result<(), StoreError> {
+    #[cfg(any(test, feature = "test-util"))]
+    crate::probe::count_audit_insert();
+    match subject {
+        Some(subject) => conn.execute(
+            "INSERT INTO audit_log (created_at, actor, action, outcome, detail, subject) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![at, actor, action, outcome.as_str(), detail, subject],
+        )?,
+        // Without a subject the column is not named, so this also works on a restored
+        // database that has not been migrated yet (restore writes its entry before that).
+        None => conn.execute(
+            "INSERT INTO audit_log (created_at, actor, action, outcome, detail) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![at, actor, action, outcome.as_str(), detail],
+        )?,
+    };
     Ok(())
+}
+
+/// The audit subject of a variable: `variable:<scope>:<repository>:<environment>:<name>`.
+/// Slugs, environment names and variable names cannot contain `:`.
+pub(crate) fn subject(
+    scope: seraf_core::Scope,
+    repository: &str,
+    environment: &str,
+    name: &str,
+) -> String {
+    let scope = match scope {
+        seraf_core::Scope::Global => "global",
+        seraf_core::Scope::Repository => "repository",
+        seraf_core::Scope::Environment => "environment",
+    };
+    format!("variable:{scope}:{repository}:{environment}:{name}")
 }
 
 /// Writes an entry and ignores any error: a failed attempt must still fail the same way.
@@ -146,7 +209,7 @@ pub(crate) fn record_best_effort_as(
 /// The newest `limit` entries, newest first.
 pub(crate) fn recent(conn: &Connection, limit: u32) -> Result<Vec<AuditEvent>, StoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, created_at, actor, action, outcome, detail FROM audit_log \
+        "SELECT id, created_at, actor, action, outcome, detail, subject FROM audit_log \
          ORDER BY id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit], |r| {
@@ -157,11 +220,12 @@ pub(crate) fn recent(conn: &Connection, limit: u32) -> Result<Vec<AuditEvent>, S
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
             r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
         ))
     })?;
     let mut events = Vec::new();
     for row in rows {
-        let (id, created_at, actor, action, outcome, detail) = row?;
+        let (id, created_at, actor, action, outcome, detail, subject) = row?;
         events.push(AuditEvent {
             id,
             created_at,
@@ -169,6 +233,7 @@ pub(crate) fn recent(conn: &Connection, limit: u32) -> Result<Vec<AuditEvent>, S
             action,
             outcome: AuditOutcome::from_stored(&outcome)?,
             detail,
+            subject,
         });
     }
     Ok(events)

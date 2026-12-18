@@ -425,11 +425,55 @@ fn the_v3_fixture_unseals_with_verified_access_data() {
 }
 
 #[test]
+fn the_v3_fixture_migrates_to_the_lifecycle_schema_with_the_access_mac_unchanged() {
+    let (_dir, path) = new_db();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(FIXTURE_V3)
+        .unwrap();
+    let mac_before: Vec<u8> = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT set_mac FROM access_integrity", [], |r| r.get(0))
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    drop(store);
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 6);
+    for table in [
+        "variable_lifecycle",
+        "variable_notices",
+        "webhook",
+        "webhook_deliveries",
+    ] {
+        assert_eq!(
+            common::query_i64(&path, &format!("SELECT count(*) FROM {table}")),
+            0,
+            "{table}"
+        );
+    }
+    // Empty tables add nothing to the set MAC: the old one and its generation still hold.
+    let mac_after: Vec<u8> = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT set_mac FROM access_integrity", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mac_before, mac_after);
+    let store = Store::open(&path).unwrap();
+    let passphrase = Passphrase::from_bytes(FIXTURE_PASSPHRASE_V3.as_bytes()).unwrap();
+    store.unseal(&passphrase).unwrap();
+    assert_eq!(
+        store.access_status(),
+        AccessStatus::Verified {
+            generation: FIXTURE_GENERATION_V3
+        }
+    );
+    assert_eq!(store.list_variable_lifecycles().unwrap().len(), 0);
+}
+
+#[test]
 fn the_v2_fixture_migrates_to_the_current_schema_with_empty_access_data() {
     let (_dir, path) = open_v2();
     let store = Store::open(&path).unwrap();
     drop(store);
-    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 5);
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 6);
     for table in [
         "identities",
         "access_rules",
@@ -706,7 +750,7 @@ fn v4_epochs(path: &std::path::Path) -> Vec<(i64, String, u32)> {
 fn the_v4_fixture_migrates_and_waits_for_the_first_unseal() {
     let (_dir, path) = open_v4();
     drop(Store::open(&path).unwrap());
-    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 5);
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 6);
     assert_eq!(
         v4_epochs(&path),
         [

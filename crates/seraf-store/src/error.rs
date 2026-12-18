@@ -61,6 +61,11 @@ pub enum StoreError {
         "stored data failed its integrity check: stop serafd and restore the database from a backup; do not keep using this copy"
     )]
     Integrity,
+    /// The access data failed its integrity check, so a change that touches it was refused.
+    #[error(
+        "the access data failed its integrity check, so this change was refused: run `serafd access verify`, then `serafd access accept` or `serafd access reset`"
+    )]
+    AccessIntegrity,
     /// A stored blob has a format version this build does not know.
     #[error(
         "unsupported stored format version {0}: the database was written by a newer serafd; upgrade serafd"
@@ -221,6 +226,7 @@ mod tests {
             | StoreError::RecoveryKey(_)
             | StoreError::KeystoreCorrupt
             | StoreError::Integrity
+            | StoreError::AccessIntegrity
             | StoreError::UnsupportedFormat(_)
             | StoreError::UnknownMasterKey(_)
             | StoreError::CannotUnsecure
@@ -265,6 +271,7 @@ mod tests {
             RecoveryKeyError::Internal.into(),
             StoreError::KeystoreCorrupt,
             StoreError::Integrity,
+            StoreError::AccessIntegrity,
             StoreError::UnsupportedFormat(9),
             StoreError::UnknownMasterKey(2),
             StoreError::CannotUnsecure,
