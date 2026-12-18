@@ -2160,22 +2160,240 @@ fn withheld_at(l: &AuditLife, at: i64) -> bool {
 /// The event and detail of one history row, in the words of the approved mockup (screen 17).
 /// An action the mockup has no phrase for is shown as its raw name with the store's detail.
 ///
-/// Phrases the audit row cannot back are not made up:
-/// - `Enabled`: the mockup says "Still expired: ..." when it was; the row has only
-///   `enabled`, not the expiry at that time, so the detail is left empty;
-/// - `Reminder sent`, `Expired`: the webhook outcome and the reminder's day come from
-///   scheduler entries (A4) that this build does not write yet; their detail is shown as
-///   recorded.
-fn history_text(action: &str, detail: &str, at: i64) -> (String, String) {
+/// `Value changed`, `Deleted` and `Runner refused: <reason>` are the approved phrases for
+/// `variable.set`, `variable.delete` and `variable.withheld`; a reminders-only change reads
+/// `Reminders changed: 30, 7 → 14, 3 days before expiry`.
+///
+/// The rows read by key, not position, after the UI's own `uid=`, `peer=` and `session=`
+/// words are dropped: `variable.enable` (`enabled expires=<unix>|none`),
+/// `variable.reminder` and `variable.expired` (`days=`, `expires=`, `outcome=`, `webhook=`)
+/// and `webhook.delivery` (`result=`, `attempts=`, `http=`, `reason=`). An older free-text row
+/// is shown as recorded.
+pub(crate) fn history_text(action: &str, detail: &str, at: i64) -> (String, String) {
     let plain = history_detail(detail);
     match action {
         "variable.disable" => ("Disabled".to_owned(), format!("Runners get {NOT_FOUND}")),
-        "variable.enable" => ("Enabled".to_owned(), String::new()),
-        "variable.expiry" => ("Expiry changed".to_owned(), expiry_detail(&plain, at)),
-        "variable.reminder" => ("Reminder sent".to_owned(), plain),
-        "variable.expired" => ("Expired".to_owned(), plain),
+        "variable.enable" => ("Enabled".to_owned(), enable_detail(&plain, at)),
+        "variable.expiry" => {
+            let d = expiry_detail(&plain, at);
+            // A reminders-only change is its own phrase, in the Event column.
+            if d.starts_with("Reminders changed: ") {
+                (d, String::new())
+            } else {
+                ("Expiry changed".to_owned(), d)
+            }
+        }
+        "variable.reminder" => reminder_text(&plain),
+        "variable.expired" => expired_text(&plain),
+        "webhook.delivery" => ("Webhook".to_owned(), webhook_phrase(&plain)),
+        "variable.set" => ("Value changed".to_owned(), plain),
+        "variable.delete" => ("Deleted".to_owned(), String::new()),
+        "variable.withheld" => withheld_text(&plain),
         other => (other.to_owned(), plain),
     }
+}
+
+/// The `key=value` words of an audit detail (the first word, such as `enabled`, has none).
+fn kv_of(detail: &str) -> std::collections::HashMap<&str, &str> {
+    detail
+        .split_whitespace()
+        .filter_map(|w| w.split_once('='))
+        // `enabled expires=<unix>; generation 7`: the value ends before the semicolon.
+        .map(|(k, v)| (k, v.trim_end_matches(';')))
+        .collect()
+}
+
+/// `enabled expires=<unix>|none; generation <N>` (the older `enabled`): "Still expired" if the expiry had already passed when the row
+/// was written, nothing otherwise (and for the older free-text form).
+fn enable_detail(detail: &str, at: i64) -> String {
+    match kv_of(detail)
+        .get("expires")
+        .and_then(|e| e.parse::<i64>().ok())
+    {
+        Some(e) if e <= at => {
+            format!("Still expired: runners still get {NOT_FOUND}. Set a new expiry")
+        }
+        _ => String::new(),
+    }
+}
+
+/// ` Webhook: ...` for the `webhook=` key of a reminder or expiry row.
+fn webhook_key(kv: &std::collections::HashMap<&str, &str>) -> Option<&'static str> {
+    // `none`: no webhook is set up, nothing to say. `pending` has no approved text yet.
+    (kv.get("webhook").copied() == Some("pending")).then_some("Webhook: pending")
+}
+
+/// `variable.reminder`: `days=<N> expires=<unix> outcome=<sent|past|missed|disabled>
+/// webhook=<none|pending>`. The older free-text form is shown as recorded.
+fn reminder_text(detail: &str) -> (String, String) {
+    let kv = kv_of(detail);
+    let Some(days) = kv.get("days").and_then(|d| d.parse::<u32>().ok()) else {
+        return ("Reminder sent".to_owned(), detail.to_owned());
+    };
+    let before = day_word(days);
+    let (event, mut out) = match kv.get("outcome").copied() {
+        Some("sent") => ("Reminder sent", before),
+        // No approved wording for these three: the facts, in words.
+        Some("past") => (
+            "Reminder not sent",
+            format!("{before}. Already past when the expiry was set"),
+        ),
+        Some("missed") => ("Reminder not sent", format!("{before}. Missed")),
+        Some("disabled") => (
+            "Reminder not sent",
+            format!("{before}. The variable was disabled"),
+        ),
+        _ => return ("Reminder sent".to_owned(), detail.to_owned()),
+    };
+    if let Some(w) = webhook_key(&kv) {
+        out.push_str(". ");
+        out.push_str(w);
+    }
+    (event.to_owned(), out)
+}
+
+/// `variable.expired`: the same keys as a reminder, with `days=0`.
+fn expired_text(detail: &str) -> (String, String) {
+    let kv = kv_of(detail);
+    if !kv.contains_key("outcome") {
+        return ("Expired".to_owned(), detail.to_owned());
+    }
+    let mut out = format!("Runners get {NOT_FOUND}");
+    match kv.get("outcome").copied() {
+        Some("sent") => {}
+        // No approved wording: the fact.
+        Some("disabled") => out.push_str(". The variable was disabled"),
+        Some("past") => out.push_str(". Already past when the expiry was set"),
+        Some("missed") => out.push_str(". Missed"),
+        _ => return ("Expired".to_owned(), detail.to_owned()),
+    }
+    if let Some(w) = webhook_key(&kv) {
+        out.push_str(". ");
+        out.push_str(w);
+    }
+    ("Expired".to_owned(), out)
+}
+
+/// `webhook.delivery`: `result=<delivered|failed> attempts=<N> http=<code|none>
+/// reason=<blocked_address|dns_failed|connect_failed|timeout|tls_failed|bad_response|
+/// http_status|redirect|url_invalid|internal|none>`. Shown as its own row
+/// (the row has no link to the reminder it belongs to). Anything else as recorded.
+fn webhook_phrase(detail: &str) -> String {
+    let kv = kv_of(detail);
+    let http = kv
+        .get("http")
+        .filter(|h| h.bytes().all(|b| b.is_ascii_digit()) && !h.is_empty())
+        .map(|h| format!(" (HTTP {h})"));
+    match kv.get("result").copied() {
+        // Approved: "Webhook: delivered (HTTP 200)".
+        Some("delivered") => format!("Webhook: delivered{}", http.unwrap_or_default()),
+        // No approved wording for a failure: the facts, in words.
+        Some("failed") => {
+            // The codes are written with `_`; accept `-` too.
+            let code = kv.get("reason").map(|r| r.replace('-', "_"));
+            let reason = match code.as_deref() {
+                Some("timeout") => "it timed out",
+                Some("connect_failed") => "it could not connect",
+                Some("dns_failed") => "the name was not found",
+                Some("tls_failed") => "the TLS handshake failed",
+                Some("blocked_address") => "the address is not allowed",
+                Some("redirect") => "it answered with a redirect",
+                Some("http_status") => "it answered with an error status",
+                Some("bad_response") => "the response was not readable",
+                Some("url_invalid") => "the URL is not valid",
+                Some("internal") => "an internal error",
+                Some("none") | None => "no reason recorded",
+                // Not a reason this page knows.
+                Some(_) => "another reason",
+            };
+            let attempts = kv
+                .get("attempts")
+                .and_then(|a| a.parse::<u32>().ok())
+                .map_or_else(String::new, |n| {
+                    format!(" after {n} attempt{}", if n == 1 { "" } else { "s" })
+                });
+            format!(
+                "Webhook: failed{attempts}{}: {reason}",
+                http.unwrap_or_default()
+            )
+        }
+        _ => detail.to_owned(),
+    }
+}
+
+/// `Runner refused: disabled` or `Runner refused: expired`, from the `reason=` the store
+/// records on a `variable.withheld` row; `Runner refused` if the reason is missing or not one
+/// of those. The rest of the row (which runner, from where) stays out of the page; for an
+/// expired variable the detail gives when it expired.
+fn withheld_text(detail: &str) -> (String, String) {
+    // The store writes `<runner context>; <name> (<scope>); reason=…; <who>`. Take the last
+    // segment that starts with `reason=`, so text from the runner context cannot pick it.
+    let why = detail
+        .rsplit("; ")
+        .find(|part| part.starts_with("reason="))
+        .unwrap_or("");
+    let field = |key: &str| {
+        why.split(' ')
+            .find_map(|w| w.strip_prefix(key))
+            .map(|v| v.trim_end_matches(';'))
+    };
+    match field("reason=") {
+        Some("disabled") => ("Runner refused: disabled".to_owned(), String::new()),
+        Some("expired") => {
+            // `expired_at=2026-12-10 12:00 UTC`: the time is two words.
+            let when = why
+                .split_once("expired_at=")
+                .and_then(|(_, r)| r.split(';').next())
+                .map(str::trim)
+                .filter(|t| parse_audit_time(t.strip_suffix(" UTC").unwrap_or("")).is_some())
+                .map(|t| format!("Expired {t}"))
+                .unwrap_or_default();
+            ("Runner refused: expired".to_owned(), when)
+        }
+        _ => ("Runner refused".to_owned(), String::new()),
+    }
+}
+
+/// `2026-12-10 12:00` as the store writes a time, to Unix seconds.
+fn parse_audit_time(t: &str) -> Option<i64> {
+    let (d, h) = t.split_once(' ')?;
+    Some(parse_date(d)? + parse_time(h)?)
+}
+
+/// `30, 7 days before` or `none`, as the store writes the reminders, to the days.
+fn parse_audit_reminders(r: &str) -> Option<Vec<u32>> {
+    if r == "none" {
+        return Some(Vec::new());
+    }
+    r.strip_suffix(" days before")?
+        .split(", ")
+        .map(|d| d.parse().ok().filter(|d| REMINDER_DAYS.contains(d)))
+        .collect()
+}
+
+/// `Reminders changed: 30, 7 → 14, 3 days before expiry`. An empty list is `none`, and the
+/// unit is left off when the new list is empty.
+fn reminders_changed(old: &[u32], new: &[u32]) -> String {
+    let list = |l: &[u32]| {
+        if l.is_empty() {
+            "none".to_owned()
+        } else {
+            l.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let unit = match new {
+        [] => "",
+        [1] => " day before expiry",
+        _ => " days before expiry",
+    };
+    format!(
+        "Reminders changed: {} \u{2192} {}{unit}",
+        list(old),
+        list(new)
+    )
 }
 
 /// `2026-12-10 12:00 -> 2026-12-30 12:00 UTC. Runners can read it again`, from the audit
@@ -2190,14 +2408,15 @@ fn expiry_detail(detail: &str, at: i64) -> String {
         return detail.to_owned();
     };
     if old_at == new_at {
-        // Only the reminders changed: the store's own words.
-        return detail
-            .split_once(" -> ")
-            .and_then(|(o, n)| {
-                let r = |s: &str| s.split_once(", reminders ").map(|(_, r)| r.to_owned());
-                Some(format!("Reminders: {} \u{2192} {}", r(o)?, r(n)?))
-            })
-            .unwrap_or_else(|| detail.to_owned());
+        // Only the reminders changed (or nothing the page can say more about).
+        let lists = detail.split_once(" -> ").and_then(|(o, n)| {
+            let r = |s: &str| {
+                s.split_once(", reminders ")
+                    .and_then(|(_, r)| parse_audit_reminders(r))
+            };
+            Some((r(o)?, r(n)?))
+        });
+        return lists.map_or_else(|| detail.to_owned(), |(o, n)| reminders_changed(&o, &n));
     }
     let mut out = match (old_at, new_at) {
         (Some(o), Some(n)) => format!("{o} \u{2192} {n} UTC"),
@@ -2211,7 +2430,7 @@ fn expiry_detail(detail: &str, at: i64) -> String {
     out
 }
 
-/// Without the request details the UI adds to its own rows (`peer=`, `session=`).
+/// Without the request details the UI adds to its own rows (`peer=`, `uid=`, `session=`).
 fn history_detail(detail: &str) -> String {
     detail
         .split(' ')

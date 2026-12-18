@@ -580,7 +580,12 @@ mod memory {
                     } else {
                         "variable.disable"
                     },
-                    if new.enabled { "enabled" } else { "disabled" },
+                    &format!(
+                        "{} expires={}",
+                        if new.enabled { "enabled" } else { "disabled" },
+                        new.expires_at
+                            .map_or_else(|| "none".to_owned(), |t| t.to_string())
+                    ),
                 );
             }
             if old.expires_at != new.expires_at || old.reminders != new.reminders {

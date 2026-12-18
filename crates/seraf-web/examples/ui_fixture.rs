@@ -160,7 +160,7 @@ fn seed_lifecycle(vars: &MemoryVariables) {
         T0 - 5 * DAY + 120,
         "system",
         "variable.reminder",
-        "30 days before: skipped reason=past",
+        "days=30 expires=1797000000 outcome=past webhook=none",
     );
     vars.set_now(T0);
 }

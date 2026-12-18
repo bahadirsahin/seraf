@@ -4651,7 +4651,7 @@ async fn the_history_uses_the_mockups_phrases_and_never_invents_one() {
         at(old),
         at(new)
     )));
-    assert!(b.contains("Reminders: none \u{2192} 7 days before"));
+    assert!(b.contains("Reminders changed: none \u{2192} 7 days before expiry"));
     assert!(
         b.contains(&format!("No expiry \u{2192} {} UTC<", at(new))),
         "disabled stays withheld"
@@ -4659,7 +4659,13 @@ async fn the_history_uses_the_mockups_phrases_and_never_invents_one() {
     assert!(b.contains(&format!("{} UTC \u{2192} No expiry<", at(new))));
     assert!(b.contains("lifecycle removed with the variable: x"));
     // The raw action name for what the mockup has no phrase for.
-    assert!(b.contains(">variable.withheld<"));
+    assert!(b.contains(">Runner refused<"));
+    assert!(!b.contains(">variable.withheld<"));
+    // A raw action name is still what an action with no phrase shows.
+    assert_eq!(
+        super::pages::history_text("variable.other", "x", 0).0,
+        "variable.other"
+    );
     assert!(!b.contains("Value saved") && !b.contains("Asked for while withheld"));
 }
 
@@ -4681,4 +4687,266 @@ async fn an_empty_history_says_when_recording_began() {
         page.body
             .contains("No changes recorded since the 0.3.0 upgrade.")
     );
+}
+
+#[test]
+fn history_phrases_follow_the_approved_texts() {
+    use crate::pages::history_text;
+    let at = 1_800_000_000;
+    let text = |action: &str, detail: &str| history_text(action, detail, at);
+    let line = |old: &str, new: &str| {
+        format!(
+            "enabled, expires 2030-01-01 00:00 UTC, reminders {old} -> enabled, expires 2030-01-01 00:00 UTC, reminders {new}"
+        )
+    };
+    // Reminders only: the whole phrase is the event, the detail is empty.
+    assert_eq!(
+        text(
+            "variable.expiry",
+            &line("30, 7 days before", "14, 3 days before")
+        ),
+        (
+            "Reminders changed: 30, 7 \u{2192} 14, 3 days before expiry".to_owned(),
+            String::new()
+        )
+    );
+    // Empty lists read "none"; the unit follows the new list only.
+    assert_eq!(
+        text("variable.expiry", &line("none", "7 days before")).0,
+        "Reminders changed: none \u{2192} 7 days before expiry"
+    );
+    assert_eq!(
+        text("variable.expiry", &line("30, 7 days before", "none")).0,
+        "Reminders changed: 30, 7 \u{2192} none"
+    );
+    assert_eq!(
+        text("variable.expiry", &line("7 days before", "1 days before")).0,
+        "Reminders changed: 7 \u{2192} 1 day before expiry"
+    );
+    // A reminder list the page cannot read is shown as recorded, not guessed.
+    let odd = line("2 days before", "7 days before");
+    assert_eq!(
+        text("variable.expiry", &odd),
+        ("Expiry changed".to_owned(), odd)
+    );
+    // Value, delete.
+    assert_eq!(text("variable.set", "value").0, "Value changed");
+    assert_eq!(
+        text("variable.delete", "deleted"),
+        ("Deleted".to_owned(), String::new())
+    );
+    // A refused runner: the recorded reason, and nothing about who asked.
+    let ctx = "ci-runner-01 @ 10.0.0.9:5555; DB_PASSWORD (Global)";
+    let (event, detail) = text(
+        "variable.withheld",
+        &format!("{ctx}; reason=disabled; peer=1"),
+    );
+    assert_eq!(
+        (event.as_str(), detail.as_str()),
+        ("Runner refused: disabled", "")
+    );
+    let (event, detail) = text(
+        "variable.withheld",
+        &format!("{ctx}; reason=expired expired_at=2026-12-10 12:00 UTC; peer=1"),
+    );
+    assert_eq!(event, "Runner refused: expired");
+    assert_eq!(detail, "Expired 2026-12-10 12:00 UTC");
+    for bad in [
+        "reason=weird",
+        "no reason here",
+        "reason=",
+        "reason=expired expired_at=junk UTC; x",
+    ] {
+        let (event, detail) = text("variable.withheld", bad);
+        assert!(event.starts_with("Runner refused"), "{bad}");
+        assert!(
+            !detail.contains("junk") && !detail.contains("ci-runner"),
+            "{bad}: {detail}"
+        );
+    }
+    assert_eq!(
+        text("variable.withheld", "reason=weird").0,
+        "Runner refused"
+    );
+    assert_eq!(text("variable.withheld", "").0, "Runner refused");
+    // Text in the runner context cannot pick the reason or the time: the store's own
+    // `reason=` segment comes later and wins.
+    let spoof = "x reason=expired expired_at=2001-01-01 00:00 UTC @ 10.0.0.9:5555; DB (Global)";
+    assert_eq!(
+        text(
+            "variable.withheld",
+            &format!("{spoof}; reason=disabled; peer=1")
+        ),
+        ("Runner refused: disabled".to_owned(), String::new())
+    );
+    let (event, detail) = text(
+        "variable.withheld",
+        &format!("{spoof}; reason=expired expired_at=2026-12-10 12:00 UTC; peer=1"),
+    );
+    assert_eq!(event, "Runner refused: expired");
+    assert_eq!(detail, "Expired 2026-12-10 12:00 UTC");
+}
+
+#[test]
+fn a_webhook_reason_written_with_hyphens_reads_the_same() {
+    let at = 1_800_000_000;
+    let event = |d: &str| crate::pages::history_text("webhook.delivery", d, at).1;
+    assert_eq!(
+        event("result=failed attempts=2 http=none reason=connect-failed"),
+        event("result=failed attempts=2 http=none reason=connect_failed")
+    );
+    assert!(
+        event("result=failed attempts=1 http=none reason=dns-failed")
+            .ends_with(": the name was not found")
+    );
+}
+
+const NF: &str = "\u{201c}not found\u{201d}";
+
+#[test]
+fn history_reads_the_lane_a_formats_by_key() {
+    use crate::pages::history_text;
+    let at = 1_800_000_000;
+    let text = |action: &str, detail: &str| history_text(action, detail, at);
+    let still = format!("Still expired: runners still get {NF}. Set a new expiry");
+    let disabled = ("Disabled".to_owned(), format!("Runners get {NF}"));
+    // Enable and disable as the access path stores them: the keys, `; generation N`, then the
+    // UI's own suffix (either spelling), or no suffix.
+    for tail in [
+        "; generation 7",
+        "; generation 7 uid=1000 session=ab12cd34",
+        "; generation 7 peer=1000 session=ab12cd34",
+    ] {
+        let enable = |expires: &str| {
+            text(
+                "variable.enable",
+                &format!("enabled expires={expires}{tail}"),
+            )
+        };
+        // Still expired only if the expiry right after the change is not after the row.
+        assert_eq!(
+            enable("1700000000"),
+            ("Enabled".to_owned(), still.clone()),
+            "{tail}"
+        );
+        assert_eq!(enable(&at.to_string()).1, still);
+        assert_eq!(enable("1900000000"), ("Enabled".to_owned(), String::new()));
+        assert_eq!(enable("none"), ("Enabled".to_owned(), String::new()));
+        assert_eq!(
+            text("variable.disable", &format!("disabled expires=none{tail}")),
+            disabled
+        );
+        assert_eq!(
+            text(
+                "variable.disable",
+                &format!("disabled expires=1900000000{tail}")
+            ),
+            disabled
+        );
+    }
+    // Without the generation tail, and the older free text: nothing claimed beyond the keys.
+    assert_eq!(
+        text("variable.enable", "enabled expires=1700000000").1,
+        still
+    );
+    assert_eq!(
+        text("variable.enable", "enabled"),
+        ("Enabled".to_owned(), String::new())
+    );
+    // Reminders: by key, in any order, with or without the suffix.
+    for suffix in [
+        "",
+        " uid=1000 session=ab12cd34",
+        " peer=1000 session=ab12cd34",
+    ] {
+        let reminder = |d: &str| text("variable.reminder", &format!("{d}{suffix}"));
+        assert_eq!(
+            reminder("days=1 expires=1800086400 outcome=sent webhook=none"),
+            ("Reminder sent".to_owned(), "1 day before".to_owned())
+        );
+        assert_eq!(
+            reminder("webhook=none outcome=sent expires=1 days=7").1,
+            "7 days before"
+        );
+        assert_eq!(
+            reminder("days=7 expires=1 outcome=sent webhook=pending").1,
+            "7 days before. Webhook: pending"
+        );
+        for (outcome, detail) in [
+            (
+                "past",
+                "3 days before. Already past when the expiry was set",
+            ),
+            ("missed", "3 days before. Missed"),
+            ("disabled", "3 days before. The variable was disabled"),
+        ] {
+            assert_eq!(
+                reminder(&format!("days=3 expires=1 outcome={outcome} webhook=none")),
+                ("Reminder not sent".to_owned(), detail.to_owned())
+            );
+        }
+        // Expired.
+        let expired = |d: &str| text("variable.expired", &format!("{d}{suffix}"));
+        assert_eq!(
+            expired("days=0 expires=1 outcome=sent webhook=none"),
+            ("Expired".to_owned(), format!("Runners get {NF}"))
+        );
+        assert_eq!(
+            expired("days=0 expires=1 outcome=sent webhook=pending").1,
+            format!("Runners get {NF}. Webhook: pending")
+        );
+        assert_eq!(
+            expired("days=0 expires=1 outcome=disabled webhook=none").1,
+            format!("Runners get {NF}. The variable was disabled")
+        );
+        // Webhook delivery.
+        let hook = |d: &str| text("webhook.delivery", &format!("{d}{suffix}"));
+        assert_eq!(
+            hook("result=delivered attempts=1 http=200 reason=none"),
+            (
+                "Webhook".to_owned(),
+                "Webhook: delivered (HTTP 200)".to_owned()
+            )
+        );
+        assert_eq!(
+            hook("result=delivered attempts=2 http=none reason=none").1,
+            "Webhook: delivered"
+        );
+        for (reason, words) in [
+            ("timeout", "it timed out"),
+            ("connect_failed", "it could not connect"),
+            ("dns_failed", "the name was not found"),
+            ("tls_failed", "the TLS handshake failed"),
+            ("blocked_address", "the address is not allowed"),
+            ("redirect", "it answered with a redirect"),
+            ("http_status", "it answered with an error status"),
+            ("bad_response", "the response was not readable"),
+            ("url_invalid", "the URL is not valid"),
+            ("internal", "an internal error"),
+            ("none", "no reason recorded"),
+            ("odd", "another reason"),
+        ] {
+            assert_eq!(
+                hook(&format!(
+                    "result=failed attempts=3 http=none reason={reason}"
+                ))
+                .1,
+                format!("Webhook: failed after 3 attempts: {words}")
+            );
+        }
+        assert_eq!(
+            hook("result=failed attempts=1 http=502 reason=http_status").1,
+            "Webhook: failed after 1 attempt (HTTP 502): it answered with an error status"
+        );
+    }
+    // Older free text is shown as recorded.
+    assert_eq!(
+        text("variable.reminder", "something old"),
+        ("Reminder sent".to_owned(), "something old".to_owned())
+    );
+    assert_eq!(
+        text("variable.expired", "old words"),
+        ("Expired".to_owned(), "old words".to_owned())
+    );
+    assert_eq!(text("webhook.delivery", "odd text").1, "odd text");
 }
