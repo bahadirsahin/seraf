@@ -9,6 +9,7 @@ use seraf_core::{EnvironmentName, IdentityName, RepositorySlug};
 use seraf_store::{Pattern, Rule};
 
 use crate::control::Selector;
+use crate::expiry::{self, ExpiryArg};
 
 /// Default database path (the image's `/data` volume).
 pub const DEFAULT_DB_PATH: &str = "/data/seraf.db";
@@ -111,7 +112,7 @@ pub enum Command {
         #[command(subcommand)]
         command: CaCommand,
     },
-    /// Set, list or delete variables; needs an unsealed store.
+    /// Set, list, delete, expire, enable or disable variables; needs an unsealed store.
     Var {
         /// What to do.
         #[command(subcommand)]
@@ -557,6 +558,12 @@ pub enum VarCommand {
     /// Delete a variable with all its versions.
     #[command(visible_alias = "delete")]
     Rm(VarRmArgs),
+    /// Change when a variable expires, and its reminders, without a new value (ADR 0024).
+    Expire(VarExpireArgs),
+    /// Switch a variable on again: runners get it as before, unless it has expired.
+    Enable(VarSwitchArgs),
+    /// Switch a variable off without deleting it: runners get "not found" until it is enabled.
+    Disable(VarSwitchArgs),
 }
 
 /// Where a variable lives: exactly one of `--global` and `--repo`, and `--env` with `--repo`.
@@ -658,6 +665,17 @@ pub struct VarSetArgs {
     /// Accept an empty value.
     #[arg(long)]
     pub allow_empty: bool,
+    /// When the variable expires: 30d, 90d or 365d from now, never, or a UTC time such as
+    /// 2027-03-18T14:00Z. Left out, an existing variable keeps its expiry and a new one has none.
+    #[arg(long, value_name = "WHEN", value_parser = expiry::parse_expires)]
+    pub expires: Option<ExpiryArg>,
+    /// Create the variable switched off, or switch an existing one off. To switch one on, use `var enable`.
+    #[arg(long)]
+    pub disabled: bool,
+    /// Reminders before the expiry, in days: any of 30, 14, 7, 3 and 1, separated by commas or
+    /// repeated, or `none`. The default for a first expiry is 30, 7 and 1.
+    #[arg(long, value_name = "DAYS", value_delimiter = ',', value_parser = expiry::parse_remind_day)]
+    pub remind: Vec<u32>,
     /// The control socket of the running daemon.
     #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
     pub socket: PathBuf,
@@ -671,13 +689,84 @@ pub struct VarSetArgs {
 
 /// Options of `var ls`.
 #[derive(Debug, Args)]
+#[command(group = ArgGroup::new("filter").args(["expiring", "disabled", "expired"]))]
+#[allow(clippy::struct_excessive_bools)] // independent command-line flags
 pub struct VarLsArgs {
     /// What to list; everything by default.
     #[command(flatten)]
     pub scope: OptionalScopeArgs,
+    /// Only enabled variables that expire within `--within` days (30 by default).
+    #[arg(long)]
+    pub expiring: bool,
+    /// With `--expiring`: the number of days, 1 to 3650.
+    #[arg(long, value_name = "DAYS", requires = "expiring", value_parser = expiry::parse_within)]
+    pub within: Option<u32>,
+    /// Only variables that are switched off.
+    #[arg(long)]
+    pub disabled: bool,
+    /// Only variables whose expiry has passed.
+    #[arg(long)]
+    pub expired: bool,
     /// The control socket of the running daemon.
     #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
     pub socket: PathBuf,
+}
+
+/// The days `--expiring` looks ahead when `--within` is not given.
+pub const DEFAULT_WITHIN_DAYS: u32 = 30;
+
+/// Options of `var expire`.
+#[derive(Debug, Args)]
+#[command(group = ArgGroup::new("when").args(["at", "within_preset", "never"]).required(true))]
+pub struct VarExpireArgs {
+    /// Where the variable lives.
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+    /// Expire at this UTC time, such as 2027-03-18T14:00Z.
+    #[arg(long, value_name = "TIME", value_parser = expiry::parse_at)]
+    pub at: Option<i64>,
+    /// Expire 30d, 90d or 365d from now.
+    #[arg(long = "in", id = "within_preset", value_name = "DAYS", value_parser = expiry::parse_preset)]
+    pub within_preset: Option<u32>,
+    /// Remove the expiry.
+    #[arg(long)]
+    pub never: bool,
+    /// Reminders before the expiry, in days: any of 30, 14, 7, 3 and 1, separated by commas or
+    /// repeated, or `none`. Left out, the chosen reminders stay (30, 7 and 1 for a first expiry).
+    #[arg(long, value_name = "DAYS", value_delimiter = ',', value_parser = expiry::parse_remind_day)]
+    pub remind: Vec<u32>,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The variable's name.
+    #[arg(value_name = "NAME")]
+    pub name: OsString,
+}
+
+impl VarExpireArgs {
+    /// What the flags ask for. The clap group guarantees that one of the three is set.
+    #[must_use]
+    pub fn expiry(&self) -> ExpiryArg {
+        match (self.at, self.within_preset) {
+            (Some(at), _) => ExpiryArg::At(at),
+            (None, Some(days)) => ExpiryArg::Days(days),
+            (None, None) => ExpiryArg::Never,
+        }
+    }
+}
+
+/// Options of `var enable` and `var disable`.
+#[derive(Debug, Args)]
+pub struct VarSwitchArgs {
+    /// Where the variable lives.
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The variable's name.
+    #[arg(value_name = "NAME")]
+    pub name: OsString,
 }
 
 /// Options of `var rm`.
@@ -1099,6 +1188,181 @@ mod tests {
             let err = var_args(args).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{args:?}");
         }
+    }
+
+    fn var_command(args: &[&str]) -> VarCommand {
+        match var_args(args).unwrap().command {
+            Command::Var { command } => command,
+            other => panic!("not var: {other:?}"),
+        }
+    }
+
+    // ADR 0024: the lifecycle flags of `var set`.
+    #[test]
+    fn var_set_takes_the_lifecycle_flags() {
+        let VarCommand::Set(a) = var_command(&[
+            "set",
+            "--global",
+            "--expires",
+            "90d",
+            "--disabled",
+            "--remind",
+            "30,7",
+            "--remind",
+            "1",
+            "K",
+        ]) else {
+            panic!("not set")
+        };
+        assert_eq!(a.expires, Some(ExpiryArg::Days(90)));
+        assert!(a.disabled);
+        assert_eq!(a.remind, [30, 7, 1]);
+        // Without them, nothing changes.
+        let VarCommand::Set(a) = var_command(&["set", "--global", "K"]) else {
+            panic!("not set")
+        };
+        assert_eq!(
+            (a.expires, a.disabled, a.remind.as_slice()),
+            (None, false, &[][..])
+        );
+        for (text, want) in [
+            ("30d", ExpiryArg::Days(30)),
+            ("365d", ExpiryArg::Days(365)),
+            ("never", ExpiryArg::Never),
+            ("2027-03-18T14:00Z", ExpiryArg::At(1_805_378_400)),
+        ] {
+            let VarCommand::Set(a) = var_command(&["set", "--global", "--expires", text, "K"])
+            else {
+                panic!("not set")
+            };
+            assert_eq!(a.expires, Some(want), "{text}");
+        }
+        let VarCommand::Set(a) = var_command(&["set", "--global", "--remind", "none", "K"]) else {
+            panic!("not set")
+        };
+        assert_eq!(a.remind, [0]);
+    }
+
+    #[test]
+    fn var_set_refuses_bad_lifecycle_values() {
+        for args in [
+            &["set", "--global", "--expires", "60d", "K"][..],
+            &["set", "--global", "--expires", "2027-03-18 14:00", "K"],
+            &["set", "--global", "--expires", "", "K"],
+            &["set", "--global", "--remind", "5", "K"],
+            &["set", "--global", "--remind", "30,,7", "K"],
+            &["set", "--global", "--remind", "31", "K"],
+            &["set", "--global", "--expires"],
+        ] {
+            let err = var_args(args).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn var_expire_needs_exactly_one_way_to_say_when() {
+        let VarCommand::Expire(a) = var_command(&[
+            "expire", "--repo", "r", "--env", "e", "--in", "90d", "--remind", "14,3", "K",
+        ]) else {
+            panic!("not expire")
+        };
+        assert_eq!(a.expiry(), ExpiryArg::Days(90));
+        assert_eq!(a.remind, [14, 3]);
+        assert!(matches!(a.scope.selector(), Selector::Environment(..)));
+        let VarCommand::Expire(a) =
+            var_command(&["expire", "--global", "--at", "2027-03-18T14:00Z", "K"])
+        else {
+            panic!("not expire")
+        };
+        assert_eq!(a.expiry(), ExpiryArg::At(1_805_378_400));
+        assert!(a.remind.is_empty());
+        let VarCommand::Expire(a) = var_command(&["expire", "--repo", "r", "--never", "K"]) else {
+            panic!("not expire")
+        };
+        assert_eq!(a.expiry(), ExpiryArg::Never);
+        for args in [
+            &["expire", "--global", "K"][..],
+            &["expire", "--global", "--never", "--in", "30d", "K"],
+            &[
+                "expire",
+                "--global",
+                "--at",
+                "2027-03-18T14:00Z",
+                "--in",
+                "30d",
+                "K",
+            ],
+            &["expire", "--global", "--in", "60d", "K"],
+            &["expire", "--global", "--in", "30", "K"],
+            &["expire", "--global", "--at", "tomorrow", "K"],
+            &["expire", "--in", "30d", "K"],
+            &["expire", "--global", "--in", "30d"],
+            &["expire", "--global", "--in", "30d", "K", "extra"],
+            &["expire", "--global", "--in", "30d", "--value", "x", "K"],
+        ] {
+            assert_eq!(var_args(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn var_enable_and_disable_take_a_scope_and_a_name_only() {
+        assert!(matches!(
+            var_command(&["enable", "--repo", "r", "K"]),
+            VarCommand::Enable(a) if matches!(a.scope.selector(), Selector::Repository(_))
+        ));
+        assert!(matches!(
+            var_command(&["disable", "--repo", "r", "--env", "e", "--socket", "/x", "K"]),
+            VarCommand::Disable(a) if a.socket.as_os_str() == "/x"
+        ));
+        for args in [
+            &["enable", "K"][..],
+            &["disable", "--global"],
+            &["enable", "--global", "--yes", "K"],
+            &["disable", "--global", "K", "extra"],
+            &["enable", "--env", "e", "K"],
+        ] {
+            assert_eq!(var_args(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn var_ls_takes_one_filter() {
+        let VarCommand::Ls(a) = var_command(&["ls", "--expiring"]) else {
+            panic!("not ls")
+        };
+        assert!(a.expiring && a.within.is_none() && !a.disabled && !a.expired);
+        let VarCommand::Ls(a) = var_command(&["ls", "--repo", "r", "--expiring", "--within", "7"])
+        else {
+            panic!("not ls")
+        };
+        assert_eq!((a.expiring, a.within), (true, Some(7)));
+        assert!(matches!(var_command(&["ls", "--disabled"]), VarCommand::Ls(a) if a.disabled));
+        assert!(matches!(var_command(&["list", "--expired"]), VarCommand::Ls(a) if a.expired));
+        for args in [
+            &["ls", "--expiring", "--disabled"][..],
+            &["ls", "--expired", "--disabled"],
+            &["ls", "--expiring", "--expired"],
+            &["ls", "--within", "7"],
+            &["ls", "--expiring", "--within", "0"],
+            &["ls", "--expiring", "--within", "3651"],
+            &["ls", "--expiring", "--within", "soon"],
+            &["ls", "--expiring", "--within"],
+        ] {
+            assert_eq!(var_args(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_value_is_not_taken_for_a_lifecycle_flag_either() {
+        // The stray value after the name is still collected and never shown, and a flag
+        // whose value is missing swallows nothing.
+        let VarCommand::Set(a) =
+            var_command(&["set", "--global", "--expires", "30d", "K", "hunter2"])
+        else {
+            panic!("not set")
+        };
+        assert_eq!(a.extra.len(), 1);
+        assert!(var_args(&["set", "--global", "K", "--expires"]).is_err());
     }
 
     #[test]

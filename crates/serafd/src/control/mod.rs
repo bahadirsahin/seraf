@@ -23,7 +23,8 @@ pub(crate) use access::{Reply as AccessReply, token_create};
 pub use client::{ClientError, Timeouts, call, call_with};
 pub use peer::{PeerCred, is_authorized, own_euid, peer_cred};
 pub use protocol::{
-    ProtocolError, Request, Response, Secret, Selector, Status, VarEntry, WireRecovery, WireState,
+    ProtocolError, Request, Response, Secret, Selector, Status, VarEntry, VarLifecycle, VarListing,
+    WireRecovery, WireState,
 };
 pub use server::{ControlServer, ServeError};
 pub use users::{

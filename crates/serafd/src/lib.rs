@@ -14,6 +14,7 @@ pub mod ca;
 pub mod cli;
 pub mod commands;
 pub mod control;
+pub mod expiry;
 pub mod harden;
 pub mod interactive;
 pub mod serve;
@@ -39,9 +40,11 @@ a secret); see `serafd var <command> --help`. Values are never taken from the co
 if that was a real secret, it is now in your shell history and the process list: rotate it.";
 
 /// The specific usage error for a `--repo` or `--env` value that is not a valid repository name
-/// or environment name. Those two values are names, never secrets, so they may be shown even
-/// where the rest of the command line is not. `None` for every other failure.
-fn scope_value_message(e: &clap::error::Error) -> Option<String> {
+/// or environment name, and, in a `var` command, for a date or day-count option (`--expires`,
+/// `--at`, `--in`, `--remind`, `--within`). Names and dates are not secrets, so they may be
+/// shown even where the rest of the command line is not; a date option's value only when it
+/// looks like a date. `None` for every other failure.
+fn scope_value_message(e: &clap::error::Error, is_var: bool) -> Option<String> {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     if e.kind() != ErrorKind::ValueValidation {
         return None;
@@ -65,9 +68,42 @@ fn scope_value_message(e: &clap::error::Error) -> Option<String> {
             "serafd: the value of --env is not an environment name (not shown): use 1 to 64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, e.g. `--env production`"
                 .to_owned(),
         )
+    } else if is_var {
+        date_value_message(&arg, &value)
     } else {
         None
     }
+}
+
+/// The usage error for a `var` option that takes a date or a day count (`--expires`, `--at`,
+/// `--in`, `--remind`, `--within`). Those values are shown only when they look like a date or
+/// a day count; anything else may be a secret typed into the wrong place.
+fn date_value_message(arg: &str, value: &str) -> Option<String> {
+    use expiry::texts;
+    let (flag, text) = [
+        ("--expires", texts::BAD_EXPIRES),
+        ("--at", texts::BAD_AT),
+        ("--in", texts::BAD_IN),
+        ("--remind", texts::BAD_REMIND),
+        ("--within", texts::BAD_WITHIN),
+    ]
+    .into_iter()
+    .find(|(flag, _)| {
+        arg.strip_prefix(flag)
+            .is_some_and(|rest| rest.starts_with(' '))
+    })?;
+    Some(format!(
+        "serafd: {}",
+        texts::rejected(
+            flag,
+            if flag == "--within" {
+                None
+            } else {
+                expiry::showable(value)
+            },
+            text
+        )
+    ))
 }
 
 /// Parses the command line. On failure or for `--help` and `--version` the
@@ -87,7 +123,7 @@ where
     let is_var = args.get(1).is_some_and(|a| a == "var");
     cli::try_parse_from(args).map_err(|e| {
         use clap::error::ErrorKind;
-        if let Some(message) = scope_value_message(&e) {
+        if let Some(message) = scope_value_message(&e, is_var) {
             eprintln!("{message}");
             ExitCode::from(var::EXIT_USAGE)
         } else if is_var && !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion)
@@ -162,6 +198,9 @@ pub fn run(cli: &Cli) -> ExitCode {
             VarCommand::Set(a) => var::run_set(a),
             VarCommand::Ls(a) => var::run_ls(a),
             VarCommand::Rm(a) => var::run_rm(a),
+            VarCommand::Expire(a) => var::run_expire(a),
+            VarCommand::Enable(a) => var::run_switch(a, true),
+            VarCommand::Disable(a) => var::run_switch(a, false),
         },
         Command::Identity { command } => match command {
             IdentityCommand::Add(a) => admin::identity_add(a),

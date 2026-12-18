@@ -1,4 +1,4 @@
-//! The control socket framing (version 7).
+//! The control socket framing (version 8).
 //!
 //! Request: `"SRFC"`, version, opcode, payload length (u32 big-endian), payload.
 //! The payload limit is per opcode and checked before anything is allocated.
@@ -46,7 +46,17 @@
 //!   [`crate::control::cas::CaReplaceRecord`]). The next opcodes, 38 and 39, are for
 //!   `CA_ROTATE` and `CA_ACTIVATE`.
 //!
-//! Version 6 and older are no longer accepted: client and daemon are always the same binary.
+//! - Version 8 (ADR 0024, the variable lifecycle). `VAR_SET` (9) carries a lifecycle block
+//!   between its flags byte and the value, and the `VAR_LIST` (8) body lists each variable's
+//!   lifecycle with the daemon's time. Two new opcodes, after the ones reserved for the CA
+//!   rollover (38 and 39): `VAR_EXPIRE` (40: selector, name, a lifecycle block) and
+//!   `VAR_ENABLE` (41: selector, name, a flag: 1 enable, 0 disable). The lifecycle block is
+//!   11 bytes: the switch (u8: 0 keep, 1 enable, 2 disable), the expiry (u8: 0 keep, 1 never,
+//!   2 days from saving, 3 a time) with its argument (`i64`: the preset days, or Unix seconds,
+//!   and zero for the others), and the reminders (u8: 255 keep, else a mask of 1, 3, 7, 14 and
+//!   30 days as bits 0 to 4). `VAR_EXPIRE` carries no switch change and must change the expiry.
+//!
+//! Version 7 and older are no longer accepted: client and daemon are always the same binary.
 //! The answers of opcodes 12, 16, 18, 20 and the status request carry structured
 //! bodies, defined in [`crate::control::records`]. A body is held in zeroizing memory,
 //! because the answer to `TOKEN_CREATE` carries the token.
@@ -62,11 +72,11 @@ use seraf_core::{
     EnvironmentName, IdentityKind, IdentityName, MAX_ENVIRONMENT_LEN, MAX_NAME_LEN, MAX_SLUG_LEN,
     MAX_VALUE_LEN, RepositorySlug, VariableName,
 };
-use seraf_store::{Pattern, Rule, SealState, SecuredChoice};
+use seraf_store::{ExpirySpec, LifecycleChange, Pattern, Rule, SealState, SecuredChoice};
 use zeroize::Zeroizing;
 
 const MAGIC: [u8; 4] = *b"SRFC";
-const VERSION: u8 = 7;
+const VERSION: u8 = 8;
 /// Longest payload on the wire (the store enforces its own, lower limits).
 pub const MAX_PAYLOAD: usize = 4096;
 /// Longest single field of a payload.
@@ -111,6 +121,9 @@ const OP_REKEY: u8 = 34;
 const OP_BACKUP: u8 = 35;
 const OP_CA_PLAN: u8 = 36;
 const OP_CA_REPLACE: u8 = 37;
+// 38 and 39 are reserved for `CA_ROTATE` and `CA_ACTIVATE`.
+const OP_VAR_EXPIRE: u8 = 40;
+const OP_VAR_ENABLE: u8 = 41;
 
 const REQUEST_HEADER: usize = 10;
 const RESPONSE_HEADER: usize = 20;
@@ -128,10 +141,18 @@ const MIN_NAME_FIELD: usize = 2;
 const MAX_NAME_FIELD: usize = 1 + MAX_NAME_LEN;
 /// Per-opcode payload limits of the variable requests.
 const MAX_LIST_PAYLOAD: usize = MAX_SELECTOR;
-const MIN_SET_PAYLOAD: usize = MIN_SELECTOR + MIN_NAME_FIELD + 1;
-const MAX_SET_PAYLOAD: usize = MAX_SELECTOR + MAX_NAME_FIELD + 1 + MAX_VALUE_LEN;
+/// The lifecycle block: switch, expiry kind, expiry argument (`i64`), reminders.
+const LIFECYCLE_BLOCK: usize = 1 + 1 + 8 + 1;
+const MIN_SET_PAYLOAD: usize = MIN_SELECTOR + MIN_NAME_FIELD + 1 + LIFECYCLE_BLOCK;
+const MAX_SET_PAYLOAD: usize = MAX_SELECTOR + MAX_NAME_FIELD + 1 + LIFECYCLE_BLOCK + MAX_VALUE_LEN;
 const MIN_DELETE_PAYLOAD: usize = MIN_SELECTOR + MIN_NAME_FIELD;
 const MAX_DELETE_PAYLOAD: usize = MAX_SELECTOR + MAX_NAME_FIELD;
+const MIN_EXPIRE_PAYLOAD: usize = MIN_DELETE_PAYLOAD + LIFECYCLE_BLOCK;
+const MAX_EXPIRE_PAYLOAD: usize = MAX_DELETE_PAYLOAD + LIFECYCLE_BLOCK;
+const MIN_ENABLE_PAYLOAD: usize = MIN_DELETE_PAYLOAD + 1;
+const MAX_ENABLE_PAYLOAD: usize = MAX_DELETE_PAYLOAD + 1;
+/// The "keep the reminders" byte of a lifecycle block.
+const REMIND_KEEP: u8 = 255;
 
 // An identity name is length-prefixed with one byte.
 const _: () = assert!(IdentityName::MAX_LEN <= 255);
@@ -320,8 +341,29 @@ pub enum Request {
         secured: SecuredChoice,
         /// Create a missing repository or environment first.
         create: bool,
+        /// What to change about the switch, the expiry and the reminders (ADR 0024).
+        lifecycle: LifecycleChange,
         /// The value, UTF-8 not yet checked.
         value: Secret,
+    },
+    /// Change a variable's expiry and reminders without a new value (ADR 0024). The change
+    /// asks for a new expiry and leaves the switch alone.
+    VarExpire {
+        /// Where it lives (global, repository or environment).
+        target: Selector,
+        /// Its name.
+        name: VariableName,
+        /// The new expiry and, if given, the reminders.
+        change: LifecycleChange,
+    },
+    /// Switch a variable on or off (ADR 0024).
+    VarEnable {
+        /// Where it lives (global, repository or environment).
+        target: Selector,
+        /// Its name.
+        name: VariableName,
+        /// `true` to enable, `false` to disable.
+        enable: bool,
     },
     /// Delete a variable and all its versions.
     VarDelete {
@@ -451,6 +493,8 @@ impl fmt::Debug for Request {
             Self::CaReplace { .. } => "Request::CaReplace",
             Self::VarList(_) => "Request::VarList",
             Self::VarSet { .. } => "Request::VarSet([REDACTED])",
+            Self::VarExpire { .. } => "Request::VarExpire",
+            Self::VarEnable { .. } => "Request::VarEnable",
             Self::VarDelete { .. } => "Request::VarDelete",
             Self::CaInit => "Request::CaInit",
             Self::CaShow => "Request::CaShow",
@@ -661,6 +705,7 @@ impl PartialEq for Request {
                     name: n1,
                     secured: s1,
                     create: c1,
+                    lifecycle: l1,
                     value: v1,
                 },
                 Self::VarSet {
@@ -668,9 +713,34 @@ impl PartialEq for Request {
                     name: n2,
                     secured: s2,
                     create: c2,
+                    lifecycle: l2,
                     value: v2,
                 },
-            ) => t1 == t2 && n1 == n2 && s1 == s2 && c1 == c2 && v1 == v2,
+            ) => t1 == t2 && n1 == n2 && s1 == s2 && c1 == c2 && l1 == l2 && v1 == v2,
+            (
+                Self::VarExpire {
+                    target: t1,
+                    name: n1,
+                    change: c1,
+                },
+                Self::VarExpire {
+                    target: t2,
+                    name: n2,
+                    change: c2,
+                },
+            ) => t1 == t2 && n1 == n2 && c1 == c2,
+            (
+                Self::VarEnable {
+                    target: t1,
+                    name: n1,
+                    enable: e1,
+                },
+                Self::VarEnable {
+                    target: t2,
+                    name: n2,
+                    enable: e2,
+                },
+            ) => t1 == t2 && n1 == n2 && e1 == e2,
             (
                 Self::VarDelete {
                     target: t1,
@@ -1022,7 +1092,11 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
             return write_backup_request(w, dir.as_deref(), *staging);
         }
         Request::CaPlan(_) | Request::CaReplace { .. } => return write_ca_request(w, req),
-        Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
+        Request::VarList(_)
+        | Request::VarSet { .. }
+        | Request::VarDelete { .. }
+        | Request::VarExpire { .. }
+        | Request::VarEnable { .. } => {
             return write_var_request(w, req);
         }
         Request::IdentityAdd { .. }
@@ -1220,6 +1294,7 @@ fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
             name,
             secured,
             create,
+            lifecycle,
             value,
         } => {
             if matches!(target, Selector::All) || (*create && matches!(target, Selector::Global)) {
@@ -1237,7 +1312,39 @@ fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
                 SecuredChoice::Plain => FLAG_PLAIN,
             };
             head.push(choice | if *create { FLAG_CREATE } else { 0 });
+            put_lifecycle(&mut head, lifecycle);
             (OP_VAR_SET, value.as_slice())
+        }
+        Request::VarExpire {
+            target,
+            name,
+            change,
+        } => {
+            if matches!(target, Selector::All)
+                || change.enabled.is_some()
+                || change.expiry == ExpirySpec::Keep
+            {
+                return Err(ProtocolError::BadFields);
+            }
+            target.write_to(&mut head);
+            head.push(u8::try_from(name.as_str().len()).unwrap_or(u8::MAX));
+            head.extend_from_slice(name.as_str().as_bytes());
+            put_lifecycle(&mut head, change);
+            (OP_VAR_EXPIRE, b"")
+        }
+        Request::VarEnable {
+            target,
+            name,
+            enable,
+        } => {
+            if matches!(target, Selector::All) {
+                return Err(ProtocolError::BadFields);
+            }
+            target.write_to(&mut head);
+            head.push(u8::try_from(name.as_str().len()).unwrap_or(u8::MAX));
+            head.extend_from_slice(name.as_str().as_bytes());
+            head.push(u8::from(*enable));
+            (OP_VAR_ENABLE, b"")
         }
         Request::VarDelete { target, name } => {
             if matches!(target, Selector::All) {
@@ -1255,6 +1362,61 @@ fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
     w.write_all(value)?;
     w.flush()?;
     Ok(())
+}
+
+/// Appends a lifecycle block (see the module documentation).
+fn put_lifecycle(out: &mut Vec<u8>, change: &LifecycleChange) {
+    out.push(match change.enabled {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    });
+    let (kind, arg): (u8, i64) = match change.expiry {
+        ExpirySpec::Keep => (0, 0),
+        ExpirySpec::Never => (1, 0),
+        ExpirySpec::Days(d) => (2, i64::from(d)),
+        ExpirySpec::At(t) => (3, t),
+    };
+    out.push(kind);
+    out.extend_from_slice(&arg.to_be_bytes());
+    out.push(
+        change
+            .reminders
+            .map_or(REMIND_KEEP, crate::expiry::reminder_mask),
+    );
+}
+
+impl Cursor<'_> {
+    /// A lifecycle block, as [`put_lifecycle`] writes it. Unknown codes, an argument where the
+    /// kind has none, and a preset of zero are refused: every change has one encoding.
+    fn lifecycle(&mut self) -> Result<LifecycleChange, ProtocolError> {
+        let enabled = match self.u8()? {
+            0 => None,
+            1 => Some(true),
+            2 => Some(false),
+            _ => return Err(ProtocolError::BadFields),
+        };
+        let kind = self.u8()?;
+        let arg = i64::from_be_bytes(self.array().map_err(|_| ProtocolError::BadFields)?);
+        let expiry = match (kind, arg) {
+            (0, 0) => ExpirySpec::Keep,
+            (1, 0) => ExpirySpec::Never,
+            (2, days) if days > 0 => {
+                ExpirySpec::Days(u32::try_from(days).map_err(|_| ProtocolError::BadFields)?)
+            }
+            (3, at) => ExpirySpec::At(at),
+            _ => return Err(ProtocolError::BadFields),
+        };
+        let reminders = match self.u8()? {
+            REMIND_KEEP => None,
+            mask => Some(crate::expiry::reminders_from_mask(mask).ok_or(ProtocolError::BadFields)?),
+        };
+        Ok(LifecycleChange {
+            enabled,
+            expiry,
+            reminders,
+        })
+    }
 }
 
 /// Appends `bytes` with a one-byte length.
@@ -1697,6 +1859,7 @@ fn read_var_set(r: &mut impl Read, len: usize) -> Result<Request, ProtocolError>
     {
         return Err(ProtocolError::BadFields);
     }
+    let lifecycle = cursor.lifecycle()?;
     // The value is the rest of the payload, copied into a buffer of its exact size.
     let mut value = Zeroizing::new(Vec::with_capacity(cursor.rest.len()));
     value.extend_from_slice(cursor.rest);
@@ -1705,7 +1868,43 @@ fn read_var_set(r: &mut impl Read, len: usize) -> Result<Request, ProtocolError>
         name,
         secured,
         create,
+        lifecycle,
         value,
+    })
+}
+
+fn read_var_expire(r: &mut impl Read, len: usize) -> Result<Request, ProtocolError> {
+    let payload = read_payload(r, len, MIN_EXPIRE_PAYLOAD..=MAX_EXPIRE_PAYLOAD)?;
+    let mut cursor = Cursor { rest: &payload };
+    let target = cursor.selector(false)?;
+    let name = cursor.name()?;
+    let change = cursor.lifecycle()?;
+    cursor.finish()?;
+    if change.enabled.is_some() || change.expiry == ExpirySpec::Keep {
+        return Err(ProtocolError::BadFields);
+    }
+    Ok(Request::VarExpire {
+        target,
+        name,
+        change,
+    })
+}
+
+fn read_var_enable(r: &mut impl Read, len: usize) -> Result<Request, ProtocolError> {
+    let payload = read_payload(r, len, MIN_ENABLE_PAYLOAD..=MAX_ENABLE_PAYLOAD)?;
+    let mut cursor = Cursor { rest: &payload };
+    let target = cursor.selector(false)?;
+    let name = cursor.name()?;
+    let enable = match cursor.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(ProtocolError::BadFields),
+    };
+    cursor.finish()?;
+    Ok(Request::VarEnable {
+        target,
+        name,
+        enable,
     })
 }
 
@@ -1874,6 +2073,8 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
         OP_VAR_LIST => read_var_list(r, len),
         OP_VAR_SET => read_var_set(r, len),
         OP_VAR_DELETE => read_var_delete(r, len),
+        OP_VAR_EXPIRE => read_var_expire(r, len),
+        OP_VAR_ENABLE => read_var_enable(r, len),
         other => Err(ProtocolError::BadOpcode(other)),
     }
 }
@@ -1961,6 +2162,15 @@ pub fn read_response(r: &mut impl Read) -> Result<Response, ProtocolError> {
     })
 }
 
+/// What the listing says about a variable's lifecycle (ADR 0024): the switch and the expiry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VarLifecycle {
+    /// Whether the variable is switched on.
+    pub enabled: bool,
+    /// When it expires, Unix seconds (UTC); `None` if never.
+    pub expires_at: Option<i64>,
+}
+
 /// One line of a variable listing: where a variable lives and its metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VarEntry {
@@ -1976,22 +2186,41 @@ pub struct VarEntry {
     pub version: u32,
     /// When the newest version was written, Unix seconds (UTC).
     pub updated_at: i64,
+    /// Its lifecycle; `None` while the access data failed its check, so the lifecycle is not
+    /// trusted and is not shown.
+    pub lifecycle: Option<VarLifecycle>,
 }
 
-/// The smallest encoded entry: kind, three empty lp8 names, flag, version, time.
-const MIN_ENTRY: usize = 1 + 3 + 1 + 4 + 8;
+/// A decoded listing: the daemon's time and the variables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VarListing {
+    /// The daemon's clock when the listing was made, Unix seconds. Expiry is always judged
+    /// by this clock.
+    pub now: i64,
+    /// The variables.
+    pub entries: Vec<VarEntry>,
+}
 
-/// Encodes a listing: count (u32), then each entry as kind (1 global, 2
-/// repository, 3 environment), repository, environment, name (each a u8
-/// length and bytes), secured (u8), version (u32), updated (i64).
+/// The smallest encoded entry: kind, three empty lp8 names, flag, version, time, and the
+/// lifecycle (known, enabled, expiry flag, expiry).
+const MIN_ENTRY: usize = 1 + 3 + 1 + 4 + 8 + (3 + 8);
+/// The count and the daemon's time at the start of a listing.
+const LIST_HEADER: usize = 4 + 8;
+
+/// Encodes a listing: count (u32), the daemon's time `now` (`i64`), then each entry as kind
+/// (1 global, 2 repository, 3 environment), repository, environment, name (each a u8 length
+/// and bytes), secured (u8), version (u32), updated (`i64`) and the lifecycle: known (u8:
+/// 0 when the access data is not trusted), enabled (u8), expiry flag (u8) and expiry (`i64`,
+/// zero without the flag). The lifecycle fields are zero when it is not known.
 ///
 /// # Errors
 ///
 /// [`ProtocolError::BadBody`] for an entry that has an environment but no repository.
-pub fn encode_list(entries: &[VarEntry]) -> Result<Vec<u8>, ProtocolError> {
+pub fn encode_list(entries: &[VarEntry], now: i64) -> Result<Vec<u8>, ProtocolError> {
     let count = u32::try_from(entries.len()).map_err(|_| ProtocolError::BadBody)?;
-    let mut out = Vec::with_capacity(4 + entries.len() * 48);
+    let mut out = Vec::with_capacity(LIST_HEADER + entries.len() * 60);
     out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&now.to_be_bytes());
     for e in entries {
         let selector = match (&e.repository, &e.environment) {
             (None, None) => Selector::Global,
@@ -2005,6 +2234,15 @@ pub fn encode_list(entries: &[VarEntry]) -> Result<Vec<u8>, ProtocolError> {
         out.push(u8::from(e.secured));
         out.extend_from_slice(&e.version.to_be_bytes());
         out.extend_from_slice(&e.updated_at.to_be_bytes());
+        match e.lifecycle {
+            None => out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Some(lc) => {
+                out.push(1);
+                out.push(u8::from(lc.enabled));
+                out.push(u8::from(lc.expires_at.is_some()));
+                out.extend_from_slice(&lc.expires_at.unwrap_or(0).to_be_bytes());
+            }
+        }
     }
     Ok(out)
 }
@@ -2013,18 +2251,25 @@ pub fn encode_list(entries: &[VarEntry]) -> Result<Vec<u8>, ProtocolError> {
 ///
 /// # Errors
 ///
-/// [`ProtocolError::BadBody`] for anything malformed, including trailing bytes.
-pub fn decode_list(body: &[u8]) -> Result<Vec<VarEntry>, ProtocolError> {
+/// [`ProtocolError::BadBody`] for anything malformed, including trailing bytes, an unknown
+/// flag value, and lifecycle fields that do not fit their flags.
+pub fn decode_list(body: &[u8]) -> Result<VarListing, ProtocolError> {
     let bad = |_| ProtocolError::BadBody;
-    let (count, rest) = body
+    let (head, rest) = body
         .split_first_chunk::<4>()
         .ok_or(ProtocolError::BadBody)?;
-    let count = usize::try_from(u32::from_be_bytes(*count)).map_err(bad)?;
+    let count = usize::try_from(u32::from_be_bytes(*head)).map_err(bad)?;
+    let mut cursor = Cursor { rest };
+    let now = i64::from_be_bytes(cursor.array()?);
     // A count the body cannot hold is refused before anything is reserved.
-    if count > rest.len() / MIN_ENTRY {
+    if count > cursor.rest.len() / MIN_ENTRY {
         return Err(ProtocolError::BadBody);
     }
-    let mut cursor = Cursor { rest };
+    let flag = |cursor: &mut Cursor<'_>| match cursor.u8() {
+        Ok(0) => Ok(false),
+        Ok(1) => Ok(true),
+        _ => Err(ProtocolError::BadBody),
+    };
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let selector = cursor.selector(false).map_err(|_| ProtocolError::BadBody)?;
@@ -2035,13 +2280,25 @@ pub fn decode_list(body: &[u8]) -> Result<Vec<VarEntry>, ProtocolError> {
             Selector::All => return Err(ProtocolError::BadBody),
         };
         let name = cursor.name().map_err(|_| ProtocolError::BadBody)?;
-        let secured = match cursor.u8().map_err(|_| ProtocolError::BadBody)? {
-            0 => false,
-            1 => true,
-            _ => return Err(ProtocolError::BadBody),
-        };
+        let secured = flag(&mut cursor)?;
         let version = u32::from_be_bytes(cursor.array()?);
         let updated_at = i64::from_be_bytes(cursor.array()?);
+        let known = flag(&mut cursor)?;
+        let enabled = flag(&mut cursor)?;
+        let has_expiry = flag(&mut cursor)?;
+        let expires = i64::from_be_bytes(cursor.array()?);
+        let lifecycle = match (known, enabled, has_expiry, expires) {
+            (false, false, false, 0) => None,
+            (true, enabled, true, expires_at) => Some(VarLifecycle {
+                enabled,
+                expires_at: Some(expires_at),
+            }),
+            (true, enabled, false, 0) => Some(VarLifecycle {
+                enabled,
+                expires_at: None,
+            }),
+            _ => return Err(ProtocolError::BadBody),
+        };
         out.push(VarEntry {
             repository,
             environment,
@@ -2049,10 +2306,11 @@ pub fn decode_list(body: &[u8]) -> Result<Vec<VarEntry>, ProtocolError> {
             secured,
             version,
             updated_at,
+            lifecycle,
         });
     }
     cursor.finish().map_err(|_| ProtocolError::BadBody)?;
-    Ok(out)
+    Ok(VarListing { now, entries: out })
 }
 
 #[cfg(test)]
@@ -2063,6 +2321,8 @@ pub fn decode_list(body: &[u8]) -> Result<Vec<VarEntry>, ProtocolError> {
 )]
 mod tests {
     use proptest::prelude::*;
+
+    use seraf_store::Reminders;
 
     use super::*;
 
@@ -2149,11 +2409,38 @@ mod tests {
                 name: VariableName::new("DB_PASSWORD").unwrap(),
                 secured: SecuredChoice::Secured,
                 create: true,
+                lifecycle: LifecycleChange::default(),
+                value: secret(b"value stand-in"),
+            },
+            Request::VarSet {
+                target: Selector::Global,
+                name: VariableName::new("DB_PASSWORD").unwrap(),
+                secured: SecuredChoice::Keep,
+                create: false,
+                lifecycle: LifecycleChange {
+                    enabled: Some(false),
+                    expiry: ExpirySpec::At(1_805_378_400),
+                    reminders: Some(Reminders::DEFAULT),
+                },
                 value: secret(b"value stand-in"),
             },
             Request::VarDelete {
                 target: Selector::Global,
                 name: VariableName::new("DB_PASSWORD").unwrap(),
+            },
+            Request::VarExpire {
+                target: Selector::Repository(RepositorySlug::new("myapp").unwrap()),
+                name: VariableName::new("DB_PASSWORD").unwrap(),
+                change: LifecycleChange {
+                    enabled: None,
+                    expiry: ExpirySpec::Days(90),
+                    reminders: None,
+                },
+            },
+            Request::VarEnable {
+                target: Selector::Global,
+                name: VariableName::new("DB_PASSWORD").unwrap(),
+                enable: false,
             },
         ]
     }
@@ -2198,7 +2485,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x07\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
+        assert_eq!(wire, b"SRFC\x08\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
     }
 
     #[test]
@@ -2275,14 +2562,14 @@ mod tests {
             read(&frame(2, 1, 0, b"")),
             Err(ProtocolError::BadVersion(2))
         ));
-        // Versions 3 to 6 are no longer spoken, nor is one that does not exist yet.
-        for old in [3, 4, 5, 6, 8] {
+        // Versions 3 to 7 are no longer spoken, nor is one that does not exist yet.
+        for old in [3, 4, 5, 6, 7, 9] {
             assert!(matches!(
                 read(&frame(old, 1, 0, b"")),
                 Err(ProtocolError::BadVersion(v)) if v == old
             ));
         }
-        for op in [0, 32, 255] {
+        for op in [0, 32, 38, 39, 42, 255] {
             assert!(matches!(
                 read(&frame(VERSION, op, 0, b"")),
                 Err(ProtocolError::BadOpcode(o)) if o == op
@@ -2363,7 +2650,7 @@ mod tests {
     #[test]
     fn rejects_truncated_frames() {
         assert!(matches!(read(b""), Err(ProtocolError::Truncated)));
-        assert!(matches!(read(b"SRFC\x07"), Err(ProtocolError::Truncated)));
+        assert!(matches!(read(b"SRFC\x08"), Err(ProtocolError::Truncated)));
         assert!(matches!(
             read(&frame(VERSION, 3, 10, b"short")),
             Err(ProtocolError::Truncated)
@@ -2375,7 +2662,7 @@ mod tests {
     #[test]
     fn rejects_malformed_responses() {
         let build = |status: u8, state: u8, rec: u8, id: [u8; 4], len: u32, msg: &[u8]| {
-            let mut f = b"SRFC\x07".to_vec();
+            let mut f = b"SRFC\x08".to_vec();
             f.extend_from_slice(&[status, state, rec]);
             f.extend_from_slice(&id);
             f.extend_from_slice(&len.to_be_bytes());
@@ -2450,14 +2737,14 @@ mod tests {
         assert!(sink.is_empty());
 
         // A header that claims too much is refused before anything is allocated or read.
-        let mut f = b"SRFC\x07\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
+        let mut f = b"SRFC\x08\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
         f.extend_from_slice(&u32::try_from(MAX_BODY + 1).unwrap().to_be_bytes());
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::BadLength(n)) if n == MAX_BODY + 1
         ));
         // A body shorter than it claims is a truncated frame.
-        let f = b"SRFC\x07\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
+        let f = b"SRFC\x08\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::Truncated)
@@ -2478,7 +2765,7 @@ mod tests {
     fn the_rekey_requests_have_their_own_opcodes_and_layout() {
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::RekeyPlan).unwrap();
-        assert_eq!(wire, b"SRFC\x07\x21\x00\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x08\x21\x00\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -2491,7 +2778,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             wire,
-            b"SRFC\x07\x22\x00\x00\x00\x0b\x00\x02ab\x00\x01c\x00\x02de"
+            b"SRFC\x08\x22\x00\x00\x00\x0b\x00\x02ab\x00\x01c\x00\x02de"
         );
         // 32 is reserved for another request: it is not a rekey and not served here.
         assert!(matches!(
@@ -2542,7 +2829,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x07\x23\x00\x00\x00\x01\x01");
+        assert_eq!(wire, b"SRFC\x08\x23\x00\x00\x00\x01\x01");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -2552,7 +2839,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x07\x23\x00\x00\x00\x08\x00/backup");
+        assert_eq!(wire, b"SRFC\x08\x23\x00\x00\x00\x08\x00/backup");
         let longest = PathBuf::from(format!("/{}", "d".repeat(MAX_FIELD - 1)));
         let req = Request::Backup {
             dir: Some(longest),
@@ -2633,7 +2920,7 @@ mod tests {
         // Opcodes 36 and 37 (ADR 0023); 32 stays reserved and 38 is not served yet.
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::CaPlan(CaAction::Replace)).unwrap();
-        assert_eq!(wire, b"SRFC\x07\x24\x00\x00\x00\x01\x03");
+        assert_eq!(wire, b"SRFC\x08\x24\x00\x00\x00\x01\x03");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -2644,23 +2931,23 @@ mod tests {
         .unwrap();
         assert_eq!(
             wire,
-            b"SRFC\x07\x25\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x01\x02"
+            b"SRFC\x08\x25\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x01\x02"
         );
-        for op in [32, 38] {
+        for op in [32, 38, 39] {
             assert!(matches!(
                 read(&frame(VERSION, op, 0, b"")),
                 Err(ProtocolError::BadOpcode(o)) if o == op
             ));
         }
-        // A version 6 client (the control protocol before the CA commands) is refused with
-        // the version, so its command prints the "use the same version" advice.
+        // A version 7 client (the control protocol before the variable lifecycle) is refused
+        // with the version, so its command prints the "use the same version" advice.
         assert!(matches!(
-            read(&frame(6, OP_CA_PLAN, 1, b"\x03")),
-            Err(ProtocolError::BadVersion(6))
+            read(&frame(7, OP_CA_PLAN, 1, b"\x03")),
+            Err(ProtocolError::BadVersion(7))
         ));
         assert!(matches!(
-            read(&frame(6, OP_CA_REPLACE, 5, b"\x01\0\0\0\x01")),
-            Err(ProtocolError::BadVersion(6))
+            read(&frame(7, OP_CA_REPLACE, 5, b"\x01\0\0\0\x01")),
+            Err(ProtocolError::BadVersion(7))
         ));
     }
 
@@ -2747,6 +3034,8 @@ mod tests {
                     | Request::Backup { .. }
                     | Request::VarList(_)
                     | Request::VarDelete { .. }
+                    | Request::VarExpire { .. }
+                    | Request::VarEnable { .. }
             ) {
                 assert!(text.contains("REDACTED"), "{text}");
             }
@@ -2767,6 +3056,9 @@ mod tests {
         VariableName::new(s).unwrap()
     }
 
+    /// A lifecycle block that changes nothing: no switch, no expiry, the reminders kept.
+    const KEEP: &[u8] = b"\x00\x00\0\0\0\0\0\0\0\0\xff";
+
     fn all_selectors() -> Vec<Selector> {
         vec![
             Selector::All,
@@ -2786,6 +3078,7 @@ mod tests {
             name: vname("DB_PASSWORD"),
             secured,
             create,
+            lifecycle: LifecycleChange::default(),
             value: secret(value),
         }
     }
@@ -2854,12 +3147,13 @@ mod tests {
             name: vname(&"N".repeat(MAX_NAME_LEN)),
             secured: SecuredChoice::Plain,
             create: true,
+            lifecycle: LifecycleChange::default(),
             value: secret(&vec![b'v'; MAX_VALUE_LEN]),
         };
         let mut wire = Vec::new();
         write_request(&mut wire, &req).unwrap();
         assert_eq!(wire.len(), REQUEST_HEADER + MAX_SET_PAYLOAD);
-        assert_eq!(MAX_SET_PAYLOAD, 65_861);
+        assert_eq!(MAX_SET_PAYLOAD, 65_872);
         assert_eq!(read(&wire).unwrap(), req);
     }
 
@@ -2873,20 +3167,27 @@ mod tests {
                 name: vname("KEY"),
                 secured: SecuredChoice::Secured,
                 create: true,
+                lifecycle: LifecycleChange {
+                    enabled: Some(false),
+                    expiry: ExpirySpec::At(0x0102_0304_0506_0708),
+                    reminders: Some(Reminders::DEFAULT),
+                },
                 value: secret(b"abc"),
             },
         )
         .unwrap();
-        let mut want = b"SRFC\x07\x09".to_vec();
-        // kind 3, repo "app", env "prod", name "KEY", flags secured|create, value.
-        let payload = b"\x03\x03app\x04prod\x03KEY\x05abc";
+        let mut want = b"SRFC\x08\x09".to_vec();
+        // kind 3, repo "app", env "prod", name "KEY", flags secured|create, then the lifecycle
+        // block (disable, a time, the time, reminders 30, 7 and 1), then the value.
+        let payload =
+            b"\x03\x03app\x04prod\x03KEY\x05\x02\x03\x01\x02\x03\x04\x05\x06\x07\x08\x15abc";
         want.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
         want.extend_from_slice(payload);
         assert_eq!(wire, want);
 
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::VarList(Selector::All)).unwrap();
-        assert_eq!(wire, b"SRFC\x07\x08\x00\x00\x00\x03\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x08\x08\x00\x00\x00\x03\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -2896,7 +3197,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x07\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
+        assert_eq!(wire, b"SRFC\x08\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
     }
 
     #[test]
@@ -2909,6 +3210,10 @@ mod tests {
                     OP_VAR_SET => {
                         (MIN_SET_PAYLOAD..=MAX_SET_PAYLOAD).contains(&usize::try_from(len).unwrap())
                     }
+                    OP_VAR_EXPIRE => (MIN_EXPIRE_PAYLOAD..=MAX_EXPIRE_PAYLOAD)
+                        .contains(&usize::try_from(len).unwrap()),
+                    OP_VAR_ENABLE => (MIN_ENABLE_PAYLOAD..=MAX_ENABLE_PAYLOAD)
+                        .contains(&usize::try_from(len).unwrap()),
                     _ => (MIN_DELETE_PAYLOAD..=MAX_DELETE_PAYLOAD)
                         .contains(&usize::try_from(len).unwrap()),
                 };
@@ -2928,8 +3233,12 @@ mod tests {
         too_big(OP_VAR_LIST, MAX_LIST_PAYLOAD);
         too_big(OP_VAR_SET, MAX_SET_PAYLOAD);
         too_big(OP_VAR_DELETE, MAX_DELETE_PAYLOAD);
+        too_big(OP_VAR_EXPIRE, MAX_EXPIRE_PAYLOAD);
+        too_big(OP_VAR_ENABLE, MAX_ENABLE_PAYLOAD);
         assert_eq!(MAX_LIST_PAYLOAD, 195);
         assert_eq!(MAX_DELETE_PAYLOAD, 324);
+        assert_eq!(MAX_EXPIRE_PAYLOAD, 335);
+        assert_eq!(MAX_ENABLE_PAYLOAD, 325);
         // The old opcodes keep their small limit: a set-sized payload is refused for them.
         let len = u32::try_from(MAX_PAYLOAD + 1).unwrap();
         for op in [2, 3, 5, 6, 7] {
@@ -2942,7 +3251,9 @@ mod tests {
 
     #[test]
     fn malformed_variable_payloads_are_refused() {
-        let ok_set = b"\x01\x00\x00\x01K\x01v".to_vec();
+        let mut ok_set = b"\x01\x00\x00\x01K\x01".to_vec();
+        ok_set.extend_from_slice(KEEP);
+        ok_set.push(b'v');
         assert!(
             read(&frame(
                 VERSION,
@@ -3069,7 +3380,14 @@ mod tests {
             ),
             ("name over the limit", OP_VAR_SET, long_name),
         ];
-        for (what, op, payload) in cases {
+        for (what, op, mut payload) in cases {
+            // The cases are written without the lifecycle block, which sits between the
+            // flags and the one-byte value `v`.
+            if op == OP_VAR_SET && payload.last() == Some(&b'v') {
+                payload.pop();
+                payload.extend_from_slice(KEEP);
+                payload.push(b'v');
+            }
             let wire = frame(VERSION, op, u32::try_from(payload.len()).unwrap(), &payload);
             let err = read(&wire).unwrap_err();
             assert!(
@@ -3160,6 +3478,10 @@ mod tests {
             secured: name.len().is_multiple_of(2),
             version: 7,
             updated_at: 1_797_424_496,
+            lifecycle: Some(VarLifecycle {
+                enabled: true,
+                expires_at: None,
+            }),
         }
     }
 
@@ -3179,47 +3501,74 @@ mod tests {
                 )
             },
         ];
-        let body = encode_list(&entries).unwrap();
-        assert_eq!(decode_list(&body).unwrap(), entries);
-        assert_eq!(decode_list(&encode_list(&[]).unwrap()).unwrap(), vec![]);
+        let body = encode_list(&entries, 1_797_424_496).unwrap();
+        let listing = decode_list(&body).unwrap();
+        assert_eq!(listing.entries, entries);
+        assert_eq!(listing.now, 1_797_424_496);
+        let empty = decode_list(&encode_list(&[], -3).unwrap()).unwrap();
+        assert_eq!((empty.now, empty.entries), (-3, vec![]));
         // An environment without a repository cannot be encoded.
         let bad = VarEntry {
             repository: None,
             ..entry(None, Some("e"), "K")
         };
-        assert!(matches!(encode_list(&[bad]), Err(ProtocolError::BadBody)));
+        assert!(matches!(
+            encode_list(&[bad], 0),
+            Err(ProtocolError::BadBody)
+        ));
     }
 
     #[test]
     fn malformed_listings_are_refused() {
-        let good = encode_list(&[entry(Some("r"), Some("e"), "KEY")]).unwrap();
+        let good = encode_list(&[entry(Some("r"), Some("e"), "KEY")], 5).unwrap();
         assert!(decode_list(&good).is_ok());
+        // The count and the daemon's time come first, so the first entry starts at 12.
+        const AT: usize = 12;
         let mut cases: Vec<(&str, Vec<u8>)> = vec![
             ("empty", vec![]),
             ("short count", vec![0, 0]),
+            ("no time", vec![0, 0, 0, 0, 0, 0]),
             ("trailing byte", [good.clone(), vec![0]].concat()),
             ("truncated", good[..good.len() - 1].to_vec()),
             (
                 "count too large for the body",
-                vec![
-                    0, 0, 0, 2, 1, 0, 0, 1, b'K', 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-                ],
+                [
+                    &[0, 0, 0, 2][..],
+                    &[0; 8],
+                    &[1, 0, 0, 1, b'K', 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+                ]
+                .concat(),
             ),
             ("huge count", vec![0xff, 0xff, 0xff, 0xff]),
         ];
         let mut e = good.clone();
-        // Secured byte 2: after count(4) + kind(1) + r(2) + e(2) + name(4).
-        e[4 + 1 + 2 + 2 + 4] = 2;
+        // Secured byte 2: after the header, kind (1), r (2), e (2) and the name (4).
+        e[AT + 1 + 2 + 2 + 4] = 2;
         cases.push(("secured byte 2", e));
         let mut e = good.clone();
-        e[4] = 0; // kind 0 is not an entry kind
+        e[AT] = 0; // kind 0 is not an entry kind
         cases.push(("kind 0", e));
         let mut e = good.clone();
-        e[4] = 4;
+        e[AT] = 4;
         cases.push(("kind 4", e));
         let mut e = good.clone();
-        e[4 + 2] = b'!'; // an invalid repository
+        e[AT + 2] = b'!'; // an invalid repository
         cases.push(("invalid repository", e));
+        // The lifecycle is the last 11 bytes: known, enabled, expiry flag, expiry.
+        let tail = good.len() - 11;
+        for (what, at, value) in [
+            ("known byte 2", tail, 2),
+            ("enabled byte 2", tail + 1, 2),
+            ("expiry flag 2", tail + 2, 2),
+            // Fields set although the lifecycle is not known.
+            ("unknown with enabled", tail, 0),
+            // An expiry time without its flag.
+            ("expiry without flag", tail + 10, 1),
+        ] {
+            let mut e = good.clone();
+            e[at] = value;
+            cases.push((what, e));
+        }
         for (what, body) in cases {
             assert!(
                 matches!(decode_list(&body), Err(ProtocolError::BadBody)),
@@ -3227,6 +3576,297 @@ mod tests {
             );
         }
         assert!(!ProtocolError::BadBody.is_framing() || ProtocolError::BadBody.is_framing());
+    }
+
+    #[test]
+    fn a_listing_without_a_trusted_lifecycle_roundtrips() {
+        let entries = vec![
+            VarEntry {
+                lifecycle: None,
+                ..entry(Some("r"), None, "A")
+            },
+            VarEntry {
+                lifecycle: Some(VarLifecycle {
+                    enabled: false,
+                    expires_at: Some(1_805_378_400),
+                }),
+                ..entry(None, None, "B")
+            },
+            VarEntry {
+                lifecycle: Some(VarLifecycle {
+                    enabled: true,
+                    expires_at: Some(-1),
+                }),
+                ..entry(None, None, "C")
+            },
+        ];
+        let listing = decode_list(&encode_list(&entries, 9).unwrap()).unwrap();
+        assert_eq!(listing.entries, entries);
+        // An unknown lifecycle is eleven zero bytes, so there is one encoding of it.
+        let body = encode_list(&entries[..1], 9).unwrap();
+        assert_eq!(&body[body.len() - 11..], &[0; 11]);
+    }
+
+    // ---- The lifecycle block and the opcodes 40 and 41 (ADR 0024) ----
+
+    fn changes() -> Vec<LifecycleChange> {
+        let mut out = Vec::new();
+        for enabled in [None, Some(true), Some(false)] {
+            for expiry in [
+                ExpirySpec::Keep,
+                ExpirySpec::Never,
+                ExpirySpec::Days(30),
+                ExpirySpec::Days(365),
+                ExpirySpec::At(0),
+                ExpirySpec::At(1_805_378_400),
+                ExpirySpec::At(-5),
+                ExpirySpec::At(i64::MAX),
+            ] {
+                for reminders in [
+                    None,
+                    Some(Reminders::NONE),
+                    Some(Reminders::DEFAULT),
+                    Some(Reminders::from_days(&[30, 14, 7, 3, 1]).unwrap()),
+                ] {
+                    out.push(LifecycleChange {
+                        enabled,
+                        expiry,
+                        reminders,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_lifecycle_change_roundtrips_in_set_and_expire() {
+        for change in changes() {
+            let req = Request::VarSet {
+                target: Selector::Repository(slug("myapp")),
+                name: vname("K"),
+                secured: SecuredChoice::Keep,
+                create: false,
+                lifecycle: change,
+                value: secret(b"v"),
+            };
+            assert_eq!(roundtrip(&req), req);
+            if change.enabled.is_none() && change.expiry != ExpirySpec::Keep {
+                let req = Request::VarExpire {
+                    target: Selector::Environment(slug("myapp"), env("production")),
+                    name: vname("K"),
+                    change,
+                };
+                assert_eq!(roundtrip(&req), req);
+            }
+        }
+        for enable in [true, false] {
+            for selector in all_selectors() {
+                if selector == Selector::All {
+                    continue;
+                }
+                let req = Request::VarEnable {
+                    target: selector,
+                    name: vname("K"),
+                    enable,
+                };
+                assert_eq!(roundtrip(&req), req);
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_opcodes_have_their_own_layout() {
+        // Opcodes 40 and 41, after the two reserved for the CA rollover.
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &Request::VarExpire {
+                target: Selector::Global,
+                name: vname("K"),
+                change: LifecycleChange {
+                    enabled: None,
+                    expiry: ExpirySpec::Days(90),
+                    reminders: Some(Reminders::from_days(&[14, 3]).unwrap()),
+                },
+            },
+        )
+        .unwrap();
+        // Global, name "K", no switch change, kind 2 with 90, reminders 14 and 3.
+        assert_eq!(
+            wire,
+            b"SRFC\x08\x28\x00\x00\x00\x10\x01\x00\x00\x01K\x00\x02\0\0\0\0\0\0\0\x5a\x0a"
+        );
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &Request::VarEnable {
+                target: Selector::Repository(slug("r")),
+                name: vname("K"),
+                enable: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(wire, b"SRFC\x08\x29\x00\x00\x00\x07\x02\x01r\x00\x01K\x01");
+        // A version 7 client, which had neither, is refused with the version.
+        assert!(matches!(
+            read(&frame(7, OP_VAR_ENABLE, 7, b"\x02\x01r\x00\x01K\x01")),
+            Err(ProtocolError::BadVersion(7))
+        ));
+        assert!(matches!(
+            read(&frame(7, OP_VAR_EXPIRE, 16, &[0; 16])),
+            Err(ProtocolError::BadVersion(7))
+        ));
+    }
+
+    #[test]
+    fn malformed_lifecycle_blocks_are_refused() {
+        let expire = |block: &[u8]| {
+            let mut payload = b"\x01\x00\x00\x01K".to_vec();
+            payload.extend_from_slice(block);
+            let len = u32::try_from(payload.len()).unwrap();
+            read(&frame(VERSION, OP_VAR_EXPIRE, len, &payload))
+        };
+        // A good block first: never, no reminder change.
+        assert!(expire(b"\x00\x01\0\0\0\0\0\0\0\0\xff").is_ok());
+        for (what, block) in [
+            ("switch 3", &b"\x03\x01\0\0\0\0\0\0\0\0\xff"[..]),
+            (
+                "a switch change in an expire",
+                b"\x01\x01\0\0\0\0\0\0\0\0\xff",
+            ),
+            (
+                "keep the expiry in an expire",
+                b"\x00\x00\0\0\0\0\0\0\0\0\xff",
+            ),
+            ("kind 4", b"\x00\x04\0\0\0\0\0\0\0\0\xff"),
+            ("never with an argument", b"\x00\x01\0\0\0\0\0\0\0\x01\xff"),
+            ("keep with an argument", b"\x00\x00\0\0\0\0\0\0\0\x01\xff"),
+            ("zero days", b"\x00\x02\0\0\0\0\0\0\0\0\xff"),
+            (
+                "negative days",
+                b"\x00\x02\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+            ),
+            ("days past u32", b"\x00\x02\0\0\0\x01\0\0\0\0\xff"),
+            ("reminders 32", b"\x00\x01\0\0\0\0\0\0\0\0\x20"),
+            ("reminders 254", b"\x00\x01\0\0\0\0\0\0\0\0\xfe"),
+            ("a short block", b"\x00\x01\0\0\0\0\0\0\0\0"),
+            ("a long block", b"\x00\x01\0\0\0\0\0\0\0\0\xff\0"),
+        ] {
+            assert!(expire(block).is_err(), "{what}");
+        }
+        // The same errors in a set: a bad switch, and a value cannot hide a short block.
+        for block in [
+            &b"\x03\x00\0\0\0\0\0\0\0\0\xff"[..],
+            b"\x00\x07\0\0\0\0\0\0\0\0\xff",
+        ] {
+            let mut payload = b"\x01\x00\x00\x01K\x01".to_vec();
+            payload.extend_from_slice(block);
+            payload.push(b'v');
+            let len = u32::try_from(payload.len()).unwrap();
+            assert!(matches!(
+                read(&frame(VERSION, OP_VAR_SET, len, &payload)),
+                Err(ProtocolError::BadFields)
+            ));
+        }
+        // VAR_ENABLE: the flag is 0 or 1, and nothing follows it.
+        let enable = |tail: &[u8]| {
+            let mut payload = b"\x01\x00\x00\x01K".to_vec();
+            payload.extend_from_slice(tail);
+            let len = u32::try_from(payload.len()).unwrap();
+            read(&frame(VERSION, OP_VAR_ENABLE, len, &payload))
+        };
+        assert!(enable(b"\x00").is_ok() && enable(b"\x01").is_ok());
+        for tail in [&b"\x02"[..], b"\xff", b"\x01\x00"] {
+            assert!(enable(tail).is_err(), "{tail:?}");
+        }
+        // Neither opcode takes "all variables".
+        assert!(read(&frame(VERSION, OP_VAR_ENABLE, 6, b"\x00\x00\x00\x01K\x01")).is_err());
+    }
+
+    #[test]
+    fn writing_refuses_lifecycle_requests_the_reader_would() {
+        let mut sink = Vec::new();
+        let expire = |target: Selector, change: LifecycleChange| Request::VarExpire {
+            target,
+            name: vname("K"),
+            change,
+        };
+        let never = LifecycleChange {
+            enabled: None,
+            expiry: ExpirySpec::Never,
+            reminders: None,
+        };
+        for req in [
+            expire(Selector::All, never),
+            expire(
+                Selector::Global,
+                LifecycleChange {
+                    enabled: Some(true),
+                    ..never
+                },
+            ),
+            expire(Selector::Global, LifecycleChange::default()),
+            Request::VarEnable {
+                target: Selector::All,
+                name: vname("K"),
+                enable: true,
+            },
+        ] {
+            assert!(write_request(&mut sink, &req).is_err(), "{req:?}");
+        }
+        assert!(sink.is_empty());
+    }
+
+    #[test]
+    fn different_lifecycle_requests_are_not_equal() {
+        let base = Request::VarEnable {
+            target: Selector::Global,
+            name: vname("K"),
+            enable: true,
+        };
+        for other in [
+            Request::VarEnable {
+                target: Selector::Global,
+                name: vname("K"),
+                enable: false,
+            },
+            Request::VarEnable {
+                target: Selector::Repository(slug("r")),
+                name: vname("K"),
+                enable: true,
+            },
+            Request::VarExpire {
+                target: Selector::Global,
+                name: vname("K"),
+                change: LifecycleChange {
+                    enabled: None,
+                    expiry: ExpirySpec::Never,
+                    reminders: None,
+                },
+            },
+        ] {
+            assert_ne!(base, other);
+        }
+        let set = |lifecycle: LifecycleChange| Request::VarSet {
+            target: Selector::Global,
+            name: vname("K"),
+            secured: SecuredChoice::Keep,
+            create: false,
+            lifecycle,
+            value: secret(b"v"),
+        };
+        assert_eq!(
+            set(LifecycleChange::default()),
+            set(LifecycleChange::default())
+        );
+        assert_ne!(
+            set(LifecycleChange::default()),
+            set(LifecycleChange {
+                enabled: Some(false),
+                ..LifecycleChange::default()
+            })
+        );
     }
 
     proptest! {
@@ -3237,7 +3877,7 @@ mod tests {
 
         #[test]
         fn read_request_never_panics_with_a_valid_header(
-            op in 0_u8..=31,
+            op in 0_u8..=45,
             len in 0_u32..6000,
             body in proptest::collection::vec(any::<u8>(), 0..6000),
         ) {
@@ -3251,7 +3891,7 @@ mod tests {
 
         #[test]
         fn read_request_never_panics_on_variable_frames(
-            op in 8_u8..=10,
+            op in prop_oneof![8_u8..=10, 40_u8..=41],
             body in proptest::collection::vec(any::<u8>(), 0..70_000),
         ) {
             let len = u32::try_from(body.len()).unwrap();
@@ -3468,11 +4108,11 @@ mod tests {
                 name: identity("ci"),
                 kind: IdentityKind::Personal
             }),
-            b"SRFC\x07\x0b\x00\x00\x00\x04\x02ci\x02"
+            b"SRFC\x08\x0b\x00\x00\x00\x04\x02ci\x02"
         );
         assert_eq!(
             wire(&Request::IdentityList),
-            b"SRFC\x07\x0c\x00\x00\x00\x00"
+            b"SRFC\x08\x0c\x00\x00\x00\x00"
         );
         // The rule: kind 3, flags any env | allow protected, repository "web", no environment.
         assert_eq!(
@@ -3484,18 +4124,18 @@ mod tests {
                     allow_protected: true,
                 }
             }),
-            b"SRFC\x07\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
+            b"SRFC\x08\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
         );
         assert_eq!(
             wire(&Request::RuleList(None)),
-            b"SRFC\x07\x10\x00\x00\x00\x01\x00"
+            b"SRFC\x08\x10\x00\x00\x00\x01\x00"
         );
         assert_eq!(
             wire(&Request::TokenCreate {
                 identity: identity("ci"),
                 ttl_secs: 900
             }),
-            b"SRFC\x07\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
+            b"SRFC\x08\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
         );
         assert_eq!(
             wire(&Request::EnvProtect {
@@ -3503,18 +4143,18 @@ mod tests {
                 repository: slug("w"),
                 environment: env("p")
             }),
-            b"SRFC\x07\x13\x00\x00\x00\x05\x01\x01w\x01p"
+            b"SRFC\x08\x13\x00\x00\x00\x05\x01\x01w\x01p"
         );
         assert_eq!(
             wire(&Request::AccessAccept {
                 generation: 3,
                 fingerprint: "ab".into()
             }),
-            b"SRFC\x07\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
+            b"SRFC\x08\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
         );
         assert_eq!(
             wire(&Request::AccessReset { generation: 5 }),
-            b"SRFC\x07\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
+            b"SRFC\x08\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
         );
     }
 

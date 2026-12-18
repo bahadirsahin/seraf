@@ -392,9 +392,11 @@ pub(crate) fn dispatch_with(
     req: Request,
 ) -> Response {
     let response = match req {
-        Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
-            vars::handle(store, req)
-        }
+        Request::VarList(_)
+        | Request::VarSet { .. }
+        | Request::VarDelete { .. }
+        | Request::VarExpire { .. }
+        | Request::VarEnable { .. } => vars::handle(store, req),
         req if access::handles(&req) => access::handle_with(store, server_name, api, req),
         req if users::handles(&req) => users::handle(accounts, store, req),
         Request::RekeyPlan => rekey_plan_reply(store),
@@ -788,6 +790,8 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         | Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }
+        | Request::VarExpire { .. }
+        | Request::VarEnable { .. }
         | Request::Status
         | Request::CaInit
         | Request::CaShow

@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::thread;
 
 use seraf_core::{EnvironmentName, MAX_VALUE_LEN, RepositorySlug, VariableName};
-use seraf_store::{KdfParams, RecoveryKey, SealState, SecuredChoice, Store, Target};
+use seraf_store::{
+    ExpirySpec, KdfParams, LifecycleChange, RecoveryKey, SealState, SecuredChoice, Store, Target,
+};
 use serafd::control::{
     ClientError, ControlServer, Request, Response, Selector, ServeError, Status, WireRecovery,
     WireState, call,
@@ -205,6 +207,7 @@ fn variables_over_the_socket_including_the_largest_value() {
         name: name.clone(),
         secured: SecuredChoice::Keep,
         create: true,
+        lifecycle: LifecycleChange::default(),
         value: secret(value.as_bytes()),
     });
     assert_eq!(r.status, Status::Ok, "{}", r.message);
@@ -230,7 +233,7 @@ fn variables_over_the_socket_including_the_largest_value() {
 
     let r = send(Request::VarList(Selector::All));
     assert_eq!(r.status, Status::Ok);
-    let entries = decode_list(&r.body).unwrap();
+    let entries = decode_list(&r.body).unwrap().entries;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, name);
     assert!(entries[0].secured);
@@ -238,7 +241,7 @@ fn variables_over_the_socket_including_the_largest_value() {
 
     // A set frame past the limit is refused from its header alone.
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"SRFC\x07\x09\x00\x02\x00\x00").unwrap();
+    raw.write_all(b"SRFC\x08\x09\x00\x02\x00\x00").unwrap();
     let resp = read_response(&mut raw).unwrap();
     assert_eq!(resp.status, Status::BadRequest);
     drop(raw);
@@ -269,7 +272,7 @@ fn a_version_2_client_is_refused() {
 }
 
 #[test]
-fn a_version_5_client_is_refused_and_a_version_7_one_is_served() {
+fn a_version_5_client_is_refused_and_a_version_8_one_is_served() {
     let dir = short_dir();
     let socket = dir.path().join("c.sock");
     let store = new_store();
@@ -279,14 +282,14 @@ fn a_version_5_client_is_refused_and_a_version_7_one_is_served() {
     let resp = read_response(&mut raw).unwrap();
     assert_eq!(resp.status, Status::BadRequest);
     assert!(resp.message.contains("version 5"), "{}", resp.message);
-    // The same request in version 7 is a status request.
+    // The same request in version 8 is a status request.
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"SRFC\x07\x01\0\0\0\0").unwrap();
+    raw.write_all(b"SRFC\x08\x01\0\0\0\0").unwrap();
     assert_eq!(read_response(&mut raw).unwrap().status, Status::Ok);
     handle.join().unwrap();
 }
 
-// ADR 0023: version 7 added the CA commands, so a client of version 6 is told to use the
+// ADR 0023: version 7 added the CA commands (and 8 the variable lifecycle), so a client of version 6 is told to use the
 // command of the daemon's version, for the old opcodes and for the new ones alike.
 #[test]
 fn a_version_6_client_is_refused_with_the_version_message() {
@@ -311,6 +314,149 @@ fn a_version_6_client_is_refused_with_the_version_message() {
             resp.message
         );
     }
+    handle.join().unwrap();
+}
+
+// ADR 0024: version 8 changed `VAR_SET` and the listing and added the opcodes 40 and 41, so a
+// client of version 7 is told to use the command of the daemon's version for all of them.
+#[test]
+fn a_version_7_client_is_refused_with_the_version_message() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 4);
+    for frame in [
+        &b"SRFC\x07\x01\0\0\0\0"[..],
+        // A version 7 `var set` of K in global, with its flags and value.
+        b"SRFC\x07\x09\0\0\0\x07\x01\0\0\x01K\x01v",
+        // The opcodes of version 8 in a version 7 frame.
+        b"SRFC\x07\x28\0\0\0\x07\x01\0\0\x01K\x01",
+        b"SRFC\x07\x29\0\0\0\x06\x01\0\0\x01K\x01",
+    ] {
+        let mut raw = UnixStream::connect(&socket).unwrap();
+        raw.write_all(frame).unwrap();
+        let resp = read_response(&mut raw).unwrap();
+        assert_eq!(resp.status, Status::BadRequest);
+        assert!(resp.message.contains("version 7"), "{}", resp.message);
+        assert!(
+            resp.message
+                .contains("use the `serafd` command of the same version as the daemon"),
+            "{}",
+            resp.message
+        );
+    }
+    handle.join().unwrap();
+}
+
+/// The lifecycle commands over the real socket, end to end with the store (ADR 0024).
+#[test]
+fn the_variable_lifecycle_over_the_socket() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 13);
+    let key = RecoveryKey::generate().unwrap();
+    let send = |req: Request| call(&socket, &req).unwrap();
+    assert_eq!(send(init_req(PW, &key)).status, Status::Ok);
+
+    let target = Selector::Repository(RepositorySlug::new("myapp").unwrap());
+    let name = VariableName::new("API_KEY").unwrap();
+    let set = |lifecycle: LifecycleChange| Request::VarSet {
+        target: target.clone(),
+        name: name.clone(),
+        secured: SecuredChoice::Keep,
+        create: true,
+        lifecycle,
+        value: secret(b"v1"),
+    };
+    // A new variable with a 90 day expiry and the default reminders.
+    let r = send(set(LifecycleChange {
+        enabled: None,
+        expiry: ExpirySpec::Days(90),
+        reminders: None,
+    }));
+    assert_eq!(r.status, Status::Ok, "{}", r.message);
+    assert!(r.message.contains("expires "), "{}", r.message);
+    assert!(r.message.contains("30, 7, 1 days before"), "{}", r.message);
+    let listing = decode_list(&send(Request::VarList(Selector::All)).body).unwrap();
+    let lc = listing.entries[0].lifecycle.unwrap();
+    assert!(lc.enabled);
+    let at = lc.expires_at.unwrap();
+    assert!(
+        (at - listing.now - 90 * 86_400).abs() < 120,
+        "{at} {}",
+        listing.now
+    );
+
+    // A past time is refused with the daemon's time, and nothing changes.
+    let r = send(Request::VarExpire {
+        target: target.clone(),
+        name: name.clone(),
+        change: LifecycleChange {
+            enabled: None,
+            expiry: ExpirySpec::At(listing.now - 3600),
+            reminders: None,
+        },
+    });
+    assert_eq!(r.status, Status::BadRequest);
+    assert!(r.message.contains("must be in the future"), "{}", r.message);
+    assert!(r.message.contains("--never"), "{}", r.message);
+
+    // Disable, then enable; a second disable changes nothing.
+    let switch = |enable| Request::VarEnable {
+        target: target.clone(),
+        name: name.clone(),
+        enable,
+    };
+    let r = send(switch(false));
+    assert_eq!(r.status, Status::Ok, "{}", r.message);
+    assert!(
+        r.message.contains("disabled in repository myapp"),
+        "{}",
+        r.message
+    );
+    let r = send(switch(false));
+    assert!(r.message.contains("already disabled"), "{}", r.message);
+    let listing = decode_list(&send(Request::VarList(Selector::All)).body).unwrap();
+    assert!(!listing.entries[0].lifecycle.unwrap().enabled);
+    let r = send(switch(true));
+    assert!(
+        r.message.contains("enabled in repository myapp"),
+        "{}",
+        r.message
+    );
+
+    // An unknown variable is not found, with the next step.
+    let r = send(Request::VarEnable {
+        target: target.clone(),
+        name: VariableName::new("NOPE").unwrap(),
+        enable: true,
+    });
+    assert_eq!(r.status, Status::NotFound);
+    assert!(r.message.contains("`serafd var ls`"), "{}", r.message);
+
+    // No expiry again.
+    let r = send(Request::VarExpire {
+        target: target.clone(),
+        name: name.clone(),
+        change: LifecycleChange {
+            enabled: None,
+            expiry: ExpirySpec::Never,
+            reminders: None,
+        },
+    });
+    assert_eq!(r.status, Status::Ok, "{}", r.message);
+    assert!(r.message.contains("no longer expires"), "{}", r.message);
+    let listing = decode_list(&send(Request::VarList(Selector::All)).body).unwrap();
+    assert_eq!(listing.entries[0].lifecycle.unwrap().expires_at, None);
+
+    // `status` counts them, and a sealed store says nothing.
+    let info = serafd::control::records::StatusInfo::decode(&send(Request::Status).body).unwrap();
+    assert_eq!(
+        info.variables.map(|v| (v.expiring, v.expired, v.disabled)),
+        Some((0, 0, 0))
+    );
+    assert_eq!(send(Request::Seal).state, WireState::Sealed);
     handle.join().unwrap();
 }
 

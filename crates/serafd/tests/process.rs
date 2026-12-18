@@ -818,6 +818,435 @@ fn the_var_commands_against_a_running_daemon_never_leak_a_value() {
     }
 }
 
+/// A time as the command line takes it: `2026-12-18T10:30:05Z`.
+fn rfc3339(secs: i64) -> String {
+    format!(
+        "{}:{:02}Z",
+        seraf_core::format_utc(secs).replace(' ', "T"),
+        secs.rem_euclid(60)
+    )
+}
+
+fn now_secs() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one list of cases
+fn var_lifecycle_usage_errors_exit_2_and_show_only_date_shaped_values() {
+    let secret = "hunter2-date-marker";
+    // A value that looks like a date or a day count is shown, so the typo can be seen.
+    let out = run(&[
+        "var",
+        "set",
+        "--global",
+        "--expires",
+        "2027-03-18 14:00Z",
+        "K",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = text(&out.stderr);
+    assert!(err.contains("--expires `2027-03-18 14:00Z`"), "{err}");
+    assert!(
+        err.contains("use 30d, 90d, 365d, never, or a UTC time such as 2027-03-18T14:00Z"),
+        "{err}"
+    );
+    let out = run(&["var", "expire", "--global", "--in", "60d", "K"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out.stderr).contains("--in `60d`"),
+        "{}",
+        text(&out.stderr)
+    );
+    let out = run(&["var", "set", "--global", "--remind", "30,5", "K"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out.stderr).contains("--remind (value not shown)"),
+        "{}",
+        text(&out.stderr)
+    );
+    let out = run(&["var", "ls", "--expiring", "--within", "0"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out.stderr).contains("--within (value not shown)")
+            && !text(&out.stderr).contains("`0`"),
+        "{}",
+        text(&out.stderr)
+    );
+    // A bare number is never echoed, whatever the flag.
+    for number in ["483920174", "2024", "123456"] {
+        // 2024 is a valid day count, so only the others are refused here.
+        let out = run(&["var", "ls", "--expiring", "--within", number]);
+        assert_ne!(out.status.code(), Some(0));
+        assert!(!text(&out.stderr).contains(number), "{}", text(&out.stderr));
+        let out = run(&["var", "set", "--global", "--remind", number, "K"]);
+        assert!(!text(&out.stderr).contains(number), "{}", text(&out.stderr));
+    }
+    // Anything else may be a secret typed into the wrong place: never shown.
+    for args in [
+        vec!["var", "set", "--global", "--expires", secret, "K"],
+        vec!["var", "expire", "--global", "--at", secret, "K"],
+        vec!["var", "expire", "--global", "--in", secret, "K"],
+        vec!["var", "set", "--global", "--remind", secret, "K"],
+        vec!["var", "ls", "--expiring", "--within", secret],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(!err.contains(secret), "{args:?}: {err}");
+        assert!(err.contains("(value not shown)"), "{args:?}: {err}");
+        assert!(out.stdout.is_empty());
+    }
+    // Wrong combinations are usage errors that name no argument.
+    for (i, args) in [
+        &["var", "expire", "--global", "K"][..],
+        &["var", "expire", "--global", "--never", "--in", "30d", "K"],
+        &[
+            "var",
+            "expire",
+            "--global",
+            "--at",
+            "2030-01-01T00:00Z",
+            "--never",
+            "K",
+        ],
+        &["var", "expire", "--in", "30d", "K"],
+        &["var", "enable", "K"],
+        &["var", "disable", "--env", "e", "K"],
+        &["var", "enable", "--global", "--yes", "K"],
+        &["var", "ls", "--expiring", "--disabled"],
+        &["var", "ls", "--disabled", "--expired"],
+        &["var", "ls", "--within", "7"],
+        &["var", "set", "--global", "--remind", "none,7", "K"],
+        &["var", "expire", "--global", "--in", "30d", secret],
+        &["var", "enable", "--global", "1BAD"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "case {i}: {args:?}");
+        assert!(!text(&out.stderr).contains(secret), "case {i}");
+        assert!(out.stdout.is_empty(), "case {i}");
+    }
+    // `--remind none` alone is fine to parse: it only fails because no daemon runs.
+    let out = run(&[
+        "var",
+        "expire",
+        "--global",
+        "--in",
+        "30d",
+        "--remind",
+        "none",
+        "K",
+        "--socket",
+        "/nonexistent/s",
+    ]);
+    assert_eq!(out.status.code(), Some(4));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one long scenario against one daemon
+fn the_var_lifecycle_commands_against_a_running_daemon() {
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let db = dir.path().join("seraf.db");
+    let socket = dir.path().join("c.sock");
+    let (db_s, socket_s) = (db.to_str().unwrap(), socket.to_str().unwrap());
+    initialized_db(&db);
+
+    let mut daemon = Command::new(BIN)
+        .args([
+            "serve", "--db", db_s, "--socket", socket_s, "--listen", LISTEN,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&socket);
+    let unseal = call(&socket, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
+    assert_eq!(unseal.status, Status::Ok);
+
+    let mut everything = String::new();
+    let mut var = |args: &[&str], input: Option<&[u8]>| -> (Option<i32>, String, String) {
+        let mut full = vec!["var"];
+        full.extend_from_slice(args);
+        full.extend(["--socket", socket_s]);
+        let out = match input {
+            Some(bytes) => run_with_stdin(&full, bytes),
+            None => run(&full),
+        };
+        everything.push_str(&printed(&out));
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let prod = ["--repo", "myapp", "--env", "production"];
+    let with_prod = |head: &[&'static str], tail: &[&'static str]| -> Vec<&'static str> {
+        let mut v = head.to_vec();
+        v.extend(prod);
+        v.extend(tail);
+        v
+    };
+
+    // A new variable with an expiry and reminders, and one created switched off.
+    let (code, stdout, stderr) = var(
+        &with_prod(
+            &[
+                "set",
+                "--create",
+                "--stdin",
+                "--expires",
+                "90d",
+                "--remind",
+                "30,14",
+            ],
+            &["DB_PASSWORD"],
+        ),
+        Some(MARKER.as_bytes()),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.starts_with(
+            "DB_PASSWORD set in environment myapp/production: version 1 (secured, new); expires "
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with("(reminders 30, 14 days before)"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = var(
+        &["set", "--global", "--stdin", "--disabled", "OFF"],
+        Some(MARKER.as_bytes()),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("OFF is disabled, so runners get \"not found\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("`serafd var enable`"), "{stdout}");
+
+    // A past date is refused before the value is read, and nothing is created.
+    for past in ["2020-01-01T00:00Z", "1970-01-01T00:00:00Z"] {
+        let (code, stdout, stderr) = var(
+            &["set", "--global", "--stdin", "--expires", past, "PAST"],
+            Some(MARKER.as_bytes()),
+        );
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+        assert!(
+            stderr.contains("the expiry must be in the future"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("has already passed (now: "), "{stderr}");
+        assert!(stderr.contains("--expires never"), "{stderr}");
+    }
+    let (_, stdout, _) = var(&["ls"], None);
+    assert!(!stdout.contains("PAST"), "{stdout}");
+
+    // The listing has the state and the expiry, and the filters pick from it.
+    let (code, stdout, _) = var(&["ls"], None);
+    assert_eq!(code, Some(0));
+    let header = stdout.lines().next().unwrap();
+    assert!(
+        header.contains("STATE") && header.ends_with("EXPIRES (UTC)"),
+        "{header}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.contains("DB_PASSWORD") && l.contains("expires in 90 days")),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.contains("OFF") && l.contains("disabled")),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = var(&["ls", "--expiring"], None);
+    assert_eq!((code, stdout.as_str()), (Some(0), ""));
+    assert!(
+        stderr.contains("no variables expire within 30 days"),
+        "{stderr}"
+    );
+    let (_, stdout, _) = var(&["ls", "--expiring", "--within", "100"], None);
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    assert!(stdout.contains("DB_PASSWORD"), "{stdout}");
+    let (_, stdout, _) = var(&["ls", "--disabled"], None);
+    assert!(
+        stdout.contains("OFF") && !stdout.contains("DB_PASSWORD"),
+        "{stdout}"
+    );
+    let (code, _, stderr) = var(&["ls", "--expired"], None);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains("no variables have expired"), "{stderr}");
+    let (_, stdout, _) = var(&["ls", "--repo", "myapp", "--disabled"], None);
+    assert_eq!(stdout, "");
+
+    // `expire` changes the expiry without a new value, and keeps the chosen reminders.
+    let (code, stdout, stderr) = var(
+        &with_prod(&["expire", "--in", "30d"], &["DB_PASSWORD"]),
+        None,
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.starts_with("DB_PASSWORD in environment myapp/production now expires "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with("(reminders 30, 14 days before)"),
+        "{stdout}"
+    );
+    let (_, stdout, _) = var(&["ls", "--expiring"], None);
+    assert!(
+        stdout.contains("DB_PASSWORD") && stdout.contains("expires in 30 days"),
+        "{stdout}"
+    );
+    let (code, _, stderr) = var(
+        &with_prod(&["expire", "--at", "2020-01-01T00:00Z"], &["DB_PASSWORD"]),
+        None,
+    );
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("use --never for no expiry"), "{stderr}");
+    let (code, stdout, _) = var(
+        &with_prod(&["expire", "--never", "--remind", "none"], &["DB_PASSWORD"]),
+        None,
+    );
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("no longer expires (it was "), "{stdout}");
+    let (code, _, stderr) = var(
+        &with_prod(&["expire", "--never", "--remind", "7"], &["DB_PASSWORD"]),
+        None,
+    );
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("reminders need an expiry"), "{stderr}");
+    let (code, _, stderr) = var(&["expire", "--global", "--never", "NOPE"], None);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stderr,
+        "serafd: NOPE does not exist in global: see `serafd var ls`"
+    );
+    let (code, _, stderr) = var(&["disable", "--repo", "nope", "OFF"], None);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("repository 'nope' does not exist") && !stderr.contains("--create"),
+        "{stderr}"
+    );
+
+    // Disable and enable.
+    let (code, stdout, _) = var(&with_prod(&["disable"], &["DB_PASSWORD"]), None);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.starts_with("DB_PASSWORD disabled in environment myapp/production"),
+        "{stdout}"
+    );
+    let (_, stdout, _) = var(&["ls", "--disabled"], None);
+    assert!(
+        stdout.contains("DB_PASSWORD") && stdout.contains("OFF"),
+        "{stdout}"
+    );
+    let (code, stdout, _) = var(&with_prod(&["enable"], &["DB_PASSWORD"]), None);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        stdout,
+        "DB_PASSWORD enabled in environment myapp/production: runners get it again"
+    );
+
+    // An expiry that passes: listed as expired, and enabling it again says it stays withheld.
+    let at = now_secs() + 3;
+    let (code, _, stderr) = var(&["expire", "--global", "--at", &rfc3339(at), "OFF"], None);
+    assert_eq!(code, Some(0), "{stderr}");
+    while now_secs() <= at {
+        sleep(Duration::from_millis(100));
+    }
+    let (_, stdout, _) = var(&["ls", "--expired"], None);
+    assert!(
+        stdout.contains("OFF") && stdout.contains("disabled, expired"),
+        "{stdout}"
+    );
+    let (code, stdout, _) = var(&["enable", "--global", "OFF"], None);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.starts_with("OFF is enabled, but it expired on "),
+        "{stdout}"
+    );
+    assert!(stdout.contains("`serafd var expire`"), "{stdout}");
+    let (_, stdout, _) = var(&["ls", "--expired"], None);
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.contains("OFF") && l.contains("expired")),
+        "{stdout}"
+    );
+    // A value update of an expired variable keeps the old expiry and says it is expired.
+    let (code, stdout, _) = var(
+        &["set", "--global", "--stdin", "OFF"],
+        Some(MARKER.as_bytes()),
+    );
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("it expired on "), "{stdout}");
+
+    // `status` counts them.
+    let status = run(&["status", "--socket", socket_s]);
+    assert!(!printed(&status).contains(MARKER));
+    assert!(
+        text(&status.stdout)
+            .contains("variables: 0 expiring within 30 days, 1 expired, 0 disabled"),
+        "{}",
+        text(&status.stdout)
+    );
+
+    // Sealed: the new commands say 4 like the others.
+    assert_eq!(call(&socket, &Request::Seal).unwrap().status, Status::Ok);
+    for args in [
+        &["expire", "--global", "--never", "OFF"][..],
+        &["enable", "--global", "OFF"],
+        &["disable", "--global", "OFF"],
+    ] {
+        let (code, _, stderr) = var(args, None);
+        assert_eq!(code, Some(4), "{args:?}");
+        assert!(stderr.contains("sealed"), "{stderr}");
+    }
+    let sealed = run(&["status", "--socket", socket_s]);
+    assert!(!text(&sealed.stdout).contains("variables:"));
+
+    kill(
+        Pid::from_raw(i32::try_from(daemon.id()).unwrap()),
+        Signal::SIGTERM,
+    )
+    .unwrap();
+    assert_eq!(wait_exit(&mut daemon).code(), Some(0));
+    assert!(!everything.contains(MARKER), "a command printed the value");
+    // The audit log holds the lifecycle changes, made by the container.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let audit: Vec<(String, String)> = conn
+        .prepare("SELECT actor, action FROM audit_log WHERE action LIKE 'variable.%' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        audit.iter().all(|(actor, _)| actor == "container"),
+        "{audit:?}"
+    );
+    for action in ["variable.expiry", "variable.disable", "variable.enable"] {
+        assert!(
+            audit.iter().any(|(_, a)| a == action),
+            "{action}: {audit:?}"
+        );
+    }
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // one long scenario against one daemon
 fn the_access_commands_against_a_running_daemon() {
@@ -1188,6 +1617,7 @@ fn a_secret_shaped_like_owner_and_name_in_repo_is_never_shown() {
     for args in [
         vec!["var", "set", "--repo", secret, "KEY"],
         vec!["var", "ls", "--repo", secret],
+        vec!["var", "expire", "--repo", secret, "--never", "KEY"],
         vec!["rule", "add", "--repo", secret, "id"],
     ] {
         let out = run(&args);
