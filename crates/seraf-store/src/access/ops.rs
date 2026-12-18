@@ -16,8 +16,9 @@ use super::integrity::{AccessKey, Table, set_mac};
 use super::policy::{Decision, decide};
 use super::snapshot::{
     AccessData, AccessSnapshot, CaRow, CertRow, FINGERPRINT_BYTES, IdentityRow, IntegrityReport,
-    ProtectedRow, RuleRow, TokenRow, TokenVerifier, hex, load, read_integrity, rewrite_all_macs,
-    rule_key, write_diff, write_integrity,
+    LifecycleKey, LifecycleRow, ProtectedRow, RuleRow, TokenRow, TokenVerifier, hex,
+    insert_lifecycle, load, read_integrity, rewrite_all_macs, rule_key, write_diff,
+    write_integrity,
 };
 use super::{
     AccessError, AccessState, AuthFailure, CaKey, CaRecord, CaState, CertificateState, DenyReason,
@@ -33,9 +34,12 @@ use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
 use crate::keystore::now as wall_clock;
 use crate::store::Store;
-use crate::variables::{Variable, VariableInfo, resolve_all_in, resolve_in, resolve_info_in};
+use crate::variables::{
+    Gate, Variable, VariableInfo, resolve_all_in, resolve_in, resolve_info_in, subject_in_context,
+};
 
 mod ca_replace;
+pub(crate) mod lifecycle_ops;
 
 /// A throttled audit entry is written at most this often per identity and reason.
 const THROTTLE_SECS: i64 = 60;
@@ -63,6 +67,8 @@ struct Done<T> {
     detail: String,
     /// The caller's audit detail pairs; written after the generation.
     suffix: String,
+    /// The variable the entry is about, as its audit subject; `None` for other entries.
+    subject: Option<String>,
 }
 
 const CONTAINER: &str = "container";
@@ -133,6 +139,147 @@ pub(super) fn prune(data: &mut AccessData, now: i64) {
         .retain(|_, c| c.not_after.saturating_add(RETENTION_SECS) >= now);
     data.tokens
         .retain(|_, t| t.expires_at.saturating_add(RETENTION_SECS) >= now);
+}
+
+/// What a reset leaves of the lifecycle rows.
+struct LifecycleReset {
+    rows: BTreeMap<LifecycleKey, LifecycleRow>,
+    /// Variables whose row was kept as it was, as audit subjects.
+    kept: Vec<String>,
+    /// Variables whose row is now disabled, as audit subjects.
+    disabled: Vec<String>,
+    /// Rows that could never match a variable and were deleted.
+    removed: Vec<String>,
+}
+
+/// Every stored lifecycle row's key, also for a row that could not be read into a typed row:
+/// its key columns still say which variable it withholds. A key that names no possible
+/// variable is `None`, with its subject text.
+fn stored_lifecycle_keys(
+    tx: &Transaction<'_>,
+) -> Result<Vec<(Option<LifecycleKey>, String)>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT scope, repository, environment, name FROM variable_lifecycle \
+             ORDER BY scope, repository, environment, name",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut keys = Vec::new();
+    for row in rows {
+        let (scope, repository, environment, name) = row?;
+        let key = LifecycleKey {
+            scope: u8::try_from(scope).unwrap_or(0),
+            repository,
+            environment,
+            name,
+        };
+        let subject = key.subject();
+        keys.push((key.is_valid().then_some(key), subject));
+    }
+    Ok(keys)
+}
+
+/// What `reset` does with the lifecycle rows (ADR 0024). The row MAC has no generation, so
+/// a row that passes its own MAC may still be an older copy that someone put back (enabled
+/// again, a later or no expiry). Reset therefore fails closed:
+///
+/// - Only if there is no verified copy (a fresh unseal) and the set MAC verifies with no row
+///   failed is every row authentic as of the current generation and kept as it is.
+/// - Otherwise, with a verified copy at hand (the one held while the check has failed, or the
+///   copy in memory while it has not), a row that is the same as in that copy
+///   is kept; any other row is disabled (its expiry kept), and a row the copy had that the
+///   database lacks comes back disabled.
+/// - Otherwise (no verified copy and a failed set MAC), every row that passes is disabled with
+///   its expiry kept.
+/// - A row that failed its MAC, or cannot be read into a typed row, becomes a disabled row with
+///   no expiry; a row whose key is not a possible variable name is deleted.
+///
+/// An admin enables the disabled rows after looking at them. A row that was deleted cannot be
+/// told from one that never existed when there is no verified copy: the notice says so.
+fn reset_lifecycle(
+    tx: &Transaction<'_>,
+    loaded: &AccessData,
+    report: &IntegrityReport,
+    key: &AccessKey,
+    verified: Option<&AccessSnapshot>,
+    now: i64,
+) -> Result<LifecycleReset, StoreError> {
+    let failed: HashSet<&str> = report
+        .failed_rows
+        .iter()
+        .filter(|(t, _)| *t == Table::VariableLifecycle)
+        .map(|(_, k)| k.as_str())
+        .collect();
+    // With a verified copy at hand, always compare against it: a consistent older copy of
+    // every table and the integrity row has a valid set MAC too.
+    let set_ok = verified.is_none() && report.set_mac_ok && failed.is_empty();
+    let stored = stored_lifecycle_keys(tx)?;
+    let mut out = LifecycleReset {
+        rows: BTreeMap::new(),
+        kept: Vec::new(),
+        disabled: Vec::new(),
+        removed: Vec::new(),
+    };
+    // The expiry of a disabled row comes from the verified copy when it has the key (the row
+    // in the database may be the attacker's), else from the row that passed its check.
+    let disabled_row = |k: LifecycleKey, from: Option<&LifecycleRow>| {
+        let from = verified.and_then(|v| v.data.lifecycle.get(&k)).or(from);
+        LifecycleRow {
+            enabled: false,
+            expires_at: from.and_then(|r| r.expires_at),
+            remind_mask: from.map_or(0, |r| r.remind_mask),
+            updated_at: now,
+            key: k,
+        }
+    };
+    for (k, subject) in stored {
+        let Some(k) = k else {
+            out.removed.push(subject);
+            continue;
+        };
+        let row = loaded
+            .lifecycle
+            .get(&k)
+            .filter(|_| !failed.contains(subject.as_str()));
+        match row {
+            Some(row)
+                if set_ok || verified.is_some_and(|v| v.data.lifecycle.get(&k) == Some(row)) =>
+            {
+                out.rows.insert(k, row.clone());
+                out.kept.push(subject);
+            }
+            Some(row) => {
+                out.rows.insert(k.clone(), disabled_row(k, Some(row)));
+                out.disabled.push(subject);
+            }
+            None => {
+                out.rows.insert(k.clone(), disabled_row(k, None));
+                out.disabled.push(subject);
+            }
+        }
+    }
+    // A row the last verified copy had and the database lacks was deleted: it comes back
+    // disabled, with its expiry.
+    if let Some(v) = verified {
+        for (k, old) in &v.data.lifecycle {
+            if !out.rows.contains_key(k) {
+                out.disabled.push(k.subject());
+                out.rows
+                    .insert(k.clone(), disabled_row(k.clone(), Some(old)));
+            }
+        }
+    }
+    tx.execute("DELETE FROM variable_lifecycle", [])?;
+    for row in out.rows.values() {
+        insert_lifecycle(tx, row, key)?;
+    }
+    Ok(out)
 }
 
 /// The operator form of a fingerprint: 32 hex characters, either case.
@@ -346,6 +493,21 @@ impl Store {
         now: i64,
         build: impl FnOnce(&mut AccessData) -> Result<S, AccessError>,
     ) -> Result<T, AccessError> {
+        self.change_with(mk, conn, now, build, |_| Ok(()))
+    }
+
+    /// [`Store::change`] with more SQL in the same transaction. `extra` runs after the rows,
+    /// the generation, the set MAC and the audit entry are written and before the commit; if
+    /// it fails, nothing is written. A change that builds [`Step::Nothing`] does not run it.
+    /// Variable writes use this so that a value and its lifecycle row commit together.
+    fn change_with<T, S: Into<Step<T>>>(
+        &self,
+        mk: &MasterKey,
+        conn: &mut Connection,
+        now: i64,
+        build: impl FnOnce(&mut AccessData) -> Result<S, AccessError>,
+        extra: impl FnOnce(&Transaction<'_>) -> Result<(), AccessError>,
+    ) -> Result<T, AccessError> {
         let snap = self.ready()?;
         let key = AccessKey::derive(mk)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -365,13 +527,19 @@ impl Store {
         let set = set_mac(&key, generation, &data.macs(&key)?)?;
         write_diff(&tx, &snap.data, &data, &key)?;
         write_integrity(&tx, generation, &set, now)?;
-        audit::record_as(
-            &tx,
-            &done.actor,
-            done.action,
-            done.outcome,
-            &format!("{}; generation {generation}{}", done.detail, done.suffix),
-        )?;
+        let detail = format!("{}; generation {generation}{}", done.detail, done.suffix);
+        match &done.subject {
+            Some(subject) => audit::record_subject_as(
+                &tx,
+                &done.actor,
+                done.action,
+                done.outcome,
+                &detail,
+                subject,
+            )?,
+            None => audit::record_as(&tx, &done.actor, done.action, done.outcome, &detail)?,
+        }
+        extra(&tx)?;
         tx.commit()?;
         self.set_state(AccessState::Ready(Arc::new(AccessSnapshot {
             data,
@@ -436,6 +604,7 @@ impl Store {
                         outcome: AuditOutcome::Success,
                         detail,
                         suffix: suffix.clone(),
+                        subject: None,
                     }),
                     Err(value) => Step::Nothing(value),
                 })
@@ -504,6 +673,7 @@ impl Store {
                     action: action::CA_CREATE,
                     outcome: AuditOutcome::Success,
                     detail: format!("ca {}", record.ca_id),
+                    subject: None,
                 })
             })
         })
@@ -718,6 +888,7 @@ impl Store {
     /// # Errors
     ///
     /// The usual refusals while sealed, or a database error.
+    #[allow(clippy::too_many_lines)] // one transaction: the tables, the lifecycle rows, the CAs, the MACs and the audit entry
     pub fn reset_access_as<'a>(
         &self,
         actor: impl Into<Acting<'a>>,
@@ -729,8 +900,24 @@ impl Store {
             let now = wall_clock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let loaded = load(&tx, &key)?;
-            let current = loaded.report.generation.unwrap_or(0);
-            let generation = current.max(self.memory_generation()) + 1;
+            // The copy to compare with: the one held while the check has failed, or else the
+            // copy in memory (a consistent older set written back while the process was
+            // running verifies on its own, but is not the copy this process verified).
+            let verified = self.last_verified().or_else(|| self.ready().ok());
+            // A generation read from a database whose set MAC failed is not trusted when a
+            // verified copy exists.
+            let current = if verified.is_some() && !loaded.report.set_mac_ok {
+                0
+            } else {
+                loaded.report.generation.unwrap_or(0)
+            };
+            // Above the database's, the memory's and the verified generation, so a
+            // rolled-back database cannot make a generation repeat.
+            let generation = current
+                .max(self.memory_generation())
+                .max(verified.as_ref().map_or(0, |v| v.generation))
+                .checked_add(1)
+                .ok_or(AccessError::AccessIntegrity)?;
             for table in [
                 Table::EnrollmentTokens,
                 Table::Certificates,
@@ -740,6 +927,19 @@ impl Store {
             ] {
                 tx.execute(&format!("DELETE FROM {}", table.name()), [])?;
             }
+            let LifecycleReset {
+                rows: lifecycle,
+                kept: lifecycle_kept,
+                disabled: lifecycle_disabled,
+                removed: lifecycle_removed,
+            } = reset_lifecycle(
+                &tx,
+                &loaded.data,
+                &loaded.report,
+                &key,
+                verified.as_deref(),
+                now,
+            )?;
             let mut failed_cas: HashSet<String> = loaded
                 .report
                 .failed_rows
@@ -748,7 +948,7 @@ impl Store {
                 .map(|(_, k)| k.clone())
                 .collect();
             // CA rows that differ from the last verified copy are dropped like failed ones.
-            if let Some(last) = self.last_verified() {
+            if let Some(last) = verified.as_deref() {
                 for (id, row) in &loaded.data.cas {
                     if last.data.cas.get(id) != Some(row) {
                         failed_cas.insert(format!("ca {id}"));
@@ -785,6 +985,7 @@ impl Store {
             dropped_cas.sort_unstable();
             let data = AccessData {
                 cas: kept,
+                lifecycle,
                 ..AccessData::default()
             };
             rewrite_all_macs(&tx, &data, &key)?;
@@ -796,8 +997,11 @@ impl Store {
                 action::ACCESS_RESET,
                 AuditOutcome::Success,
                 &format!(
-                    "deleted all identities, rules, protections, certificates and tokens, and {} CA(s) that failed their check; generation {generation}{suffix}",
-                    dropped_cas.len()
+                    "deleted all identities, rules, protections, certificates and tokens, and {} CA(s) that failed their check; kept {} lifecycle row(s), disabled {} and removed {}; generation {generation}{suffix}",
+                    dropped_cas.len(),
+                    lifecycle_kept.len(),
+                    lifecycle_disabled.len(),
+                    lifecycle_removed.len()
                 ),
             )?;
             tx.commit()?;
@@ -810,6 +1014,9 @@ impl Store {
             let outcome = ResetOutcome {
                 generation,
                 dropped_cas,
+                lifecycle_kept,
+                lifecycle_disabled,
+                lifecycle_removed,
             };
             if let Some(notice) = outcome.notice() {
                 tracing::warn!("{notice}");
@@ -1462,7 +1669,7 @@ impl Store {
                         actor: identity_actor(&identity.name),
                         action: action::CERTIFICATE_FIRST_USE,
                         outcome: AuditOutcome::Success,
-                        detail: peer_detail(peer, Some(&cert.serial)),
+                        detail: peer_detail(peer, Some(&cert.serial)), subject: None,
                     })
                 })?;
             }
@@ -1651,6 +1858,7 @@ impl Store {
                         hex(&token_id),
                         peer_detail(peer, Some(&new.serial))
                     ),
+                    subject: None,
                 })
             })?;
             let seen = last_seen(conn, info.id)?;
@@ -1789,6 +1997,7 @@ impl Store {
                         hex(&new.serial),
                         hex(&presented)
                     ),
+                    subject: None,
                 })
             })
         })
@@ -1839,6 +2048,7 @@ impl Store {
                     action: action::IDENTITY_UNENROLL,
                     outcome: AuditOutcome::Success,
                     detail: peer_detail(peer, Some(&principal.serial)),
+                    subject: None,
                 })
             })
         })
@@ -1880,7 +2090,7 @@ impl Store {
         principal: &Principal,
         ctx: &Context,
         peer: SocketAddr,
-    ) -> Result<Decision, AccessError> {
+    ) -> Result<(Decision, Arc<AccessSnapshot>, i64), AccessError> {
         let snap = self.ready()?;
         let now = wall_clock();
         // Closes the gap between authenticating and reading. It comes first, so that a
@@ -1895,7 +2105,7 @@ impl Store {
                 self.note_denied(conn, principal, ctx, reason, now, peer);
                 Err(AccessError::ContextDenied(reason))
             }
-            Ok(decision) => Ok(decision),
+            Ok(decision) => Ok((decision, snap, now)),
         }
     }
 
@@ -1946,18 +2156,36 @@ impl Store {
         if secured.is_empty() {
             return Ok(());
         }
-        audit::record_as(
-            conn,
-            &identity_actor(&principal.name),
-            action::VARIABLE_READ,
-            AuditOutcome::Success,
-            &format!(
-                "{ctx}; {}; {}",
-                secured.join(", "),
-                peer_detail(peer, Some(&principal.serial))
+        let detail = format!(
+            "{ctx}; {}; {}",
+            secured.join(", "),
+            peer_detail(peer, Some(&principal.serial))
+        );
+        // The entry names a variable only if it is about exactly one.
+        let actor = identity_actor(&principal.name);
+        let one: Vec<&&Variable> = values.iter().filter(|v| v.secured).collect();
+        let written = match one.as_slice() {
+            [v] => {
+                let subject =
+                    subject_in_context(v.scope, &ctx.repository, ctx.environment.as_ref(), &v.name);
+                audit::record_subject_as(
+                    conn,
+                    &actor,
+                    action::VARIABLE_READ,
+                    AuditOutcome::Success,
+                    &detail,
+                    &subject,
+                )
+            }
+            _ => audit::record_as(
+                conn,
+                &actor,
+                action::VARIABLE_READ,
+                AuditOutcome::Success,
+                &detail,
             ),
-        )
-        .map_err(|e| {
+        };
+        written.map_err(|e| {
             tracing::error!(
                 "cannot write the audit entry for a secured read: the value was not sent; check free space on the volume"
             );
@@ -1968,6 +2196,12 @@ impl Store {
     /// Reads one variable as `principal` sees `ctx`: the current version of the winning
     /// definition, or `version` of it. `None` if it does not exist in what the identity
     /// may see.
+    ///
+    /// A definition that is disabled or expired, and every broader definition of the name,
+    /// is not found: the answer is the same as for a missing name (ADR 0024). That is decided
+    /// from metadata and the verified lifecycle rows before any value is read or decrypted, so
+    /// the request does the same work either way. The refusal is queued for the audit log (see
+    /// [`Store::flush_withheld`]), never written during the request.
     ///
     /// # Errors
     ///
@@ -1981,7 +2215,12 @@ impl Store {
         peer: SocketAddr,
     ) -> Result<Option<Variable>, AccessError> {
         self.with_unsealed_as(|mk, conn| {
-            let decision = self.authorize(conn, principal, ctx, peer)?;
+            let (decision, snap, now) = self.authorize(conn, principal, ctx, peer)?;
+            let gate = Gate {
+                rows: &snap.data.lifecycle,
+                now,
+            };
+            let mut hits = Vec::new();
             let found = resolve_in(
                 mk,
                 conn,
@@ -1990,7 +2229,17 @@ impl Store {
                 name,
                 version,
                 decision.include_global,
+                Some(&gate),
+                &mut hits,
             )?;
+            self.queue_withheld(
+                principal.identity,
+                &identity_actor(&principal.name),
+                ctx,
+                &peer_detail(peer, Some(&principal.serial)),
+                &hits,
+                now,
+            );
             if let Some(v) = &found {
                 Self::audit_secured(conn, principal, ctx, &[v], peer)?;
             }
@@ -2000,7 +2249,8 @@ impl Store {
 
     /// Reads every variable `principal` sees in `ctx` (only `names`, if not empty).
     /// Secured values are included only if `include_secured`; a secured winner that is
-    /// left out hides the name, with no fallback.
+    /// left out hides the name, with no fallback. Withheld names are left out as missing ones
+    /// are, also when asked for by name; see [`Store::read_variable`].
     ///
     /// # Errors
     ///
@@ -2014,7 +2264,12 @@ impl Store {
         peer: SocketAddr,
     ) -> Result<Vec<Variable>, AccessError> {
         self.with_unsealed_as(|mk, conn| {
-            let decision = self.authorize(conn, principal, ctx, peer)?;
+            let (decision, snap, now) = self.authorize(conn, principal, ctx, peer)?;
+            let gate = Gate {
+                rows: &snap.data.lifecycle,
+                now,
+            };
+            let mut hits = Vec::new();
             let found = resolve_all_in(
                 mk,
                 conn,
@@ -2023,7 +2278,17 @@ impl Store {
                 include_secured,
                 names,
                 decision.include_global,
+                Some(&gate),
+                &mut hits,
             )?;
+            self.queue_withheld(
+                principal.identity,
+                &identity_actor(&principal.name),
+                ctx,
+                &peer_detail(peer, Some(&principal.serial)),
+                &hits,
+                now,
+            );
             let refs: Vec<&Variable> = found.iter().collect();
             Self::audit_secured(conn, principal, ctx, &refs, peer)?;
             Ok(found)
@@ -2031,7 +2296,7 @@ impl Store {
     }
 
     /// The names, scopes and versions of the variables `principal` sees in `ctx`. No
-    /// values are read.
+    /// values are read. Withheld names are left out, as missing ones are.
     ///
     /// # Errors
     ///
@@ -2042,13 +2307,38 @@ impl Store {
         ctx: &Context,
         peer: SocketAddr,
     ) -> Result<Vec<VariableInfo>, AccessError> {
+        Ok(self
+            .read_variable_names_with_expiry(principal, ctx, peer)?
+            .into_iter()
+            .map(|(info, _)| info)
+            .collect())
+    }
+
+    /// [`Store::read_variable_names`], each with the expiry of the served definition, in Unix
+    /// seconds, if it has one. Nothing is reported about withheld variables, and neither the
+    /// switch nor the reminders are ever returned here (ADR 0024).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::read_variable`].
+    pub fn read_variable_names_with_expiry(
+        &self,
+        principal: &Principal,
+        ctx: &Context,
+        peer: SocketAddr,
+    ) -> Result<Vec<(VariableInfo, Option<i64>)>, AccessError> {
         self.with_unsealed_as(|_, conn| {
-            let decision = self.authorize(conn, principal, ctx, peer)?;
+            let (decision, snap, now) = self.authorize(conn, principal, ctx, peer)?;
+            let gate = Gate {
+                rows: &snap.data.lifecycle,
+                now,
+            };
             Ok(resolve_info_in(
                 conn,
                 &ctx.repository,
                 ctx.environment.as_ref(),
                 decision.include_global,
+                Some(&gate),
             )?)
         })
     }

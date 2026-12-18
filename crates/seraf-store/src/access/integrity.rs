@@ -12,8 +12,9 @@
 //!  4 protected_environments   lp8(repository) | lp8(environment) | created_at
 //!  5 certificates             serial (16) | identity_id (16) | ca_id (u32) | state (u8) | issued_at | not_after | opt(first_used_at) | opt(revoked_at)
 //!  6 enrollment_tokens        id (10) | identity_id (16) | kind (u8) | verifier (32) | created_at | expires_at | opt(used_at) | lp8(created_by)
+//!  7 variable_lifecycle       scope (u8) | lp8(repository) | lp8(environment) | lp8(name) | enabled (u8) | opt(expires_at) | remind_mask (u8) | updated_at
 //! set_mac = MAC(lp8("seraf/access-set") | 0x01 | generation (u64)
-//!               | for each table 1..=6 with rows: table (u8) | count (u32) | row MACs sorted bytewise)
+//!               | for each table 1..=7 with rows: table (u8) | count (u32) | row MACs sorted bytewise)
 //! ```
 //!
 //! Empty tables contribute nothing, so a later table can be added without changing
@@ -27,7 +28,7 @@ use blake2::digest::{FixedOutput, KeyInit, Update};
 use secrecy::{ExposeSecret, SecretBox};
 use subtle::ConstantTimeEq;
 
-use super::snapshot::{CaRow, CertRow, IdentityRow, ProtectedRow, RuleRow, TokenRow};
+use super::snapshot::{CaRow, CertRow, IdentityRow, LifecycleRow, ProtectedRow, RuleRow, TokenRow};
 use crate::crypto::MasterKey;
 use crate::error::StoreError;
 
@@ -40,7 +41,7 @@ const ROW_LABEL: &[u8] = b"seraf/access-row";
 const SET_LABEL: &[u8] = b"seraf/access-set";
 const VERSION: u8 = 0x01;
 
-/// The six protected tables, in MAC order.
+/// The seven protected tables, in MAC order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Table {
     /// `certificate_authorities`.
@@ -55,20 +56,23 @@ pub enum Table {
     Certificates,
     /// `enrollment_tokens`.
     EnrollmentTokens,
+    /// `variable_lifecycle` (ADR 0024).
+    VariableLifecycle,
 }
 
 impl Table {
     /// All tables, in order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::CertificateAuthorities,
         Self::Identities,
         Self::AccessRules,
         Self::ProtectedEnvironments,
         Self::Certificates,
         Self::EnrollmentTokens,
+        Self::VariableLifecycle,
     ];
 
-    /// The table's tag in the MAC encodings: 1 to 6.
+    /// The table's tag in the MAC encodings: 1 to 7.
     #[must_use]
     pub const fn tag(self) -> u8 {
         match self {
@@ -78,6 +82,7 @@ impl Table {
             Self::ProtectedEnvironments => 4,
             Self::Certificates => 5,
             Self::EnrollmentTokens => 6,
+            Self::VariableLifecycle => 7,
         }
     }
 
@@ -91,6 +96,7 @@ impl Table {
             Self::ProtectedEnvironments => "protected_environments",
             Self::Certificates => "certificates",
             Self::EnrollmentTokens => "enrollment_tokens",
+            Self::VariableLifecycle => "variable_lifecycle",
         }
     }
 
@@ -250,11 +256,24 @@ pub(crate) fn token_mac(key: &AccessKey, r: &TokenRow) -> Result<Mac, StoreError
     Ok(e.finish())
 }
 
+pub(crate) fn lifecycle_mac(key: &AccessKey, r: &LifecycleRow) -> Result<Mac, StoreError> {
+    let mut e = row_enc(key, Table::VariableLifecycle)?;
+    e.u8(r.key.scope);
+    e.lp8(r.key.repository.as_bytes())?
+        .lp8(r.key.environment.as_bytes())?
+        .lp8(r.key.name.as_bytes())?
+        .u8(u8::from(r.enabled))
+        .opt_i64(r.expires_at)
+        .u8(r.remind_mask)
+        .i64(r.updated_at);
+    Ok(e.finish())
+}
+
 /// The set MAC over the row MACs of every table (`macs[table.index()]`).
 pub(crate) fn set_mac(
     key: &AccessKey,
     generation: u64,
-    macs: &[Vec<Mac>; 6],
+    macs: &[Vec<Mac>; 7],
 ) -> Result<Mac, StoreError> {
     let mut e = Enc::new(key, SET_LABEL)?;
     e.u64(generation);
@@ -405,8 +424,62 @@ mod tests {
     }
 
     #[test]
+    fn row_mac_of_a_variable_lifecycle() {
+        use crate::access::snapshot::LifecycleKey;
+        let row = LifecycleRow {
+            key: LifecycleKey {
+                scope: 3,
+                repository: "web".to_owned(),
+                environment: "prod".to_owned(),
+                name: "API_KEY".to_owned(),
+            },
+            enabled: true,
+            expires_at: Some(1_900_000_000),
+            remind_mask: 0b10101,
+            updated_at: 9000,
+        };
+        assert_eq!(
+            hex(&lifecycle_mac(&key(), &row).unwrap()),
+            "525215fdfce2a9c1d1997ac60de06219f0a3cbd8b6c22b823a961c74a3373a46"
+        );
+        let off = LifecycleRow {
+            key: LifecycleKey {
+                scope: 1,
+                repository: String::new(),
+                environment: String::new(),
+                name: "LOG".to_owned(),
+            },
+            enabled: false,
+            expires_at: None,
+            remind_mask: 0,
+            updated_at: 9100,
+        };
+        assert_eq!(
+            hex(&lifecycle_mac(&key(), &off).unwrap()),
+            "8fd09d440a6533d3c028500b459a2e04711fa6afd4d53945cc9c61d0b994ad57"
+        );
+        // Every field is covered.
+        let mut moved = row.clone();
+        moved.key.name = "API_KEY2".to_owned();
+        let mut other_scope = row.clone();
+        other_scope.key.scope = 2;
+        let mut disabled = row.clone();
+        disabled.enabled = false;
+        let mut later = row.clone();
+        later.expires_at = Some(1_900_000_001);
+        let mut mask = row.clone();
+        mask.remind_mask = 1;
+        let mut touched = row.clone();
+        touched.updated_at = 9001;
+        let base = lifecycle_mac(&key(), &row).unwrap();
+        for changed in [moved, other_scope, disabled, later, mask, touched] {
+            assert_ne!(base, lifecycle_mac(&key(), &changed).unwrap());
+        }
+    }
+
+    #[test]
     fn set_mac_skips_empty_tables_and_sorts_row_macs() {
-        let mut macs: [Vec<Mac>; 6] = Default::default();
+        let mut macs: [Vec<Mac>; 7] = Default::default();
         macs[1] = vec![[0x90; 32], [0x10; 32]];
         macs[2] = vec![[0x50; 32]];
         let expected = "1c31892283730fab0b937cd767c2ec8d5676298ce779997b35e68ab7184d42e9";

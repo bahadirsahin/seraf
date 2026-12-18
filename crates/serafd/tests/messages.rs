@@ -114,7 +114,7 @@ fn catalogue() -> Vec<String> {
         StoreError::BackupInvalid("it is not a Seraf database"),
         StoreError::BackupTooNew {
             found: 99,
-            supported: 4,
+            supported: 6,
         },
         StoreError::BackupCheckFailed("integrity check".to_owned()),
     ];

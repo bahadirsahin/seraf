@@ -20,6 +20,7 @@ use seraf_core::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) use ops::lifecycle_ops::Mode;
 pub(crate) use ops::write_initial_ca;
 pub(crate) use rekey::{AccessPlan, plan_access, rekey_access};
 
@@ -32,8 +33,9 @@ pub use snapshot::{IntegrityReport, TokenVerifier};
 
 use crate::crypto::MasterKey;
 use crate::error::StoreError;
+use crate::lifecycle::LifecycleError;
 use crate::store::Store;
-pub(crate) use snapshot::AccessSnapshot;
+pub(crate) use snapshot::{AccessSnapshot, LifecycleKey, LifecycleRow};
 
 /// How long a replaced certificate keeps working after the new one is first used.
 pub(crate) const GRACE_SECS: i64 = 3600;
@@ -283,18 +285,44 @@ pub struct ResetOutcome {
     pub generation: u64,
     /// CAs that failed their row check and were deleted, by number.
     pub dropped_cas: Vec<u32>,
+    /// Variables whose lifecycle row passed its check and was kept, as audit subjects
+    /// (`variable:<scope>:<repository>:<environment>:<name>`).
+    pub lifecycle_kept: Vec<String>,
+    /// Variables whose lifecycle row is now disabled, as audit subjects: the row failed its
+    /// check or could not be read, or it passed but may be an older copy (it differs from the
+    /// last verified data, or the set check failed). A passing row keeps its expiry.
+    pub lifecycle_disabled: Vec<String>,
+    /// Lifecycle rows that named no possible variable and were deleted (unreadable), as
+    /// audit subjects.
+    pub lifecycle_removed: Vec<String>,
 }
 
 impl ResetOutcome {
-    /// What the operator must do next, if the reset removed a CA.
+    /// What the operator must do next, if the reset removed a CA or disabled a variable.
     #[must_use]
     pub fn notice(&self) -> Option<String> {
-        (!self.dropped_cas.is_empty()).then(|| {
-            format!(
+        let mut parts = Vec::new();
+        if !self.dropped_cas.is_empty() {
+            parts.push(format!(
                 "{} CA(s) failed their integrity check and were deleted: run `serafd ca init` to create a new CA, then enroll the machines again",
                 self.dropped_cas.len()
-            )
-        })
+            ));
+        }
+        if !self.lifecycle_disabled.is_empty() {
+            parts.push(format!(
+                "{} variable(s) were disabled by the reset (the row failed its integrity check, or may be an older copy) and are not served: {}. Check the expiry of each, then re-enable the ones that should be served in the admin UI or with `serafd var enable`, once available. A deleted row cannot always be detected, so also check which variables should have an expiry",
+                self.lifecycle_disabled.len(),
+                self.lifecycle_disabled.join(", ")
+            ));
+        }
+        if !self.lifecycle_removed.is_empty() {
+            parts.push(format!(
+                "{} unreadable lifecycle row(s) were removed ({}): they named no valid variable. If one of your variables should be switched off or have an expiry, set it again in the admin UI",
+                self.lifecycle_removed.len(),
+                self.lifecycle_removed.join(", ")
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
 
@@ -588,6 +616,9 @@ pub enum AccessError {
         "the access data has not failed its check, so there is nothing to accept: change it with the normal commands, or run `serafd access verify`"
     )]
     NothingToAccept,
+    /// A lifecycle change was refused; the message says what to choose instead.
+    #[error("{0}")]
+    Lifecycle(LifecycleError),
     /// Another store error.
     #[error(transparent)]
     Store(StoreError),
@@ -627,6 +658,7 @@ impl fmt::Debug for AccessError {
             Self::FingerprintMismatch => f.write_str("FingerprintMismatch"),
             Self::InvalidFingerprint => f.write_str("InvalidFingerprint"),
             Self::NothingToAccept => f.write_str("NothingToAccept"),
+            Self::Lifecycle(e) => f.debug_tuple("Lifecycle").field(e).finish(),
             Self::Store(e) => f.debug_tuple("Store").field(e).finish(),
         }
     }
@@ -655,7 +687,28 @@ impl From<StoreError> for AccessError {
     fn from(err: StoreError) -> Self {
         match err {
             StoreError::Sealed => Self::Sealed,
+            StoreError::AccessIntegrity => Self::AccessIntegrity,
             other => Self::Store(other),
+        }
+    }
+}
+
+impl From<LifecycleError> for AccessError {
+    fn from(err: LifecycleError) -> Self {
+        Self::Lifecycle(err)
+    }
+}
+
+impl AccessError {
+    /// The same refusal as a [`StoreError`], for operations that answer with one. Only the
+    /// refusals that can come out of a variable write have a counterpart; the rest cannot
+    /// happen there and read as an integrity failure.
+    pub(crate) fn into_store(self) -> StoreError {
+        match self {
+            Self::Sealed => StoreError::Sealed,
+            Self::AccessIntegrity => StoreError::AccessIntegrity,
+            Self::Store(e) => e,
+            _ => StoreError::Integrity,
         }
     }
 }
@@ -736,6 +789,10 @@ impl Store {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.throttle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.withheld
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();

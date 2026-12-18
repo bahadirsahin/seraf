@@ -215,6 +215,7 @@ impl Store {
                         "identities"
                     }
                 ),
+                subject: None,
             })
         })
     }
@@ -305,6 +306,7 @@ mod tests {
                         action: action::CA_CREATE,
                         outcome: AuditOutcome::Success,
                         detail: "test".to_owned(),
+                        subject: None,
                     })
                 })
             })

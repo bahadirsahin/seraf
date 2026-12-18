@@ -1343,7 +1343,7 @@ const FIXTURE_PASSPHRASE_V3: &str = "seraf fixture passphrase v3"; // gitleaks:a
 fn a_fresh_database_has_the_operator_tables() {
     let (_dir, path) = new_db();
     drop(Store::open(&path).unwrap());
-    assert_eq!(query_i64(&path, "PRAGMA user_version"), 5);
+    assert_eq!(query_i64(&path, "PRAGMA user_version"), 6);
     for table in [
         "operator_users",
         "operator_recovery_codes",
@@ -1388,7 +1388,7 @@ fn a_version_3_database_upgrades_keeps_its_data_and_takes_accounts() {
     assert_eq!(users.get(id).unwrap().unwrap().username, uname("fay"));
     drop((users, store));
 
-    assert_eq!(query_i64(&path, "PRAGMA user_version"), 5);
+    assert_eq!(query_i64(&path, "PRAGMA user_version"), 6);
     assert_eq!(
         query_i64(&path, "SELECT count(*) FROM identities"),
         identities

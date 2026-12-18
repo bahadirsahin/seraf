@@ -6,6 +6,7 @@
 //! scopes and flags read back from the database are validated; anything that
 //! fails validation or authentication is [`StoreError::Integrity`].
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -13,9 +14,11 @@ use seraf_core::{EnvironmentName, RepositorySlug, Scope, SecretValue, VariableNa
 use zeroize::Zeroizing;
 
 use crate::aad::{VariableContext, scope_tag, variable_context};
+use crate::access::{AccessError, LifecycleKey, LifecycleRow, Mode};
 use crate::audit::{self, ACTOR_CONTAINER, Acting, AuditOutcome, action};
 use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
+use crate::lifecycle::{Lifecycle, LifecycleChange, Withheld};
 use crate::store::{Store, checkpoint};
 
 /// A repository, as returned by [`Store::ensure_repository`]: its internal id
@@ -110,6 +113,17 @@ impl Target {
         }
     }
 
+    /// The lifecycle key of variable `name` here.
+    pub(crate) fn lifecycle_key(&self, name: &VariableName) -> LifecycleKey {
+        let names = self.names();
+        LifecycleKey {
+            scope: scope_tag(self.scope()),
+            repository: names.repository,
+            environment: names.environment,
+            name: name.as_str().to_owned(),
+        }
+    }
+
     /// The target in words: `global`, `repository myapp` or
     /// `environment myapp/production`. Used in messages and audit details.
     #[must_use]
@@ -132,6 +146,23 @@ pub enum TargetName {
     Repository(RepositorySlug),
     /// Visible to one repository in one environment.
     Environment(RepositorySlug, EnvironmentName),
+}
+
+impl TargetName {
+    /// The lifecycle key of variable `name` here.
+    pub(crate) fn lifecycle_key(&self, name: &VariableName) -> LifecycleKey {
+        let (scope, repository, environment) = match self {
+            Self::Global => (Scope::Global, "", ""),
+            Self::Repository(r) => (Scope::Repository, r.as_str(), ""),
+            Self::Environment(r, e) => (Scope::Environment, r.as_str(), e.as_str()),
+        };
+        LifecycleKey {
+            scope: scope_tag(scope),
+            repository: repository.to_owned(),
+            environment: environment.to_owned(),
+            name: name.as_str().to_owned(),
+        }
+    }
 }
 
 /// A repository and its environments, as returned by [`Store::list_targets`].
@@ -305,6 +336,17 @@ impl Names {
     }
 }
 
+/// The audit subject of the definition of `name` at `scope`, as seen from a context.
+pub(crate) fn subject_in_context(
+    scope: Scope,
+    repo: &RepositorySlug,
+    env: Option<&EnvironmentName>,
+    name: &VariableName,
+) -> String {
+    let names = Names::for_lookup(scope, repo, env);
+    audit::subject(scope, &names.repository, &names.environment, name.as_str())
+}
+
 /// Cross-checks the names of `target` against the rows its ids point to.
 ///
 /// Returns the target's own names (the ones that go into the context) if the
@@ -364,19 +406,16 @@ struct RawRow {
 }
 
 impl RawRow {
-    /// Reads columns 0 to 5: scope, repository, environment, secured, version, blob.
-    fn read(row: &Row<'_>) -> Result<Self, StoreError> {
-        Ok(Self {
-            scope: row.get(0)?,
-            repository_id: row.get(1)?,
-            environment_id: row.get(2)?,
-            secured: row.get(3)?,
-            version: row.get(4)?,
-            blob: match row.get_ref(5)? {
-                rusqlite::types::ValueRef::Null => None,
-                other => Some(other.as_blob()?.to_vec()),
-            },
-        })
+    /// The row of a winner's metadata, with the value that was read for `version`.
+    fn from_meta(meta: &Meta, version: i64, blob: Vec<u8>) -> Self {
+        Self {
+            scope: meta.scope,
+            repository_id: meta.repository_id,
+            environment_id: meta.environment_id,
+            secured: meta.secured,
+            version,
+            blob: Some(blob),
+        }
     }
 
     fn decrypt(
@@ -399,6 +438,8 @@ impl RawRow {
             secured,
             version,
         )?;
+        #[cfg(any(test, feature = "test-util"))]
+        crate::probe::count_decryption();
         let plain = open_value(mk, &ctx, &blob)?;
         Ok(Variable {
             name,
@@ -586,17 +627,25 @@ impl Store {
         choice: SecuredChoice,
     ) -> Result<SetOutcome, StoreError> {
         self.with_unsealed(|mk, conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let outcome = write_in_tx(
-                &tx,
-                mk,
-                (ACTOR_CONTAINER, ""),
-                target,
-                name,
-                Some(value),
-                choice,
-            )?;
-            tx.commit()?;
+            let mode = if stored_variable_exists(conn, target, name)? {
+                Mode::Update
+            } else {
+                Mode::Create
+            };
+            let key = target.lifecycle_key(name);
+            let (outcome, ..) = self
+                .with_lifecycle(mk, conn, (ACTOR_CONTAINER, ""), &key, mode, None, |tx| {
+                    write_in_tx(
+                        tx,
+                        mk,
+                        (ACTOR_CONTAINER, ""),
+                        target,
+                        name,
+                        Some(value),
+                        choice,
+                    )
+                })
+                .map_err(AccessError::into_store)?;
             if outcome.newly_secured {
                 // The plain blobs it replaced must not stay in the write-ahead log.
                 checkpoint(conn);
@@ -627,22 +676,58 @@ impl Store {
         value: Option<&SecretValue>,
         choice: SecuredChoice,
     ) -> Result<SetOutcome, StoreError> {
+        self.put_variable_lifecycle_as(actor, target, name, value, choice, None)
+            .map(|(outcome, _)| outcome)
+            .map_err(AccessError::into_store)
+    }
+
+    /// [`Store::put_variable_as`] that also applies a lifecycle `change` (switch, expiry,
+    /// reminders) in the same transaction as the value (ADR 0024). Returns what the write did
+    /// and the lifecycle the variable has now.
+    ///
+    /// A new variable starts from the default lifecycle (enabled, no expiry) and any stale
+    /// lifecycle row of that name is removed, whether or not a `change` is given. Writing a
+    /// new value does not touch an existing variable's lifecycle unless `change` says so.
+    /// While the access data has failed its integrity check, creating a variable or changing
+    /// its lifecycle is refused; updating the value of an existing one still works.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_variable_as`] (inside [`AccessError::Store`]),
+    /// [`AccessError::AccessIntegrity`], and [`AccessError::Lifecycle`] if the change is not
+    /// valid (the message says what to choose). Nothing is written after an error.
+    pub fn put_variable_lifecycle_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        value: Option<&SecretValue>,
+        choice: SecuredChoice,
+        change: Option<&LifecycleChange>,
+    ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
-        self.with_unsealed(|mk, conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let resolved = if value.is_some() {
-                Some(ensure_target(&tx, &actor, &suffix, target)?)
-            } else {
-                find_target(&tx, target)?
+        self.with_unsealed_as(|mk, conn| {
+            let exists = match find_target(conn, target)? {
+                Some(resolved) => stored_variable_exists(conn, &resolved, name)?,
+                None => false,
             };
-            let resolved = resolved.ok_or(StoreError::VariableNotFound)?;
-            let outcome = write_in_tx(&tx, mk, (&actor, &suffix), &resolved, name, value, choice)?;
-            tx.commit()?;
+            let mode = if exists { Mode::Update } else { Mode::Create };
+            let key = target.lifecycle_key(name);
+            let (outcome, _, after) =
+                self.with_lifecycle(mk, conn, (&actor, &suffix), &key, mode, change, |tx| {
+                    let resolved = if value.is_some() {
+                        Some(ensure_target(tx, &actor, &suffix, target)?)
+                    } else {
+                        find_target(tx, target)?
+                    };
+                    let resolved = resolved.ok_or(StoreError::VariableNotFound)?;
+                    write_in_tx(tx, mk, (&actor, &suffix), &resolved, name, value, choice)
+                })?;
             if outcome.newly_secured {
                 checkpoint(conn);
             }
-            Ok(outcome)
+            Ok((outcome, after))
         })
     }
 
@@ -714,20 +799,34 @@ impl Store {
         })
     }
 
-    /// Deletes a variable and all its versions. Returns whether it existed.
+    /// Deletes a variable and all its versions, and its lifecycle row. Returns whether it
+    /// existed.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Sealed`] or [`StoreError::NotInitialized`] unless unsealed.
+    /// [`StoreError::Sealed`] or [`StoreError::NotInitialized`] unless unsealed, and
+    /// [`StoreError::AccessIntegrity`] while the access data has failed its integrity check.
     pub fn delete_variable(
         &self,
         target: &Target,
         name: &VariableName,
     ) -> Result<bool, StoreError> {
-        self.with_unsealed(|_, conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let deleted = delete_in_tx(&tx, (ACTOR_CONTAINER, ""), target, name)?;
-            tx.commit()?;
+        self.with_unsealed(|mk, conn| {
+            if !stored_variable_exists(conn, target, name)? {
+                return Ok(false);
+            }
+            let key = target.lifecycle_key(name);
+            let (deleted, ..) = self
+                .with_lifecycle(
+                    mk,
+                    conn,
+                    (ACTOR_CONTAINER, ""),
+                    &key,
+                    Mode::Delete,
+                    None,
+                    |tx| delete_in_tx(tx, (ACTOR_CONTAINER, ""), target, name),
+                )
+                .map_err(AccessError::into_store)?;
             if deleted {
                 // The deleted ciphertext must not stay in the write-ahead log.
                 checkpoint(conn);
@@ -751,13 +850,25 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
-        self.with_unsealed(|_, conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some(resolved) = find_target(&tx, target)? else {
+        self.with_unsealed(|mk, conn| {
+            let Some(resolved) = find_target(conn, target)? else {
                 return Ok(false);
             };
-            let deleted = delete_in_tx(&tx, (&actor, &suffix), &resolved, name)?;
-            tx.commit()?;
+            if !stored_variable_exists(conn, &resolved, name)? {
+                return Ok(false);
+            }
+            let key = target.lifecycle_key(name);
+            let (deleted, ..) = self
+                .with_lifecycle(
+                    mk,
+                    conn,
+                    (&actor, &suffix),
+                    &key,
+                    Mode::Delete,
+                    None,
+                    |tx| delete_in_tx(tx, (&actor, &suffix), &resolved, name),
+                )
+                .map_err(AccessError::into_store)?;
             if deleted {
                 checkpoint(conn);
             }
@@ -915,7 +1026,9 @@ impl Store {
         env: Option<&EnvironmentName>,
         name: &VariableName,
     ) -> Result<Option<Variable>, StoreError> {
-        self.with_unsealed(|mk, conn| resolve_in(mk, conn, repo, env, name, None, true))
+        self.with_unsealed(|mk, conn| {
+            resolve_in(mk, conn, repo, env, name, None, true, None, &mut Vec::new())
+        })
     }
 
     /// Resolves every variable visible from a repository and environment.
@@ -936,7 +1049,17 @@ impl Store {
         include_secured: bool,
     ) -> Result<Vec<Variable>, StoreError> {
         self.with_unsealed(|mk, conn| {
-            resolve_all_in(mk, conn, repo, env, include_secured, &[], true)
+            resolve_all_in(
+                mk,
+                conn,
+                repo,
+                env,
+                include_secured,
+                &[],
+                true,
+                None,
+                &mut Vec::new(),
+            )
         })
     }
 }
@@ -1040,12 +1163,13 @@ fn write_in_tx(
         params![version, ts, id],
     )?;
     let detail = set_detail(target, name, version, secured, created, newly_secured);
-    audit::record_as(
+    audit::record_subject_as(
         tx,
         actor,
         action::VARIABLE_SET,
         AuditOutcome::Success,
         &format!("{detail}{suffix}"),
+        &target.lifecycle_key(name).subject(),
     )?;
     Ok(SetOutcome {
         version,
@@ -1109,12 +1233,13 @@ fn delete_in_tx(
         ],
     )?;
     if deleted > 0 {
-        audit::record_as(
+        audit::record_subject_as(
             tx,
             actor,
             action::VARIABLE_DELETE,
             AuditOutcome::Success,
             &format!("{} {name}{suffix}", target.describe()),
+            &target.lifecycle_key(name).subject(),
         )?;
     }
     Ok(deleted > 0)
@@ -1175,8 +1300,44 @@ fn ensure_target(
     }))
 }
 
+/// Whether the variable `name` is stored at `target`.
+pub(crate) fn stored_variable_exists(
+    conn: &Connection,
+    target: &Target,
+    name: &VariableName,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT 1 FROM variables WHERE {IDENTITY}"),
+            params![
+                scope_tag(target.scope()),
+                target.repository_id().unwrap_or(0),
+                target.environment_id().unwrap_or(0),
+                name.as_str()
+            ],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Whether the variable `name` is stored at the target `spec` names.
+pub(crate) fn named_variable_exists(
+    conn: &Connection,
+    spec: &TargetName,
+    name: &VariableName,
+) -> Result<bool, StoreError> {
+    match find_target(conn, spec)? {
+        Some(target) => stored_variable_exists(conn, &target, name),
+        None => Ok(false),
+    }
+}
+
 /// The target `spec` names, or `None` if its repository or environment does not exist.
-fn find_target(conn: &Connection, spec: &TargetName) -> Result<Option<Target>, StoreError> {
+pub(crate) fn find_target(
+    conn: &Connection,
+    spec: &TargetName,
+) -> Result<Option<Target>, StoreError> {
     let (slug, env) = match spec {
         TargetName::Global => return Ok(Some(Target::Global)),
         TargetName::Repository(r) => (r, None),
@@ -1201,11 +1362,147 @@ fn find_target(conn: &Connection, spec: &TargetName) -> Result<Option<Target>, S
     }))
 }
 
+/// The lifecycle rows of the verified copy and the time they are judged at (ADR 0024). One
+/// per request, so the rows and the clock cannot disagree within it.
+pub(crate) struct Gate<'a> {
+    pub rows: &'a BTreeMap<LifecycleKey, LifecycleRow>,
+    pub now: i64,
+}
+
+/// A name the caller asked for and a lifecycle row withholds.
+pub(crate) struct Hit {
+    pub name: VariableName,
+    /// The scope whose lifecycle row withholds it.
+    pub scope: Scope,
+    pub withheld: Withheld,
+}
+
+impl Gate<'_> {
+    /// The lifecycle row of `name` at `scope` as seen from this context, if there is one. A
+    /// row counts whether or not a variable with that name exists there.
+    fn row_at(
+        &self,
+        scope: Scope,
+        repo: &RepositorySlug,
+        env: Option<&EnvironmentName>,
+        name: &str,
+    ) -> Option<Lifecycle> {
+        let names = Names::for_lookup(scope, repo, env);
+        let key = LifecycleKey {
+            scope: scope_tag(scope),
+            repository: names.repository,
+            environment: names.environment,
+            name: name.to_owned(),
+        };
+        self.rows.get(&key).map(LifecycleRow::lifecycle)
+    }
+}
+
+/// The metadata of one candidate definition, read without its value.
+struct Meta {
+    scope: i64,
+    repository_id: Option<i64>,
+    environment_id: Option<i64>,
+    secured: i64,
+    version: i64,
+    id: i64,
+    updated_at: i64,
+}
+
+impl Meta {
+    /// Reads columns 1 to 7 of the candidate query (column 0 is the name).
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            scope: row.get(1)?,
+            repository_id: row.get(2)?,
+            environment_id: row.get(3)?,
+            secured: row.get(4)?,
+            version: row.get(5)?,
+            id: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    }
+}
+
+/// The candidates of a context: every definition that could be seen from it, most specific
+/// scope first within a name. No value column is read.
+const CANDIDATES: &str = "SELECT v.name, v.scope, v.repository_id, v.environment_id, v.secured, \
+                                 v.current_version, v.id, v.updated_at \
+                          FROM variables v \
+                          WHERE ((v.scope = 1 AND ?3 = 1) \
+                             OR (v.scope = 2 AND v.repository_id = ?1) \
+                             OR (v.scope = 3 AND v.repository_id = ?1 AND v.environment_id = ?2))";
+
+/// How a name resolves in a context.
+enum Walked {
+    /// This scope's definition is served.
+    Winner(Scope),
+    /// A lifecycle row at this scope withholds the name, here and at every broader scope.
+    Masked(Scope, Withheld),
+    /// Nothing is defined, and nothing withholds it.
+    Missing,
+}
+
+/// Walks the scopes of a context from the most specific (environment, repository, then
+/// global if allowed). At each scope: a lifecycle row that withholds the name ends the walk
+/// as masked; otherwise a definition at that scope wins; otherwise on to the next scope. A
+/// withheld definition therefore hides the name at its own scope and every broader one, with
+/// no fallback (ADR 0024).
+fn walk(
+    gate: Option<&Gate<'_>>,
+    repo: &RepositorySlug,
+    env: Option<&EnvironmentName>,
+    include_global: bool,
+    name: &str,
+    defined: impl Fn(Scope) -> bool,
+) -> Walked {
+    for scope in [Scope::Environment, Scope::Repository, Scope::Global] {
+        match scope {
+            Scope::Environment if env.is_none() => continue,
+            Scope::Global if !include_global => continue,
+            _ => {}
+        }
+        if let Some(g) = gate
+            && let Some(why) = g
+                .row_at(scope, repo, env, name)
+                .and_then(|l| l.withheld(g.now))
+        {
+            return Walked::Masked(scope, why);
+        }
+        if defined(scope) {
+            return Walked::Winner(scope);
+        }
+    }
+    Walked::Missing
+}
+
+/// Reads the value of one version of variable `id`.
+fn read_blob(conn: &Connection, id: i64, version: i64) -> Result<Option<Vec<u8>>, StoreError> {
+    #[cfg(any(test, feature = "test-util"))]
+    crate::probe::count_value_read();
+    Ok(conn
+        .query_row(
+            "SELECT value_blob FROM variable_versions WHERE variable_id = ?1 AND version = ?2",
+            params![id, version],
+            |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()),
+        )
+        .optional()?)
+}
+
+fn has_scope(metas: &[Meta], scope: Scope) -> bool {
+    metas.iter().any(|m| m.scope == i64::from(scope_tag(scope)))
+}
+
 /// [`Store::resolve`] with the global scope optional and a choice of version.
 ///
 /// With `include_global` false, global definitions do not exist for this lookup: a name
 /// defined only globally looks the same as a missing one. `version` selects an older
 /// version of the winning definition; `None` if that version does not exist.
+///
+/// With a `gate`, the decision is made from the candidates' metadata and the lifecycle rows
+/// before any value is read: a withheld name returns `None` exactly as a missing one does,
+/// after the same single query, and is added to `hits` for the caller to audit.
+#[allow(clippy::too_many_arguments)] // one lookup; grouping the inputs would only rename them
 pub(crate) fn resolve_in(
     mk: &MasterKey,
     conn: &Connection,
@@ -1214,49 +1511,83 @@ pub(crate) fn resolve_in(
     name: &VariableName,
     version: Option<u32>,
     include_global: bool,
+    gate: Option<&Gate<'_>>,
+    hits: &mut Vec<Hit>,
 ) -> Result<Option<Variable>, StoreError> {
     let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
-    let found = conn
-        .query_row(
-            "SELECT v.scope, v.repository_id, v.environment_id, v.secured, \
-                    v.current_version, vv.value_blob, v.id \
-             FROM variables v LEFT JOIN variable_versions vv \
-               ON vv.variable_id = v.id AND vv.version = v.current_version \
-             WHERE v.name = ?1 AND ((v.scope = 1 AND ?4 = 1) \
-                OR (v.scope = 2 AND v.repository_id = ?2) \
-                OR (v.scope = 3 AND v.repository_id = ?2 AND v.environment_id = ?3)) \
-             ORDER BY v.scope DESC LIMIT 1",
-            params![name.as_str(), repo_id, env_id, i64::from(include_global)],
-            |r| Ok((RawRow::read(r), r.get::<_, i64>(6)?)),
-        )
-        .optional()?;
-    let Some((raw, variable_id)) = found else {
-        return Ok(None);
-    };
-    let mut raw = raw?;
-    if let Some(wanted) = version
-        && i64::from(wanted) != raw.version
-    {
-        let blob: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT value_blob FROM variable_versions WHERE variable_id = ?1 AND version = ?2",
-                params![variable_id, wanted],
-                |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()),
-            )
-            .optional()?;
-        let Some(blob) = blob else {
+    let mut stmt = conn.prepare_cached(&format!(
+        "{CANDIDATES} AND v.name = ?4 ORDER BY v.scope DESC"
+    ))?;
+    let metas = stmt
+        .query_map(
+            params![repo_id, env_id, i64::from(include_global), name.as_str()],
+            Meta::read,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let scope = match walk(gate, repo, env, include_global, name.as_str(), |s| {
+        has_scope(&metas, s)
+    }) {
+        Walked::Missing => return Ok(None),
+        Walked::Masked(scope, withheld) => {
+            hits.push(Hit {
+                name: name.clone(),
+                scope,
+                withheld,
+            });
             return Ok(None);
-        };
-        raw.blob = Some(blob);
-        raw.version = i64::from(wanted);
+        }
+        Walked::Winner(scope) => scope,
+    };
+    let meta = metas
+        .iter()
+        .find(|m| m.scope == i64::from(scope_tag(scope)))
+        .ok_or(StoreError::Integrity)?;
+    let (blob, version) = match version {
+        Some(wanted) if i64::from(wanted) != meta.version => {
+            match read_blob(conn, meta.id, i64::from(wanted))? {
+                Some(blob) => (blob, i64::from(wanted)),
+                None => return Ok(None),
+            }
+        }
+        // A missing current-version row is tampering: fail closed, no fallback.
+        _ => (
+            read_blob(conn, meta.id, meta.version)?.ok_or(StoreError::Integrity)?,
+            meta.version,
+        ),
+    };
+    let names = Names::for_lookup(scope_from_tag(meta.scope)?, repo, env);
+    RawRow::from_meta(meta, version, blob)
+        .decrypt(mk, &names, name.clone())
+        .map(Some)
+}
+
+/// The candidates of a context grouped by name, in byte order of the names.
+fn grouped_candidates(
+    conn: &Connection,
+    repo_id: Option<i64>,
+    env_id: Option<i64>,
+    include_global: bool,
+) -> Result<BTreeMap<String, Vec<Meta>>, StoreError> {
+    let mut stmt = conn.prepare_cached(&format!("{CANDIDATES} ORDER BY v.name, v.scope DESC"))?;
+    let mut rows = stmt.query(params![repo_id, env_id, i64::from(include_global)])?;
+    let mut groups: BTreeMap<String, Vec<Meta>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        groups
+            .entry(row.get(0)?)
+            .or_default()
+            .push(Meta::read(row)?);
     }
-    let names = Names::for_lookup(scope_from_tag(raw.scope)?, repo, env);
-    raw.decrypt(mk, &names, name.clone()).map(Some)
+    Ok(groups)
 }
 
 /// [`Store::resolve_all`] with the global scope optional and an optional filter on names
 /// (empty means all). The filter only narrows what is returned: it never changes which
 /// definition wins.
+///
+/// With a `gate`, withheld names are left out as missing ones are, decided from metadata
+/// before any value is read. The names in `only` that are withheld are added to `hits`; with
+/// no filter, nothing specific was asked for and `hits` stays empty.
+#[allow(clippy::too_many_arguments)] // as `resolve_in`
 pub(crate) fn resolve_all_in(
     mk: &MasterKey,
     conn: &Connection,
@@ -1265,75 +1596,95 @@ pub(crate) fn resolve_all_in(
     include_secured: bool,
     only: &[VariableName],
     include_global: bool,
+    gate: Option<&Gate<'_>>,
+    hits: &mut Vec<Hit>,
 ) -> Result<Vec<Variable>, StoreError> {
     let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
-    let mut stmt = conn.prepare(
-        "SELECT v.scope, v.repository_id, v.environment_id, v.secured, \
-                v.current_version, vv.value_blob, v.name \
-         FROM variables v LEFT JOIN variable_versions vv \
-           ON vv.variable_id = v.id AND vv.version = v.current_version \
-         WHERE (v.scope = 1 AND ?3 = 1) \
-            OR (v.scope = 2 AND v.repository_id = ?1) \
-            OR (v.scope = 3 AND v.repository_id = ?1 AND v.environment_id = ?2) \
-         ORDER BY v.name, v.scope DESC",
-    )?;
-    let mut rows = stmt.query(params![repo_id, env_id, i64::from(include_global)])?;
+    let groups = grouped_candidates(conn, repo_id, env_id, include_global)?;
+    // Every stored name must be valid, whether or not it is asked for.
+    for raw_name in groups.keys() {
+        parse_name(raw_name)?;
+    }
+    let wanted: Vec<String> = if only.is_empty() {
+        groups.keys().cloned().collect()
+    } else {
+        let mut names: Vec<String> = only.iter().map(|n| n.as_str().to_owned()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    };
     let mut out = Vec::new();
-    let mut last: Option<String> = None;
-    while let Some(row) = rows.next()? {
-        let raw_name: String = row.get(6)?;
-        if last.as_deref() == Some(raw_name.as_str()) {
-            continue; // a less specific definition of a name already decided
-        }
+    for raw_name in wanted {
         let name = parse_name(&raw_name)?;
-        last = Some(raw_name);
-        if !include_secured && flag(row.get(3)?)? {
+        let metas = groups.get(&raw_name).map_or(&[][..], Vec::as_slice);
+        let scope = match walk(gate, repo, env, include_global, &raw_name, |s| {
+            has_scope(metas, s)
+        }) {
+            Walked::Missing => continue,
+            Walked::Masked(scope, withheld) => {
+                if !only.is_empty() {
+                    hits.push(Hit {
+                        name,
+                        scope,
+                        withheld,
+                    });
+                }
+                continue;
+            }
+            Walked::Winner(scope) => scope,
+        };
+        let meta = metas
+            .iter()
+            .find(|m| m.scope == i64::from(scope_tag(scope)))
+            .ok_or(StoreError::Integrity)?;
+        if !include_secured && flag(meta.secured)? {
             continue; // hidden winner: no fallback
         }
-        if !only.is_empty() && !only.contains(&name) {
-            continue;
-        }
-        let raw = RawRow::read(row)?;
-        let names = Names::for_lookup(scope_from_tag(raw.scope)?, repo, env);
-        out.push(raw.decrypt(mk, &names, name)?);
+        let blob = read_blob(conn, meta.id, meta.version)?.ok_or(StoreError::Integrity)?;
+        let names = Names::for_lookup(scope_from_tag(meta.scope)?, repo, env);
+        out.push(RawRow::from_meta(meta, meta.version, blob).decrypt(mk, &names, name)?);
     }
     Ok(out)
 }
 
 /// The names, scopes and versions of what [`resolve_all_in`] would find, secured ones
-/// included. No value is read or decrypted.
+/// included, each with the expiry of the winning definition's lifecycle row (a served
+/// variable may have one). No value is read or decrypted.
 pub(crate) fn resolve_info_in(
     conn: &Connection,
     repo: &RepositorySlug,
     env: Option<&EnvironmentName>,
     include_global: bool,
-) -> Result<Vec<VariableInfo>, StoreError> {
+    gate: Option<&Gate<'_>>,
+) -> Result<Vec<(VariableInfo, Option<i64>)>, StoreError> {
     let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
-    let mut stmt = conn.prepare(
-        "SELECT v.scope, v.secured, v.current_version, v.updated_at, v.name \
-         FROM variables v \
-         WHERE (v.scope = 1 AND ?3 = 1) \
-            OR (v.scope = 2 AND v.repository_id = ?1) \
-            OR (v.scope = 3 AND v.repository_id = ?1 AND v.environment_id = ?2) \
-         ORDER BY v.name, v.scope DESC",
-    )?;
-    let mut rows = stmt.query(params![repo_id, env_id, i64::from(include_global)])?;
+    let groups = grouped_candidates(conn, repo_id, env_id, include_global)?;
     let mut out = Vec::new();
-    let mut last: Option<String> = None;
-    while let Some(row) = rows.next()? {
-        let raw_name: String = row.get(4)?;
-        if last.as_deref() == Some(raw_name.as_str()) {
-            continue;
-        }
-        let name = parse_name(&raw_name)?;
-        last = Some(raw_name);
-        out.push(VariableInfo {
-            name,
-            secured: flag(row.get(1)?)?,
-            scope: scope_from_tag(row.get(0)?)?,
-            current_version: version_from(row.get(2)?)?,
-            updated_at: row.get(3)?,
-        });
+    for (raw_name, metas) in &groups {
+        let name = parse_name(raw_name)?;
+        let scope = match walk(gate, repo, env, include_global, raw_name, |s| {
+            has_scope(metas, s)
+        }) {
+            Walked::Winner(scope) => scope,
+            Walked::Missing | Walked::Masked(..) => continue,
+        };
+        let meta = metas
+            .iter()
+            .find(|m| m.scope == i64::from(scope_tag(scope)))
+            .ok_or(StoreError::Integrity)?;
+        let expires_at = gate
+            .and_then(|g| g.row_at(scope, repo, env, raw_name))
+            .and_then(|l| l.expires_at);
+        out.push((
+            VariableInfo {
+                name,
+                secured: flag(meta.secured)?,
+                scope: scope_from_tag(meta.scope)?,
+                current_version: version_from(meta.version)?,
+                updated_at: meta.updated_at,
+            },
+            expires_at,
+        ));
     }
     Ok(out)
 }

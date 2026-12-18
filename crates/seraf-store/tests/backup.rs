@@ -458,7 +458,7 @@ fn restore_into_an_empty_directory_round_trips() {
     let target = private_dir();
     let db = target.path().join("seraf.db");
     let summary = restore_bytes(&bytes, &db).unwrap();
-    assert_eq!(summary.schema_version, 5);
+    assert_eq!(summary.schema_version, 6);
     assert_eq!(summary.generation, Some(live_generation));
     assert_eq!(summary.counts.variables, 2);
     assert_eq!(summary.recovery_key, Some(live.recovery.id()));
@@ -475,6 +475,47 @@ fn restore_into_an_empty_directory_round_trips() {
     );
     let events = restored.audit_events(3).unwrap();
     assert_eq!(events[0].action, "store.restore");
+}
+
+#[test]
+fn a_backup_round_trip_keeps_the_lifecycle_rows() {
+    use seraf_store::{ExpirySpec, LifecycleChange};
+    let live = live();
+    let change = LifecycleChange {
+        enabled: Some(false),
+        expiry: ExpirySpec::Days(30),
+        ..LifecycleChange::default()
+    };
+    let target = seraf_store::TargetName::Global;
+    live.store
+        .set_variable_lifecycle_as(
+            &seraf_auth::audit::Actor::Container,
+            &target,
+            &name("LOG_LEVEL"),
+            &change,
+        )
+        .unwrap();
+    let before = live.store.list_variable_lifecycles().unwrap();
+    assert_eq!(before.len(), 1);
+    let bytes = backup_bytes(&live);
+    let live_generation = generation(&live.store);
+
+    let dir = private_dir();
+    let db = dir.path().join("seraf.db");
+    let summary = restore_bytes(&bytes, &db).unwrap();
+    assert!(summary.access_review_required);
+    let restored = open_copy(&db);
+    // The rows came across, but the review is forced before anything is served.
+    let AccessStatus::Failed(report) = restored.access_status() else {
+        panic!("the access data must be failed after a restore");
+    };
+    assert!(report.restored);
+    let verified = restored.verify_access().unwrap();
+    restored
+        .accept_access(live_generation, &verified.fingerprint())
+        .unwrap();
+    assert_eq!(restored.list_variable_lifecycles().unwrap(), before);
+    assert!(restored.verify_access().unwrap().is_ok());
 }
 
 #[test]
@@ -646,7 +687,7 @@ fn restore_refuses_bad_inputs_without_leaving_files() {
         assert_refused_cleanly(&newer),
         StoreError::BackupTooNew {
             found: 99,
-            supported: 5
+            supported: 6
         }
     ));
     // Another application id.
@@ -817,7 +858,7 @@ fn old_schema_versions_restore_without_migration_and_migrate_on_open() {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(migrated, 5, "v{version}");
+        assert_eq!(migrated, 6, "v{version}");
     }
 }
 

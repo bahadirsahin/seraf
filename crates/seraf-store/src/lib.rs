@@ -15,7 +15,10 @@ mod db;
 mod error;
 mod kdf;
 mod keystore;
+mod lifecycle;
 mod passphrase;
+#[cfg(any(test, feature = "test-util"))]
+pub mod probe;
 mod recovery;
 mod rekey;
 mod restore;
@@ -36,6 +39,10 @@ pub use auth::AuthStore;
 pub use backup::{BackupSummary, StoreCounts, clean_stale_backups};
 pub use error::StoreError;
 pub use kdf::KdfParams;
+pub use lifecycle::{
+    EXPIRY_PRESET_DAYS, ExpirySpec, Lifecycle, LifecycleChange, LifecycleEntry, LifecycleError,
+    LifecycleOutcome, MAX_EXPIRY_SECS, REMINDER_DAYS, Reminders, Withheld,
+};
 pub use passphrase::{Passphrase, PassphraseError};
 pub use recovery::{RecoveryKey, RecoveryKeyError, RecoveryKeyId, RecoveryKeyText};
 #[cfg(any(test, feature = "test-util"))]
