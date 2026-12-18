@@ -7,9 +7,13 @@
 //!
 //! Two files change, in this order: `ca.pem`, then `credentials.pem`. The bundle is
 //! replaced by the one in the server's answer (not added to), provided it still holds a
-//! CA that was trusted until now, so that this server can still be verified. A crash between the two
-//! leaves the old credentials, which a CA of the new bundle still verifies, so the
-//! machine keeps working and the next run renews again.
+//! CA that was trusted until now, so that this server can still be verified. A crash
+//! between the two leaves the old credentials. Normally `ca.pem` is still the old
+//! bundle and everything works as before. In a renewal after a CA rollover has been
+//! activated (ADR 0023), `ca.pem` is already the new bundle, [B], while `credentials.pem`
+//! still holds a certificate signed by the old CA, A. That still works: the server keeps A
+//! in its roots until no certificate it signed is accepted any more, and the server's own
+//! certificate comes from B, which `ca.pem` holds. The next run renews again.
 
 use seraf_pki::ClientKey;
 

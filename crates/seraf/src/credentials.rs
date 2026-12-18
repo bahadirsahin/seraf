@@ -294,6 +294,25 @@ pub(crate) mod testing {
         }
     }
 
+    /// A certificate from `ca` for `key`, issued at `issued_at`, as PEM.
+    pub(crate) fn issue_for(ca: &Ca, key: &ClientKey, issued_at: u64) -> String {
+        let csr = VerifiedCsr::from_der(&key.csr_der().unwrap()).unwrap();
+        let name = IdentityName::new("runner-1").unwrap();
+        let issued = ca
+            .issue_client(
+                &ClientCertRequest {
+                    csr: &csr,
+                    identity: IdentityId::generate().unwrap(),
+                    kind: IdentityKind::Runner,
+                    name: &name,
+                    not_after_cap: None,
+                },
+                at(issued_at),
+            )
+            .unwrap();
+        certificates_to_pem(&[issued.der])
+    }
+
     /// A new CA whose certificate is valid from `secs`.
     pub(crate) fn new_ca(secs: u64) -> Ca {
         Ca::generate(at(secs)).unwrap()
@@ -340,6 +359,35 @@ mod tests {
         assert!(format!("{c:?}").contains("REDACTED"));
         // The warning threshold: under a third of 30 days left.
         assert!(c.renewal_due(at(now_secs() + 21 * 86_400)));
+    }
+
+    // ADR 0023: a crash between writing `ca.pem` and `credentials.pem` in a phase-2
+    // renewal leaves `ca.pem` = [B] with a certificate signed by A. Both files still load:
+    // the client does not check its own certificate against `ca.pem`, and the server
+    // still has A in its roots, so the machine keeps working.
+    #[test]
+    fn a_new_bundle_with_a_certificate_of_the_old_ca_still_loads() {
+        let now = now_secs();
+        let ca_a = new_ca(now);
+        let ca_b = new_ca(now);
+        let issued = issue(ca_a, now);
+        let tmp = tempfile::tempdir().unwrap();
+        write_dir(tmp.path(), "localhost:8443", &issued);
+        // ca.pem was written first: it holds only B.
+        std::fs::write(
+            tmp.path().join("ca.pem"),
+            seraf_pki::certificates_to_pem(&[ca_b.certificate().der().clone()]),
+        )
+        .unwrap();
+        let c = load(tmp.path(), at(now)).unwrap();
+        assert!(c.identity.id == issued.id);
+        let bundle = load_ca_bundle(tmp.path()).unwrap();
+        assert!(bundle.certificates.len() == 1);
+        assert!(bundle.certificates[0].pin() == ca_b.certificate().pin());
+        assert!(bundle.certificates[0].pin() != issued.ca.certificate().pin());
+        // And the client TLS config builds from them, as `Prepared::load` does.
+        let (chain, key) = c.into_tls();
+        assert!(crate::tls::client_config(bundle.roots, Some((chain, key))).is_ok());
     }
 
     // Test 61: C4 and C5.

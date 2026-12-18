@@ -588,7 +588,7 @@ pub fn pin_mismatch(pin: &str) -> Failure {
     Failure::new(
         exit::ERROR,
         format!(
-            "the server's CA does not match --ca-pin {}: stop and compare the pin with the one `serafd token create` printed; if they match, something between this machine and the server is intercepting the connection",
+            "the server's CA does not match --ca-pin {}: stop and compare the pin with the one `serafd token create` printed; if they differ, the CA may have been rotated after this pin was given: ask the operator for the current pin (`serafd ca show`); if they match, something between this machine and the server is intercepting the connection",
             echo(pin)
         ),
     )
@@ -1238,6 +1238,27 @@ mod tests {
             ));
         }
         all
+    }
+
+    // ADR 0023: after a rotation, an old pin no longer matches. The text says so and
+    // names the command that shows the current pin.
+    #[test]
+    fn a_pin_mismatch_names_a_rotation_and_where_to_get_the_pin() {
+        let pin = format!("sha256:{}", "0".repeat(64));
+        let m = pin_mismatch(&pin).message;
+        assert!(m.contains("the CA may have been rotated after this pin was given"));
+        assert!(m.contains("ask the operator for the current pin (`serafd ca show`)"));
+        // The interception warning stays for the case where the pins match.
+        assert!(m.contains("if they match, something between this machine and the server"));
+        assert!(!m.contains('\n'));
+    }
+
+    // ADR 0023: C11 tells a machine whose CA was replaced to enroll again.
+    #[test]
+    fn an_untrusted_server_says_to_enroll_again_after_a_replace() {
+        let m = untrusted_server("ci:8443", &path("/c/ca.pem"), &path("/c/client.toml")).message;
+        assert!(m.contains("is not signed by a CA in /c/ca.pem"));
+        assert!(m.contains("if the server's CA was replaced, enroll again"));
     }
 
     // Test 67.

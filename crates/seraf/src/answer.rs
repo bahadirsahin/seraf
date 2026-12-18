@@ -104,7 +104,7 @@ mod tests {
     use seraf_pki::{ClientKey, certificates_from_pem};
 
     use super::*;
-    use crate::credentials::testing::{at, issue, new_ca, now_secs};
+    use crate::credentials::testing::{at, issue, issue_for, new_ca, now_secs};
 
     // L3: a renewal whose bundle holds none of the CAs trusted so far is refused.
     #[test]
@@ -137,5 +137,118 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.message.contains("the server's answer was refused"));
+    }
+
+    /// An answer for `key` with `cert_pem`'s certificate and the bundle `cas`.
+    fn answer_for(cert_pem: &str, cas: &[&CaCertificate]) -> IssuedCertificate {
+        let cert = certificates_from_pem(cert_pem.as_bytes())
+            .unwrap()
+            .remove(0);
+        IssuedCertificate {
+            certificate: cert.as_ref().to_vec(),
+            ca_certificates: cas.iter().map(|c| c.der().as_ref().to_vec()).collect(),
+            not_after: 0,
+        }
+    }
+
+    // ADR 0023: the bundle sequence of a planned rollover, [A], [A, B], [B], is accepted
+    // across renewals. Each renewal is anchored on what `ca.pem` held before it.
+    #[test]
+    fn the_bundles_of_a_rollover_are_accepted_across_renewals() {
+        let now = now_secs();
+        let ca_a = new_ca(now);
+        let ca_b = new_ca(now);
+        let (a, b) = (ca_a.certificate().clone(), ca_b.certificate().clone());
+        let later = at(now + 60);
+
+        // Phase 0 to 1: a certificate from A, bundle [A, B]; ca.pem was [A].
+        let key = ClientKey::generate().unwrap();
+        let first = issue_for(&ca_a, &key, now);
+        let ok = check(
+            "renew",
+            &answer_for(&first, &[&a, &b]),
+            &key,
+            Anchor::OneOf(std::slice::from_ref(&a)),
+            later,
+        )
+        .unwrap();
+        let bundle = certificates_from_pem(ok.ca_pem.as_bytes()).unwrap();
+        assert!(bundle.len() == 2, "ca.pem becomes [A, B]");
+
+        // Phase 2: a certificate from B, bundle [B]; ca.pem was [A, B].
+        let key = ClientKey::generate().unwrap();
+        let second = issue_for(&ca_b, &key, now);
+        let before = [a.clone(), b.clone()];
+        let ok = check(
+            "renew",
+            &answer_for(&second, &[&b]),
+            &key,
+            Anchor::OneOf(&before),
+            later,
+        )
+        .unwrap();
+        let bundle = certificates_from_pem(ok.ca_pem.as_bytes()).unwrap();
+        assert!(bundle.len() == 1, "ca.pem becomes [B]: A is dropped");
+        assert!(bundle[0].as_ref() == b.der().as_ref());
+
+        // Phase 3: a renewal with [B] while ca.pem is [B].
+        let key = ClientKey::generate().unwrap();
+        let third = issue_for(&ca_b, &key, now);
+        assert!(
+            check(
+                "renew",
+                &answer_for(&third, &[&b]),
+                &key,
+                Anchor::OneOf(std::slice::from_ref(&b)),
+                later,
+            )
+            .is_ok()
+        );
+    }
+
+    // ADR 0023: a bundle with no CA that was trusted is refused, even if the certificate
+    // verifies against it (a runner that missed [A, B] cannot jump from [A] to [B]).
+    #[test]
+    fn a_bundle_without_a_trusted_ca_is_refused() {
+        let now = now_secs();
+        let ca_a = new_ca(now);
+        let ca_b = new_ca(now);
+        let (a, b) = (ca_a.certificate().clone(), ca_b.certificate().clone());
+        let key = ClientKey::generate().unwrap();
+        let cert = issue_for(&ca_b, &key, now);
+        let err = check(
+            "renew",
+            &answer_for(&cert, &[&b]),
+            &key,
+            Anchor::OneOf(std::slice::from_ref(&a)),
+            at(now + 60),
+        )
+        .err()
+        .unwrap();
+        assert!(err.message.contains("the server's answer was refused"));
+    }
+
+    // ADR 0023: a bundle that keeps a trusted CA but does not verify the certificate is
+    // refused too.
+    #[test]
+    fn a_certificate_that_the_bundle_does_not_verify_is_refused() {
+        let now = now_secs();
+        let ca_a = new_ca(now);
+        let ca_b = new_ca(now);
+        let (a, b) = (ca_a.certificate().clone(), ca_b.certificate().clone());
+        let key = ClientKey::generate().unwrap();
+        // Signed by A, but the bundle holds only B, which was trusted before as well.
+        let cert = issue_for(&ca_a, &key, now);
+        let before = [a, b.clone()];
+        assert!(
+            check(
+                "renew",
+                &answer_for(&cert, &[&b]),
+                &key,
+                Anchor::OneOf(&before),
+                at(now + 60),
+            )
+            .is_err()
+        );
     }
 }
