@@ -68,7 +68,7 @@ pub struct RoleMergeReport {
     /// Whether the whole conversion failed and rolled back (for example, a full disk). It runs
     /// again at the next unseal; until then the accounts it would convert cannot sign in.
     pub transaction_failed: bool,
-    /// Whether an enabled admin exists. Only meaningful when something was converted.
+    /// Whether an enabled admin exists who can sign in (not disabled, not still `pending_setup`). Only meaningful when something was converted.
     pub admin_left: bool,
 }
 
@@ -247,7 +247,8 @@ pub(crate) fn merge_roles(
         }
     }
     report.admin_left = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM operator_users WHERE role = 'admin' AND disabled = 0)",
+        "SELECT EXISTS (SELECT 1 FROM operator_users \
+         WHERE role = 'admin' AND disabled = 0 AND state != 'pending_setup')",
         [],
         |r| r.get(0),
     )?;
@@ -602,6 +603,21 @@ mod tests {
         assert!(!report.admin_left);
         assert!(w.signs_in(3, &cy.0, cy.1.as_deref()));
         assert_eq!(w.merge_rows().len(), 1);
+    }
+
+    #[test]
+    fn an_admin_who_has_not_finished_setup_does_not_count_as_left() {
+        let w = World::new();
+        let mut admin = Seed::new(1, "ann", "admin");
+        admin.state = "pending_setup";
+        admin.epoch = 0;
+        w.seed(&admin);
+        w.seed(&Seed::waiting(3, "cy", "viewer"));
+        w.reseal();
+        w.unseal();
+        let report = w.store.take_role_merge_report().unwrap();
+        assert_eq!(report.converted.len(), 1);
+        assert!(!report.admin_left);
     }
 
     #[test]

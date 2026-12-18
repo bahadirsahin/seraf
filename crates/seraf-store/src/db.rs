@@ -142,6 +142,16 @@ pub(crate) fn validate_foreign(conn: &Connection) -> Result<usize, StoreError> {
     Ok(n)
 }
 
+/// One row of `PRAGMA foreign_key_check`: table, rowid (none for `WITHOUT ROWID`), parent, fkid.
+type Violation = (String, Option<i64>, String, i64);
+
+/// The set of rows that currently break a foreign key.
+fn violations(conn: &Connection) -> Result<std::collections::BTreeSet<Violation>, StoreError> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Applies all pending migrations in one transaction.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     migrate_with(conn, MIGRATIONS)
@@ -155,7 +165,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
 /// The pragma cannot change inside a transaction, so it is set around it
 /// and restored afterwards, on every path. Because enforcement is off, the
 /// migrations are checked instead: if they add rows that break a foreign key,
-/// they are rolled back. Violations that were there before do not block.
+/// they are rolled back. The violations are compared as sets: one that was there
+/// before does not block, but any that was not there before does, even if the migration also
+/// fixed another.
 pub(crate) fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
     let foreign_keys: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
@@ -189,7 +201,7 @@ fn migrate_unchecked(conn: &mut Connection, migrations: &[&str]) -> Result<(), S
         });
     }
     let violations_before = if applied < migrations.len() {
-        Some(validate_foreign(&tx)?)
+        Some(violations(&tx)?)
     } else {
         None
     };
@@ -199,7 +211,7 @@ fn migrate_unchecked(conn: &mut Connection, migrations: &[&str]) -> Result<(), S
         tx.pragma_update(None, "user_version", new_version)?;
     }
     if let Some(before) = violations_before
-        && validate_foreign(&tx)? > before
+        && !violations(&tx)?.is_subset(&before)
     {
         // Dropping `tx` rolls everything back.
         let to = i64::try_from(migrations.len()).map_err(|_| StoreError::NotASerafDatabase)?;
@@ -463,6 +475,38 @@ mod tests {
         assert_eq!(user_version(&conn), 2);
         // The original setting (off) is restored too.
         assert!(!foreign_keys_on(&conn));
+    }
+
+    #[test]
+    fn a_migration_that_swaps_one_violation_for_another_is_refused() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, &[PARENT_AND_CHILD]).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch("INSERT INTO child (id, parent_id) VALUES (13, 99);")
+            .unwrap();
+        let err = migrate_with(
+            &mut conn,
+            &[
+                PARENT_AND_CHILD,
+                "DELETE FROM child WHERE id = 13;
+                 INSERT INTO child (id, parent_id) VALUES (14, 98);",
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::MigrationBrokeForeignKeys { from: 1, to: 2 }
+        ));
+        assert_eq!(user_version(&conn), 1);
+        assert_eq!(
+            violations(&conn).unwrap().len(),
+            1,
+            "the original violation is back"
+        );
+        let old: i64 = conn
+            .query_row("SELECT count(*) FROM child WHERE id = 13", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old, 1);
     }
 
     #[test]
