@@ -19,6 +19,7 @@ pub struct UserBar {
     pub active: &'static str,
     pub audit: bool,
     pub runners: bool,
+    pub settings: bool,
 }
 
 /// A message with an optional command to run.
@@ -475,4 +476,63 @@ pub struct ErrorPage {
     pub heading: &'static str,
     pub notice: Option<Notice>,
     pub link: Option<Link>,
+}
+
+/// A banner above the Settings page: the outcome of the last action.
+pub struct Flash {
+    pub ok: bool,
+    pub title: String,
+    pub body: String,
+}
+
+/// The "Last delivery failed" banner.
+pub struct FailedBanner {
+    /// `YYYY-MM-DD HH:MM`, UTC.
+    pub time: String,
+    /// `HTTP 503`, or the fixed reason code.
+    pub why: String,
+}
+
+pub struct LastDelivery {
+    pub delivered: bool,
+    pub time: String,
+    pub http: Option<String>,
+    /// Only when there is no HTTP status.
+    pub reason: Option<String>,
+    /// `2026-12-18 09:01 UTC (attempt 2 of 6)`.
+    pub next: Option<String>,
+}
+
+pub struct DeliveryView {
+    pub time: String,
+    pub event: String,
+    pub delivered: bool,
+    pub http: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "settings.html")]
+pub struct SettingsPage {
+    pub failed: Option<FailedBanner>,
+    pub flash: Option<Flash>,
+    pub errors: Errors,
+    /// The saved URL as shown: the origin, the path hidden. `None`: no webhook.
+    pub saved_url: Option<String>,
+    pub enabled: bool,
+    pub internal_allowed: bool,
+    pub configured: bool,
+    pub key_id: String,
+    pub last: Option<LastDelivery>,
+    pub recent: Vec<DeliveryView>,
+}
+
+/// The answer to the POST that made or rotated the signing secret: the only place it is shown.
+#[derive(Template)]
+#[template(path = "webhook_secret_shown.html")]
+pub struct WebhookSecretShown {
+    pub secret: zeroize::Zeroizing<String>,
+    pub key_id: String,
+    pub rotated: bool,
+    /// The first save made the webhook, but the switch could not be set: it is on.
+    pub switch_failed: bool,
 }

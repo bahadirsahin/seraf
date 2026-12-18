@@ -13,6 +13,8 @@
 //! - `/advance?secs=N` moves it forward.
 //! - `/user?name=ada&role=admin` makes a user with a temporary password and returns it.
 //! - `/store?status=sealed|uninitialized|unsealed` changes what the store reports.
+//! - `/webhook?state=none|ok|failed` sets the Settings page: no webhook, a working one, or one
+//!   whose last delivery failed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -33,7 +35,8 @@ use seraf_auth::{AuthConfig, Authenticator, Role, Username};
 use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
 use seraf_web::UiActor;
 use seraf_web::{
-    AppState, ExpiryChoice, LifecycleEdit, MemoryRunners, MemoryVariables, PeerInfo,
+    AppState, DeliveryRow, ExpiryChoice, LifecycleEdit, MemoryRunners, MemorySettings,
+    MemoryVariables, NextAttempt, PeerInfo,
     RepositoryEntry, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, SecuredChoice, StoreStatus,
     TargetRef, VariableStore, router,
 };
@@ -46,6 +49,7 @@ struct Control {
     auth: Arc<Authenticator>,
     clock: Arc<ManualClock>,
     vars: Arc<MemoryVariables>,
+    settings: Arc<MemorySettings>,
 }
 
 fn seed(vars: &MemoryVariables) {
@@ -279,6 +283,50 @@ async fn store(State(c): State<Control>, Query(q): Query<HashMap<String, String>
     StatusCode::NO_CONTENT
 }
 
+/// The Settings page's three states. Times are relative to `T0`, like the rest.
+async fn webhook(State(c): State<Control>, Query(q): Query<HashMap<String, String>>) -> StatusCode {
+    let delivery = |hours_ago: i64, event: &str, subject: &str, ok: bool| DeliveryRow {
+        at: T0 - hours_ago * 3600,
+        event: event.to_owned(),
+        subject: subject.to_owned(),
+        delivered: ok,
+        http_status: Some(if ok { 200 } else { 503 }),
+        reason: (!ok).then(|| "http-status".to_owned()),
+    };
+    let reminder = |ok| delivery(1, "variable.expiring", "API_BASE_URL, 7 days", ok);
+    let test = delivery(24, "webhook.test", "", false);
+    let expired = delivery(72, "variable.expired", "SIGNING_KEY, expired", true);
+    match q.get("state").map(String::as_str) {
+        Some("none") => {
+            c.settings.reset();
+        }
+        Some("ok") => {
+            c.settings
+                .set_webhook("https://hooks.example.com/seraf", true, false, "3f9a2c1e");
+            c.settings.set_deliveries(
+                Some(reminder(true)),
+                None,
+                vec![reminder(true), test, expired],
+            );
+        }
+        Some("failed") => {
+            c.settings
+                .set_webhook("https://hooks.example.com/seraf", true, false, "3f9a2c1e");
+            c.settings.set_deliveries(
+                Some(reminder(false)),
+                Some(NextAttempt {
+                    at: T0 + 60,
+                    attempt: Some(2),
+                    max_attempts: 6,
+                }),
+                vec![reminder(false), test, expired],
+            );
+        }
+        _ => return StatusCode::BAD_REQUEST,
+    }
+    StatusCode::NO_CONTENT
+}
+
 fn port_arg(n: usize) -> u16 {
     std::env::args()
         .nth(n)
@@ -311,10 +359,12 @@ async fn main() {
     seed(&vars);
     let runners = Arc::new(MemoryRunners::new());
     seed_runners(&runners);
+    let settings = Arc::new(MemorySettings::new());
     let state = AppState {
         auth: auth.clone(),
         vars: vars.clone(),
         runners,
+        settings: settings.clone(),
         audit: audit.clone(),
         audit_reader: audit,
         clock: clock.clone(),
@@ -325,7 +375,13 @@ async fn main() {
         .route("/advance", post(advance))
         .route("/user", post(user))
         .route("/store", post(store))
-        .with_state(Control { auth, clock, vars });
+        .route("/webhook", post(webhook))
+        .with_state(Control {
+            auth,
+            clock,
+            vars,
+            settings,
+        });
     let local = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
     let app_l = tokio::net::TcpListener::bind(local(app_port))
         .await

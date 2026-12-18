@@ -16,16 +16,19 @@ pub enum Permission {
     RunnersRead,
     /// Change runners.
     RunnersWrite,
+    /// See and change the webhook settings (ADR 0024). Admin only.
+    Settings,
 }
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::VariablesRead,
         Self::VariablesWrite,
         Self::AuditRead,
         Self::RunnersRead,
         Self::RunnersWrite,
+        Self::Settings,
     ];
 }
 
@@ -37,6 +40,7 @@ pub const fn allows(role: Role, perm: Permission) -> bool {
         Permission::VariablesWrite
         | Permission::AuditRead
         | Permission::RunnersRead
-        | Permission::RunnersWrite => matches!(role, Role::Admin),
+        | Permission::RunnersWrite
+        | Permission::Settings => matches!(role, Role::Admin),
     }
 }

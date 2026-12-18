@@ -43,6 +43,12 @@ async function submitBad(page: Page, form: string) {
   await page.waitForSelector('.error-summary');
 }
 
+/** The Settings page in one of the fixture's webhook states: none, ok or failed. */
+const settingsAs = (state: 'none' | 'ok' | 'failed') => async (page: Page) => {
+  await control(`/webhook?state=${state}`);
+  await as('admin', '/settings')(page);
+};
+
 const wrongLogin = (path: string, extra: Record<string, string>) => async (page: Page) => {
   await tick(1000); // earlier failures are forgotten
   await page.goto(path);
@@ -262,6 +268,37 @@ export const screens: Screen[] = [
     },
   },
   { id: 'runner-revoke-confirm', prepare: as('admin', '/runners/revoke?name=legacy-box') },
+
+  // Settings: the expiry webhook. The fixture is told which state to show (/webhook).
+  { id: 'settings', prepare: settingsAs('ok') },
+  { id: 'settings-failed', prepare: settingsAs('failed') },
+  {
+    id: 'settings-secret-first',
+    prepare: async (p) => {
+      await settingsAs('none')(p);
+      await p.fill('#u', 'https://hooks.example.com/seraf');
+      await p.locator('form[action="/settings/webhook"] button[type=submit]').click();
+      await p.waitForSelector('code.token');
+    },
+  },
+  {
+    id: 'settings-secret-shown',
+    prepare: async (p) => {
+      await settingsAs('ok')(p);
+      await p.locator('form[action="/settings/webhook/rotate"] button[type=submit]').click();
+      await p.waitForSelector('code.token');
+    },
+  },
+  {
+    id: 'settings-error',
+    errors: true,
+    prepare: async (p) => {
+      await settingsAs('ok')(p);
+      await p.fill('#u', 'http://hooks.example.com/seraf');
+      await submitBad(p, 'form[action="/settings/webhook"]');
+    },
+  },
+  { id: 'settings-forbidden', prepare: as('user', '/settings') },
   { id: 'forbidden', prepare: as('user', '/audit') },
   { id: 'not-found', prepare: as('admin', '/no-such-page') },
 ];

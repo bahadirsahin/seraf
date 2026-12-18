@@ -119,6 +119,26 @@ th.act{text-align:right;padding-right:var(--space-0)}
 .confirm h1{font-size:var(--text-20);line-height:var(--leading-20)}
 .gap{margin-top:var(--space-32)}
 
+/* state badges: every one carries its text, never colour alone */
+.badge{display:inline-block;font-size:var(--text-13);line-height:var(--leading-13);font-weight:var(--weight-semibold);padding:var(--space-0) var(--space-8);border:var(--border-width) solid var(--muted);border-radius:var(--radius-sm);color:var(--text);white-space:nowrap}
+.badge.bad{border-color:var(--danger);background:var(--danger-bg);color:var(--danger)}
+
+/* on/off switch built on a checkbox, with visible On/Off text */
+.switch{display:flex;gap:var(--space-12);align-items:flex-start;margin-bottom:var(--space-24)}
+.switch input{-webkit-appearance:none;appearance:none;flex:none;position:relative;width:var(--switch-width);height:var(--switch-height);margin:var(--space-0);border:var(--border-width) solid var(--muted);border-radius:var(--radius-pill);background:var(--subtle);cursor:pointer}
+.switch input::before{content:"";position:absolute;top:var(--border-width-thick);left:var(--border-width-thick);width:var(--switch-knob);height:var(--switch-knob);border-radius:50%;background:var(--muted)}
+.switch input:checked{background:var(--text);border-color:var(--text)}
+.switch input:checked::before{left:calc(var(--switch-width) - var(--switch-knob) - var(--space-4))}
+.switch label{margin:var(--space-0);font-size:var(--text-15);line-height:var(--leading-15)}
+.switch .sw-state{margin-left:var(--space-8);font-weight:400;color:var(--muted)}
+.switch input:checked ~ div .sw-off,.switch input:not(:checked) ~ div .sw-on{display:none}
+
+/* detail list */
+.detail{display:grid;grid-template-columns:var(--detail-label) 1fr;gap:var(--space-12) var(--space-24);margin:var(--space-0) var(--space-0) var(--space-32)}
+.detail dt{color:var(--muted);font-size:var(--text-13);line-height:var(--leading-15);font-weight:var(--weight-semibold)}
+.detail dd{margin:var(--space-0);min-width:var(--space-0);overflow-wrap:anywhere}
+.section{margin-top:var(--space-32)}
+
 /* htmx indicators (htmx is configured not to inject its own style element) */
 .htmx-indicator{opacity:0}
 .htmx-request .htmx-indicator,.htmx-request.htmx-indicator{opacity:1}
@@ -282,6 +302,13 @@ td.act .btn.danger{border-color:var(--danger)}
 #runners td.act .btn+.btn{margin-left:var(--space-0)}
 td.num{font-size:var(--text-14)}
 td.title.num{font-size:var(--text-16)}
+td.event{order:-1;font-size:var(--text-18);line-height:var(--leading-15);font-weight:var(--weight-semibold);margin-bottom:var(--space-12)}
+.detail{grid-template-columns:var(--label-width) 1fr;gap:var(--space-8) var(--space-12)}
+.detail dt{font-size:var(--text-14)}
+.switch{min-height:var(--tap-min);align-items:center}
+.switch label{font-size:var(--text-16)}
+.switch .hint{margin-top:var(--space-4)}
+.badge{white-space:normal}
 
 /* pager */
 .pager{flex-direction:column;align-items:flex-start;gap:var(--space-8);font-size:var(--text-16)}

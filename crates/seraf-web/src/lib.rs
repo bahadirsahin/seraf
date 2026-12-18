@@ -24,6 +24,8 @@ mod runners;
 #[cfg(feature = "ui")]
 mod server;
 #[cfg(feature = "ui")]
+mod settings;
+#[cfg(feature = "ui")]
 mod state;
 #[cfg(feature = "ui")]
 mod time;
@@ -46,6 +48,13 @@ pub use runners::{
 };
 #[cfg(feature = "ui")]
 pub use server::{ServeLimits, router, serve, serve_with};
+#[cfg(feature = "ui")]
+pub use settings::{
+    DeliveryRow, IssuedSecret, NextAttempt, RECENT_SHOWN, Saved, SettingsError, SettingsStore,
+    SettingsView, TestResult, UrlProblem, WebhookConfig,
+};
+#[cfg(feature = "test-util")]
+pub use settings::{FAKE_ROTATED_SECRET, FAKE_SECRET, MemorySettings};
 #[cfg(feature = "ui")]
 pub use state::AppState;
 #[cfg(feature = "test-util")]

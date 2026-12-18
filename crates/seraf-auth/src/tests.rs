@@ -2211,6 +2211,7 @@ fn every_role_and_permission_pair_matches_the_adr() {
         (AuditRead, [false, true]),
         (RunnersRead, [false, true]),
         (RunnersWrite, [false, true]),
+        (Settings, [false, true]),
     ];
     for (perm, [user, admin]) in table {
         assert_eq!(allows(User, perm), user, "{perm:?} user");

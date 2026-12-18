@@ -7,6 +7,7 @@ use seraf_auth::clock::Clock;
 use seraf_auth::store::{AuditReader, AuditSink};
 
 use crate::runners::RunnerStore;
+use crate::settings::SettingsStore;
 use crate::vars::VariableStore;
 
 /// Everything the handlers need. Cheap to clone.
@@ -18,6 +19,8 @@ pub struct AppState {
     pub vars: Arc<dyn VariableStore>,
     /// Runner and personal identities (read-only).
     pub runners: Arc<dyn RunnerStore>,
+    /// The webhook settings (admin only).
+    pub settings: Arc<dyn SettingsStore>,
     /// Where the UI writes its own audit records (denials).
     pub audit: Arc<dyn AuditSink>,
     /// The audit log for the admin page.
