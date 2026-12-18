@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, TransactionBehavior, params};
-use seraf_core::{EnvironmentName, RepositorySlug, Scope, VariableName, format_utc};
+use seraf_core::{EnvironmentName, RepositorySlug, Scope, VariableName};
 
 use crate::access::AccessError;
 use crate::audit::{self, AuditOutcome, action};
@@ -205,25 +205,27 @@ impl NoticePlan {
     }
 }
 
-/// The text `variable.reminder` and `variable.expired` entries carry for a notice.
+/// The text `variable.reminder` and `variable.expired` entries carry for a notice: exactly
+/// `days=<N> expires=<unix> outcome=<sent|past|missed|disabled> webhook=<none|pending>`
+/// (the grammar of `AuditDetail`; the admin UI parses it). `days` is 0 for the expired notice,
+/// and `webhook` is `none` unless the notice was sent to a webhook that is still to deliver.
 fn audit_detail(notice: &Notice) -> String {
-    let expires = format!("expires={} UTC", format_utc(notice.expires_at));
-    let what = if notice.is_expiry() {
-        expires
-    } else {
-        format!("days={}; {expires}", notice.days)
-    };
-    match notice.state {
-        NoticeState::Sent => format!(
-            "{what}; webhook={}",
+    let days = if notice.is_expiry() { 0 } else { notice.days };
+    let (outcome, webhook) = match notice.state {
+        NoticeState::Sent => (
+            "sent",
             if notice.delivery == Delivery::Pending {
                 "pending"
             } else {
                 "none"
-            }
+            },
         ),
-        NoticeState::Skipped(reason) => format!("{what}; skipped reason={}", reason.as_str()),
-    }
+        NoticeState::Skipped(reason) => (reason.as_str(), "none"),
+    };
+    format!(
+        "days={days} expires={} outcome={outcome} webhook={webhook}",
+        notice.expires_at
+    )
 }
 
 fn target_name(

@@ -124,18 +124,21 @@ fn each_preset_is_due_at_its_exact_second_and_recorded_once() {
     let subject = "variable:global:::API_KEY";
     for entry in &entries {
         assert_eq!(entry.subject.as_deref(), Some(subject));
-        assert!(entry.detail.contains("webhook=none"), "{entry:?}");
+        assert!(
+            entry.detail.ends_with("outcome=sent webhook=none"),
+            "{entry:?}"
+        );
     }
     // Newest first: the expiry, then the reminders from 1 day up to 30.
     assert_eq!(entries[0].action, "variable.expired");
     assert!(
-        entries[0].detail.starts_with("expires="),
+        entries[0].detail.starts_with("days=0 expires="),
         "{:?}",
         entries[0]
     );
     assert_eq!(entries[1].action, "variable.reminder");
-    assert!(entries[1].detail.starts_with("days=1; expires="));
-    assert!(entries[5].detail.starts_with("days=30; expires="));
+    assert!(entries[1].detail.starts_with("days=1 expires="));
+    assert!(entries[5].detail.starts_with("days=30 expires="));
 }
 
 #[test]
@@ -253,7 +256,7 @@ fn after_a_gap_only_the_newest_due_reminder_is_sent() {
     assert_eq!(
         entries
             .iter()
-            .filter(|e| e.detail.contains("skipped reason=missed"))
+            .filter(|e| e.detail.contains("outcome=missed"))
             .count(),
         3
     );
@@ -313,7 +316,7 @@ fn a_reminder_already_past_when_the_expiry_was_set_is_skipped_as_past_at_once() 
     assert!(
         entries
             .iter()
-            .all(|e| e.detail.ends_with("skipped reason=past")),
+            .all(|e| e.detail.ends_with("outcome=past webhook=none")),
         "{entries:?}"
     );
     // The planner has nothing more to say about them, and the next reminder is sent.
@@ -419,7 +422,7 @@ fn disabled_variables_are_skipped_but_the_expiry_notice_is_recorded() {
     let entry = system_entries(&store).remove(0);
     assert_eq!(entry.action, "variable.expired");
     assert!(
-        entry.detail.ends_with("skipped reason=disabled"),
+        entry.detail.ends_with("outcome=disabled webhook=none"),
         "{}",
         entry.detail
     );
@@ -524,7 +527,7 @@ fn a_newer_sent_notice_ends_the_retries_of_an_older_pending_one() {
     assert!(
         system_entries(&store)[0]
             .detail
-            .ends_with("webhook=pending"),
+            .ends_with("outcome=sent webhook=pending"),
         "{}",
         system_entries(&store)[0].detail
     );
@@ -618,4 +621,62 @@ fn a_clock_more_than_five_minutes_behind_the_audit_log_is_warned_about_at_unseal
     store.seal();
     store.unseal(&common::pass()).unwrap();
     assert_eq!(store.clock_warning(), None);
+}
+
+/// The pairs of a detail under the rules of `AuditDetail`: an optional leading word, then
+/// `key=value` pairs, at most four.
+fn assert_pairs_valid(detail: &str) {
+    let pairs: Vec<(&str, &str)> = detail
+        .split(' ')
+        .filter(|t| t.contains('='))
+        .map(|t| t.split_once('=').unwrap())
+        .collect();
+    assert!(detail.split(' ').filter(|t| !t.contains('=')).count() <= 1);
+    seraf_store::AuditDetail::new(pairs).unwrap();
+}
+
+#[test]
+fn reminder_and_expired_entries_have_the_fixed_machine_readable_text() {
+    let store = unsealed();
+    let e = variable(&store, "A", 40 * DAY, &[14, 1], true);
+    // Past, set time: the 30-day reminder is already due for a short expiry.
+    let short = variable(&store, "S", 20 * DAY, &[30], true);
+    // Missed and sent: at e - 1 day the 14-day one is missed, the 1-day one is sent.
+    store.plan_notices(e - DAY, true).unwrap();
+    store.plan_notices(e, false).unwrap();
+    // Disabled.
+    let d = variable(&store, "D", 10 * DAY, &[], false);
+    store.plan_notices(d, false).unwrap();
+
+    let entries = system_entries(&store);
+    let text = |action: &str, subject: &str| -> Vec<String> {
+        entries
+            .iter()
+            .rev()
+            .filter(|x| x.action == action && x.subject.as_deref() == Some(subject))
+            .map(|x| x.detail.clone())
+            .collect()
+    };
+    assert_eq!(
+        text("variable.reminder", "variable:global:::S"),
+        vec![format!("days=30 expires={short} outcome=past webhook=none")]
+    );
+    assert_eq!(
+        text("variable.reminder", "variable:global:::A"),
+        vec![
+            format!("days=14 expires={e} outcome=missed webhook=none"),
+            format!("days=1 expires={e} outcome=sent webhook=pending"),
+        ]
+    );
+    assert_eq!(
+        text("variable.expired", "variable:global:::A"),
+        vec![format!("days=0 expires={e} outcome=sent webhook=none")]
+    );
+    assert_eq!(
+        text("variable.expired", "variable:global:::D"),
+        vec![format!("days=0 expires={d} outcome=disabled webhook=none")]
+    );
+    for x in &entries {
+        assert_pairs_valid(&x.detail);
+    }
 }
