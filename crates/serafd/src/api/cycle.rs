@@ -127,14 +127,18 @@ fn still_valid(store: &Store, changes: &watch::Receiver<Signal>, session: u64) -
 }
 
 /// Whether the stored CAs are still the ones this cycle was built from. A store that
-/// cannot be read counts as changed: the next round looks at it again.
+/// cannot be read (sealed, or the access data failed its check) is not a change of the
+/// CAs: the seal and access paths close the port, on their own signal, and a request in
+/// flight must be answered by them (Sealed), not cut by this check on a refresh tick.
+/// Any other error fails closed: the cycle ends and the port is rebuilt from the store.
 async fn cas_unchanged(store: &Arc<Store>, epoch: &pki::CaEpoch, now: i64) -> bool {
     let store = Arc::clone(store);
     let seen = epoch.clone();
-    matches!(
-        tokio::task::spawn_blocking(move || pki::epoch(&store, now)).await,
-        Ok(Ok(now)) if now == seen
-    )
+    match tokio::task::spawn_blocking(move || pki::epoch(&store, now)).await {
+        Ok(Ok(current)) => current == seen,
+        Ok(Err(AccessError::Sealed | AccessError::AccessIntegrity)) => true,
+        Ok(Err(_)) | Err(_) => false,
+    }
 }
 
 /// Checks the store and builds everything the open port needs.
