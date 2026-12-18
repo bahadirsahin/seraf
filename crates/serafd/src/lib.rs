@@ -52,18 +52,13 @@ fn scope_value_message(e: &clap::error::Error) -> Option<String> {
     };
     let arg = text(ContextKind::InvalidArg)?;
     let value = text(ContextKind::InvalidValue)?;
-    // The value is shown only when it is a valid `owner/name` pair: anything else may be
-    // a secret typed into the wrong place, so only the rule is printed.
+    // A value is never shown: it may be a secret typed into the wrong place, and a
+    // secret can look like `owner/name` (one `/` between two slug-like parts).
     if arg.starts_with("--repo ") {
-        let owner_and_name = value.split_once('/').filter(|(owner, name)| {
-            seraf_core::RepositorySlug::new(*owner).is_ok()
-                && seraf_core::RepositorySlug::new(*name).is_ok()
-        });
-        Some(match owner_and_name {
-            Some((_, name)) => format!(
-                "serafd: `{value}` is not a repository name: use the name without the owner, e.g. `--repo {name}` (seraf strips the owner from GITHUB_REPOSITORY)"
-            ),
-            None => "serafd: the value of --repo is not a repository name (not shown): use 1 to 128 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, and no `/` (the name without the owner, e.g. `--repo web-app`)".to_owned(),
+        Some(if value.contains('/') {
+            "serafd: the value of --repo contains `/` (not shown): use the repository name without the owner, the part after `/`, e.g. `--repo web-app` for `acme/web-app` (seraf strips the owner from GITHUB_REPOSITORY)".to_owned()
+        } else {
+            "serafd: the value of --repo is not a repository name (not shown): use 1 to 128 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, and no `/` (the name without the owner, e.g. `--repo web-app`)".to_owned()
         })
     } else if arg.starts_with("--env ") {
         Some(

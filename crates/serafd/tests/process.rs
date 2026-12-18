@@ -117,9 +117,10 @@ fn an_owner_in_repo_gets_a_specific_message_with_the_name_to_use() {
         assert!(out.stdout.is_empty(), "{args:?}");
         let err = text(&out.stderr);
         assert!(
-            err.contains("`owner/web-app` is not a repository name")
-                && err.contains("`--repo web-app`")
-                && err.contains("GITHUB_REPOSITORY"),
+            err.contains("--repo contains `/` (not shown)")
+                && err.contains("the part after `/`")
+                && err.contains("GITHUB_REPOSITORY")
+                && !err.contains("owner/web-app"),
             "{args:?}: {err}"
         );
         assert!(!err.contains("rotate it"), "{err}");
@@ -1174,5 +1175,22 @@ fn a_bad_server_name_or_listen_address_is_a_usage_error() {
     ] {
         let out = run(args);
         assert_eq!(out.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn a_secret_shaped_like_owner_and_name_in_repo_is_never_shown() {
+    let secret = "wJalrXUtnFEMIK7MDENG/bPxRfiCYEXAMPLEKEY";
+    for args in [
+        vec!["var", "set", "--repo", secret, "KEY"],
+        vec!["var", "ls", "--repo", secret],
+        vec!["rule", "add", "--repo", secret, "id"],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains("(not shown)"), "{args:?}: {err}");
+        assert!(!err.contains("wJalrXUtnFEMIK7MDENG"), "{args:?}");
+        assert!(!err.contains("bPxRfiCYEXAMPLEKEY"), "{args:?}");
     }
 }
