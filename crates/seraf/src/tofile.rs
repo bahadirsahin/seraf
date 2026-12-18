@@ -1330,6 +1330,10 @@ mod tests {
             Real.readlink(path)
         }
 
+        #[allow(
+            clippy::useless_conversion,
+            reason = "mode bits are u16 on macOS and u32 on Linux"
+        )]
         fn set_mode(&self, file: &OwnedFd, mode: Mode) -> Result<(), Errno> {
             match self.mode {
                 Some(bits) => fchmod(file, Mode::from_bits_truncate(bits.try_into().unwrap())),
