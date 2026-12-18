@@ -349,6 +349,16 @@ docker exec serafd /serafd var enable --repo myapp --env production DB_PASSWORD
 
 **What runners see.** A disabled or expired variable is "not found": the same status, the same message and the same work as for a name that does not exist. It is also left out of name lists. A runner cannot tell the three apart. The name is hidden at its own scope and at every broader one (a disabled `S3_BUCKET` in `production` does not fall back to the repository or global `S3_BUCKET`). The audit log keeps the real reason as `variable.withheld`, written for names a runner asked for by name.
 
+**Scope masking.** "Mask" here means scope masking, not hiding values in logs. A disabled or expired definition hides broader definitions of the same name, and there is no fallback. Example: `TOKEN` is defined globally and also for repository `myapp`.
+
+```sh
+docker exec serafd /serafd var disable --repo myapp TOKEN
+```
+
+Now a runner that reads `myapp` gets "not found" for `TOKEN`. It does not get the global `TOKEN`. Other repositories still get the global one. To serve a value again, enable the variable (`var enable`) or set a new expiry. Deleting the disabled variable's row from the database does not unmask the name either. A fallback would be unsafe: when a production variable expires, jobs could silently get a value meant for another place.
+
+Seraf cannot promise that a secured value is masked in a runner's job logs. A secured variable is write-only on the server, but once a job has the value, what the job prints is outside Seraf's control.
+
 **Reading the list.** `var ls` has two more columns, STATE and EXPIRES (UTC):
 
 ```sh
@@ -380,7 +390,14 @@ variables: 3 expiring within 30 days, 1 expired, 1 disabled
 
 If the system clock jumped, `status` also prints a `clock:` line that says by how many seconds and tells you to check time synchronisation on the host. The check compares the clock with a monotonic timer every minute and warns when they differ by more than 2 minutes. After an unseal, a clock more than 5 minutes behind the newest audit entry gives the same kind of warning. The line stays until the next unseal. serafd does not correct the clock: after a jump back, expired values can be served again, and after a jump forward, values are withheld early.
 
-**The runner side.** `seraf ls --expiring` is not available yet: `crates/seraf` has no expiry column or option. Use `var ls --expiring` on the server.
+**The runner side.** `seraf ls` has an `EXPIRES (UTC)` column (`-` means no expiry) and, with `--json`, the key `expires_at` (Unix seconds or `null`). `seraf ls --expiring` shows only the variables the machine can read that expire within a window, soonest first:
+
+```sh
+seraf ls --expiring                # expiring within 30 days
+seraf ls --expiring --within 14    # expiring within 14 days
+```
+
+`--within` needs `--expiring`, takes 1 to 365 days and defaults to 30. (`serafd var ls --within` takes 1 to 3650.) The list holds only variables the server still serves, so none of them has expired, and a disabled variable is not in it. If the server is too old to send expiry dates, `seraf ls --expiring` exits 5 and says to upgrade serafd or run `serafd var ls --expiring` in the container. Runners see no reminders and no `enabled` state; operators get those from the commands above.
 
 ### The expiry webhook (ADR 0024)
 

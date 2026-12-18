@@ -461,6 +461,25 @@ Order: A1, then A2 and A4 with A3, then A5. D1 follows A1. D2 follows A5.
 
 - 2026-12-18: `serafd webhook set -` reads the URL from standard input, and `serafd webhook set` with no URL on a terminal asks for it without echo; without a terminal it refuses and names `-`. This is the recommended form, because a URL given as an argument lands in the shell history and the process list. The argument form is kept.
 
+### 2026-12-18
+
+Where the shipped code differs from the text above. The code is the reference.
+
+- **`var ls` filters.** `serafd var ls` has the options `--expiring [--within DAYS]`, `--expired` and `--disabled` (at most one of them), and no `--state`. `--within` takes 1 to 3650 days (default 30); `seraf ls --within` takes 1 to 365.
+- **Scope is given as options.** Commands take `--global`, or `--repo REPO [--env ENV]`, not a positional `SCOPE`. `var ls` without one lists everything. `--env` needs `--repo`.
+- **`var set` has no `--enabled`.** Only `--disabled` exists. Switching a variable on is `var enable`.
+- **`serafd status` has no webhook line.** It has the `variables:` line and the clock line only. The webhook state is in `serafd webhook show` and in Settings.
+- **`--quiet`.** `webhook set` and `webhook rotate-secret` take `--quiet`, which leaves the advice text out of standard error.
+- **More always-blocked addresses.** The metadata address `168.63.129.16` is blocked too, even with allow internal targets.
+- **`http://` is narrower.** It is allowed only with allow internal targets and only to internal addresses. `http://` to a public address is refused.
+- **Reason codes in the audit use `_`.** The sender's codes (`blocked-address`, `http-status`) are written with underscores in `webhook.delivery` rows (`blocked_address`, `http_status`). The codes are `blocked_address`, `dns_failed`, `connect_failed`, `timeout`, `tls_failed`, `bad_response`, `http_status`, `redirect`, `url_invalid` and `internal`, or `none`. `webhook.delivery` is `result=<delivered|failed> attempts=<N> http=<code|none> reason=<code|none>`.
+- **Audit details.** Only `variable.enable`, `variable.disable`, `variable.reminder`, `variable.expired` and `webhook.delivery` have fixed, machine-readable details (see the table above); tools may parse those. The others below are text for people and may change:
+  - `variable.expiry`: `<old> -> <new>`, each as `enabled|disabled, expires <UTC time>|never, reminders <list> days before|none` (ASCII `->`).
+  - `variable.withheld`: `reason=disabled` or `reason=expired expired_at=<UTC time> UTC`.
+  - `webhook.set`: `url=<scheme, host, port>; internal targets allowed|not allowed`, plus `; secret created, key id <id>` for a first secret.
+  - `webhook.rotate`: `key id <old> replaced by <new>`.
+  - `webhook.test`: the outcome, then `; reason=<code>; http=<code>` when there is one.
+
 ## Amendments to other ADRs
 
 ADRs 0015, 0016, 0019, 0020, 0022 and 0025 each get a short dated amendment line pointing here.
