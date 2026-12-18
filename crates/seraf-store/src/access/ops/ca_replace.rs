@@ -193,6 +193,7 @@ impl Store {
                 .collect::<Vec<_>>()
                 .join(", ");
             Ok(Done {
+                suffix: String::new(),
                 value: CaReplaceOutcome {
                     generation: generation_before + 1,
                     old_ca_ids: old_ids,
@@ -292,6 +293,7 @@ mod tests {
                 store.change(mk, conn, T0, |data| {
                     edit(data);
                     Ok(Done {
+                        suffix: String::new(),
                         value: (),
                         actor: CONTAINER.to_owned(),
                         action: action::CA_CREATE,

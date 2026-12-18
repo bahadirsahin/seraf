@@ -31,7 +31,7 @@ pub use access::{
     RuleChange, RuleInfo, StoredTokenRecord, Table, TokenKey, TokenRefusal, TokenVerifier,
     ca_certificate_fingerprint,
 };
-pub use audit::{AuditEvent, AuditOutcome};
+pub use audit::{Acting, AuditDetail, AuditDetailError, AuditEvent, AuditOutcome};
 pub use auth::AuthStore;
 pub use backup::{BackupSummary, StoreCounts, clean_stale_backups};
 pub use error::StoreError;

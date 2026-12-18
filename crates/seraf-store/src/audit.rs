@@ -6,6 +6,7 @@
 //! keys or values. The table is unencrypted metadata.
 
 use rusqlite::{Connection, params};
+use seraf_auth::audit::Actor;
 
 use crate::error::StoreError;
 use crate::keystore::now;
@@ -171,4 +172,118 @@ pub(crate) fn recent(conn: &Connection, limit: u32) -> Result<Vec<AuditEvent>, S
         });
     }
     Ok(events)
+}
+
+/// Why an [`AuditDetail`] was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuditDetailError {
+    /// More than [`AuditDetail::MAX_PAIRS`] pairs.
+    #[error("too many audit detail pairs")]
+    TooManyPairs,
+    /// A key that is not 1 to 32 characters of `a-z` and `_`.
+    #[error("invalid audit detail key")]
+    InvalidKey,
+    /// A value that is empty, longer than 128 bytes, or has a character other than
+    /// printable ASCII without space and `=`.
+    #[error("invalid audit detail value")]
+    InvalidValue,
+}
+
+/// Extra `key=value` pairs the caller adds to the detail of the audit rows a write makes,
+/// e.g. which session of a user made the change. They follow the store's own detail,
+/// each after a space.
+///
+/// Never put a secret, token or password in it: the audit log is readable by admins and
+/// copied into backups.
+///
+/// Keys are 1 to 32 characters of `a-z` and `_`; values are 1 to 128 bytes of printable
+/// ASCII without space and `=`; at most [`AuditDetail::MAX_PAIRS`] pairs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditDetail {
+    /// The text to append, with a leading space before each pair.
+    text: String,
+    pairs: usize,
+}
+
+impl AuditDetail {
+    /// The most pairs one detail may hold.
+    pub const MAX_PAIRS: usize = 4;
+    /// The longest key, in bytes.
+    pub const MAX_KEY_BYTES: usize = 32;
+    /// The longest value, in bytes.
+    pub const MAX_VALUE_BYTES: usize = 128;
+
+    /// Builds a detail from `pairs`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditDetailError`] for a bad key or value or too many pairs.
+    pub fn new<'a>(
+        pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, AuditDetailError> {
+        let mut out = Self::default();
+        for (key, value) in pairs {
+            if out.pairs == Self::MAX_PAIRS {
+                return Err(AuditDetailError::TooManyPairs);
+            }
+            if key.is_empty()
+                || key.len() > Self::MAX_KEY_BYTES
+                || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            {
+                return Err(AuditDetailError::InvalidKey);
+            }
+            if value.is_empty()
+                || value.len() > Self::MAX_VALUE_BYTES
+                || !value.bytes().all(|b| b.is_ascii_graphic() && b != b'=')
+            {
+                return Err(AuditDetailError::InvalidValue);
+            }
+            out.text.push(' ');
+            out.text.push_str(key);
+            out.text.push('=');
+            out.text.push_str(value);
+            out.pairs += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// Who makes a change, for the actor-aware writes (`*_as`): an [`Actor`] and optionally an
+/// [`AuditDetail`]. A bare `&Actor` converts into it with no detail.
+#[derive(Clone, Debug)]
+pub struct Acting<'a> {
+    actor: &'a Actor,
+    detail: Option<AuditDetail>,
+}
+
+impl<'a> Acting<'a> {
+    /// `actor`, with `detail` appended to the detail of every audit row the write makes.
+    #[must_use]
+    pub const fn with_detail(actor: &'a Actor, detail: AuditDetail) -> Self {
+        Self {
+            actor,
+            detail: Some(detail),
+        }
+    }
+
+    /// The actor as written to the audit row.
+    pub(crate) fn actor_text(&self) -> String {
+        self.actor.to_string()
+    }
+
+    /// The text to append to a detail: empty, or ` key=value` pairs.
+    pub(crate) fn suffix(&self) -> String {
+        self.detail
+            .as_ref()
+            .map_or_else(String::new, |d| d.text.clone())
+    }
+}
+
+impl<'a> From<&'a Actor> for Acting<'a> {
+    fn from(actor: &'a Actor) -> Self {
+        Self {
+            actor,
+            detail: None,
+        }
+    }
 }
