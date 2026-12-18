@@ -906,6 +906,33 @@ fn result_text(attempt: &Attempt) -> String {
     text
 }
 
+/// A reason code as the audit grammar wants it: `a-z` and `_` only. The sender's codes use
+/// `-` (`http-status`), which becomes `_`; anything else unexpected becomes `other`.
+fn audit_reason(code: &str) -> String {
+    let text = code.replace('-', "_");
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        "other".to_owned()
+    } else {
+        text
+    }
+}
+
+/// The text of a `webhook.delivery` entry: exactly
+/// `result=<delivered|failed> attempts=<N> http=<code|none> reason=<code|none>`
+/// (the grammar of `AuditDetail`; the admin UI parses it).
+fn delivery_detail(given_up: bool, attempts: u32, attempt: &Attempt) -> String {
+    format!(
+        "result={} attempts={attempts} http={} reason={}",
+        if given_up { "failed" } else { "delivered" },
+        attempt
+            .http_status
+            .map_or_else(|| "none".to_owned(), |s| s.to_string()),
+        attempt
+            .error
+            .map_or_else(|| "none".to_owned(), audit_reason),
+    )
+}
+
 impl Store {
     /// The notices that wait for delivery and are due at `now`, oldest first, at most
     /// `limit`. A notice is offered only if the verified lifecycle still has the same expiry
@@ -1037,17 +1064,7 @@ impl Store {
                 .map_err(StoreError::from)?;
             if changed == 1 && state != "pending" {
                 let given_up = state == "failed";
-                let detail = if given_up {
-                    format!(
-                        "given up after {attempts} attempts; {}",
-                        result_text(attempt)
-                    )
-                } else {
-                    format!(
-                        "delivered after {attempts} attempt(s); {}",
-                        result_text(attempt)
-                    )
-                };
+                let detail = delivery_detail(given_up, attempts, attempt);
                 audit::record_full(
                     &tx,
                     now,
@@ -1277,6 +1294,68 @@ mod tests {
         let debug = format!("{secret:?}");
         assert!(!debug.contains("whsec_"), "{debug}");
         assert!(debug.contains(secret.key_id()));
+    }
+
+    #[test]
+    fn delivery_entries_have_the_fixed_machine_readable_text() {
+        let delivered = Attempt {
+            outcome: AttemptOutcome::Delivered,
+            http_status: Some(204),
+            error: None,
+            retry_at: None,
+        };
+        assert_eq!(
+            delivery_detail(false, 1, &delivered),
+            "result=delivered attempts=1 http=204 reason=none"
+        );
+        // Every code the sender can give (`Reason::code` in serafd), with and without a status.
+        let codes = [
+            ("blocked-address", "blocked_address"),
+            ("dns-failed", "dns_failed"),
+            ("connect-failed", "connect_failed"),
+            ("timeout", "timeout"),
+            ("tls-failed", "tls_failed"),
+            ("bad-response", "bad_response"),
+            ("http-status", "http_status"),
+            ("redirect", "redirect"),
+            ("url-invalid", "url_invalid"),
+            ("internal", "internal"),
+        ];
+        for (code, text) in codes {
+            let failed = Attempt {
+                outcome: AttemptOutcome::Failed,
+                http_status: Some(500),
+                error: Some(code),
+                retry_at: None,
+            };
+            let detail = delivery_detail(true, 6, &failed);
+            assert_eq!(
+                detail,
+                format!("result=failed attempts=6 http=500 reason={text}")
+            );
+            let none = delivery_detail(
+                true,
+                6,
+                &Attempt {
+                    http_status: None,
+                    ..failed
+                },
+            );
+            assert_eq!(
+                none,
+                format!("result=failed attempts=6 http=none reason={text}")
+            );
+            // Four pairs, valid under the rules of `AuditDetail`.
+            let pairs: Vec<(&str, &str)> = none
+                .split(' ')
+                .map(|p| p.split_once('=').unwrap())
+                .collect();
+            assert_eq!(pairs.len(), 4);
+            crate::AuditDetail::new(pairs).unwrap();
+        }
+        // A code that is not `a-z` and `-` never reaches the log as it is.
+        assert_eq!(audit_reason("Bad Code"), "other");
+        assert_eq!(audit_reason(""), "other");
     }
 
     #[test]

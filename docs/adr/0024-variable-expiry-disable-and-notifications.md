@@ -357,15 +357,15 @@ New actor `system`, for the scheduler. New column `audit_log.subject`, `variable
 
 | Action | Actor | Recorded when |
 |---|---|---|
-| `variable.enable`, `variable.disable` | admin or `container` | the switch changes (with the generation) |
+| `variable.enable`, `variable.disable` | admin or `container` | the switch changes: `enabled expires=<unix\|none>` or `disabled expires=<unix\|none>`, the expiry in force after the change (then the generation) |
 | `variable.expiry` | admin or `container` | expiry or reminders change: old → new |
 | `variable.withheld` | `identity:NAME` | a runner asked for a withheld name (deferred, throttled; `denied`) |
-| `variable.reminder` | `system` | a reminder is due: days, expiry, `webhook=pending\|none`, or `skipped reason=…` |
-| `variable.expired` | `system` | the first tick after the expiry |
+| `variable.reminder` | `system` | a reminder is due: `days=<N> expires=<unix> outcome=<sent\|past\|missed\|disabled> webhook=<none\|pending>` |
+| `variable.expired` | `system` | the first tick after the expiry: the same text with `days=0` |
 | `webhook.set`, `webhook.enable`, `webhook.disable`, `webhook.clear` | admin or `container` | configuration changes: the scheme, host and port only, never the path or query |
 | `webhook.rotate` | admin or `container` | a new secret: the key ids, never the secret |
 | `webhook.test` | admin or `container` | a test and its outcome |
-| `webhook.delivery` | `system` | a notice is delivered (`success`, HTTP status) or given up (`error`, reason) |
+| `webhook.delivery` | `system` | a notice is delivered (`success`) or given up (`error`): `result=<delivered\|failed> attempts=<N> http=<code\|none> reason=<code\|none>`, the reason a fixed `a-z_` code |
 
 Every change shares a transaction with its entry (ADR 0016). `variable.withheld` is the only deferred entry, for the reason given above.
 

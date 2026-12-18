@@ -1003,7 +1003,9 @@ fn the_scheduler_delivers_a_reminder_once_with_a_stable_id_and_audits_it() {
     notifier.step(&w.store);
     assert_eq!(w.receiver.seen().len(), 1);
     let audit = audit_text(&w.store);
-    assert!(audit.contains("system webhook.delivery delivered after 1 attempt(s); http=200"));
+    assert!(
+        audit.contains("system webhook.delivery result=delivered attempts=1 http=200 reason=none")
+    );
     assert!(audit.contains("webhook=pending"), "{audit}");
     let h = history(&w.store);
     assert_eq!(h.len(), 1);
@@ -1081,7 +1083,7 @@ fn a_failing_receiver_gets_six_attempts_with_the_same_id_and_then_the_notice_is_
         1,
         "{audit}"
     );
-    assert!(audit.contains("given up after 6 attempts; reason=http-status; http=500"));
+    assert!(audit.contains("result=failed attempts=6 http=500 reason=http_status"));
     let h = history(&w.store);
     assert_eq!(h.len(), 6);
     assert!(h.iter().all(|r| r.outcome == AttemptOutcome::Failed));

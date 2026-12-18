@@ -466,8 +466,10 @@ fn a_pending_notice_is_offered_when_due_and_retried_until_given_up() {
         delivery[0].subject.as_deref(),
         Some("variable:global:::API_KEY")
     );
-    assert!(delivery[0].detail.contains("given up after 6 attempts"));
-    assert!(delivery[0].detail.contains("reason=http-status"));
+    assert_eq!(
+        delivery[0].detail,
+        "result=failed attempts=6 http=503 reason=http_status"
+    );
     let status = store.webhook_status().unwrap();
     assert_eq!((status.pending, status.failed), (0, 1));
     assert_eq!(status.next_attempt_at, None);
@@ -495,7 +497,7 @@ fn a_delivered_notice_is_done_and_audited_once() {
     let audit = audit_text(&store);
     assert_eq!(audit.matches("system webhook.delivery").count(), 1);
     assert!(
-        audit.contains("delivered after 1 attempt(s); http=204"),
+        audit.contains("result=delivered attempts=1 http=204 reason=none"),
         "{audit}"
     );
     // A stale attempt (the notice is no longer pending) writes only the history.
