@@ -290,7 +290,7 @@ fn ui_prepare(
     args: &ServeArgs,
     store: &Arc<Store>,
     // The UI's settings page takes the service through its config (built in `crate::ui`).
-    _webhook: &Arc<WebhookService>,
+    webhook: &Arc<WebhookService>,
 ) -> Result<UiPrepared, ServeError> {
     use crate::control::own_euid;
     use crate::ui::{self, UiConfig, socket};
@@ -311,6 +311,8 @@ fn ui_prepare(
     let mut cfg = UiConfig::new(&args.ui_allow_uid);
     // The `seraf enroll` line on the token page names the same server as `token create`.
     cfg.server_name = args.server_name.first().map(|n| n.as_str().to_owned());
+    // "Send test" on the Settings page uses the daemon's own delivery service.
+    cfg.webhook = Some(Arc::clone(webhook));
     let accounts = ui::build_accounts(store, &cfg)?;
     if socket::userns_remapped() {
         if !args.ui_allow_uid.is_empty() {

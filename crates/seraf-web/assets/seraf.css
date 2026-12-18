@@ -119,6 +119,11 @@ th.act{text-align:right;padding-right:var(--space-0)}
 .confirm h1{font-size:var(--text-20);line-height:var(--leading-20)}
 .gap{margin-top:var(--space-32)}
 
+/* state badges: every one carries its text, never colour alone */
+.badge.bad{border-color:var(--danger);background:var(--danger-bg);color:var(--danger)}
+
+.section{margin-top:var(--space-32)}
+
 /* htmx indicators (htmx is configured not to inject its own style element) */
 .htmx-indicator{opacity:0}
 .htmx-request .htmx-indicator,.htmx-request.htmx-indicator{opacity:1}
@@ -282,6 +287,7 @@ td.act .btn.danger{border-color:var(--danger)}
 #runners td.act .btn+.btn{margin-left:var(--space-0)}
 td.num{font-size:var(--text-14)}
 td.title.num{font-size:var(--text-16)}
+td.event{order:-1;font-size:var(--text-18);line-height:var(--leading-15);font-weight:var(--weight-semibold);margin-bottom:var(--space-12)}
 
 /* pager */
 .pager{flex-direction:column;align-items:flex-start;gap:var(--space-8);font-size:var(--text-16)}

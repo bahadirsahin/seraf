@@ -460,6 +460,7 @@ Order: A1, then A2 and A4 with A3, then A5. D1 follows A1. D2 follows A5.
 ## Amendments
 
 - 2026-12-18: `serafd webhook set -` reads the URL from standard input, and `serafd webhook set` with no URL on a terminal asks for it without echo; without a terminal it refuses and names `-`. This is the recommended form, because a URL given as an argument lands in the shell history and the process list. The argument form is kept.
+- 2026-12-18: resolution 7 changes. The UI shows the webhook URL as origin + hidden path, like `serafd webhook show`; the URL field is write-only and an empty field keeps the saved URL.
 
 ### 2026-12-18
 

@@ -11,6 +11,7 @@
 //! [`crate::serve`] calls it on shutdown, always after the seal.
 
 mod runners;
+mod settings;
 pub mod socket;
 mod vars;
 
@@ -53,6 +54,7 @@ pub(crate) fn acting(who: &seraf_web::UiActor) -> Result<Acting<'_>, AuditDetail
     let detail = AuditDetail::new([("uid", uid.as_str()), ("session", session)])?;
     Ok(Acting::with_detail(&who.actor, detail))
 }
+pub use settings::StoreSettings;
 pub use vars::StoreVariables;
 
 /// How long open requests get to finish when the UI is stopped.
@@ -71,6 +73,9 @@ pub struct UiConfig {
     /// The first `--server-name` of `serve`, for the `seraf enroll` line on the token page.
     /// Empty: the page says `<server>`, as `serafd token create` does.
     pub server_name: Option<String>,
+    /// The delivery service, for "Send test" on the Settings page. `None`: the page works,
+    /// and the test says that this daemon does not deliver.
+    pub webhook: Option<Arc<crate::webhook::Service>>,
 }
 
 impl UiConfig {
@@ -86,6 +91,7 @@ impl UiConfig {
                 ..ServeLimits::default()
             },
             server_name: None,
+            webhook: None,
         }
     }
 }
@@ -140,6 +146,7 @@ pub fn build_accounts(store: &Arc<Store>, cfg: &UiConfig) -> Result<Accounts, Se
         runners: Arc::new(
             StoreRunners::new(Arc::clone(store)).with_server_name(cfg.server_name.clone()),
         ),
+        settings: Arc::new(StoreSettings::new(Arc::clone(store), cfg.webhook.clone())),
         audit: accounts.clone(),
         audit_reader: accounts.clone(),
         clock: Arc::clone(&cfg.clock),

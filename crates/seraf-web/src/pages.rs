@@ -28,6 +28,7 @@ use crate::runners::{
     RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStoreError, TTL_CHOICES, TokenFor,
     short_serial,
 };
+use crate::settings::{DeliveryRow, SettingsError, SettingsView, TestResult, UrlProblem};
 use crate::state::AppState;
 use crate::time::{expires_in, fmt_minute, fmt_ts, parse_date, parse_time};
 use crate::vars::{
@@ -36,10 +37,11 @@ use crate::vars::{
 };
 use crate::views::{
     Account, AccountCodes, Audit, AuditRow, Badge, Base, Chrome, Confirmation, DeleteConfirm,
-    DisableConfirm, ErrorPage, Errors, ExpiryNotice, HistoryRow, Link, Login, LoginRecovery,
-    NameOpt, Notice, Opt, ReminderLine, ReminderOpt, RunnerRevokeConfirm, RunnerTokenForm,
-    RunnerTokenShown, RunnerView, Runners, ScopeOpt, Sealed, SetupCodes, SetupPassword, SetupTotp,
-    StateLink, Tab, UserBar, VarRow, VariableDetail, VariableEdit, Variables, WasFields,
+    DeliveryView, DisableConfirm, ErrorPage, Errors, ExpiryNotice, FailedBanner, Flash, HistoryRow,
+    LastDelivery, Link, Login, LoginRecovery, NameOpt, Notice, Opt, ReminderLine, ReminderOpt,
+    RunnerRevokeConfirm, RunnerTokenForm, RunnerTokenShown, RunnerView, Runners, ScopeOpt, Sealed,
+    SettingsPage, SetupCodes, SetupPassword, SetupTotp, StateLink, Tab, UserBar, VarRow,
+    VariableDetail, VariableEdit, Variables, WasFields, WebhookSecretShown,
 };
 
 // ---- response helpers -------------------------------------------------------
@@ -123,6 +125,7 @@ fn app_chrome(a: &Authed, title: &'static str, active: &'static str) -> Chrome {
             active,
             audit: allows(a.user.role, Permission::AuditRead),
             runners: allows(a.user.role, Permission::RunnersRead),
+            settings: allows(a.user.role, Permission::Settings),
         }),
     }
 }
@@ -246,6 +249,7 @@ pub(crate) fn forbidden_text(perm: Permission, role: Role) -> String {
         Permission::RunnersRead | Permission::RunnersWrite => {
             "Only admins can see and manage runners. Ask an admin.".to_owned()
         }
+        Permission::Settings => "Only admins can see and change settings. Ask an admin.".to_owned(),
         _ => "Only admins can do this. Ask an admin.".to_owned(),
     }
 }
@@ -477,6 +481,10 @@ pub fn routes() -> Router<AppState> {
         .route("/runners/tokens/new", get(token_new_get))
         .route("/runners/tokens", post(token_create_post))
         .route("/runners/revoke", get(revoke_get).post(revoke_post))
+        .route("/settings", get(settings_get))
+        .route("/settings/webhook", post(settings_save))
+        .route("/settings/webhook/rotate", post(settings_rotate))
+        .route("/settings/webhook/test", post(settings_test))
 }
 
 /// The paths of [`routes`], for the test that every route has an access entry.
@@ -511,6 +519,10 @@ pub const PATHS: &[&str] = &[
     "/runners/tokens/new",
     "/runners/tokens",
     "/runners/revoke",
+    "/settings",
+    "/settings/webhook",
+    "/settings/webhook/rotate",
+    "/settings/webhook/test",
 ];
 
 pub async fn not_found(Ex(info): Ex<ReqInfo>, Ex(sess): Ex<Sess>) -> Response {
@@ -2289,23 +2301,9 @@ fn webhook_phrase(detail: &str) -> String {
         Some("delivered") => format!("Webhook: delivered{}", http.unwrap_or_default()),
         // No approved wording for a failure: the facts, in words.
         Some("failed") => {
-            // The codes are written with `_`; accept `-` too.
-            let code = kv.get("reason").map(|r| r.replace('-', "_"));
-            let reason = match code.as_deref() {
-                Some("timeout") => "it timed out",
-                Some("connect_failed") => "it could not connect",
-                Some("dns_failed") => "the name was not found",
-                Some("tls_failed") => "the TLS handshake failed",
-                Some("blocked_address") => "the address is not allowed",
-                Some("redirect") => "it answered with a redirect",
-                Some("http_status") => "it answered with an error status",
-                Some("bad_response") => "the response was not readable",
-                Some("url_invalid") => "the URL is not valid",
-                Some("internal") => "an internal error",
-                Some("none") | None => "no reason recorded",
-                // Not a reason this page knows.
-                Some(_) => "another reason",
-            };
+            // `none` is the store's "no reason"; the rest is the shared wording.
+            let code = kv.get("reason").copied().filter(|r| *r != "none");
+            let reason = reason_phrase(code, None);
             let attempts = kv
                 .get("attempts")
                 .and_then(|a| a.parse::<u32>().ok())
@@ -3473,4 +3471,334 @@ fn runner_scopes(scopes: &[RunnerScope]) -> String {
         .map(RunnerScope::label)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+// ---- settings: the expiry webhook (ADR 0024) ---------------------------------
+
+fn settings_error(e: &SettingsError, cx: &ErrCtx) -> Response {
+    match e {
+        SettingsError::Sealed => sealed_page(StoreStatus::Sealed),
+        _ => internal(cx),
+    }
+}
+
+pub(crate) fn url_problem_text(p: &UrlProblem) -> String {
+    match p {
+        UrlProblem::Missing => "Enter the webhook URL.".to_owned(),
+        UrlProblem::Form => "The URL must be ASCII, at most 2048 bytes, with no spaces or control characters. Use punycode for an international host name.".to_owned(),
+        UrlProblem::NotHttps => "The URL must start with https://. Plain http is for internal targets, which can be allowed only in the container.".to_owned(),
+        UrlProblem::UserInfo => "The URL must not contain a user name or password. Put a token in the path or query instead.".to_owned(),
+        UrlProblem::Fragment => "The URL must not contain a fragment (a # part). Remove it: a receiver never sees it.".to_owned(),
+        UrlProblem::Host => "The host must be a DNS name (letters, digits, hyphens and dots, not ending in a number) or a canonical IPv4 or [IPv6] address.".to_owned(),
+        UrlProblem::Port => "The port must be a number from 1 to 65535.".to_owned(),
+        UrlProblem::Path => "The path or query cannot be sent. Remove spaces and unusual characters, or percent-encode them.".to_owned(),
+        UrlProblem::Blocked(host) => format!(
+            "The address is not allowed: {host}. Use a public address; internal targets can be allowed only in the container."
+        ),
+    }
+}
+
+/// `Reminder: API_BASE_URL, 7 days`, `Expired: SIGNING_KEY`, `Test`.
+fn event_label(d: &DeliveryRow) -> String {
+    match d.event.as_str() {
+        "variable.expiring" => format!("Reminder: {}", d.subject),
+        "variable.expired" => format!(
+            "Expired: {}",
+            d.subject.strip_suffix(", expired").unwrap_or(&d.subject)
+        ),
+        "webhook.test" => "Test".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn http_text(d: &DeliveryRow) -> Option<String> {
+    d.http_status.map(|s| s.to_string())
+}
+
+/// What the page says is wrong with a failed attempt: the HTTP status, else the fixed reason.
+fn why_failed(d: &DeliveryRow) -> String {
+    match (&d.http_status, &d.reason) {
+        (Some(s), _) => format!("HTTP {s}"),
+        (None, Some(r)) => r.clone(),
+        (None, None) => "no answer".to_owned(),
+    }
+}
+
+/// The Settings page. `form` is what the field and the switch hold when it is not what is
+/// stored (a refused save keeps what the admin typed).
+fn settings_page(
+    view: &SettingsView,
+    flash: Option<Flash>,
+    errors: Errors,
+    form: Option<bool>,
+) -> SettingsPage {
+    let configured = view.webhook.is_some();
+    // The URL field is never filled: it is write-only. Only the switch is kept after a
+    // refused save.
+    let enabled = form.unwrap_or_else(|| view.webhook.as_ref().is_none_or(|w| w.enabled));
+    let failed = view
+        .last
+        .as_ref()
+        .filter(|l| configured && !l.delivered && l.event != "webhook.test")
+        .map(|l| FailedBanner {
+            time: fmt_minute(l.at),
+            why: why_failed(l),
+        });
+    let last = view.last.as_ref().map(|l| LastDelivery {
+        delivered: l.delivered,
+        time: fmt_minute(l.at),
+        http: http_text(l),
+        reason: if l.http_status.is_none() && !l.delivered {
+            l.reason.clone()
+        } else {
+            None
+        },
+        next: view.next.map(|n| match n.attempt {
+            Some(a) => format!(
+                "{} UTC (attempt {} of {})",
+                fmt_minute(n.at),
+                a.min(n.max_attempts),
+                n.max_attempts
+            ),
+            None => format!("{} UTC", fmt_minute(n.at)),
+        }),
+    });
+    SettingsPage {
+        failed,
+        flash,
+        errors,
+        enabled,
+        saved_url: view.webhook.as_ref().map(|w| w.url_display.clone()),
+        internal_allowed: view.webhook.as_ref().is_some_and(|w| w.allow_internal),
+        configured,
+        key_id: view
+            .webhook
+            .as_ref()
+            .map_or_else(String::new, |w| w.key_id.clone()),
+        last,
+        recent: view
+            .recent
+            .iter()
+            .map(|d| DeliveryView {
+                time: fmt_minute(d.at),
+                event: event_label(d),
+                delivered: d.delivered,
+                http: http_text(d),
+            })
+            .collect(),
+    }
+}
+
+async fn settings_view(st: &AppState, cx: &ErrCtx) -> Result<SettingsView, Response> {
+    let settings = st.settings.clone();
+    blocking(move || settings.view())
+        .await?
+        .map_err(|e| settings_error(&e, cx))
+}
+
+async fn settings_get(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let view = settings_view(&st, &cx).await?;
+    Ok(page(
+        StatusCode::OK,
+        app_chrome(&a, "Settings", "settings"),
+        &settings_page(&view, None, Errors::default(), None),
+    ))
+}
+
+/// The page again, as the fragment that htmx swaps in, after an action.
+async fn settings_again(
+    st: &AppState,
+    cx: &ErrCtx,
+    flash: Option<Flash>,
+    errors: Errors,
+    form: Option<bool>,
+) -> Result<Response, Response> {
+    let view = settings_view(st, cx).await?;
+    Ok(fragment(
+        StatusCode::OK,
+        &settings_page(&view, flash, errors, form),
+    ))
+}
+
+/// The one response that carries a signing secret. Never cached.
+fn secret_response(
+    secret: crate::settings::IssuedSecret,
+    rotated: bool,
+    switch_failed: bool,
+) -> Response {
+    let mut r = fragment(
+        StatusCode::OK,
+        &WebhookSecretShown {
+            secret: secret.secret,
+            key_id: secret.key_id,
+            rotated,
+            switch_failed,
+        },
+    );
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+/// The approved wording of a failure reason code (the history uses the same phrases). The
+/// codes are the fixed ones of the delivery history; `-` and `_` are the same.
+pub(crate) fn reason_phrase(code: Option<&str>, http_status: Option<u16>) -> String {
+    let Some(code) = code else {
+        return "no reason recorded".to_owned();
+    };
+    match code.replace('-', "_").as_str() {
+        "timeout" => "it timed out".to_owned(),
+        "connect_failed" => "it could not connect".to_owned(),
+        "dns_failed" => "the name was not found".to_owned(),
+        "tls_failed" => "the TLS handshake failed".to_owned(),
+        "blocked_address" => "the address is not allowed".to_owned(),
+        "redirect" => "it answered with a redirect".to_owned(),
+        "http_status" => http_status.map_or_else(
+            || "it answered with an error status".to_owned(),
+            |s| format!("it answered with an error status (HTTP {s})"),
+        ),
+        "bad_response" => "the response was not readable".to_owned(),
+        "url_invalid" => "the URL is not valid".to_owned(),
+        "internal" => "an internal error".to_owned(),
+        _ => "another reason".to_owned(),
+    }
+}
+
+fn failure_flash(title: &str, body: impl Into<String>) -> Flash {
+    Flash {
+        ok: false,
+        title: title.to_owned(),
+        body: body.into(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebhookBody {
+    #[serde(default, deserialize_with = "zs")]
+    url: Zeroizing<String>,
+    /// A checkbox: present (`on`) when checked, absent when not.
+    #[serde(default)]
+    enabled: Option<String>,
+}
+
+async fn settings_save(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+    Form(f): Form<WebhookBody>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    // An empty field keeps the saved URL; only a typed one replaces it.
+    let url = Some(Zeroizing::new(f.url.trim().to_owned())).filter(|u| !u.is_empty());
+    let enabled = f.enabled.is_some();
+    let settings = st.settings.clone();
+    let actor = ui_actor(&a, &info);
+    let saved =
+        match blocking(move || settings.save(&actor, url.as_ref().map(|u| u.as_str()), enabled))
+            .await?
+        {
+            Ok(s) => s,
+            Err(SettingsError::Url(p)) => {
+                return settings_again(
+                    &st,
+                    &cx,
+                    None,
+                    Errors::one("u", url_problem_text(&p)),
+                    Some(enabled),
+                )
+                .await;
+            }
+            Err(e) => return Err(settings_error(&e, &cx)),
+        };
+    // The first save answers with the secret, once. The store wrote the audit row (the
+    // origin of the URL and the key id, never the secret).
+    if let Some(secret) = saved.secret {
+        return Ok(secret_response(secret, false, saved.switch_failed));
+    }
+    if saved.switch_failed {
+        let flash = failure_flash(
+            "The URL was saved,",
+            "but the switch could not be set. Try again.",
+        );
+        return settings_again(&st, &cx, Some(flash), Errors::default(), None).await;
+    }
+    let flash = Flash {
+        ok: true,
+        title: "Settings saved.".to_owned(),
+        body: if saved.internal_cleared {
+            "Internal targets were switched off because the URL changed.".to_owned()
+        } else {
+            String::new()
+        },
+    };
+    settings_again(&st, &cx, Some(flash), Errors::default(), None).await
+}
+
+async fn settings_rotate(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let settings = st.settings.clone();
+    let actor = ui_actor(&a, &info);
+    match blocking(move || settings.rotate(&actor)).await? {
+        Ok(secret) => Ok(secret_response(secret, true, false)),
+        Err(SettingsError::NotConfigured) => {
+            settings_again(
+                &st,
+                &cx,
+                Some(failure_flash(
+                    "No webhook is set.",
+                    "Save a URL first: the secret is created with it.",
+                )),
+                Errors::default(),
+                None,
+            )
+            .await
+        }
+        Err(e) => Err(settings_error(&e, &cx)),
+    }
+}
+
+async fn settings_test(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let settings = st.settings.clone();
+    let actor = ui_actor(&a, &info);
+    let flash = match blocking(move || settings.test(&actor)).await? {
+        Ok(TestResult::Delivered) => Flash {
+            ok: true,
+            title: "Test delivered.".to_owned(),
+            body: String::new(),
+        },
+        Ok(TestResult::Failed {
+            reason,
+            http_status,
+        }) => failure_flash(
+            "Test failed:",
+            format!("{}.", reason_phrase(reason.as_deref(), http_status)),
+        ),
+        Ok(TestResult::TooSoon { wait_secs }) => failure_flash(
+            "Test not sent.",
+            format!("A test was sent a moment ago. Wait {wait_secs} seconds, then try again."),
+        ),
+        Err(SettingsError::NotConfigured) => {
+            failure_flash("No webhook is set.", "Save a URL first, then send a test.")
+        }
+        Err(e) => return Err(settings_error(&e, &cx)),
+    };
+    settings_again(&st, &cx, Some(flash), Errors::default(), None).await
 }

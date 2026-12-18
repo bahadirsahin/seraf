@@ -31,6 +31,10 @@ use crate::guard::{ACCESS, Access, CSP, SetupStep};
 use crate::runners::{
     MemoryRunners, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStoreError, UiActor,
 };
+use crate::settings::{
+    DeliveryRow, IssuedSecret, MemorySettings, NextAttempt, Saved, SettingsError, SettingsStore,
+    SettingsView, TestResult, UrlProblem,
+};
 use crate::vars::{
     LifecycleEdit, MemoryVariables, RepositoryEntry, SecuredChoice, StoreStatus, TargetRef,
     VariableStore,
@@ -153,12 +157,46 @@ impl crate::runners::RunnerStore for CountingRunners {
     }
 }
 
+/// The same for the settings store.
+struct CountingSettings {
+    inner: Arc<MemorySettings>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl SettingsStore for CountingSettings {
+    fn view(&self) -> Result<SettingsView, SettingsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.view()
+    }
+
+    fn save(
+        &self,
+        actor: &crate::UiActor,
+        url: Option<&str>,
+        enabled: bool,
+    ) -> Result<Saved, SettingsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.save(actor, url, enabled)
+    }
+
+    fn rotate(&self, actor: &crate::UiActor) -> Result<IssuedSecret, SettingsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.rotate(actor)
+    }
+
+    fn test(&self, actor: &crate::UiActor) -> Result<TestResult, SettingsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.test(actor)
+    }
+}
+
 struct Env {
     app: Router,
     auth: Arc<Authenticator>,
     audit: Arc<MemoryAudit>,
     vars: Arc<MemoryVariables>,
     runners: Arc<MemoryRunners>,
+    settings: Arc<MemorySettings>,
     clock: Arc<ManualClock>,
     sessions: Arc<MemorySessionStore>,
     /// Every call the router made into the variable and runner stores.
@@ -190,12 +228,14 @@ impl Env {
         );
         let vars = Arc::new(MemoryVariables::new());
         let runners = Arc::new(MemoryRunners::new());
+        let settings = Arc::new(MemorySettings::new());
         let mut env = Self {
             app: Router::new(),
             auth,
             audit,
             vars,
             runners,
+            settings,
             clock,
             sessions,
             store_calls: Arc::new(AtomicUsize::new(0)),
@@ -214,6 +254,10 @@ impl Env {
             }),
             runners: Arc::new(CountingRunners {
                 inner: self.runners.clone(),
+                calls: self.store_calls.clone(),
+            }),
+            settings: Arc::new(CountingSettings {
+                inner: self.settings.clone(),
                 calls: self.store_calls.clone(),
             }),
             audit: self.audit.clone(),
@@ -1309,6 +1353,7 @@ const REFUSE_VARIABLES: &str =
     "Only admins can change variables. Your role (user) is read-only. Ask an admin.";
 const REFUSE_AUDIT: &str = "Only admins can read the audit log. Ask an admin.";
 const REFUSE_RUNNERS: &str = "Only admins can see and manage runners. Ask an admin.";
+const REFUSE_SETTINGS: &str = "Only admins can see and change settings. Ask an admin.";
 const REFUSE_OTHER: &str = "Only admins can do this. Ask an admin.";
 
 #[tokio::test]
@@ -1394,6 +1439,10 @@ fn the_fallback_refusal_text_and_the_role_in_the_variables_text() {
     for perm in [Permission::RunnersRead, Permission::RunnersWrite] {
         assert_eq!(forbidden_text(perm, Role::User), REFUSE_RUNNERS);
     }
+    assert_eq!(
+        forbidden_text(Permission::Settings, Role::User),
+        REFUSE_SETTINGS
+    );
 }
 
 /// How a route behaves for a signed-in user (full session), written out by hand.
@@ -1437,6 +1486,20 @@ const ROLE_MATRIX: &[(&str, &str, Seen, Seen)] = &[
     ("POST", "/runners/tokens", Seen::Refused, Seen::Allowed),
     ("GET", "/runners/revoke", Seen::Refused, Seen::Allowed),
     ("POST", "/runners/revoke", Seen::Refused, Seen::Allowed),
+    ("GET", "/settings", Seen::Refused, Seen::Allowed),
+    ("POST", "/settings/webhook", Seen::Refused, Seen::Allowed),
+    (
+        "POST",
+        "/settings/webhook/rotate",
+        Seen::Refused,
+        Seen::Allowed,
+    ),
+    (
+        "POST",
+        "/settings/webhook/test",
+        Seen::Refused,
+        Seen::Allowed,
+    ),
 ];
 
 #[test]
@@ -1552,6 +1615,15 @@ const FORGED: &[(&str, &str, &str, &str)] = &[
     ("GET", "/runners/revoke", "name=r1", REFUSE_RUNNERS),
     ("POST", "/runners/revoke", "name=r1", REFUSE_RUNNERS),
     ("GET", "/audit", "", REFUSE_AUDIT),
+    ("GET", "/settings", "", REFUSE_SETTINGS),
+    (
+        "POST",
+        "/settings/webhook",
+        "url=https%3A%2F%2Fevil.example.com%2Fhook&enabled=on",
+        REFUSE_SETTINGS,
+    ),
+    ("POST", "/settings/webhook/rotate", "", REFUSE_SETTINGS),
+    ("POST", "/settings/webhook/test", "", REFUSE_SETTINGS),
 ];
 
 /// The routes a `user` is refused, from the access table: what the forged requests must cover.
@@ -1643,6 +1715,7 @@ async fn a_user_who_forges_a_request_is_refused_audited_once_and_changes_nothing
             );
             assert_eq!(env.vars.log().len(), seen_before, "{what}");
             assert!(env.runners.log().is_empty(), "{what}");
+            assert!(env.settings.log().is_empty(), "{what}");
             // Exactly one new audit record: the denial, by this user, with the fixed fields.
             let new: Vec<_> = env
                 .audit
@@ -1681,6 +1754,7 @@ async fn a_user_who_forges_a_request_is_refused_audited_once_and_changes_nothing
                 && !rec.action.starts_with("environment.")
                 && !rec.action.starts_with("identity.")
                 && !rec.action.starts_with("token.")
+                && !rec.action.starts_with("webhook.")
                 && !rec.action.starts_with("ui.runner."),
             "{}",
             rec.action
@@ -2561,6 +2635,7 @@ async fn serves_over_a_unix_socket_and_records_the_peer_uid() {
         auth: env.auth.clone(),
         vars: env.vars.clone(),
         runners: env.runners.clone(),
+        settings: env.settings.clone(),
         audit: env.audit.clone(),
         audit_reader: env.audit.clone(),
         clock: env.clock.clone(),
@@ -4949,4 +5024,675 @@ fn history_reads_the_lane_a_formats_by_key() {
         ("Expired".to_owned(), "old words".to_owned())
     );
     assert_eq!(text("webhook.delivery", "odd text").1, "odd text");
+}
+
+// ---- settings: the expiry webhook (ADR 0024) --------------------------------------
+
+const HOOK: &str = "https://hooks.example.com/seraf/tok_9f8e7d6c";
+
+fn delivery(at: i64, event: &str, subject: &str, ok: bool) -> DeliveryRow {
+    DeliveryRow {
+        at,
+        event: event.to_owned(),
+        subject: subject.to_owned(),
+        delivered: ok,
+        http_status: Some(if ok { 200 } else { 503 }),
+        reason: (!ok).then(|| "http-status".to_owned()),
+    }
+}
+
+fn hook_set(env: &Env, internal: bool) {
+    env.settings.set_webhook(HOOK, true, internal, "3f9a2c1e");
+}
+
+/// A page, a fragment, or a refusal must not carry a signing secret.
+fn assert_no_secret(r: &Resp) {
+    for secret in [
+        crate::FAKE_SECRET,
+        crate::FAKE_ROTATED_SECRET,
+        "whsec_7Qx2M9XD4TPAh3Rw8YNc2VBe",
+        "whsec_Nn4cK8dW1yRu7TfB3mHs0VxZ",
+    ] {
+        assert!(!r.body.contains(secret), "a secret is on the page");
+        assert!(
+            !r.headers
+                .iter()
+                .any(|(_, v)| v.to_str().is_ok_and(|v| v.contains("whsec_"))),
+            "a secret is in a header"
+        );
+    }
+    // Nor does any response carry the URL's path or query: the URL is write-only.
+    assert!(
+        !r.body.contains("tok_9f8e7d6c"),
+        "the URL's path is on the page"
+    );
+    assert!(
+        !r.headers
+            .iter()
+            .any(|(_, v)| v.to_str().is_ok_and(|v| v.contains("tok_9f8e7d6c"))),
+        "the URL's path is in a header"
+    );
+}
+
+#[tokio::test]
+async fn the_settings_page_shows_the_webhook_and_never_the_secret() {
+    let env = Env::new();
+    hook_set(&env, false);
+    env.settings.set_deliveries(
+        Some(delivery(
+            T0 - 3600,
+            "variable.expiring",
+            "API_BASE_URL, 7 days",
+            true,
+        )),
+        None,
+        vec![
+            delivery(T0 - 3600, "variable.expiring", "API_BASE_URL, 7 days", true),
+            delivery(T0 - 86_400, "webhook.test", "", false),
+            delivery(
+                T0 - 259_200,
+                "variable.expired",
+                "SIGNING_KEY, expired",
+                true,
+            ),
+        ],
+    );
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    let r = c.get(&env, "/settings").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(r.header("content-security-policy"), Some(CSP));
+    for text in [
+        "<title>Settings - seraf</title>",
+        "<h1>Settings</h1>",
+        "<h2>Expiry webhook</h2>",
+        "Webhook URL",
+        "Receives a signed JSON message for each reminder and when a variable expires. No email is sent. Must be https.",
+        "Send expiry reminders and expiry notices to the webhook.",
+        "Not allowed. To deliver to a private address, run <code>serafd webhook set URL --allow-internal</code> in the container. Changing the URL here turns it off.",
+        "A reminder is due (30, 14, 7, 3 or 1 days before the expiry).",
+        "A variable has expired. Sent once.",
+        "<dt>Key id</dt><dd><code>3f9a2c1e</code></dd>",
+        "A secret is set. It is shown once, when it is created or rotated, and cannot be read back.",
+        "Rotate secret",
+        "Rotating makes the old secret stop working at once.",
+        "refuse timestamps more than 5 minutes old.",
+        "Send test",
+        "At most once every 10 seconds.",
+        "<h2 class=\"section\">Last delivery</h2>",
+        "<span class=\"badge\">Delivered</span>",
+        "Reminder: API_BASE_URL, 7 days",
+        "Expired: SIGNING_KEY<",
+        ">Test<",
+        "<span class=\"badge bad\">Failed</span>",
+        "href=\"/settings\" aria-current=\"page\">Settings</a>",
+    ] {
+        assert!(r.body.contains(text), "{text}: {}", r.body);
+    }
+    // The field is empty and write-only; the saved URL shows as origin and hidden path.
+    assert!(r.body.contains("name=\"url\" type=\"text\" value=\"\""));
+    assert!(r.body.contains(
+        "<dt>Saved URL</dt><dd><code>https://hooks.example.com/*** (the path and query are hidden)</code></dd>"
+    ));
+    assert!(r.body.contains("Leave empty to keep the saved URL."));
+    assert!(r.body.contains("autocomplete=\"off\"") && r.body.contains("spellcheck=\"false\""));
+    assert!(!r.body.contains("Last delivery failed."));
+    assert_no_secret(&r);
+    // Nothing on the page can allow internal targets, and nothing in it is script or a hidden
+    // CSRF field.
+    assert!(!r.body.contains("allow_internal") && !r.body.contains("allow-internal\""));
+    for forbidden in ["<script ", "onclick", "onsubmit", " style=", "name=\"csrf"] {
+        assert!(
+            !r.body
+                .replace("<script src=\"/static/htmx.min.js\" defer>", "")
+                .contains(forbidden),
+            "{forbidden}"
+        );
+    }
+    // The nav link is for admins; a user never gets it.
+    let mut user = onboard(&env, "uma", Role::User).await;
+    let r = user.get(&env, "/variables").await;
+    assert!(!r.body.contains("href=\"/settings\""));
+    assert!(
+        c.get(&env, "/variables")
+            .await
+            .body
+            .contains("href=\"/settings\"")
+    );
+}
+
+#[tokio::test]
+async fn internal_targets_show_as_read_only_when_the_container_allowed_them() {
+    let env = Env::new();
+    hook_set(&env, true);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    let r = c.get(&env, "/settings").await;
+    assert!(
+        r.body
+            .contains("Allowed (set in the container). Changing the URL here turns it off.")
+    );
+    assert!(!r.body.contains("Not allowed."));
+}
+
+#[tokio::test]
+async fn without_a_webhook_the_page_offers_only_the_form() {
+    let env = Env::new();
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    let r = c.get(&env, "/settings").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("No secret yet."));
+    assert!(!r.body.contains(">Rotate secret</button>"));
+    assert!(!r.body.contains(">Send test</button>"));
+    assert!(!r.body.contains("Recent deliveries") && !r.body.contains("Last delivery"));
+    assert!(r.body.contains("value=\"\""));
+}
+
+#[tokio::test]
+async fn the_first_save_answers_with_the_secret_once_and_never_again() {
+    let env = Env::new();
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let r = c
+        .post(
+            &env,
+            "/settings/webhook",
+            &[("url", HOOK), ("enabled", "on")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert!(
+        r.target().is_none(),
+        "no redirect: the secret is not in a URL"
+    );
+    for text in [
+        "Copy the signing secret now. It is shown once.",
+        crate::FAKE_SECRET,
+        "Key id: <code>3f9a2c1e</code>. Requests carry it in the <code>seraf-key-id</code> header.",
+        "Set it in the receiving service, then use Send test to check it.",
+        "Requests are signed with this secret: verify the signature before trusting one.",
+        "href=\"/settings\">Done</a>",
+    ] {
+        assert!(r.body.contains(text), "{text}: {}", r.body);
+    }
+    assert!(!r.body.contains("The old secret stopped working"));
+    assert_eq!(env.settings.stored().unwrap().0, HOOK);
+    // Afterwards only the key id is shown, on the page and everywhere else.
+    let r = c.get(&env, "/settings").await;
+    assert!(r.body.contains("3f9a2c1e"));
+    assert_no_secret(&r);
+    let r = c.get(&env, "/variables").await;
+    assert_no_secret(&r);
+    // The audit rows the UI wrote and the store call's attribution have neither the secret
+    // nor the URL.
+    for rec in env.audit.records() {
+        assert!(!rec.detail.contains("whsec_") && !rec.detail.contains("tok_9f8e7d6c"));
+    }
+    assert_eq!(env.settings.log(), ["save:user:ada:true"]);
+}
+
+#[tokio::test]
+async fn an_empty_field_keeps_the_saved_url_and_only_applies_the_switch() {
+    let env = Env::new();
+    hook_set(&env, true);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let r = c.post(&env, "/settings/webhook", &[("url", "  ")]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Settings saved."));
+    assert!(!r.body.contains("Internal targets were switched off"));
+    assert_no_secret(&r);
+    // The switch was left off: stored as off. The URL and the container's flag are as they were.
+    assert_eq!(env.settings.stored(), Some((HOOK.to_owned(), false, true)));
+    assert_eq!(env.settings.log(), ["switch:user:ada:false"]);
+    assert!(
+        r.body.contains("<h1>Settings</h1>"),
+        "the page is the answer"
+    );
+}
+
+#[tokio::test]
+async fn the_url_comes_only_from_the_form_body_never_the_query() {
+    let env = Env::new();
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    // A URL in the query string of the POST, or of the GET, is not read.
+    let r = c
+        .post(
+            &env,
+            "/settings/webhook?url=https%3A%2F%2Fevil.example.com%2Fx",
+            &[("enabled", "on")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Enter the webhook URL."));
+    assert!(env.settings.stored().is_none());
+    assert!(env.settings.log().is_empty());
+    let r = c
+        .get(&env, "/settings?url=https%3A%2F%2Fevil.example.com%2Fx")
+        .await;
+    assert!(!r.body.contains("evil.example.com"));
+    assert!(env.settings.stored().is_none());
+}
+
+#[tokio::test]
+async fn a_refused_url_is_not_echoed_and_changes_nothing() {
+    let env = Env::new();
+    hook_set(&env, false);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let r = c
+        .post(
+            &env,
+            "/settings/webhook",
+            &[("url", "http://hooks.example.com/x?t=1"), ("enabled", "on")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("There is a problem"));
+    assert!(r.body.contains("The URL must start with https://."));
+    // Nothing typed comes back: not in the field, not in the message.
+    assert!(!r.body.contains("hooks.example.com/x"));
+    assert!(r.body.contains("name=\"url\" type=\"text\" value=\"\""));
+    assert!(r.body.contains("aria-invalid=\"true\""));
+    assert_eq!(env.settings.stored().unwrap().0, HOOK, "nothing changed");
+    assert!(env.settings.log().is_empty());
+    assert_no_secret(&r);
+}
+
+#[test]
+fn every_url_problem_has_its_own_text() {
+    use crate::pages::url_problem_text;
+    let all = [
+        UrlProblem::Form,
+        UrlProblem::NotHttps,
+        UrlProblem::UserInfo,
+        UrlProblem::Fragment,
+        UrlProblem::Host,
+        UrlProblem::Port,
+        UrlProblem::Path,
+        UrlProblem::Blocked("10.0.0.5".to_owned()),
+    ];
+    let mut all = all.to_vec();
+    all.push(UrlProblem::Missing);
+    let texts: Vec<_> = all.iter().map(url_problem_text).collect();
+    for (i, t) in texts.iter().enumerate() {
+        assert!(!t.is_empty());
+        assert!(
+            !t.contains("serafd webhook set` and type"),
+            "the text sends the admin to the command line for a form mistake: {t}"
+        );
+        assert!(texts.iter().skip(i + 1).all(|o| o != t), "{t}");
+    }
+}
+
+#[tokio::test]
+async fn changing_the_url_turns_internal_targets_off_and_the_form_cannot_turn_them_on() {
+    let env = Env::new();
+    hook_set(&env, true);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    // An empty field with the switch changed: internal targets stay as the container set them.
+    let r = c.post(&env, "/settings/webhook", &[("url", "")]).await;
+    assert!(r.body.contains("Settings saved."));
+    assert!(!r.body.contains("Internal targets were switched off"));
+    assert_eq!(env.settings.stored(), Some((HOOK.to_owned(), false, true)));
+    // A new URL: off, and the page says so. A forged `allow_internal` field is ignored.
+    let new = "https://hooks.example.org/other";
+    let r = c
+        .post(
+            &env,
+            "/settings/webhook",
+            &[
+                ("url", new),
+                ("enabled", "on"),
+                ("allow_internal", "on"),
+                ("allow-internal", "on"),
+            ],
+        )
+        .await;
+    assert!(r.body.contains("Settings saved."));
+    assert!(
+        r.body
+            .contains("Internal targets were switched off because the URL changed.")
+    );
+    assert!(r.body.contains("Not allowed."));
+    assert_eq!(env.settings.stored(), Some((new.to_owned(), true, false)));
+}
+
+#[tokio::test]
+async fn rotating_answers_with_the_new_secret_once_and_says_the_old_one_stopped() {
+    let env = Env::new();
+    hook_set(&env, false);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let r = c.post(&env, "/settings/webhook/rotate", &[]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert!(r.target().is_none());
+    for text in [
+        "Copy the signing secret now. It is shown once.",
+        crate::FAKE_ROTATED_SECRET,
+        "Key id: <code>a81d04c7</code>.",
+        "The old secret stopped working. Update the receiving service, then use Send test to check it.",
+    ] {
+        assert!(r.body.contains(text), "{text}: {}", r.body);
+    }
+    let after = c.get(&env, "/settings").await;
+    assert!(after.body.contains("a81d04c7"));
+    assert_no_secret(&after);
+    assert_eq!(env.settings.log(), ["rotate:user:ada"]);
+}
+
+#[tokio::test]
+async fn rotating_without_a_webhook_says_to_save_a_url_first() {
+    let env = Env::new();
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let r = c.post(&env, "/settings/webhook/rotate", &[]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("No webhook is set."));
+    assert_no_secret(&r);
+}
+
+#[tokio::test]
+async fn send_test_shows_what_happened() {
+    let env = Env::new();
+    hook_set(&env, false);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let r = c.post(&env, "/settings/webhook/test", &[]).await;
+    assert!(r.body.contains("Test delivered."));
+    assert!(
+        !r.body.contains("delivered to https://"),
+        "no service wording"
+    );
+    assert_no_secret(&r);
+    env.settings.set_test_result(Some(TestResult::Failed {
+        reason: Some("http-status".to_owned()),
+        http_status: Some(503),
+    }));
+    let r = c.post(&env, "/settings/webhook/test", &[]).await;
+    assert!(
+        r.body
+            .contains("Test failed:</strong> it answered with an error status (HTTP 503).")
+    );
+    assert!(r.body.contains("role=\"alert\""));
+    env.settings
+        .set_test_result(Some(TestResult::TooSoon { wait_secs: 7 }));
+    let r = c.post(&env, "/settings/webhook/test", &[]).await;
+    assert!(r.body.contains("Wait 7 seconds, then try again."));
+    assert_eq!(env.settings.log().len(), 3);
+    env.settings.reset();
+    let r = c.post(&env, "/settings/webhook/test", &[]).await;
+    assert!(r.body.contains("No webhook is set."));
+}
+
+#[tokio::test]
+async fn a_failed_last_delivery_shows_the_banner_and_the_next_attempt() {
+    let env = Env::new();
+    hook_set(&env, false);
+    env.settings.set_deliveries(
+        Some(delivery(
+            T0,
+            "variable.expiring",
+            "API_BASE_URL, 7 days",
+            false,
+        )),
+        Some(NextAttempt {
+            at: T0 + 60,
+            attempt: Some(2),
+            max_attempts: 6,
+        }),
+        vec![delivery(
+            T0,
+            "variable.expiring",
+            "API_BASE_URL, 7 days",
+            false,
+        )],
+    );
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    let r = c.get(&env, "/settings").await;
+    for text in [
+        "<div class=\"notice error\" role=\"alert\"><strong>Last delivery failed.</strong> 2023-11-14 22:13 UTC, HTTP 503. Reminders are still shown in this UI, and by <code>serafd var ls --expiring</code> in the container.</div>",
+        "<span class=\"badge bad\">Failed</span>",
+        "<dt>HTTP status</dt><dd class=\"num\">503</dd>",
+        "<dt>Next attempt</dt><dd class=\"num\">2023-11-14 22:14 UTC (attempt 2 of 6)</dd>",
+    ] {
+        assert!(r.body.contains(text), "{text}: {}", r.body);
+    }
+    // Without an HTTP status the fixed reason is the cause.
+    let mut blocked = delivery(T0, "variable.expiring", "API_BASE_URL, 7 days", false);
+    blocked.http_status = None;
+    blocked.reason = Some("blocked-address".to_owned());
+    env.settings
+        .set_deliveries(Some(blocked.clone()), None, vec![blocked]);
+    let r = c.get(&env, "/settings").await;
+    assert!(r.body.contains("22:13 UTC, blocked-address."));
+    assert!(
+        r.body
+            .contains("<dt>Reason</dt><dd class=\"num\">blocked-address</dd>")
+    );
+    assert!(!r.body.contains("Next attempt"));
+}
+
+#[tokio::test]
+async fn settings_writes_need_an_admin_with_a_csrf_token_and_the_htmx_header() {
+    let env = Env::new();
+    hook_set(&env, false);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let cookie = c.cookie.clone().unwrap();
+    let before = env.audit.records().len();
+    for path in [
+        "/settings/webhook",
+        "/settings/webhook/rotate",
+        "/settings/webhook/test",
+    ] {
+        for csrf in [None, Some("not-the-token")] {
+            let r = env
+                .send(post(
+                    path,
+                    Some(&cookie),
+                    csrf,
+                    form(&[("url", "https://evil.example.com/x")]),
+                ))
+                .await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path} {csrf:?}");
+            assert!(r.body.contains(FORM_EXPIRED), "{path}");
+        }
+        // No HX-Request header: the script-needed page, no change.
+        let mut req = post(path, Some(&cookie), c.csrf.as_deref(), String::new());
+        req.headers_mut().remove("hx-request");
+        let r = env.send(req).await;
+        assert_ne!(r.status, StatusCode::OK, "{path}");
+        // A foreign Origin.
+        let mut req = post(path, Some(&cookie), c.csrf.as_deref(), String::new());
+        req.headers_mut()
+            .insert(header::ORIGIN, "http://evil.example.com".parse().unwrap());
+        let r = env.send(req).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+        // Sec-Fetch-Site from another site.
+        let mut req = post(path, Some(&cookie), c.csrf.as_deref(), String::new());
+        req.headers_mut()
+            .insert("sec-fetch-site", "cross-site".parse().unwrap());
+        let r = env.send(req).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert!(env.settings.log().is_empty());
+    assert_eq!(env.settings.stored().unwrap().0, HOOK);
+    assert!(
+        env.audit.records().len() > before,
+        "the refusals are audited"
+    );
+}
+
+#[tokio::test]
+async fn settings_maps_store_errors_without_a_secret() {
+    let env = Env::new();
+    hook_set(&env, false);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    env.settings.set_error(Some(SettingsError::Unavailable));
+    let r = c.get(&env, "/settings").await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_no_secret(&r);
+    assert!(!r.body.contains("tok_9f8e7d6c"));
+    for path in [
+        "/settings/webhook",
+        "/settings/webhook/rotate",
+        "/settings/webhook/test",
+    ] {
+        let r = c.post(&env, path, &[("url", HOOK)]).await;
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+    }
+    env.settings.set_error(Some(SettingsError::Sealed));
+    let r = c.get(&env, "/settings").await;
+    assert!(r.body.to_lowercase().contains("sealed"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_first_save_whose_switch_step_fails_still_shows_the_secret() {
+    let env = Env::new();
+    env.settings.set_enabled_fails(true);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    // The admin asked for the switch off; the create worked, the switch did not.
+    let r = c.post(&env, "/settings/webhook", &[("url", HOOK)]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert!(
+        r.body.contains(crate::FAKE_SECRET),
+        "the secret is not lost"
+    );
+    assert!(r.body.contains("The switch could not be set."));
+    assert!(r.body.contains("switched on"));
+    assert!(
+        env.settings.stored().unwrap().1,
+        "it is on, as the page says"
+    );
+    // A normal first save has no such note.
+    let env = Env::new();
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let r = c.post(&env, "/settings/webhook", &[("url", HOOK)]).await;
+    assert!(!r.body.contains("The switch could not be set."));
+}
+
+#[tokio::test]
+async fn a_failed_test_send_is_not_the_last_delivery_failed_banner() {
+    let env = Env::new();
+    hook_set(&env, false);
+    let failed_test = delivery(T0, "webhook.test", "", false);
+    env.settings
+        .set_deliveries(Some(failed_test.clone()), None, vec![failed_test]);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    let r = c.get(&env, "/settings").await;
+    assert!(!r.body.contains("Last delivery failed."));
+    // It is still listed, as the last delivery and in the history.
+    assert!(r.body.contains("<span class=\"badge bad\">Failed</span>"));
+    // A failed real notice is the banner.
+    let real = delivery(T0, "variable.expired", "K, expired", false);
+    env.settings
+        .set_deliveries(Some(real.clone()), None, vec![real]);
+    assert!(
+        c.get(&env, "/settings")
+            .await
+            .body
+            .contains("Last delivery failed.")
+    );
+}
+
+#[test]
+fn failure_reasons_use_the_approved_phrases() {
+    use crate::pages::reason_phrase;
+    for (code, want) in [
+        ("timeout", "it timed out"),
+        ("connect-failed", "it could not connect"),
+        ("connect_failed", "it could not connect"),
+        ("dns-failed", "the name was not found"),
+        ("tls-failed", "the TLS handshake failed"),
+        ("blocked-address", "the address is not allowed"),
+        ("redirect", "it answered with a redirect"),
+        ("http-status", "it answered with an error status"),
+        ("bad-response", "the response was not readable"),
+        ("url-invalid", "the URL is not valid"),
+        ("internal", "an internal error"),
+        ("something-new", "another reason"),
+    ] {
+        assert_eq!(reason_phrase(Some(code), None), want, "{code}");
+    }
+    assert_eq!(
+        reason_phrase(Some("http-status"), Some(502)),
+        "it answered with an error status (HTTP 502)"
+    );
+    assert_eq!(reason_phrase(None, None), "no reason recorded");
+}
+
+#[tokio::test]
+async fn the_first_save_needs_a_url_and_an_empty_field_makes_nothing() {
+    let env = Env::new();
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let r = c
+        .post(&env, "/settings/webhook", &[("url", ""), ("enabled", "on")])
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Enter the webhook URL."));
+    assert!(r.body.contains("aria-invalid=\"true\""));
+    assert!(env.settings.stored().is_none());
+    assert!(env.settings.log().is_empty());
+    assert_no_secret(&r);
+}
+
+#[tokio::test]
+async fn a_typed_url_saved_with_a_failing_switch_says_so() {
+    let env = Env::new();
+    hook_set(&env, false);
+    env.settings.set_enabled_fails(true);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    // A new URL, with the switch changed from on to off: the URL is saved, the switch is not.
+    let r = c
+        .post(
+            &env,
+            "/settings/webhook",
+            &[("url", "https://hooks.example.org/other")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.body
+            .contains("The URL was saved,</strong> but the switch could not be set. Try again.")
+    );
+    assert!(!r.body.contains("Settings saved."));
+    assert_no_secret(&r);
+}
+
+#[tokio::test]
+async fn a_typed_url_equal_to_the_saved_one_keeps_internal_targets() {
+    // The real store keeps the flag when the target is unchanged; the memory store matches.
+    let env = Env::new();
+    hook_set(&env, true);
+    let mut c = onboard(&env, "ada", Role::Admin).await;
+    c.get(&env, "/settings").await;
+    let r = c
+        .post(
+            &env,
+            "/settings/webhook",
+            &[("url", HOOK), ("enabled", "on")],
+        )
+        .await;
+    assert!(r.body.contains("Settings saved."));
+    assert!(!r.body.contains("Internal targets were switched off"));
+    assert_eq!(env.settings.stored(), Some((HOOK.to_owned(), true, true)));
+}
+
+#[test]
+fn the_blocked_text_names_the_host_and_never_a_path() {
+    use crate::pages::url_problem_text;
+    let t = url_problem_text(&UrlProblem::Blocked("10.0.0.5".to_owned()));
+    assert!(t.contains("the address is not allowed") || t.contains("The address is not allowed"));
+    assert!(t.contains("10.0.0.5"));
+    assert!(!t.contains("serafd webhook"), "no CLI wording: {t}");
 }

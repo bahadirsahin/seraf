@@ -630,6 +630,244 @@ fn the_variable_adapter_changes_the_lifecycle_as_the_signed_in_user() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn the_settings_adapter_creates_rotates_and_attributes_without_leaking() {
+    use seraf_web::{SettingsError, SettingsStore, UiActor, UrlProblem};
+
+    const URL: &str = "https://hooks.example.com/seraf/sekret-path-token-77";
+    let store = unsealed_store();
+    let settings = ui::StoreSettings::new(Arc::clone(&store), None);
+    let actor = UiActor {
+        actor: Actor::User(Username::parse("alice").unwrap()),
+        peer_uid: Some(501),
+        session: Some("ab12cd34".to_owned()),
+    };
+    assert!(settings.view().unwrap().webhook.is_none());
+
+    // A rule that is broken is refused before anything is written, whatever the form says.
+    for (url, problem) in [
+        ("http://hooks.example.com/x", UrlProblem::NotHttps),
+        ("ftp://hooks.example.com/x", UrlProblem::NotHttps),
+        ("https://user:pw@hooks.example.com/x", UrlProblem::UserInfo),
+        ("https://hooks.example.com/x#frag", UrlProblem::Fragment),
+        ("https://2130706433/x", UrlProblem::Host),
+        ("https://hooks.example.com:0/x", UrlProblem::Port),
+        ("https://hooks.example.com/a b", UrlProblem::Form),
+    ] {
+        assert_eq!(
+            settings.save(&actor, Some(url), true).unwrap_err(),
+            SettingsError::Url(problem),
+            "{url}"
+        );
+    }
+    // A blocked address is named by its host only, never the path.
+    let SettingsError::Url(UrlProblem::Blocked(host)) = settings
+        .save(&actor, Some("https://10.0.0.5/sekret-path-token-77"), true)
+        .unwrap_err()
+    else {
+        panic!("a private literal must be blocked");
+    };
+    assert_eq!(host, "10.0.0.5");
+    for url in [
+        "https://127.0.0.1/x",
+        "https://169.254.169.254/latest",
+        "https://10.0.0.5/x",
+        "https://[::1]/x",
+    ] {
+        assert!(
+            matches!(
+                settings.save(&actor, Some(url), true),
+                Err(SettingsError::Url(UrlProblem::Blocked(_)))
+            ),
+            "{url}"
+        );
+    }
+    assert!(
+        settings.view().unwrap().webhook.is_none(),
+        "nothing was written"
+    );
+
+    // The first save creates the secret and returns it; it is on no other path.
+    let saved = settings.save(&actor, Some(URL), true).unwrap();
+    let secret = saved.secret.expect("the first save makes the secret");
+    assert!(secret.secret.starts_with("whsec_"));
+    assert!(!saved.internal_cleared);
+    let view = settings.view().unwrap();
+    let hook = view.webhook.unwrap();
+    assert_eq!(
+        hook.url_display,
+        "https://hooks.example.com/*** (the path and query are hidden)"
+    );
+    assert!(!format!("{hook:?}").contains("sekret-path-token-77"));
+    assert!(hook.enabled && !hook.allow_internal);
+    assert_eq!(hook.key_id, secret.key_id);
+    assert!(format!("{hook:?}").find("sekret-path-token-77").is_none());
+    assert!(format!("{secret:?}").find(secret.secret.as_str()).is_none());
+
+    // An empty field switches it off, makes no secret and writes no `webhook.set`.
+    let again = settings.save(&actor, None, false).unwrap();
+    assert!(again.secret.is_none());
+    assert!(!settings.view().unwrap().webhook.unwrap().enabled);
+
+    // A rotation makes another secret and another key id.
+    let rotated = settings.rotate(&actor).unwrap();
+    assert_ne!(rotated.secret.as_str(), secret.secret.as_str());
+    assert_ne!(rotated.key_id, secret.key_id);
+    assert_eq!(
+        settings.view().unwrap().webhook.unwrap().key_id,
+        rotated.key_id
+    );
+
+    // Every write is by the user, with the tunnel uid and the session; never a secret, a path
+    // or a query.
+    let events = store.audit_events(50).unwrap();
+    let mine: Vec<_> = events
+        .iter()
+        .filter(|e| e.action.starts_with("webhook."))
+        .collect();
+    let actions: Vec<_> = mine.iter().map(|e| e.action.as_str()).collect();
+    for a in ["webhook.set", "webhook.disable", "webhook.rotate"] {
+        assert!(actions.contains(&a), "{a} in {actions:?}");
+    }
+    for e in &mine {
+        assert_eq!(e.actor, "user:alice", "{}", e.action);
+        assert!(
+            e.detail.ends_with(" uid=501 session=ab12cd34"),
+            "{}",
+            e.detail
+        );
+        assert!(!e.detail.contains("whsec_") && !e.detail.contains("sekret-path-token-77"));
+        assert!(
+            !e.detail.contains(&secret.secret[6..]) && !e.detail.contains(&rotated.secret[6..])
+        );
+    }
+    assert!(
+        mine.iter()
+            .any(|e| e.detail.contains("url=https://hooks.example.com"))
+    );
+
+    // Without a delivery service the test cannot be sent; with no webhook it says so.
+    assert_eq!(
+        settings.test(&actor).unwrap_err(),
+        SettingsError::Unavailable
+    );
+    store.seal();
+    assert_eq!(settings.view().unwrap_err(), SettingsError::Sealed);
+    assert_eq!(settings.rotate(&actor).unwrap_err(), SettingsError::Sealed);
+}
+
+#[test]
+fn the_settings_adapter_keeps_internal_targets_off_unless_the_container_set_them() {
+    use seraf_web::{SettingsStore, UiActor};
+
+    let store = unsealed_store();
+    let settings = ui::StoreSettings::new(Arc::clone(&store), None);
+    let actor = UiActor::bare(Actor::User(Username::parse("alice").unwrap()));
+    // The container sets an internal, plain-http receiver.
+    let internal = "http://10.1.2.3:8080/hook";
+    store
+        .webhook_set_as(&Actor::Container, internal, true)
+        .unwrap();
+    assert!(settings.view().unwrap().webhook.unwrap().allow_internal);
+
+    // Saving the same URL (to switch it off) leaves the flag, and does not re-judge the URL.
+    settings.save(&actor, None, false).unwrap();
+    let hook = settings.view().unwrap().webhook.unwrap();
+    assert!(hook.allow_internal && !hook.enabled);
+    assert_eq!(
+        hook.url_display,
+        "http://10.1.2.3:8080/*** (the path and query are hidden)"
+    );
+    // An empty field wrote no `webhook.set`: only the container's one is in the audit log.
+    let sets = store
+        .audit_events(50)
+        .unwrap()
+        .iter()
+        .filter(|e| e.action == "webhook.set")
+        .count();
+    assert_eq!(sets, 1);
+
+    // A new URL clears it, and says so; the secret is kept (no new one).
+    let new = "https://hooks.example.org/other";
+    let saved = settings.save(&actor, Some(new), true).unwrap();
+    assert!(saved.internal_cleared && saved.secret.is_none());
+    let hook = settings.view().unwrap().webhook.unwrap();
+    assert!(!hook.allow_internal && hook.enabled);
+    assert_eq!(
+        hook.url_display,
+        "https://hooks.example.org/*** (the path and query are hidden)"
+    );
+    // And the UI cannot go back to the internal URL: plain http is refused for it.
+    assert!(settings.save(&actor, Some(internal), true).is_err());
+    assert!(
+        settings
+            .view()
+            .unwrap()
+            .webhook
+            .unwrap()
+            .url_display
+            .starts_with("https://hooks.example.org")
+    );
+    // With no saved URL an empty field is an error, and nothing is written.
+    let empty = ui::StoreSettings::new(unsealed_store(), None);
+    assert_eq!(
+        empty.save(&actor, None, true).unwrap_err(),
+        seraf_web::SettingsError::Url(seraf_web::UrlProblem::Missing)
+    );
+}
+
+#[test]
+fn the_settings_adapter_sends_a_test_through_the_service_and_shows_what_it_said() {
+    use seraf_web::{SettingsStore, TestResult, UiActor};
+
+    let store = unsealed_store();
+    let service = Arc::new(serafd::webhook::Service::new().unwrap());
+    let settings = ui::StoreSettings::new(Arc::clone(&store), Some(service));
+    let actor = UiActor {
+        actor: Actor::User(Username::parse("alice").unwrap()),
+        peer_uid: Some(501),
+        session: Some("ab12cd34".to_owned()),
+    };
+    assert_eq!(
+        settings.test(&actor).unwrap_err(),
+        seraf_web::SettingsError::NotConfigured
+    );
+    // A loopback literal is never an allowed target: the test is refused before any network
+    // use, and the answer says so without the URL's path.
+    store
+        .webhook_set_as(
+            &Actor::Container,
+            "http://127.0.0.1:9/sekret-path-token-77",
+            true,
+        )
+        .unwrap();
+    let TestResult::Failed {
+        reason,
+        http_status,
+    } = settings.test(&actor).unwrap()
+    else {
+        panic!("the test must fail");
+    };
+    assert_eq!(reason.as_deref(), Some("blocked_address"));
+    assert_eq!(http_status, None);
+    // The next one, at once, is held back.
+    assert!(matches!(
+        settings.test(&actor).unwrap(),
+        TestResult::TooSoon { .. }
+    ));
+    // The history shows the failed test, as a row and as the last delivery.
+    let view = settings.view().unwrap();
+    let last = view.last.unwrap();
+    assert_eq!(last.event, "webhook.test");
+    assert!(!last.delivered);
+    assert_eq!(view.recent.len(), 1);
+    let events = store.audit_events(50).unwrap();
+    assert!(events.iter().any(|e| e.action == "webhook.test"
+        && e.actor == "user:alice"
+        && e.detail.ends_with(" uid=501 session=ab12cd34")));
+}
+
+#[test]
 fn the_runner_adapter_lists_identities_with_their_rules() {
     use seraf_core::{EnvironmentName, IdentityKind, IdentityName, RepositorySlug};
     use seraf_store::{Pattern, Rule};
@@ -1007,4 +1245,39 @@ fn the_variable_history_is_queried_by_subject_and_not_crowded_out() {
     // Works while sealed (the audit log needs no key).
     store.seal();
     assert!(vars.history(&t, &a, 50).unwrap().len() >= 2);
+}
+
+#[test]
+fn the_settings_adapter_displays_the_origin_and_hides_the_rest() {
+    use seraf_web::SettingsStore;
+
+    const HIDDEN: &str = "/*** (the path and query are hidden)";
+    let store = unsealed_store();
+    let settings = ui::StoreSettings::new(Arc::clone(&store), None);
+    for (stored, shown) in [
+        (
+            "https://u:pw@hooks.example.com/x?t=sekret",
+            format!("https://hooks.example.com{HIDDEN}"),
+        ),
+        (
+            "https://hooks.example.com?token=sekret",
+            format!("https://hooks.example.com{HIDDEN}"),
+        ),
+        (
+            "https://[2001:db8::1]:8443/sekret",
+            format!("https://[2001:db8::1]:8443{HIDDEN}"),
+        ),
+        (
+            "https://hooks.example.com/",
+            "https://hooks.example.com".to_owned(),
+        ),
+        ("nonsense", format!("(invalid URL){HIDDEN}")),
+    ] {
+        store
+            .webhook_set_as(&Actor::Container, stored, false)
+            .unwrap();
+        let shown_now = settings.view().unwrap().webhook.unwrap().url_display;
+        assert_eq!(shown_now, shown, "{stored}");
+        assert!(!shown_now.contains("sekret") && !shown_now.contains("pw"));
+    }
 }

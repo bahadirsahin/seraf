@@ -164,6 +164,22 @@ pub const ACCESS: &[(&str, &str, Access)] = &[
         "POST",
         Access::Perm(Permission::RunnersWrite),
     ),
+    ("/settings", "GET", Access::Perm(Permission::Settings)),
+    (
+        "/settings/webhook",
+        "POST",
+        Access::Perm(Permission::Settings),
+    ),
+    (
+        "/settings/webhook/rotate",
+        "POST",
+        Access::Perm(Permission::Settings),
+    ),
+    (
+        "/settings/webhook/test",
+        "POST",
+        Access::Perm(Permission::Settings),
+    ),
 ];
 
 /// HEAD is answered like GET.
