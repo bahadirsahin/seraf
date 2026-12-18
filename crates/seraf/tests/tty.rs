@@ -24,14 +24,22 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rustls_pki_types::ServerName;
-use seraf_core::{IdentityKind, IdentityName, RepositorySlug, SecretValue, VariableName};
+use seraf_core::{
+    FileName, IdentityKind, IdentityName, RepositorySlug, SecretValue, ValueFormat, VariableName,
+};
 use seraf_pki::{CaCertificate, EnrollmentToken, TokenMacKey};
-use seraf_store::{KdfParams, Passphrase, Pattern, RecoveryKey, Rule, Store, Target as VarTarget};
+use seraf_store::{
+    KdfParams, Passphrase, Pattern, RecoveryKey, Rule, SecuredChoice, Store, Target as VarTarget,
+    ValueChange,
+};
 use serafd::api::{ApiConfig, RunnerApi, start};
 use serafd::ca;
 use serafd::control::records::Listener;
 
 const PASSPHRASE: &[u8] = b"a long enough test passphrase";
+/// A file that is not text, with a marker that must never reach a terminal.
+const TTY_FILE_MARK: &str = "tty-file-marker";
+const TTY_FILE_BYTES: [u8; 21] = *b"tty-file-marker\0\xff\x80\r\n\x01";
 
 struct Server {
     _dir: tempfile::TempDir,
@@ -64,6 +72,53 @@ fn start_server() -> Server {
             false,
         )
         .unwrap();
+
+    let target = VarTarget::Repository(store.ensure_repository(&repo).unwrap());
+    let put = |name: &str, text: String, format, file: Option<&str>, secured: bool| {
+        let value = SecretValue::new(text).unwrap();
+        let file_name = file.map(|f| FileName::new(f).unwrap());
+        store
+            .put_variable_change(
+                &target,
+                &VariableName::new(name).unwrap(),
+                ValueChange::New {
+                    value: &value,
+                    format,
+                    file_name: file_name.as_ref(),
+                },
+                if secured {
+                    SecuredChoice::Secured
+                } else {
+                    SecuredChoice::Plain
+                },
+            )
+            .unwrap();
+    };
+    let stored = {
+        use base64ct::{Base64, Encoding};
+        Base64::encode_string(&TTY_FILE_BYTES)
+    };
+    put(
+        "TTY_FILE",
+        stored.clone(),
+        ValueFormat::File,
+        Some("k.p12"),
+        false,
+    );
+    put(
+        "TTY_FILE_SECRET",
+        stored,
+        ValueFormat::File,
+        Some("s.p12"),
+        true,
+    );
+    put(
+        "TTY_MULTI_SECRET",
+        "tty-multi-line-1\ntty-multi-line-2\n".to_owned(),
+        ValueFormat::Multiline,
+        None,
+        true,
+    );
 
     let mut config = ApiConfig::new(
         "127.0.0.1:0".parse().unwrap(),
@@ -274,4 +329,93 @@ fn enroll_reads_the_token_from_a_real_terminal() {
         out.status.success() && out.stdout == b"a plain value",
         "the enrolled machine can read a value"
     );
+}
+
+/// The `get` command under a pseudo-terminal: everything the terminal showed, and whether it
+/// succeeded.
+fn get_on_a_terminal(script: &Path, dir: &Path, extra: &[&str]) -> (bool, Vec<u8>) {
+    let bin = Path::new(env!("CARGO_BIN_EXE_seraf"));
+    let mut args = vec![
+        "--config-dir",
+        dir.to_str().unwrap(),
+        "--repo",
+        "web",
+        "get",
+    ];
+    args.extend_from_slice(extra);
+    let output = under_script(script, bin, &args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (output.status.success(), output.stdout)
+}
+
+#[test]
+fn get_never_writes_a_file_value_to_a_real_terminal() {
+    let Some(script) = find_script() else {
+        eprintln!("SKIPPED: `script` was not found on PATH, so no terminal can be made");
+        return;
+    };
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("SKIPPED: this test must not run as root");
+        return;
+    }
+    let server = start_server();
+    let token = server.token_for("runner-tty-get");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("seraf");
+    let bin = Path::new(env!("CARGO_BIN_EXE_seraf"));
+    // Enrolled without a terminal: the token comes from standard input.
+    let mut child = Command::new(bin)
+        .args(["--config-dir", dir.to_str().unwrap(), "enroll", "--server"])
+        .arg(server.addr())
+        .args(["--ca-pin", &server.pin(), "--token-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{token}\n").as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "enrolling works");
+
+    let shown = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    // Plain and secured files, with and without --reveal: refused, and nothing of the file is
+    // on the terminal.
+    for extra in [
+        vec!["TTY_FILE"],
+        vec!["TTY_FILE", "--reveal"],
+        vec!["TTY_FILE_SECRET", "--reveal"],
+    ] {
+        let (ok, out) = get_on_a_terminal(&script, &dir, &extra);
+        let text = shown(&out);
+        assert!(!ok, "a file was written to a terminal: {extra:?}");
+        assert!(text.contains("is a file, and files are never written to a terminal"));
+        assert!(text.contains("--to-file PATH"));
+        assert!(
+            !text.contains(TTY_FILE_MARK),
+            "file content reached the terminal"
+        );
+        assert!(!out.contains(&0), "binary bytes reached the terminal");
+    }
+    // A secured multiline value is refused on a terminal, and shown with --reveal.
+    let (ok, out) = get_on_a_terminal(&script, &dir, &["TTY_MULTI_SECRET"]);
+    assert!(!ok && shown(&out).contains("is secured"));
+    assert!(!shown(&out).contains("tty-multi-line"));
+    let (ok, out) = get_on_a_terminal(&script, &dir, &["TTY_MULTI_SECRET", "--reveal"]);
+    assert!(ok && shown(&out).contains("tty-multi-line"));
+    // --to-file works from a terminal and says so on one line.
+    let target = tmp.path().join("out.bin");
+    let (ok, out) = get_on_a_terminal(
+        &script,
+        &dir,
+        &["TTY_FILE", "--to-file", target.to_str().unwrap()],
+    );
+    assert!(ok, "--to-file works from a terminal: {}", shown(&out));
+    assert!(shown(&out).contains("wrote `TTY_FILE` to "));
+    assert!(std::fs::read(&target).unwrap() == TTY_FILE_BYTES);
 }

@@ -579,6 +579,421 @@ pub fn too_many_only(count: usize, max: usize) -> Failure {
 }
 
 // ---------------------------------------------------------------------------
+// Value formats, `get --to-file` and `export` with files (ADR 0026): C54 to C69
+// ---------------------------------------------------------------------------
+
+/// A file name that came from the server, safe to print: control characters, hidden and
+/// text-direction characters (the list of ADR 0026) and the other unsafe characters are
+/// replaced with `?`, and it is cut at 128 characters. For display only, never a path.
+#[must_use]
+pub fn file_name_for_display(name: &str) -> String {
+    use seraf_core::{FileName, FileNameError};
+
+    let hidden = |c: char| {
+        is_unsafe_char(c)
+            || matches!(
+                FileName::new(c.encode_utf8(&mut [0; 4])),
+                Err(FileNameError::ControlCharacter | FileNameError::HiddenCharacter)
+            )
+    };
+    let mut out: String = name
+        .chars()
+        .take(128)
+        .map(|c| if hidden(c) { '?' } else { c })
+        .collect();
+    if name.chars().count() > 128 {
+        out.push_str("...");
+    }
+    out
+}
+
+/// C54: `--force` without `--to-file`.
+#[must_use]
+pub fn force_needs_to_file() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "--force only changes what --to-file does with a file that exists: add --to-file PATH, or leave out --force",
+    )
+}
+
+/// C55: `--base64` with `--to-file`.
+#[must_use]
+pub fn base64_with_to_file() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "--base64 writes text to standard output and --to-file writes the decoded value to a file: use one of them",
+    )
+}
+
+/// C56: `--base64` for a value that is not a file.
+#[must_use]
+pub fn base64_needs_file(name: &str, format: &str) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "--base64 is for file values and `{}` is {format}: leave out --base64",
+            echo(name)
+        ),
+    )
+}
+
+/// C57: a file value on a terminal, whatever `--reveal` says.
+#[must_use]
+pub fn file_to_terminal(name: &str) -> Failure {
+    let name = echo(name);
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "`{name}` is a file, and files are never written to a terminal, even with --reveal: use `seraf get {name} --to-file PATH`, or pipe it to a command"
+        ),
+    )
+}
+
+/// C58: the stored text of a file value is not canonical base64. Nothing of it is shown.
+#[must_use]
+pub fn file_not_decodable(name: &str) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "`{}` is a file whose stored content is not valid base64, so nothing was written: ask an operator to upload the file again",
+            echo(name)
+        ),
+    )
+}
+
+/// C59: the server sent a format number this build does not know.
+#[must_use]
+pub fn unknown_format(name: &str, number: i32) -> Failure {
+    Failure::new(
+        exit::INCOMPATIBLE,
+        format!(
+            "`{}` has a value format that this seraf does not know (format {number}) and so nothing was written: upgrade seraf, then try again",
+            echo(name)
+        ),
+    )
+}
+
+/// C60: the notice after `get --to-file` has written. The size is left out of a secured Text
+/// value's line, as it is everywhere. `mode` is the mode the file really has. Never any content.
+#[must_use]
+pub fn wrote_file(
+    name: &str,
+    format: &str,
+    size: Option<usize>,
+    file_name: Option<&str>,
+    path: &Path,
+    mode: u32,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut details = format!("format {format}");
+    if let Some(size) = size {
+        let _ = write!(details, ", {size} bytes");
+    }
+    if let Some(file_name) = file_name {
+        let _ = write!(
+            details,
+            ", file name \"{}\"",
+            file_name_for_display(file_name)
+        );
+    }
+    format!(
+        "wrote `{}` to {} ({details}, mode {:04o})",
+        echo(name),
+        show(path),
+        mode & 0o7777
+    )
+}
+
+/// C61: the path does not end in a file name.
+#[must_use]
+pub fn to_file_no_name(path: &Path) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "cannot write {}: it does not end in a file name: give --to-file the path of the file to create",
+            show(path)
+        ),
+    )
+}
+
+/// C62: the target is a directory.
+#[must_use]
+pub fn to_file_is_directory(path: &Path) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {}: it is a directory: give --to-file the path of a file to create, not a directory",
+            show(path)
+        ),
+    )
+}
+
+/// C63: the target exists and `--force` was not given.
+#[must_use]
+pub fn to_file_exists(path: &Path) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {}: it already exists and was not changed: add --force to replace it, or give another path",
+            show(path)
+        ),
+    )
+}
+
+/// Why a directory or a symlink on the way to the file of `--to-file` is not trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryFault {
+    /// A directory owned by someone who is neither this user nor root.
+    OtherOwner(u32),
+    /// A directory that group or others can write and that is not sticky.
+    Shared,
+    /// A symlink owned by someone who is neither this user nor root.
+    LinkOtherOwner(u32),
+}
+
+/// C64: a directory or symlink on the way could be changed by other users, who could swap
+/// the file. `at` is the exact directory or symlink at fault.
+#[must_use]
+pub fn to_file_unsafe_directory(path: &Path, at: &Path, fault: DirectoryFault) -> Failure {
+    let (what, why) = match fault {
+        DirectoryFault::OtherOwner(uid) => (
+            "directory",
+            format!("belongs to another user (uid {uid}), who could swap the file"),
+        ),
+        DirectoryFault::Shared => (
+            "directory",
+            "can be written by other users and is not sticky, so another user could swap the file"
+                .to_owned(),
+        ),
+        DirectoryFault::LinkOtherOwner(uid) => (
+            "symlink",
+            format!("belongs to another user (uid {uid}), who could swap the file"),
+        ),
+    };
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {}: the {what} {} {why}: use a private directory, such as one from `mktemp -d`",
+            show(path),
+            show(at)
+        ),
+    )
+}
+
+/// C65: the directory cannot be opened.
+#[must_use]
+pub fn to_file_no_directory(path: &Path, dir: &Path, error: &std::io::Error) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {}: cannot open the directory {}: {}: create the directory, or give --to-file another path",
+            show(path),
+            show(dir),
+            clean(&error.to_string(), 120)
+        ),
+    )
+}
+
+/// A temporary file that could not be removed after a failure, and so may hold the value.
+#[derive(Debug)]
+pub struct Leftover<'a> {
+    /// The temporary file, with its directory.
+    pub file: &'a Path,
+    /// Why it could not be removed.
+    pub why: &'a std::io::Error,
+}
+
+/// A temporary file's path, never cut in practice (longer than any path the kernel takes):
+/// its name is at the end, and the reader has to find and delete it.
+fn show_temp(file: &Path) -> String {
+    clean(&file.display().to_string(), 8192)
+}
+
+fn leftover_text(left: &Leftover<'_>) -> String {
+    format!(
+        "the temporary file {} could not be removed ({}) and may contain the value",
+        show_temp(left.file),
+        clean(&left.why.to_string(), 120)
+    )
+}
+
+/// Adds the leftover temporary file to a failure that does not claim a clean state.
+#[must_use]
+pub fn with_leftover(failure: Failure, left: Option<&Leftover<'_>>) -> Failure {
+    match left {
+        None => failure,
+        Some(left) => Failure::new(
+            failure.code,
+            format!("{}; {}: delete it", failure.message, leftover_text(left)),
+        ),
+    }
+}
+
+/// C66: writing failed. Without a leftover, the temporary file was removed.
+#[must_use]
+pub fn to_file_io(path: &Path, error: &std::io::Error, left: Option<&Leftover<'_>>) -> Failure {
+    let (state, step) = match left {
+        None => (
+            "nothing was left behind".to_owned(),
+            "check the free space and the directory's permissions, then try again",
+        ),
+        Some(left) => (
+            leftover_text(left),
+            "delete it, check the free space and the directory's permissions, then try again",
+        ),
+    };
+    let joiner = if left.is_none() { ";" } else { ":" };
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {}: {}: {state}{joiner} {step}",
+            show(path),
+            clean(&error.to_string(), 120)
+        ),
+    )
+}
+
+/// C67: the file system cannot make hard links, which the no-overwrite move needs.
+#[must_use]
+pub fn to_file_no_links(path: &Path, left: Option<&Leftover<'_>>) -> Failure {
+    let (state, step) = match left {
+        None => (
+            "nothing was written".to_owned(),
+            "add --force to replace in place, or give a path on another file system",
+        ),
+        Some(left) => (
+            leftover_text(left),
+            "delete it, then add --force to replace in place, or give a path on another file system",
+        ),
+    };
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {} without overwriting: this file system cannot make hard links and {state}: {step}",
+            show(path)
+        ),
+    )
+}
+
+/// C70: the file system did not give the new file mode 0600, so others could read it. Checked
+/// before any content is written. `mode` is the real mode.
+#[must_use]
+pub fn to_file_mode(path: &Path, mode: u32, left: Option<&Leftover<'_>>) -> Failure {
+    let what = format!(
+        "the file system gave the new file mode {:04o} and not 0600, so other users could read it",
+        mode & 0o7777
+    );
+    not_private(path, &what, left)
+}
+
+/// C73: the file system gave the new file to another user (a network share can do that), who
+/// could read it. Checked before any content is written.
+#[must_use]
+pub fn to_file_owner(path: &Path, uid: u32, left: Option<&Leftover<'_>>) -> Failure {
+    let what =
+        format!("the file system gave the new file to another user (uid {uid}), who could read it");
+    not_private(path, &what, left)
+}
+
+/// A new file that would not be private. It is always empty: the check comes before the
+/// content.
+fn not_private(path: &Path, what: &str, left: Option<&Leftover<'_>>) -> Failure {
+    let (state, step) = left.map_or_else(
+        || (String::new(), ""),
+        |left| {
+            (
+                format!(
+                    "; the empty temporary file {} could not be removed ({})",
+                    show_temp(left.file),
+                    clean(&left.why.to_string(), 120)
+                ),
+                "delete it, then ",
+            )
+        },
+    );
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {}: {what}: nothing was written{state}: {step}use a directory on another file system, such as one from `mktemp -d`",
+            show(path)
+        ),
+    )
+}
+
+/// C72: the directory that was opened is not the one that was checked.
+#[must_use]
+pub fn to_file_changed(path: &Path, dir: &Path) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {}: the directory {} was replaced while it was being checked, so nothing was written: check who can write there, then try again",
+            show(path),
+            show(dir)
+        ),
+    )
+}
+
+/// C68: the file is in place, but the directory could not be synced.
+#[must_use]
+pub fn to_file_not_synced(path: &Path, error: &std::io::Error) -> String {
+    format!(
+        "wrote {}, but syncing its directory failed ({}): the file is in place, but check that it is still there after a crash or restart",
+        show(path),
+        clean(&error.to_string(), 120)
+    )
+}
+
+/// C68b: the file is in place, but the temporary name could not be removed. It is a second
+/// name of the same file, so it holds the value.
+#[must_use]
+pub fn to_file_temp_left(path: &Path, temp: &Path) -> String {
+    format!(
+        "wrote {}, but could not remove the temporary file {}, which also contains the value: delete it",
+        show(path),
+        show_temp(temp)
+    )
+}
+
+/// C69: `export` leaves file values out (`names` are the variables, not prefixed).
+#[must_use]
+pub fn export_left_out_files(names: &[String]) -> String {
+    format!(
+        "left out {}: export writes no files: use `seraf get NAME --to-file PATH` for one, or `seraf run` to give a command a path",
+        name_list(names)
+    )
+}
+
+/// C69b: `--only` names file variables, which `export` cannot write.
+#[must_use]
+pub fn export_only_names_files(names: &[String]) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "--only names {}, and export writes no files: use `seraf get NAME --to-file PATH` for one, or `seraf run` to give a command a path",
+            name_list(names)
+        ),
+    )
+}
+
+fn name_list(names: &[String]) -> String {
+    let mut shown: Vec<String> = names
+        .iter()
+        .take(MAX_NAMES_SHOWN)
+        .map(|n| format!("`{}`", echo(n)))
+        .collect();
+    if names.len() > MAX_NAMES_SHOWN {
+        shown.push(format!("and {} more", names.len() - MAX_NAMES_SHOWN));
+    }
+    let noun = if names.len() == 1 {
+        "the file variable"
+    } else {
+        "the file variables"
+    };
+    format!("{noun} {}", shown.join(", "))
+}
+
+// ---------------------------------------------------------------------------
 // Enrolling, renewing and unenrolling: C14 to C17, C22, C23, C25 and C40 to C49
 // ---------------------------------------------------------------------------
 
@@ -1193,6 +1608,163 @@ mod tests {
             ("C51".into(), export_secured_to_terminal(), 1),
             ("C52".into(), bad_prefix("1-x"), 64),
             ("C53".into(), too_many_only(300, 256), 64),
+            ("C54".into(), force_needs_to_file(), 64),
+            ("C55".into(), base64_with_to_file(), 64),
+            ("C56".into(), base64_needs_file("CRED_1", "multiline"), 64),
+            ("C57".into(), file_to_terminal("KEYSTORE"), 1),
+            ("C58".into(), file_not_decodable("KEYSTORE"), 1),
+            ("C59".into(), unknown_format("KEYSTORE", 9), 5),
+            ("C61".into(), to_file_no_name(&path("/tmp/")), 64),
+            ("C62".into(), to_file_is_directory(&path("/tmp")), 1),
+            ("C63".into(), to_file_exists(&path("/tmp/key")), 1),
+            (
+                "C64a".into(),
+                to_file_unsafe_directory(
+                    &path("/srv/x/key"),
+                    &path("/srv/x"),
+                    DirectoryFault::Shared,
+                ),
+                1,
+            ),
+            (
+                "C64b".into(),
+                to_file_unsafe_directory(
+                    &path("/srv/x/key"),
+                    &path("/srv/x"),
+                    DirectoryFault::OtherOwner(1234),
+                ),
+                1,
+            ),
+            (
+                "C64c".into(),
+                to_file_unsafe_directory(
+                    &path("/srv/x/key"),
+                    &path("/srv/link"),
+                    DirectoryFault::LinkOtherOwner(1234),
+                ),
+                1,
+            ),
+            (
+                "C65".into(),
+                to_file_no_directory(
+                    &path("/nope/key"),
+                    &path("/nope"),
+                    &std::io::Error::from(std::io::ErrorKind::NotFound),
+                ),
+                1,
+            ),
+            (
+                "C66".into(),
+                to_file_io(
+                    &path("/tmp/key"),
+                    &std::io::Error::from(std::io::ErrorKind::StorageFull),
+                    None,
+                ),
+                1,
+            ),
+            (
+                "C66b".into(),
+                to_file_io(
+                    &path("/tmp/key"),
+                    &std::io::Error::from(std::io::ErrorKind::StorageFull),
+                    Some(&Leftover {
+                        file: &path("/tmp/.seraf-0123.tmp"),
+                        why: &std::io::Error::from_raw_os_error(13),
+                    }),
+                ),
+                1,
+            ),
+            ("C67".into(), to_file_no_links(&path("/mnt/key"), None), 1),
+            (
+                "C67b".into(),
+                to_file_no_links(
+                    &path("/mnt/key"),
+                    Some(&Leftover {
+                        file: &path("/mnt/.seraf-0123.tmp"),
+                        why: &std::io::Error::from_raw_os_error(13),
+                    }),
+                ),
+                1,
+            ),
+            (
+                "C70a".into(),
+                to_file_mode(&path("/mnt/key"), 0o644, None),
+                1,
+            ),
+            (
+                "C70b".into(),
+                to_file_mode(
+                    &path("/mnt/key"),
+                    0o644,
+                    Some(&Leftover {
+                        file: &path("/mnt/.seraf-0123.tmp"),
+                        why: &std::io::Error::from_raw_os_error(13),
+                    }),
+                ),
+                1,
+            ),
+            (
+                "C73a".into(),
+                to_file_owner(&path("/mnt/key"), 65_534, None),
+                1,
+            ),
+            (
+                "C73b".into(),
+                to_file_owner(
+                    &path("/mnt/key"),
+                    65_534,
+                    Some(&Leftover {
+                        file: &path("/mnt/.seraf-0123.tmp"),
+                        why: &std::io::Error::from_raw_os_error(13),
+                    }),
+                ),
+                1,
+            ),
+            (
+                "C72".into(),
+                to_file_changed(&path("/srv/x/key"), &path("/srv/x")),
+                1,
+            ),
+            (
+                "C71".into(),
+                with_leftover(
+                    to_file_exists(&path("/tmp/key")),
+                    Some(&Leftover {
+                        file: &path("/tmp/.seraf-0123.tmp"),
+                        why: &std::io::Error::from_raw_os_error(13),
+                    }),
+                ),
+                1,
+            ),
+            (
+                "C68a".into(),
+                Failure::new(
+                    exit::OK,
+                    to_file_not_synced(&path("/tmp/key"), &std::io::Error::from_raw_os_error(5)),
+                ),
+                0,
+            ),
+            (
+                "C68b".into(),
+                Failure::new(
+                    exit::OK,
+                    to_file_temp_left(&path("/tmp/key"), &path("/tmp/.seraf-0123.tmp")),
+                ),
+                0,
+            ),
+            (
+                "C69a".into(),
+                Failure::new(
+                    exit::OK,
+                    export_left_out_files(&["KEYSTORE".into(), "KUBECONFIG".into()]),
+                ),
+                0,
+            ),
+            (
+                "C69b".into(),
+                export_only_names_files(&["KEYSTORE".into()]),
+                64,
+            ),
             (
                 "C48a".into(),
                 unsafe_directory(&path("/c"), "it is a symbolic link"),
@@ -1264,9 +1836,10 @@ mod tests {
     // Test 67.
     #[test]
     fn every_message_gives_a_next_step() {
-        const VERBS: [&str; 16] = [
+        const VERBS: [&str; 22] = [
             "check", "run", "ask", "use", "fix", "pass", "wait", "upgrade", "try", "enroll",
-            "start", "update", "pipe", "report", "point", "compare",
+            "start", "update", "pipe", "report", "point", "compare", "choose", "give", "add",
+            "leave", "remove", "delete",
         ];
         for (id, failure, _) in catalogue() {
             assert!(!failure.message.is_empty(), "{id}: empty message");
@@ -1289,6 +1862,76 @@ mod tests {
                 "{id}: an unfilled <parameter>"
             );
         }
+    }
+
+    #[test]
+    fn the_notice_after_writing_a_file_names_what_was_done_and_never_content() {
+        let at = path("/tmp/release.jks");
+        assert!(
+            wrote_file(
+                "KEYSTORE",
+                "file",
+                Some(2764),
+                Some("release.jks"),
+                &at,
+                0o600
+            ) == "wrote `KEYSTORE` to /tmp/release.jks (format file, 2764 bytes, file name \"release.jks\", mode 0600)"
+        );
+        assert!(
+            wrote_file("CRED_1", "multiline", Some(18), None, &at, 0o600)
+                == "wrote `CRED_1` to /tmp/release.jks (format multiline, 18 bytes, mode 0600)"
+        );
+        // A secured Text value is shown without its size.
+        assert!(
+            wrote_file("CRED_1", "text", None, None, &at, 0o600)
+                == "wrote `CRED_1` to /tmp/release.jks (format text, mode 0600)"
+        );
+        // A name from the server is made safe, and never decides the path.
+        let text = wrote_file(
+            "K",
+            "file",
+            Some(1),
+            Some("a\u{1b}[2Jb\u{202e}c"),
+            &at,
+            0o600,
+        );
+        assert!(!text.chars().any(char::is_control) && !text.contains('\u{202e}'));
+        // The mode is the real one.
+        assert!(
+            wrote_file("K", "text", None, None, &at, 0o640)
+                == "wrote `K` to /tmp/release.jks (format text, mode 0640)"
+        );
+    }
+
+    #[test]
+    fn file_names_from_the_server_are_shown_safely() {
+        assert!(file_name_for_display("release.jks") == "release.jks");
+        assert!(file_name_for_display("my key é ✓.p12") == "my key é ✓.p12");
+        // Control, direction, zero-width and blank characters of the ADR list.
+        for c in [
+            '\u{1b}',
+            '\u{7}',
+            '\u{85}',
+            '\u{202e}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{2066}',
+            '\u{ad}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{feff}',
+            '\u{e0041}',
+            '\u{fe00}',
+            '\u{2029}',
+        ] {
+            assert!(
+                file_name_for_display(&format!("a{c}b")) == "a?b",
+                "an unsafe character in a file name was shown"
+            );
+        }
+        // U+FE0F stays, because emoji contain it.
+        assert!(file_name_for_display("a\u{fe0f}") == "a\u{fe0f}");
+        assert!(file_name_for_display(&"x".repeat(500)).len() < 140);
     }
 
     #[test]

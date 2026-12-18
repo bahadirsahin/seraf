@@ -16,8 +16,9 @@
 //! * [`ui`]: `seraf ui`, the ssh tunnel to the admin UI (ADR 0020). It needs no credentials.
 //! * [`harden`]: no core dumps and no ptrace, before anything else happens.
 //!
-//! Values never go in an argument or a file: they are written to standard output only,
-//! from zeroizing buffers.
+//! Values never go in an argument. They are written to standard output, from zeroizing
+//! buffers, or, with `get --to-file`, to one file that [`tofile`] creates with mode 0600
+//! (ADR 0026); [`value`] knows the formats of values and decodes File values.
 
 // `assert_eq!` prints both sides when it fails. These tests handle values and messages, so
 // they compare with `assert!(a == b)` and fixed texts.
@@ -39,9 +40,11 @@ pub mod messages;
 pub mod output;
 pub mod session;
 pub mod tls;
+pub mod tofile;
 pub mod trust;
 #[cfg(unix)]
 pub mod ui;
+pub mod value;
 
 use std::ffi::OsString;
 use std::io::Write;

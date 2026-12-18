@@ -1,10 +1,12 @@
 //! `seraf ls [--json] [--expiring [--within DAYS]]`: names, scopes, versions, the secured
-//! flag and the expiry. It never fetches values.
+//! flag, the format and the expiry. It never fetches values.
 //!
-//! The table has the columns NAME, SECURED, SCOPE, VERSION, UPDATED (UTC) and EXPIRES (UTC)
-//! (`-` for none). With `--json` the output is one array of objects with the keys `name`,
-//! `secured`, `scope` (`global`, `repository` or `environment`), `version`, `updated_at`
-//! and `expires_at` (Unix seconds, or `null`).
+//! The table has the columns NAME, SECURED, FORMAT, SCOPE, VERSION, UPDATED (UTC) and EXPIRES
+//! (UTC) (`-` for none). FORMAT is `text`, `multiline` or `file`; a server that predates formats
+//! sends none, which is `text`, and a format number this build does not know is `unknown`.
+//! With `--json` the output is one array of objects with the keys `name`, `secured`, `format`,
+//! `scope` (`global`, `repository` or `environment`), `version`, `updated_at` and `expires_at`
+//! (Unix seconds, or `null`).
 //!
 //! `--expiring` keeps the variables that expire within `--within` days (default 30), soonest
 //! first. The server lists only variables it still serves, so none of them has expired
@@ -20,6 +22,7 @@ use crate::cli::LsArgs;
 use crate::client::NameList;
 use crate::exit::Failure;
 use crate::messages::{self, clean};
+use crate::value::ValueKind;
 
 /// Asks for the names and prints them.
 ///
@@ -92,16 +95,23 @@ pub fn scope_word(scope: i32) -> &'static str {
     }
 }
 
+/// The format as the word `ls` prints.
+#[must_use]
+pub fn format_word(format: i32) -> &'static str {
+    ValueKind::from_wire(format).word()
+}
+
 /// The table, with a header line, columns padded to the widest cell, one row a variable.
 #[must_use]
 pub fn render_table(infos: &[VariableInfo]) -> String {
-    let rows: Vec<[String; 6]> = infos
+    let rows: Vec<[String; 7]> = infos
         .iter()
         .map(|i| {
             [
                 // Names come from the server: show them safely.
                 clean(&i.name, 128),
                 if i.secured { "yes" } else { "no" }.to_owned(),
+                format_word(i.format).to_owned(),
                 scope_word(i.scope).to_owned(),
                 i.version.to_string(),
                 format_utc(i.updated_at),
@@ -112,6 +122,7 @@ pub fn render_table(infos: &[VariableInfo]) -> String {
     let header = [
         "NAME",
         "SECURED",
+        "FORMAT",
         "SCOPE",
         "VERSION",
         "UPDATED (UTC)",
@@ -124,7 +135,7 @@ pub fn render_table(infos: &[VariableInfo]) -> String {
         }
     }
     let mut out = String::new();
-    let mut line = |cells: [&str; 6]| {
+    let mut line = |cells: [&str; 7]| {
         let mut text = String::new();
         for (i, (cell, w)) in cells.iter().zip(widths).enumerate() {
             if i + 1 == cells.len() {
@@ -138,7 +149,9 @@ pub fn render_table(infos: &[VariableInfo]) -> String {
     };
     line(header);
     for row in &rows {
-        line([&row[0], &row[1], &row[2], &row[3], &row[4], &row[5]]);
+        line([
+            &row[0], &row[1], &row[2], &row[3], &row[4], &row[5], &row[6],
+        ]);
     }
     out
 }
@@ -178,9 +191,10 @@ pub fn render_json(infos: &[VariableInfo]) -> String {
         .iter()
         .map(|i| {
             format!(
-                "{{\"name\":{},\"secured\":{},\"scope\":{},\"version\":{},\"updated_at\":{},\"expires_at\":{}}}",
+                "{{\"name\":{},\"secured\":{},\"format\":{},\"scope\":{},\"version\":{},\"updated_at\":{},\"expires_at\":{}}}",
                 json_string(&i.name),
                 i.secured,
+                json_string(format_word(i.format)),
                 json_string(scope_word(i.scope)),
                 i.version,
                 i.updated_at,
@@ -195,6 +209,7 @@ pub fn render_json(infos: &[VariableInfo]) -> String {
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use seraf_proto::v1::ValueFormat;
 
     use super::*;
 
@@ -212,7 +227,13 @@ mod tests {
             version,
             updated_at,
             expires_at: None,
+            format: seraf_proto::v1::ValueFormat::Text as i32,
         }
+    }
+
+    fn formatted(mut i: VariableInfo, format: i32) -> VariableInfo {
+        i.format = format;
+        i
     }
 
     fn expires(mut i: VariableInfo, at: i64) -> VariableInfo {
@@ -222,12 +243,22 @@ mod tests {
 
     fn sample() -> Vec<VariableInfo> {
         vec![
-            info("API_URL", false, Scope::Global, 1, 1_800_000_000),
+            // An old server sends no format: Text.
+            formatted(
+                info("API_URL", false, Scope::Global, 1, 1_800_000_000),
+                ValueFormat::Unspecified as i32,
+            ),
             expires(
-                info("CRED_1", true, Scope::Environment, 12, 1_800_003_600),
+                formatted(
+                    info("CRED_1", true, Scope::Environment, 12, 1_800_003_600),
+                    ValueFormat::Multiline as i32,
+                ),
                 1_802_592_000,
             ),
-            info("DB", false, Scope::Repository, 3, 0),
+            formatted(
+                info("DB", false, Scope::Repository, 3, 0),
+                ValueFormat::File as i32,
+            ),
         ]
     }
 
@@ -236,15 +267,16 @@ mod tests {
     fn the_table() {
         let text = render_table(&sample());
         let expected = "\
-NAME     SECURED  SCOPE        VERSION  UPDATED (UTC)     EXPIRES (UTC)
-API_URL  no       global       1        2027-01-15 08:00  -
-CRED_1   yes      environment  12       2027-01-15 09:00  2027-02-14 08:00
-DB       no       repository   3        1970-01-01 00:00  -
+NAME     SECURED  FORMAT     SCOPE        VERSION  UPDATED (UTC)     EXPIRES (UTC)
+API_URL  no       text       global       1        2027-01-15 08:00  -
+CRED_1   yes      multiline  environment  12       2027-01-15 09:00  2027-02-14 08:00
+DB       no       file       repository   3        1970-01-01 00:00  -
 ";
         assert!(text == expected, "the table does not match its fixture");
         // Empty: the header alone.
         assert!(
-            render_table(&[]) == "NAME  SECURED  SCOPE  VERSION  UPDATED (UTC)  EXPIRES (UTC)\n"
+            render_table(&[])
+                == "NAME  SECURED  FORMAT  SCOPE  VERSION  UPDATED (UTC)  EXPIRES (UTC)\n"
         );
     }
 
@@ -260,6 +292,9 @@ DB       no       repository   3        1970-01-01 00:00  -
         assert!(list[1]["version"] == 12);
         assert!(list[1]["updated_at"] == 1_800_003_600_i64);
         assert!(list[0]["secured"] == false);
+        assert!(list[0]["format"] == "text");
+        assert!(list[1]["format"] == "multiline");
+        assert!(list[2]["format"] == "file");
         assert!(list[1]["expires_at"] == 1_802_592_000_i64);
         assert!(list[0]["expires_at"].is_null() && list[2]["expires_at"].is_null());
         assert!(render_json(&[]) == "[]\n");
@@ -301,6 +336,22 @@ DB       no       repository   3        1970-01-01 00:00  -
             reports_expiry: true,
         };
         assert!(expiring_of(list, 0, 30).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_format_number_from_a_newer_server_is_listed_as_unknown() {
+        let infos = [formatted(info("A", false, Scope::Global, 1, 0), 42)];
+        assert!(
+            render_table(&infos)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains("unknown")
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&render_json(&infos)).unwrap();
+        assert!(parsed[0]["format"] == "unknown");
+        assert!(format_word(0) == "text" && format_word(1) == "text");
+        assert!(format_word(2) == "multiline" && format_word(3) == "file");
     }
 
     #[test]

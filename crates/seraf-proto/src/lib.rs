@@ -162,6 +162,8 @@ impl fmt::Debug for v1::Variable {
             .field("secured", &self.secured)
             .field("scope", &self.scope)
             .field("version", &self.version)
+            .field("format", &self.format)
+            .field("file_name", &self.file_name)
             .finish()
     }
 }
@@ -222,6 +224,8 @@ mod tests {
             secured: true,
             scope: v1::Scope::Repository as i32,
             version: 3,
+            format: v1::ValueFormat::Text as i32,
+            file_name: None,
         }
     }
 
@@ -373,6 +377,44 @@ mod tests {
         assert_eq!(Reason::parse("Not-Found"), None);
         assert_eq!(Reason::parse("nope"), None);
         assert_eq!(Reason::ContextDenied.as_str(), "context-denied");
+    }
+
+    // ADR 0026: the fields are additive, with these numbers.
+    #[test]
+    fn value_formats_are_additive_and_keep_their_numbers() {
+        assert_eq!(v1::ValueFormat::Unspecified as i32, 0);
+        assert_eq!(v1::ValueFormat::Text as i32, 1);
+        assert_eq!(v1::ValueFormat::Multiline as i32, 2);
+        assert_eq!(v1::ValueFormat::File as i32, 3);
+        // A message from a server that predates formats has neither field.
+        let old = [0x0a, 0x01, b'A', 0x12, 0x01, b'v'];
+        let v = Variable::decode(old.as_slice()).unwrap();
+        assert_eq!(v.format, v1::ValueFormat::Unspecified as i32);
+        assert_eq!(v.file_name, None);
+        // The new fields are field 6 (varint) and 7 (string) of `Variable`.
+        let mut file = variable();
+        file.format = v1::ValueFormat::File as i32;
+        file.file_name = Some("k.p12".into());
+        let bytes = file.encode_to_vec();
+        assert!(bytes.windows(2).any(|w| w == [0x30, 0x03]));
+        assert!(bytes.windows(7).any(|w| w == b"\x3a\x05k.p12"));
+        let back = Variable::decode(bytes.as_slice()).unwrap();
+        assert_eq!(back.format, 3);
+        assert_eq!(back.file_name.as_deref(), Some("k.p12"));
+        // `VariableInfo.format` is field 7. A format number from the future survives.
+        let info = v1::VariableInfo {
+            format: 9,
+            ..Default::default()
+        };
+        let bytes = info.encode_to_vec();
+        assert_eq!(bytes, [0x38, 0x09]);
+        assert_eq!(
+            v1::VariableInfo::decode(bytes.as_slice()).unwrap().format,
+            9
+        );
+        // The Debug output names the file but never the value.
+        assert!(format!("{file:?}").contains("k.p12"));
+        assert!(!format!("{file:?}").contains(VALUE));
     }
 
     #[test]
