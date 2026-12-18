@@ -823,12 +823,17 @@ pub fn ca_plan_lines(plan: &CaPlanRecord) -> Vec<String> {
     ));
     if plan.identities_count > 0 {
         lines.push(format!(
-            "  {} become pending and must enroll again: {}",
+            "  {} {} pending and must enroll again: {}",
             counted(
                 plan.identities_count,
                 "active identity",
                 "active identities"
             ),
+            if plan.identities_count == 1 {
+                "becomes"
+            } else {
+                "become"
+            },
             names(&plan.identities, plan.identities_count)
         ));
     }
@@ -909,18 +914,15 @@ pub fn ca_outcome_lines(done: &CaReplaceRecord) -> Vec<String> {
 }
 
 /// What to tell the operator when the connection broke after the request was sent.
-pub fn ca_replace_unknown_outcome(old_ids: &[u32]) -> String {
-    let old = old_ids
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
+/// `old_pin` is the pin of the CA that was active in the plan, if there was one.
+#[must_use]
+pub fn ca_replace_unknown_outcome(old_pin: Option<&str>) -> String {
+    let old = old_pin.map_or_else(
+        || "the active CA pin from the plan above".to_owned(),
+        |pin| format!("the old one from the plan, {pin}"),
+    );
     format!(
-        "the outcome is unknown: the daemon may have finished the replace. Run `serafd ca show`: it finished if it shows a single active CA with a number above {}; if not, nothing was changed, so run `serafd ca replace` again",
-        old_ids
-            .iter()
-            .max()
-            .map_or_else(|| old.clone(), ToString::to_string)
+        "the outcome is unknown: the daemon may have finished the replace. Run `serafd ca show` and compare the active CA pin it prints with {old}: if it is different, the replace finished, and the new pin is the one to give to runners; if it is the same, nothing was changed, so run `serafd ca replace` again"
     )
 }
 
@@ -960,6 +962,11 @@ fn ca_replace_inner(socket: &Path, confirm: impl FnOnce() -> Result<(), u8>) -> 
     }
     confirm()?;
     let old_ids = plan.ca_ids();
+    let old_pin = plan
+        .cas
+        .iter()
+        .find(|ca| ca.state == seraf_store::CaState::Active)
+        .map(|ca| ca.pin.clone());
     let result = call(
         socket,
         &Request::CaReplace {
@@ -991,7 +998,7 @@ fn ca_replace_inner(socket: &Path, confirm: impl FnOnce() -> Result<(), u8>) -> 
                     | ClientError::ServerUidMismatch
                     | ClientError::NotSent(_)
             ) {
-                eprintln!("serafd: {}", ca_replace_unknown_outcome(&old_ids));
+                eprintln!("serafd: {}", ca_replace_unknown_outcome(old_pin.as_deref()));
             }
             Ok(exit_code_for_error(Kind::CaReplace, &e))
         }
@@ -1397,5 +1404,53 @@ mod tests {
             assert!(text.contains("nothing was changed"), "{text}");
             assert!(text.contains("discard it"), "{text}");
         }
+    }
+
+    fn ca_plan(identities: u32) -> CaPlanRecord {
+        CaPlanRecord {
+            cas: vec![crate::control::cas::CaListEntry {
+                ca_id: 1,
+                state: seraf_store::CaState::Active,
+                pin: format!("sha256:{}", "ab".repeat(32)),
+                not_after: 0,
+            }],
+            next_ca_id: 2,
+            identities_count: identities,
+            identities: (0..identities).map(|i| format!("r{i}")).collect(),
+            unused_tokens: 0,
+            token_identities: Vec::new(),
+            certificates: identities,
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn the_ca_plan_says_becomes_for_one_identity_and_become_for_more() {
+        let one = ca_plan_lines(&ca_plan(1)).join("\n");
+        assert!(one.contains("1 active identity becomes pending"), "{one}");
+        let two = ca_plan_lines(&ca_plan(2)).join("\n");
+        assert!(two.contains("2 active identities become pending"), "{two}");
+    }
+
+    #[test]
+    fn an_unknown_replace_outcome_says_to_compare_pins_not_numbers() {
+        let pin = format!("sha256:{}", "ab".repeat(32));
+        let text = ca_replace_unknown_outcome(Some(&pin));
+        assert!(text.contains("`serafd ca show`"), "{text}");
+        assert!(text.contains(&pin), "{text}");
+        assert!(
+            text.contains("if it is different, the replace finished"),
+            "{text}"
+        );
+        assert!(
+            text.contains("if it is the same, nothing was changed"),
+            "{text}"
+        );
+        assert!(!text.contains("number"), "{text}");
+        let none = ca_replace_unknown_outcome(None);
+        assert!(
+            none.contains("the active CA pin from the plan above"),
+            "{none}"
+        );
     }
 }

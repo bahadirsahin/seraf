@@ -206,8 +206,14 @@ impl Store {
                 action: action::CA_REPLACE,
                 outcome: AuditOutcome::Success,
                 detail: format!(
-                    "replaced [{old_text}] with ca {} {}; {identities_reset} identities set to pending, {certificates_deleted} certificate records and {tokens_deleted} unused tokens deleted",
-                    new.ca_id, pins.new
+                    "replaced [{old_text}] with ca {} {}; {identities_reset} {} set to pending, {certificates_deleted} certificate records and {tokens_deleted} unused tokens deleted",
+                    new.ca_id,
+                    pins.new,
+                    if identities_reset == 1 {
+                        "identity"
+                    } else {
+                        "identities"
+                    }
                 ),
             })
         })
