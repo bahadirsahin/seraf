@@ -9,12 +9,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
-use seraf_auth::audit::Actor;
 use seraf_core::{EnvironmentName, RepositorySlug, Scope, SecretValue, VariableName};
 use zeroize::Zeroizing;
 
 use crate::aad::{VariableContext, scope_tag, variable_context};
-use crate::audit::{self, ACTOR_CONTAINER, AuditOutcome, action};
+use crate::audit::{self, ACTOR_CONTAINER, Acting, AuditOutcome, action};
 use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
 use crate::store::{Store, checkpoint};
@@ -588,7 +587,15 @@ impl Store {
     ) -> Result<SetOutcome, StoreError> {
         self.with_unsealed(|mk, conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let outcome = write_in_tx(&tx, mk, ACTOR_CONTAINER, target, name, Some(value), choice)?;
+            let outcome = write_in_tx(
+                &tx,
+                mk,
+                (ACTOR_CONTAINER, ""),
+                target,
+                name,
+                Some(value),
+                choice,
+            )?;
             tx.commit()?;
             if outcome.newly_secured {
                 // The plain blobs it replaced must not stay in the write-ahead log.
@@ -612,24 +619,25 @@ impl Store {
     ///
     /// As [`Store::put_variable`], and [`StoreError::VariableNotFound`] for a `value` of
     /// `None` and no such variable (also if its repository or environment does not exist).
-    pub fn put_variable_as(
+    pub fn put_variable_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         target: &TargetName,
         name: &VariableName,
         value: Option<&SecretValue>,
         choice: SecuredChoice,
     ) -> Result<SetOutcome, StoreError> {
-        let actor = actor.to_string();
+        let actor: Acting<'_> = actor.into();
+        let (actor, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed(|mk, conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let resolved = if value.is_some() {
-                Some(ensure_target(&tx, &actor, target)?)
+                Some(ensure_target(&tx, &actor, &suffix, target)?)
             } else {
                 find_target(&tx, target)?
             };
             let resolved = resolved.ok_or(StoreError::VariableNotFound)?;
-            let outcome = write_in_tx(&tx, mk, &actor, &resolved, name, value, choice)?;
+            let outcome = write_in_tx(&tx, mk, (&actor, &suffix), &resolved, name, value, choice)?;
             tx.commit()?;
             if outcome.newly_secured {
                 checkpoint(conn);
@@ -718,7 +726,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         self.with_unsealed(|_, conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let deleted = delete_in_tx(&tx, ACTOR_CONTAINER, target, name)?;
+            let deleted = delete_in_tx(&tx, (ACTOR_CONTAINER, ""), target, name)?;
             tx.commit()?;
             if deleted {
                 // The deleted ciphertext must not stay in the write-ahead log.
@@ -735,19 +743,20 @@ impl Store {
     /// # Errors
     ///
     /// [`StoreError::Sealed`] or [`StoreError::NotInitialized`] unless unsealed.
-    pub fn delete_variable_as(
+    pub fn delete_variable_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         target: &TargetName,
         name: &VariableName,
     ) -> Result<bool, StoreError> {
-        let actor = actor.to_string();
+        let actor: Acting<'_> = actor.into();
+        let (actor, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed(|_, conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(resolved) = find_target(&tx, target)? else {
                 return Ok(false);
             };
-            let deleted = delete_in_tx(&tx, &actor, &resolved, name)?;
+            let deleted = delete_in_tx(&tx, (&actor, &suffix), &resolved, name)?;
             tx.commit()?;
             if deleted {
                 checkpoint(conn);
@@ -939,7 +948,7 @@ impl Store {
 fn write_in_tx(
     tx: &rusqlite::Transaction<'_>,
     mk: &MasterKey,
-    actor: &str,
+    (actor, suffix): (&str, &str),
     target: &Target,
     name: &VariableName,
     value: Option<&SecretValue>,
@@ -1036,7 +1045,7 @@ fn write_in_tx(
         actor,
         action::VARIABLE_SET,
         AuditOutcome::Success,
-        &detail,
+        &format!("{detail}{suffix}"),
     )?;
     Ok(SetOutcome {
         version,
@@ -1086,7 +1095,7 @@ fn current_plain(
 /// Deletes a variable inside `tx` and audits it as `actor` if it existed. The caller commits.
 fn delete_in_tx(
     tx: &rusqlite::Transaction<'_>,
-    actor: &str,
+    (actor, suffix): (&str, &str),
     target: &Target,
     name: &VariableName,
 ) -> Result<bool, StoreError> {
@@ -1105,7 +1114,7 @@ fn delete_in_tx(
             actor,
             action::VARIABLE_DELETE,
             AuditOutcome::Success,
-            &format!("{} {name}", target.describe()),
+            &format!("{} {name}{suffix}", target.describe()),
         )?;
     }
     Ok(deleted > 0)
@@ -1116,6 +1125,7 @@ fn delete_in_tx(
 fn ensure_target(
     tx: &rusqlite::Transaction<'_>,
     actor: &str,
+    suffix: &str,
     spec: &TargetName,
 ) -> Result<Target, StoreError> {
     let (slug, env) = match spec {
@@ -1134,7 +1144,7 @@ fn ensure_target(
             actor,
             action::REPOSITORY_CREATE,
             AuditOutcome::Success,
-            &format!("repository {slug}"),
+            &format!("repository {slug}{suffix}"),
         )?;
     }
     let repository = RepositoryId {
@@ -1155,7 +1165,7 @@ fn ensure_target(
             actor,
             action::ENVIRONMENT_CREATE,
             AuditOutcome::Success,
-            &format!("environment {slug}/{name}"),
+            &format!("environment {slug}/{name}{suffix}"),
         )?;
     }
     Ok(Target::Environment(EnvironmentId {

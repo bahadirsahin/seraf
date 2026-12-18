@@ -28,7 +28,7 @@ use super::{
 };
 use seraf_auth::audit::Actor;
 
-use crate::audit::{self, AuditOutcome, action};
+use crate::audit::{self, Acting, AuditOutcome, action};
 use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
 use crate::keystore::now as wall_clock;
@@ -61,6 +61,8 @@ struct Done<T> {
     action: &'static str,
     outcome: AuditOutcome,
     detail: String,
+    /// The caller's audit detail pairs; written after the generation.
+    suffix: String,
 }
 
 const CONTAINER: &str = "container";
@@ -368,7 +370,7 @@ impl Store {
             &done.actor,
             done.action,
             done.outcome,
-            &format!("{}; generation {generation}", done.detail),
+            &format!("{}; generation {generation}{}", done.detail, done.suffix),
         )?;
         tx.commit()?;
         self.set_state(AccessState::Ready(Arc::new(AccessSnapshot {
@@ -413,15 +415,16 @@ impl Store {
     /// A change made by `actor`. The builder answers `Ok(Ok(..))` with
     /// the result, the action and the audit detail, or `Ok(Err(..))` with the result if
     /// there is nothing to write.
-    fn container_change<T>(
+    fn container_change<'a, T>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         build: impl FnOnce(
             &mut AccessData,
             i64,
         ) -> Result<Result<(T, &'static str, String), T>, AccessError>,
     ) -> Result<T, AccessError> {
-        let actor = actor.to_string();
+        let actor: Acting<'_> = actor.into();
+        let (actor, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed_as(|mk, conn| {
             let now = wall_clock();
             self.change(mk, conn, now, |data| {
@@ -432,6 +435,7 @@ impl Store {
                         action,
                         outcome: AuditOutcome::Success,
                         detail,
+                        suffix: suffix.clone(),
                     }),
                     Err(value) => Step::Nothing(value),
                 })
@@ -494,6 +498,7 @@ impl Store {
                     },
                 );
                 Ok(Done {
+                    suffix: String::new(),
                     value: (),
                     actor: CONTAINER.to_owned(),
                     action: action::CA_CREATE,
@@ -614,13 +619,14 @@ impl Store {
     /// [`AccessError::GenerationMismatch`] if the database is at another generation,
     /// [`AccessError::InvalidFingerprint`] / [`AccessError::FingerprintMismatch`], and
     /// [`StoreError::Integrity`] if some row cannot be read at all (use `reset_access`).
-    pub fn accept_access_as(
+    pub fn accept_access_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         reviewed_generation: u64,
         fingerprint: &str,
     ) -> Result<u64, AccessError> {
-        let actor = actor.to_string();
+        let actor: Acting<'_> = actor.into();
+        let (actor, suffix) = (actor.actor_text(), actor.suffix());
         let reviewed_fingerprint = parse_fingerprint(fingerprint)?;
         self.with_unsealed_as(|mk, conn| {
             let key = AccessKey::derive(mk)?;
@@ -676,7 +682,7 @@ impl Store {
                 action::ACCESS_ACCEPT,
                 AuditOutcome::Success,
                 &format!(
-                    "accepted the data of generation {reviewed_generation} with fingerprint {}; generation {generation}",
+                    "accepted the data of generation {reviewed_generation} with fingerprint {}; generation {generation}{suffix}",
                     loaded.report.fingerprint()
                 ),
             )?;
@@ -712,8 +718,12 @@ impl Store {
     /// # Errors
     ///
     /// The usual refusals while sealed, or a database error.
-    pub fn reset_access_as(&self, actor: &Actor) -> Result<ResetOutcome, AccessError> {
-        let actor = actor.to_string();
+    pub fn reset_access_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+    ) -> Result<ResetOutcome, AccessError> {
+        let actor: Acting<'_> = actor.into();
+        let (actor, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed_as(|mk, conn| {
             let key = AccessKey::derive(mk)?;
             let now = wall_clock();
@@ -786,7 +796,7 @@ impl Store {
                 action::ACCESS_RESET,
                 AuditOutcome::Success,
                 &format!(
-                    "deleted all identities, rules, protections, certificates and tokens, and {} CA(s) that failed their check; generation {generation}",
+                    "deleted all identities, rules, protections, certificates and tokens, and {} CA(s) that failed their check; generation {generation}{suffix}",
                     dropped_cas.len()
                 ),
             )?;
@@ -824,9 +834,9 @@ impl Store {
     /// # Errors
     ///
     /// [`AccessError::IdentityExists`] if the name is taken.
-    pub fn create_identity_as(
+    pub fn create_identity_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         name: &IdentityName,
         kind: IdentityKind,
     ) -> Result<IdentityInfo, AccessError> {
@@ -932,9 +942,9 @@ impl Store {
     /// # Errors
     ///
     /// [`AccessError::NoSuchIdentity`].
-    pub fn revoke_identity_as(
+    pub fn revoke_identity_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         name: &IdentityName,
     ) -> Result<(), AccessError> {
         self.container_change(actor, |data, now| {
@@ -962,9 +972,9 @@ impl Store {
     /// # Errors
     ///
     /// [`AccessError::NoSuchIdentity`].
-    pub fn delete_identity_as(
+    pub fn delete_identity_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         name: &IdentityName,
     ) -> Result<(), AccessError> {
         self.container_change(actor, |data, _| {
@@ -998,9 +1008,9 @@ impl Store {
     ///
     /// [`AccessError::NoSuchIdentity`]; [`AccessError::IdentityInUse`] if the name now maps to
     /// another identity, or the identity has a rule or a certificate (nothing is deleted).
-    pub fn delete_identity_if_as(
+    pub fn delete_identity_if_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         name: &IdentityName,
         expected: IdentityId,
     ) -> Result<(), AccessError> {
@@ -1040,9 +1050,9 @@ impl Store {
     /// # Errors
     ///
     /// [`AccessError::NoSuchIdentity`].
-    pub fn add_rule_as(
+    pub fn add_rule_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         name: &IdentityName,
         rule: &Rule,
     ) -> Result<RuleChange, AccessError> {
@@ -1085,9 +1095,9 @@ impl Store {
     /// # Errors
     ///
     /// [`AccessError::NoSuchIdentity`].
-    pub fn remove_rule_as(
+    pub fn remove_rule_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         name: &IdentityName,
         rule: &Rule,
     ) -> Result<bool, AccessError> {
@@ -1150,9 +1160,9 @@ impl Store {
     /// # Errors
     ///
     /// The usual refusals.
-    pub fn set_environment_protected_as(
+    pub fn set_environment_protected_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         repository: &RepositorySlug,
         environment: &EnvironmentName,
         protected: bool,
@@ -1234,9 +1244,9 @@ impl Store {
     /// [`AccessError::NoSuchIdentity`]; [`StoreError::Integrity`] if the kind is not the
     /// identity's or the id is taken.
     #[allow(clippy::too_many_arguments)]
-    pub fn put_enrollment_token_as(
+    pub fn put_enrollment_token_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         name: &IdentityName,
         id: [u8; 10],
         verifier: &[u8; 32],
@@ -1282,9 +1292,9 @@ impl Store {
     /// As [`Store::put_enrollment_token`]; [`AccessError::NoSuchIdentity`] if `name` is not
     /// `expected` any more.
     #[allow(clippy::too_many_arguments)]
-    pub fn put_enrollment_token_for_as(
+    pub fn put_enrollment_token_for_as<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         name: &IdentityName,
         expected: IdentityId,
         id: [u8; 10],
@@ -1335,9 +1345,9 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn put_token(
+    fn put_token<'a>(
         &self,
-        actor: &Actor,
+        actor: impl Into<Acting<'a>>,
         name: &IdentityName,
         expected: Option<IdentityId>,
         id: [u8; 10],
@@ -1346,7 +1356,8 @@ impl Store {
         created_at: i64,
         expires_at: i64,
     ) -> Result<IdentityInfo, AccessError> {
-        let created_by = actor.to_string();
+        let actor: Acting<'_> = actor.into();
+        let created_by = actor.actor_text();
         self.container_change(actor, |data, _| {
             let identity = find_identity(data, name)?.clone();
             if expected.is_some_and(|e| e != identity.id) {
@@ -1446,6 +1457,7 @@ impl Store {
                         c.first_used_at = Some(now);
                     }
                     Ok(Done {
+ suffix: String::new(),
                         value: (),
                         actor: identity_actor(&identity.name),
                         action: action::CERTIFICATE_FIRST_USE,
@@ -1629,6 +1641,7 @@ impl Store {
                     .clone();
                 let info = to_info(data, &row, None, true);
                 Ok(Done {
+                    suffix: String::new(),
                     actor: identity_actor(&row.name),
                     value: info,
                     action: action::IDENTITY_ENROLL,
@@ -1766,6 +1779,7 @@ impl Store {
                 data.certs
                     .insert(new.serial, new_cert_row(identity_id, new));
                 Ok(Done {
+                    suffix: String::new(),
                     value: (),
                     actor: identity_actor(&principal.name),
                     action: action::CERTIFICATE_RENEW,
@@ -1819,6 +1833,7 @@ impl Store {
             self.change(mk, conn, now, |data| {
                 revoke_identity_in(data, principal.identity, now);
                 Ok(Done {
+                    suffix: String::new(),
                     value: (),
                     actor: identity_actor(&principal.name),
                     action: action::IDENTITY_UNENROLL,
