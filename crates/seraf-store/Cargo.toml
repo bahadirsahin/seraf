@@ -17,11 +17,13 @@ seraf-core.workspace = true
 seraf-auth.workspace = true
 aes-gcm.workspace = true
 argon2.workspace = true
+base64ct.workspace = true
 blake2.workspace = true
 getrandom.workspace = true
 nix.workspace = true
 rusqlite.workspace = true
 secrecy.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -35,6 +37,8 @@ seraf-auth = { workspace = true, features = ["test-util"] }
 seraf-pki.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

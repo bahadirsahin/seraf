@@ -34,18 +34,18 @@ use crate::interactive::tty_exit;
 use crate::tty::{TtyError, prompt_line};
 use crate::var::is_yes;
 
-fn say(text: &str) {
+pub(crate) fn say(text: &str) {
     // A closed stdout must not turn into a panic or a different exit code.
     let _ = writeln!(io::stdout(), "{text}");
 }
 
-fn fail(message: &str) -> u8 {
+pub(crate) fn fail(message: &str) -> u8 {
     eprintln!("serafd: {message}");
     EXIT_ERROR
 }
 
 /// Sends a request; a transport failure is printed and becomes the exit code.
-fn send(socket: &Path, req: &Request) -> Result<Response, u8> {
+pub(crate) fn send(socket: &Path, req: &Request) -> Result<Response, u8> {
     call_with(socket, req, Timeouts::INTERACTIVE).map_err(|e: ClientError| {
         eprintln!("serafd: {e}");
         exit_code_for_error(Kind::Access, &e)
@@ -54,13 +54,13 @@ fn send(socket: &Path, req: &Request) -> Result<Response, u8> {
 
 /// Prints a refusal and returns the exit code for it. The daemon's messages already say
 /// what to do next.
-fn refused(resp: &Response) -> u8 {
+pub(crate) fn refused(resp: &Response) -> u8 {
     eprintln!("serafd: {}", resp.message);
     exit_code_for_response(Kind::Access, resp)
 }
 
 /// Sends a request and, on success, hands the answer to `done`.
-fn run(socket: &Path, req: &Request, done: impl FnOnce(&Response) -> u8) -> u8 {
+pub(crate) fn run(socket: &Path, req: &Request, done: impl FnOnce(&Response) -> u8) -> u8 {
     match send(socket, req) {
         Ok(resp) if resp.status == Status::Ok => done(&resp),
         Ok(resp) => refused(&resp),
@@ -75,7 +75,7 @@ fn print_message(resp: &Response) -> u8 {
 }
 
 /// A bad answer from the daemon.
-fn bad_answer(e: &impl std::fmt::Display) -> u8 {
+pub(crate) fn bad_answer(e: &impl std::fmt::Display) -> u8 {
     // `e` is a `ProtocolError`, whose text already names the next step.
     fail(&format!("bad answer from serafd: {e}"))
 }

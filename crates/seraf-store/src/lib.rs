@@ -26,6 +26,7 @@ mod restore;
 mod role_merge;
 mod store;
 mod variables;
+mod webhook;
 
 pub use access::{
     AccessError, AccessStatus, AuthFailure, CaInvariant, CaKey, CaRecord, CaReplaceOutcome,
@@ -56,4 +57,9 @@ pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, St
 pub use variables::{
     EnvironmentId, ListedVariable, RepositoryId, RepositoryListing, SecuredChoice, SetOutcome,
     Target, TargetName, Variable, VariableInfo, variable_audit_subject,
+};
+pub use webhook::{
+    Attempt, AttemptOutcome, DeliveryRecord, HISTORY_LEN, MAX_ATTEMPTS, MAX_URL_LEN, NewSecret,
+    PendingNotice, Recorded, SigningMaterial, WebhookError, WebhookSet, WebhookStatus, WebhookView,
+    key_id as webhook_key_id, random_event_id,
 };

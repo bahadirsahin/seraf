@@ -1762,6 +1762,7 @@ version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",
+ "base64ct",
  "blake2",
  "getrandom 0.4.4",
  "nix",
@@ -1772,10 +1773,12 @@ dependencies = [
  "seraf-core",
  "seraf-pki",
  "seraf-store",
+ "sha2",
  "subtle",
  "tempfile",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
  "unicode-normalization",
  "zeroize",
 ]
@@ -1806,8 +1809,12 @@ name = "serafd"
 version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
+ "base64ct",
  "clap",
  "getrandom 0.4.4",
+ "hmac",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "nix",
  "proptest",
@@ -1822,6 +1829,7 @@ dependencies = [
  "seraf-proto",
  "seraf-store",
  "seraf-web",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1832,6 +1840,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
  "x509-parser",
  "zeroize",
 ]
@@ -2463,6 +2472,15 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
+]
 
 [[package]]
 name = "windows-link"

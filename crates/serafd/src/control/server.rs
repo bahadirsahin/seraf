@@ -23,9 +23,10 @@ use super::protocol::{
 };
 use super::records::{BackupSummaryRecord, RekeyOutcomeRecord, RekeyPlanRecord};
 use super::users::{self, UserAdmin};
-use super::{access, ca_replace, vars};
+use super::{access, ca_replace, vars, webhook};
 use crate::api::{ApiControl, ListenerStatus};
 use crate::ca::{self, CaError, CaSummary};
+use crate::webhook::Service as WebhookService;
 
 /// The whole time a connection has to deliver its request, counted from accept.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,6 +82,8 @@ pub struct ControlServer {
     accounts: Option<UserAdmin>,
     /// The directory of the database, where `backup` puts its staging files.
     data_dir: Option<PathBuf>,
+    /// Sends the `webhook test` message; none in a daemon that does not deliver webhooks.
+    webhook: Option<Arc<WebhookService>>,
 }
 
 /// What runs after the store was sealed by a request.
@@ -163,6 +166,7 @@ impl ControlServer {
             server_name: None,
             api: None,
             on_seal: None,
+            webhook: None,
             accounts: None,
             data_dir: None,
         })
@@ -190,6 +194,13 @@ impl ControlServer {
     #[must_use]
     pub fn with_accounts(mut self, accounts: UserAdmin) -> Self {
         self.accounts = Some(accounts);
+        self
+    }
+
+    /// Gives `webhook test` the service that signs and sends the message.
+    #[must_use]
+    pub fn with_webhook(mut self, service: Arc<WebhookService>) -> Self {
+        self.webhook = Some(service);
         self
     }
 
@@ -288,15 +299,25 @@ impl ControlServer {
                 // every connection under the old one ends (ADR 0023).
                 let replaces_cas = matches!(req, Request::CaReplace { .. });
                 let was_open = self.store.state() == SealState::Unsealed;
-                let response = dispatch_with(
-                    &self.store,
-                    self.kdf,
-                    self.server_name.as_deref(),
-                    self.api.as_ref().map(|api| api.status.as_ref()),
-                    self.accounts.as_ref(),
-                    self.data_dir.as_deref(),
-                    req,
-                );
+                let response = if let Request::Webhook(webhook_req) = req {
+                    // Needs the delivery service, which `dispatch_with` does not carry.
+                    let tester = self.webhook.as_ref().map(|service| webhook::Tester {
+                        service,
+                        store: &self.store,
+                    });
+                    webhook::handle(&self.store, tester, webhook_req)
+                        .with_recovery(recovery_state(&self.store))
+                } else {
+                    dispatch_with(
+                        &self.store,
+                        self.kdf,
+                        self.server_name.as_deref(),
+                        self.api.as_ref().map(|api| api.status.as_ref()),
+                        self.accounts.as_ref(),
+                        self.data_dir.as_deref(),
+                        req,
+                    )
+                };
                 // Basing this on the state, not on the request, covers every way to seal.
                 if was_open
                     && self.store.state() != SealState::Unsealed
@@ -399,6 +420,8 @@ pub(crate) fn dispatch_with(
         | Request::VarEnable { .. } => vars::handle(store, req),
         req if access::handles(&req) => access::handle_with(store, server_name, api, req),
         req if users::handles(&req) => users::handle(accounts, store, req),
+        // Normally answered by the server, which has the delivery service; here none exists.
+        Request::Webhook(req) => webhook::handle(store, None, req),
         Request::RekeyPlan => rekey_plan_reply(store),
         Request::Rekey {
             passphrase,
@@ -808,6 +831,7 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         | Request::VarDelete { .. }
         | Request::VarExpire { .. }
         | Request::VarEnable { .. }
+        | Request::Webhook(_)
         | Request::Status
         | Request::CaInit
         | Request::CaShow

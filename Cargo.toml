@@ -45,6 +45,8 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["http1", "server", "server-graceful", "service", "tokio"] }
+http-body-util = "0.1.5"
+webpki-roots = "1.0.12"
 tower = { version = "0.5.3", features = ["limit", "timeout", "util"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }

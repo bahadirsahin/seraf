@@ -43,6 +43,8 @@ pub enum RekeyBlocker {
     /// The stored CAs break a rule of the CA set: a retired CA holds a key, or an active or
     /// next CA holds none, or the states are wrong.
     CaSet,
+    /// The webhook settings do not decrypt.
+    Webhook,
     /// The database's volume has too little free space for the write-ahead log.
     NoSpace {
         /// Bytes the rekey needs.
@@ -95,6 +97,9 @@ impl fmt::Display for RekeyBlocker {
             Self::CaKey { ca_id } => write!(
                 f,
                 "the key of CA {ca_id} does not decrypt, so nothing was changed: see `serafd status`; restore the database from a backup if the CA is damaged"
+            ),
+            Self::Webhook => f.write_str(
+                "the webhook settings do not decrypt, so nothing was changed: run `serafd webhook clear --yes`, then `serafd webhook set` and type the URL to create them again, then run `serafd rekey` again",
             ),
             Self::NoSpace { needed, available } => write!(
                 f,
@@ -504,6 +509,7 @@ mod tests {
             },
             RekeyBlocker::CaKey { ca_id: 1 },
             RekeyBlocker::CaSet,
+            RekeyBlocker::Webhook,
             RekeyBlocker::NoSpace {
                 needed: 5 * MIB,
                 available: MIB,
@@ -518,6 +524,7 @@ mod tests {
                 | RekeyBlocker::Credential { .. }
                 | RekeyBlocker::CaKey { .. }
                 | RekeyBlocker::CaSet
+                | RekeyBlocker::Webhook
                 | RekeyBlocker::NoSpace { .. }
                 | RekeyBlocker::RecoveryKeyReused
                 | RekeyBlocker::MasterKeyIdExhausted => {}
