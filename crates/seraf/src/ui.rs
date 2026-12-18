@@ -86,12 +86,26 @@ pub fn validate_socket(socket: &str) -> Result<(), String> {
 
 /// The exact ssh argument vector (without the program name). `local_socket`
 /// is the private Unix socket ssh listens on.
+///
+/// Connection sharing is turned off: with `ControlMaster` and `ControlPath` in the
+/// operator's ssh config, ssh hands the forward to a master and exits at once, which
+/// would leave this command relaying to a tunnel it does not own.
+///
+/// `LogLevel=ERROR` drops ssh's informational "channel N: open failed" line for each
+/// readiness probe while the UI socket is missing (this command reports that itself),
+/// and keeps real errors such as a refused login or a changed host key.
 #[must_use]
 pub fn ssh_args(host: &str, socket: &str, local_socket: &str) -> Vec<String> {
     vec![
         "-N".into(),
         "-o".into(),
         "ExitOnForwardFailure=yes".into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+        "-o".into(),
+        "LogLevel=ERROR".into(),
         "-L".into(),
         format!("{local_socket}:{socket}"),
         "--".into(),
@@ -360,15 +374,28 @@ fn wait_until_ready(
         std::thread::sleep(POLL_INTERVAL);
     }
 }
-/// Relays connections until ssh ends.
+/// The message when ssh ends while the tunnel should still be open. `ssh -N` does not
+/// end on its own with success, so an exit with 0 means something else took the forward.
+fn ssh_ended(status: ExitStatus) -> Failure {
+    if status.success() {
+        ssh_failure(
+            status,
+            "ssh ended at once and the tunnel is closed: something in your ssh config made \
+             ssh hand the connection to another process (for example `ControlMaster` or \
+             `ControlPersist`); check `ssh -G HOST`, then run `seraf ui` again"
+                .to_owned(),
+        )
+    } else {
+        ssh_failure(status, format!("ssh exited ({status})"))
+    }
+}
+
+/// Relays connections until ssh ends. ssh ending is always a failure: the tunnel is gone.
 fn serve(guard: &mut SshGuard, bound: &[TcpListener], local_socket: &Path) -> Result<(), Failure> {
     let relays = Arc::new(AtomicUsize::new(0));
     loop {
         match guard.0.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                return Err(ssh_failure(status, format!("ssh exited ({status})")));
-            }
+            Ok(Some(status)) => return Err(ssh_ended(status)),
             Ok(None) => {}
             Err(e) => {
                 return Err(fail(format!(
@@ -411,7 +438,8 @@ fn serve(guard: &mut SshGuard, bound: &[TcpListener], local_socket: &Path) -> Re
 /// # Errors
 ///
 /// A usage failure for a bad `--host` or `--socket`, and any other failure with the next
-/// step to take. When ssh ends, its exit code is the exit code of this command.
+/// step to take. When ssh ends, its exit code is the exit code of this command, and 1
+/// when ssh ended with 0 (the tunnel closed without an error from ssh).
 pub fn run(args: &UiArgs, out: &mut dyn Output, err: &mut dyn Write) -> Result<(), Failure> {
     validate_host(&args.host).map_err(usage)?;
     validate_socket(&args.socket).map_err(usage)?;
@@ -538,6 +566,32 @@ mod tests {
     }
 
     #[test]
+    fn ssh_ending_is_always_a_failure() {
+        // ssh -N ending with 0 means another process took the forward (ControlMaster).
+        let clean = ssh_ended(wait_status(0));
+        assert_eq!(clean.code, exit::ERROR);
+        assert!(clean.message.contains("ControlMaster"), "{}", clean.message);
+        assert_eq!(ssh_ended(wait_status(255 << 8)).code, 255);
+    }
+
+    #[test]
+    fn argv_turns_off_connection_sharing() {
+        let args = ssh_args("me@host", "/run/serafd-ui/ui.sock", "/tmp/d/ui.sock");
+        let opts: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "-o")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert!(opts.contains(&"ControlMaster=no"));
+        assert!(opts.contains(&"ControlPath=none"));
+        // Quiet probes, but never QUIET: login and host key errors must still show.
+        assert!(opts.contains(&"LogLevel=ERROR"));
+        // The options come before `--`, so ssh reads them as options.
+        let dashdash = args.iter().position(|a| a == "--").unwrap();
+        assert!(args.iter().position(|a| a == "ControlPath=none").unwrap() < dashdash);
+    }
+
+    #[test]
     fn argv_is_exact() {
         assert_eq!(
             ssh_args("me@host", "/run/serafd-ui/ui.sock", "/tmp/d/ui.sock"),
@@ -545,6 +599,12 @@ mod tests {
                 "-N",
                 "-o",
                 "ExitOnForwardFailure=yes",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "LogLevel=ERROR",
                 "-L",
                 "/tmp/d/ui.sock:/run/serafd-ui/ui.sock",
                 "--",
