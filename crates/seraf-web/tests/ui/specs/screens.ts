@@ -149,6 +149,29 @@ export const screens: Screen[] = [
       await submitBad(p, 'form[action="/variables/set"]');
     },
   },
+  // Variable lifetime (ADR 0024): states, the variable page, the lifetime form, disabling.
+  { id: 'variables-expiring', prepare: as('admin', '/variables?state=expiring') },
+  { id: 'variables-expired', prepare: as('admin', '/variables?state=expired') },
+  { id: 'variables-disabled', prepare: as('admin', '/variables?state=disabled') },
+  { id: 'variables-user-expiring', prepare: as('user', '/variables?state=expiring') },
+  { id: 'variables-enabled-expired-note', prepare: as('admin', '/variables?scope=environment&repo=payments&env=prod&done=enabled&name=API_KEY') },
+  { id: 'variables-disabled-done', prepare: as('admin', '/variables?scope=repository&repo=payments&done=disabled&name=DB_HOST') },
+  { id: 'variable-detail', prepare: as('admin', '/variables/view?scope=repository&repo=payments&name=DB_PASSWORD') },
+  { id: 'variable-detail-disabled', prepare: as('admin', '/variables/view?scope=repository&repo=payments&name=DB_HOST') },
+  { id: 'variable-detail-user', prepare: as('user', '/variables/view?scope=repository&repo=payments&name=DB_PASSWORD') },
+  { id: 'variable-edit-lifetime', prepare: as('admin', '/variables/edit?scope=repository&repo=payments&name=DB_PASSWORD') },
+  {
+    id: 'variable-edit-past-error',
+    errors: true,
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=global&name=REGION')(p);
+      await p.check('#x-custom');
+      await p.fill('#xd', '2020-12-10');
+      await p.fill('#xt', '09:00');
+      await submitBad(p, 'form[action="/variables/set"]');
+    },
+  },
+  { id: 'disable-confirm', prepare: as('admin', '/variables/disable?scope=global&name=LOG_LEVEL') },
   { id: 'delete-confirm', prepare: as('admin', '/variables/delete?scope=global&name=LOG_LEVEL') },
   {
     id: 'delete-confirm-error',

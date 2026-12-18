@@ -1,0 +1,8 @@
+<main id="main" class="content">
+<div class="head"><div><h1>Disable variable</h1></div></div>
+<section class="confirm neutral" aria-labelledby="h"><h2 id="h">Disable {{ key }}?</h2>
+<p>Runners get &ldquo;not found&rdquo; for it right away. Jobs that need it will fail. It also hides broader-scope variables with the same name: runners do not fall back to them.</p>
+<p>The value, scope and expiry are kept. To turn it back on, use <strong>Enable</strong> in the Variables list, or the Enabled switch when you edit it. It is served again at once, unless its expiry has passed. Then it stays withheld until you set a new expiry.</p>
+<form method="post" action="/variables/disable" hx-post="/variables/disable" hx-target="main" hx-swap="outerHTML">{% include "error_summary.html" %}<input type="hidden" name="scope" value="{{ scope }}"><input type="hidden" name="repo" value="{{ repo }}"><input type="hidden" name="env" value="{{ env }}"><input type="hidden" name="key" value="{{ key }}">
+<div class="actions"><button class="btn primary" type="submit">Disable</button><a class="btn" href="{{ back_href }}">Cancel</a></div></form></section>
+</main>

@@ -33,8 +33,9 @@ use seraf_auth::{AuthConfig, Authenticator, Role, Username};
 use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
 use seraf_web::UiActor;
 use seraf_web::{
-    AppState, MemoryRunners, MemoryVariables, PeerInfo, RepositoryEntry, RunnerKind, RunnerRow,
-    RunnerScope, RunnerStatus, SecuredChoice, StoreStatus, TargetRef, VariableStore, router,
+    AppState, ExpiryChoice, LifecycleEdit, MemoryRunners, MemoryVariables, PeerInfo,
+    RepositoryEntry, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, SecuredChoice, StoreStatus,
+    TargetRef, VariableStore, router,
 };
 
 /// Fixed start, so that every date on a screen is the same in every run.
@@ -98,9 +99,70 @@ fn seed(vars: &MemoryVariables) {
             } else {
                 SecuredChoice::Plain
             },
+            &LifecycleEdit::default(),
         )
         .unwrap();
     }
+    seed_lifecycle(vars);
+}
+
+/// Lifetimes as on the approved M5 mockups, relative to the fixed start: three variables
+/// expire within 30 days, one has expired, one is disabled.
+fn seed_lifecycle(vars: &MemoryVariables) {
+    const DAY: i64 = 86_400;
+    let slug = |s: &str| RepositorySlug::new(s).unwrap();
+    let env = |s: &str| EnvironmentName::new(s).unwrap();
+    let ada = Actor::User(seraf_auth::Username::parse("ada.lovelace").unwrap());
+    let who = UiActor::bare(ada);
+    let change = |at: i64, t: &TargetRef, name: &str, edit: LifecycleEdit| {
+        vars.set_now(at);
+        vars.set_lifecycle(&who, t, &VariableName::new(name).unwrap(), &edit)
+            .unwrap();
+    };
+    let at = |secs: i64| LifecycleEdit {
+        expiry: ExpiryChoice::At(secs),
+        ..LifecycleEdit::default()
+    };
+    let off = |on: bool| LifecycleEdit {
+        enabled: Some(on),
+        ..LifecycleEdit::default()
+    };
+    let payments = TargetRef::Repository(slug("payments"));
+    // A disabled and enabled again, then given its end date.
+    change(T0 - 6 * DAY, &payments, "DB_PASSWORD", off(false));
+    change(T0 - 5 * DAY, &payments, "DB_PASSWORD", off(true));
+    change(
+        T0 - 5 * DAY + 60,
+        &payments,
+        "DB_PASSWORD",
+        at(T0 + 12 * DAY),
+    );
+    change(T0, &TargetRef::Global, "REGISTRY_TOKEN", at(T0 + 24 * DAY));
+    change(T0, &TargetRef::Global, "LOG_LEVEL", at(T0 + 7 * DAY));
+    // Expired: it was given 30 days, 40 days ago.
+    let prod = TargetRef::Environment(slug("payments"), env("prod"));
+    change(
+        T0 - 40 * DAY,
+        &prod,
+        "API_KEY",
+        LifecycleEdit {
+            expiry: ExpiryChoice::Days(30),
+            ..LifecycleEdit::default()
+        },
+    );
+    // Disabled, with an end date far out.
+    change(T0, &payments, "DB_HOST", at(T0 + 60 * DAY));
+    change(T0, &payments, "DB_HOST", off(false));
+    // A runner that asked for it while it was withheld, and the scheduler's entry.
+    vars.add_event(
+        &payments,
+        "DB_PASSWORD",
+        T0 - 5 * DAY + 120,
+        "system",
+        "variable.reminder",
+        "days=30 expires=1797000000 outcome=past webhook=none",
+    );
+    vars.set_now(T0);
 }
 
 /// Runners as on the approved mockup, with dates relative to the fixed start.

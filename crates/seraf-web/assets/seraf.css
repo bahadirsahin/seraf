@@ -129,6 +129,40 @@ fieldset .check{margin-bottom:var(--space-8)}
 fieldset .field,fieldset .row{margin-left:var(--space-24)}
 #runners td.act .btn+.btn{margin-left:var(--space-8)}
 
+/* variable lifecycle (ADR 0024): from the approved M5 mockups. State is never colour alone: every badge and switch carries visible text. */
+.badge{display:inline-block;font-size:var(--text-13);line-height:var(--badge-height);font-weight:var(--weight-semibold);padding:var(--space-0) var(--space-8);border:var(--border-width) solid var(--muted);border-radius:var(--radius-sm);color:var(--text);white-space:nowrap}
+.badge.soon{border-color:var(--text)}
+.badge.off{border-style:dashed;color:var(--muted);background:var(--subtle)}
+.badge.expired{border-color:var(--danger);background:var(--danger-bg);color:var(--danger)}
+.badge+.badge{margin-left:var(--space-4)}
+.seg{display:flex;flex-wrap:wrap;gap:var(--space-8);list-style:none;margin:var(--space-0) var(--space-0) var(--space-16);padding:var(--space-0)}
+.seg a{display:inline-block;padding:var(--space-4) var(--space-12);border:var(--border-width) solid var(--border);border-radius:var(--radius-sm);color:var(--muted);text-decoration:none}
+.seg a:hover{color:var(--text);background:var(--subtle)}
+.seg a[aria-current=true]{color:var(--text);font-weight:var(--weight-semibold);border-color:var(--text);background:var(--subtle)}
+.seg .count{font-weight:400;margin-left:var(--space-4)}
+.seg-label{display:block;font-weight:var(--weight-semibold);font-size:var(--text-13);line-height:var(--leading-13);margin-bottom:var(--space-4)}
+.switch{display:flex;gap:var(--space-12);align-items:flex-start;margin-bottom:var(--space-24)}
+.switch input{-webkit-appearance:none;appearance:none;flex:none;position:relative;width:var(--switch-width);height:var(--switch-height);margin:var(--space-0);border:var(--border-width) solid var(--muted);border-radius:var(--radius-pill);background:var(--subtle);cursor:pointer}
+.switch input::before{content:"";position:absolute;top:var(--border-width-thick);left:var(--border-width-thick);width:var(--switch-knob);height:var(--switch-knob);border-radius:50%;background:var(--muted)}
+.switch input:checked{background:var(--text);border-color:var(--text)}
+.switch input:checked::before{left:var(--switch-on-left);background:var(--bg)}
+.switch label{margin:var(--space-0);font-size:var(--text-15);line-height:var(--leading-15)}
+.switch .sw-state{margin-left:var(--space-8);font-weight:400;color:var(--muted)}
+.switch input:checked ~ div .sw-off,.switch input:not(:checked) ~ div .sw-on{display:none}
+input[type=date],input[type=time]{width:100%;font:inherit;color:var(--text);background:var(--surface);border:var(--border-width) solid var(--muted);border-radius:var(--radius-sm);padding:calc(var(--space-8) - var(--border-width)) var(--space-12)}
+input[type=date][aria-invalid=true]{border-color:var(--danger);border-width:var(--border-width-thick)}
+.result{margin:var(--space-0) var(--space-0) var(--space-24);padding:var(--space-8) var(--space-16);background:var(--subtle);border-radius:var(--radius-sm)}
+.presets{display:flex;flex-wrap:wrap;gap:var(--space-0) var(--space-24)}
+fieldset .presets .check{margin-bottom:var(--space-8)}
+.detail{display:grid;grid-template-columns:var(--detail-label) 1fr;gap:var(--space-12) var(--space-24);margin:var(--space-0) var(--space-0) var(--space-32)}
+.detail dt{color:var(--muted);font-size:var(--text-13);line-height:var(--leading-15);font-weight:var(--weight-semibold)}
+.detail dd{margin:var(--space-0);min-width:0;overflow-wrap:anywhere}
+.confirm.neutral{border-color:var(--border);background:var(--surface)}
+.head .btns{display:flex;gap:var(--space-8);align-items:center}
+.head .btns form{margin:var(--space-0)}
+.nowrap{white-space:nowrap}
+td.act .btn+.btn,td.act .btn+form,td.act form+.btn{margin-left:var(--space-8)}
+
 /* mobile header: hidden on wide screens, where the sidebar is shown */
 .mhead{display:none}
 
@@ -253,4 +287,20 @@ td.title.num{font-size:var(--text-16)}
 .pager{flex-direction:column;align-items:flex-start;gap:var(--space-8);font-size:var(--text-16)}
 .pager ul{flex-wrap:wrap;gap:var(--space-4) var(--space-8)}
 .pager a{display:inline-flex;align-items:center;min-height:var(--tap-min);padding:var(--space-0) var(--space-8)}
+
+/* variable lifecycle on a small screen */
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:var(--space-8)}
+.seg a{display:flex;align-items:center;justify-content:center;min-height:var(--tap-min);text-align:center}
+.switch{min-height:var(--tap-min);align-items:center}
+.switch label{font-size:var(--text-16)}
+.switch .hint{margin-top:var(--space-4)}
+input[type=date],input[type=time]{font-size:var(--text-16);line-height:var(--leading-15);min-height:var(--tap-min);padding:var(--space-9) var(--space-12)}
+.detail{grid-template-columns:var(--detail-label-narrow) 1fr;gap:var(--space-8) var(--space-12)}
+.detail dt{font-size:var(--text-14)}
+.head .btns{margin-top:var(--space-16);flex-direction:column;align-items:stretch}
+.head .btns .btn{width:100%;margin-top:var(--space-0)}
+.head .btns form{width:100%}
+.presets{flex-direction:column}
+.badge{white-space:normal}
+td.act .btn+.btn,td.act .btn+form,td.act form+.btn{margin-left:var(--space-0)}
 }

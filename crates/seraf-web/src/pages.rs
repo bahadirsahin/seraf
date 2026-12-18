@@ -29,13 +29,17 @@ use crate::runners::{
     short_serial,
 };
 use crate::state::AppState;
-use crate::time::{fmt_date, fmt_ts, parse_date};
-use crate::vars::{SecuredChoice, StoreStatus, TargetRef, VarStoreError, VariableRow};
+use crate::time::{expires_in, fmt_minute, fmt_ts, parse_date, parse_time};
+use crate::vars::{
+    ExpiryChoice, LifecycleEdit, LifecycleView, REMINDER_DAYS, SecuredChoice, StoreStatus,
+    TargetRef, VarStoreError, VariableRow, WithheldNow,
+};
 use crate::views::{
-    Account, AccountCodes, Audit, AuditRow, Base, Chrome, Confirmation, DeleteConfirm, ErrorPage,
-    Errors, Link, Login, LoginRecovery, NameOpt, Notice, Opt, RunnerRevokeConfirm, RunnerTokenForm,
+    Account, AccountCodes, Audit, AuditRow, Badge, Base, Chrome, Confirmation, DeleteConfirm,
+    DisableConfirm, ErrorPage, Errors, ExpiryNotice, HistoryRow, Link, Login, LoginRecovery,
+    NameOpt, Notice, Opt, ReminderLine, ReminderOpt, RunnerRevokeConfirm, RunnerTokenForm,
     RunnerTokenShown, RunnerView, Runners, ScopeOpt, Sealed, SetupCodes, SetupPassword, SetupTotp,
-    Tab, UserBar, VarRow, VariableEdit, Variables,
+    StateLink, Tab, UserBar, VarRow, VariableDetail, VariableEdit, Variables, WasFields,
 };
 
 // ---- response helpers -------------------------------------------------------
@@ -458,7 +462,10 @@ pub fn routes() -> Router<AppState> {
         .route("/setup/recovery-codes/confirm", post(codes_confirm))
         .route("/variables", get(variables_get))
         .route("/variables/edit", get(variable_edit_get))
+        .route("/variables/view", get(variable_view_get))
         .route("/variables/set", post(variable_set))
+        .route("/variables/enable", post(variable_enable_post))
+        .route("/variables/disable", get(disable_get).post(disable_post))
         .route("/variables/delete", get(delete_get).post(delete_post))
         .route("/account", get(account_get))
         .route("/account/password", post(account_password))
@@ -489,7 +496,10 @@ pub const PATHS: &[&str] = &[
     "/setup/recovery-codes/confirm",
     "/variables",
     "/variables/edit",
+    "/variables/view",
     "/variables/set",
+    "/variables/enable",
+    "/variables/disable",
     "/variables/delete",
     "/account",
     "/account/password",
@@ -849,7 +859,7 @@ async fn setup_totp_post(
                 errors: Errors::default(),
                 done: Some(Confirmation {
                     title: "Two-factor key saved".to_owned(),
-                    body: "Next, save the new recovery codes below.",
+                    body: "Next, save the new recovery codes below.".to_owned(),
                     link: None,
                 }),
                 codes: codes.iter().map(|c| c.to_string()).collect(),
@@ -1061,6 +1071,7 @@ fn parse_target(scope: &str, repo: &str, env: &str) -> Result<TargetRef, &'stati
     parse_target_field(scope, repo, env).map_err(|(_, m)| m)
 }
 
+#[allow(clippy::needless_pass_by_value)] // callers hand over the error they just got
 fn store_error(e: VarStoreError, cx: &ErrCtx) -> Response {
     match e {
         VarStoreError::Sealed => sealed_page(StoreStatus::Sealed),
@@ -1072,45 +1083,162 @@ fn store_error(e: VarStoreError, cx: &ErrCtx) -> Response {
     }
 }
 
+/// "Expiring soon" means enabled, not expired, and expiring within this many seconds.
+const SOON_SECS: i64 = 30 * 86_400;
+
+/// The curly quotes of the approved copy.
+const NOT_FOUND: &str = "\u{201c}not found\u{201d}";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VState {
+    Disabled,
+    Expired,
+    Expiring,
+    Plain,
+    /// The access data failed its check: nothing is known.
+    Unknown,
+}
+
+fn vstate(l: &LifecycleView, now: i64) -> VState {
+    if !l.known {
+        return VState::Unknown;
+    }
+    if !l.enabled {
+        return VState::Disabled;
+    }
+    match l.expires_at {
+        Some(at) if now >= at => VState::Expired,
+        Some(at) if at - now <= SOON_SECS => VState::Expiring,
+        _ => VState::Plain,
+    }
+}
+
+/// Disabled, then Expired, then "Expires in N", then nothing (Enabled).
+fn badge_of(l: &LifecycleView, now: i64) -> Option<Badge> {
+    if !l.known {
+        return Some(Badge {
+            label: "Unknown".to_owned(),
+            class: "",
+        });
+    }
+    if !l.enabled {
+        return Some(Badge {
+            label: "Disabled".to_owned(),
+            class: "off",
+        });
+    }
+    let at = l.expires_at?;
+    if now >= at {
+        return Some(Badge {
+            label: "Expired".to_owned(),
+            class: "expired",
+        });
+    }
+    Some(Badge {
+        label: format!("Expires in {}", expires_in(at - now)),
+        class: if at - now <= SOON_SECS { "soon" } else { "" },
+    })
+}
+
+/// What a runner gets, in words, for the confirmation after a change.
+fn withheld_note(name: &str, w: WithheldNow) -> String {
+    match w {
+        WithheldNow::Expired(at) => format!(
+            "{name} is enabled, but it expired on {} UTC, so runners still get {NOT_FOUND}. Set a new expiry to serve it again.",
+            fmt_minute(at)
+        ),
+        WithheldNow::Disabled => {
+            format!("{name} is disabled, so runners get {NOT_FOUND}. Enable it to serve it again.")
+        }
+        WithheldNow::Unknown => format!(
+            "{name} is saved, but its state cannot be told while the access data fails its integrity check. Runners are refused until it is checked."
+        ),
+    }
+}
+
+/// The notice shown while the access data fails its integrity check. The next step is the
+/// one the write refusals give: `serafd access verify` first (operations guide, section 12).
+fn access_banner() -> Notice {
+    Notice::with_cmd(
+        "The access data failed its integrity check, so the state of each variable cannot be shown and runners are refused until it is checked. Run",
+        "serafd access verify",
+        " in the container, then serafd access accept or serafd access reset.",
+    )
+}
+
 #[derive(Deserialize, Default)]
 struct VarsQuery {
     scope: Option<String>,
     repo: Option<String>,
     env: Option<String>,
     q: Option<String>,
-    /// `saved` or `deleted`, with `name`: set by the redirect after a change.
+    /// `all`, `expiring`, `expired` or `disabled`.
+    state: Option<String>,
+    /// `saved`, `deleted`, `enabled` or `disabled`, with `name`: set by the redirect after a
+    /// change.
     done: Option<String>,
     name: Option<String>,
 }
 
-/// The confirmation panel after a change. The name is checked, never shown raw.
-fn var_confirmation(q: &VarsQuery, add_href: &str) -> Option<Confirmation> {
+/// The confirmation panel after a change. The name is checked, never shown raw. `withheld`
+/// is what the store says about the variable now.
+fn var_confirmation(
+    q: &VarsQuery,
+    add_href: &str,
+    withheld: Option<WithheldNow>,
+) -> Option<Confirmation> {
     let name = VariableName::new(q.name.as_deref()?).ok()?;
+    let n = name.as_str();
     let (verb, body, label) = match q.done.as_deref()? {
         "saved" => (
             "saved",
-            "Runners get it on their next request.",
-            "Add another variable",
+            withheld.map_or_else(
+                || "Runners get it on their next request.".to_owned(),
+                |w| withheld_note(n, w),
+            ),
+            Some("Add another variable"),
+        ),
+        "enabled" => (
+            "enabled",
+            withheld.map_or_else(
+                || "Runners get it on their next request.".to_owned(),
+                |w| withheld_note(n, w),
+            ),
+            None,
+        ),
+        "disabled" => (
+            "disabled",
+            format!("Runners get {NOT_FOUND} for it now."),
+            None,
         ),
         "deleted" => (
             "deleted",
-            "Runners can no longer read it.",
-            "Add a variable",
+            "Runners can no longer read it.".to_owned(),
+            Some("Add a variable"),
         ),
         _ => return None,
     };
     Some(Confirmation {
-        title: format!("Variable {} {verb}", name.as_str()),
+        title: format!("Variable {n} {verb}"),
         body,
-        link: Some(Link {
+        link: label.map(|label| Link {
             href: add_href.to_owned(),
             label,
         }),
     })
 }
 
-fn var_row(t: &TargetRef, r: &VariableRow) -> VarRow {
+/// The refusal text for an access-integrity failure.
+fn access_message(name: &str) -> String {
+    format!(
+        "Cannot change {name}: the access data failed its integrity check. Run `serafd access verify`, then `serafd access accept` or `serafd access reset`."
+    )
+}
+
+fn var_row(t: &TargetRef, r: &VariableRow, now: i64) -> VarRow {
     let qs = target_qs(t);
+    let (repo, env) = target_parts(t);
+    let state = vstate(&r.lifecycle, now);
     VarRow {
         name: r.name.to_string(),
         value: if r.secured {
@@ -1120,10 +1248,31 @@ fn var_row(t: &TargetRef, r: &VariableRow) -> VarRow {
         },
         secured: r.secured,
         scope_label: scope_label(t),
-        updated: fmt_date(r.updated_at),
+        scope: scope_name(t),
+        repo,
+        env,
+        badge: badge_of(&r.lifecycle, now),
+        expires: r.lifecycle.expires_at.map(fmt_minute),
+        view_href: format!("/variables/view?{qs}&name={}", r.name),
         edit_href: format!("/variables/edit?{qs}&name={}", r.name),
         delete_href: format!("/variables/delete?{qs}&name={}", r.name),
+        disable_href: format!("/variables/disable?{qs}&name={}", r.name),
+        can_disable: matches!(state, VState::Expiring | VState::Plain),
+        can_enable: state == VState::Disabled,
     }
+}
+
+fn state_key(s: Option<&str>) -> &'static str {
+    match s {
+        Some("expiring") => "expiring",
+        Some("expired") => "expired",
+        Some("disabled") => "disabled",
+        _ => "all",
+    }
+}
+
+fn count_word(n: usize) -> String {
+    format!("{n} variable{}", if n == 1 { "" } else { "s" })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1165,21 +1314,109 @@ async fn variables_get(
         "environment" => "environment",
         _ => "global",
     };
+    // Whether lifecycles can be trusted is worked out here, once, not taken from the URL.
+    let vars = st.vars.clone();
+    let access_failed = !blocking(move || vars.access_verified()).await?;
+    // While it fails there are no states to filter by.
+    let state = if access_failed {
+        "all"
+    } else {
+        state_key(q.state.as_deref())
+    };
     let needle = q.q.clone().unwrap_or_default();
-    let mut rows = Vec::new();
-    if let Some(t) = &target {
-        let vars = st.vars.clone();
-        let t2 = t.clone();
-        let list = blocking(move || vars.list(&t2))
-            .await?
-            .map_err(|e| store_error(e, &cx))?;
-        let n = needle.to_ascii_lowercase();
-        rows = list
+    let n = needle.to_ascii_lowercase();
+    let matches_search =
+        |name: &VariableName| n.is_empty() || name.as_str().to_ascii_lowercase().contains(&n);
+    let now = st.clock.now();
+
+    // The counts and the filters look at every variable, not just this tab's.
+    let vars = st.vars.clone();
+    let overview = blocking(move || vars.overview())
+        .await?
+        .map_err(|e| store_error(e, &cx))?;
+    let count = |s: VState| {
+        overview
             .iter()
-            .filter(|r| n.is_empty() || r.name.as_str().to_ascii_lowercase().contains(&n))
-            .map(|r| var_row(t, r))
-            .collect();
+            .filter(|o| vstate(&o.lifecycle, now) == s)
+            .count()
+    };
+    let (expiring, expired, disabled) = (
+        count(VState::Expiring),
+        count(VState::Expired),
+        count(VState::Disabled),
+    );
+
+    let mut rows = Vec::new();
+    // What the store says about the variable just changed, for the confirmation.
+    let mut changed: Option<WithheldNow> = None;
+    let confirm_name = q
+        .name
+        .as_deref()
+        .and_then(|n| VariableName::new(n).ok())
+        .filter(|_| matches!(q.done.as_deref(), Some("saved" | "enabled")));
+    if state == "all" {
+        if let Some(t) = &target {
+            let vars = st.vars.clone();
+            let t2 = t.clone();
+            let list = blocking(move || vars.list(&t2))
+                .await?
+                .map_err(|e| store_error(e, &cx))?;
+            if let Some(name) = &confirm_name {
+                changed = list
+                    .iter()
+                    .find(|r| r.name == *name)
+                    .and_then(|r| r.lifecycle.withheld(now));
+            }
+            rows = list
+                .iter()
+                .filter(|r| matches_search(&r.name))
+                .map(|r| var_row(t, r, now))
+                .collect();
+        }
+    } else {
+        let want = match state {
+            "expiring" => VState::Expiring,
+            "expired" => VState::Expired,
+            _ => VState::Disabled,
+        };
+        let mut wanted: Vec<(TargetRef, Vec<VariableName>)> = Vec::new();
+        for o in &overview {
+            if vstate(&o.lifecycle, now) != want || !matches_search(&o.name) {
+                continue;
+            }
+            match wanted.iter_mut().find(|(t, _)| *t == o.target) {
+                Some((_, names)) => names.push(o.name.clone()),
+                None => wanted.push((o.target.clone(), vec![o.name.clone()])),
+            }
+        }
+        let vars = st.vars.clone();
+        let listed = blocking(move || {
+            let mut out = Vec::new();
+            for (t, names) in wanted {
+                for r in vars.list(&t)? {
+                    if names.contains(&r.name) {
+                        out.push((t.clone(), r));
+                    }
+                }
+            }
+            Ok::<_, VarStoreError>(out)
+        })
+        .await?
+        .map_err(|e| store_error(e, &cx))?;
+        rows = listed.iter().map(|(t, r)| var_row(t, r, now)).collect();
+        if let (Some(name), Some(t)) = (&confirm_name, &target) {
+            let vars = st.vars.clone();
+            let (t2, name2) = (t.clone(), name.clone());
+            let list = blocking(move || vars.list(&t2))
+                .await?
+                .map_err(|e| store_error(e, &cx))?;
+            changed = list
+                .iter()
+                .find(|r| r.name == name2)
+                .and_then(|r| r.lifecycle.withheld(now));
+        }
     }
+
     // Links are built from validated identifiers, never from the raw query.
     let repo_safe = RepositorySlug::new(repo_name.as_str()).ok();
     let env_safe = EnvironmentName::new(env_name.as_str()).ok();
@@ -1196,13 +1433,75 @@ async fn variables_get(
         },
         label,
     };
+    let mut base = format!("/variables?scope={shown_scope}");
+    if want_repo && let Some(r) = &repo_safe {
+        base.push_str("&repo=");
+        base.push_str(r.as_str());
+    }
+    if want_env && let Some(e) = &env_safe {
+        base.push_str("&env=");
+        base.push_str(e.as_str());
+    }
+    let state_href = |s: &str| {
+        if s == "all" {
+            base.clone()
+        } else {
+            format!("{base}&state={s}")
+        }
+    };
+    let mut states = vec![StateLink {
+        label: "All",
+        count: Some(overview.len()),
+        href: state_href("all"),
+        current: state == "all",
+    }];
+    if !access_failed {
+        for (label, key, n) in [
+            ("Expiring soon", "expiring", expiring),
+            ("Expired", "expired", expired),
+            ("Disabled", "disabled", disabled),
+        ] {
+            states.push(StateLink {
+                label,
+                count: Some(n),
+                href: state_href(key),
+                current: state == key,
+            });
+        }
+    }
+    let expiry_notice = match state {
+        _ if access_failed => None,
+        "all" if expiring > 0 => Some(ExpiryNotice {
+            lead: format!(
+                "{} {} within 30 days.",
+                count_word(expiring),
+                if expiring == 1 { "expires" } else { "expire" }
+            ),
+            link_href: state_href("expiring"),
+            link_label: "Show them",
+            class: "warn",
+        }),
+        "expiring" => Some(ExpiryNotice {
+            lead: format!(
+                "Showing the {} that {} within 30 days.",
+                count_word(expiring),
+                if expiring == 1 { "expires" } else { "expire" }
+            ),
+            link_href: state_href("all"),
+            link_label: "Show all",
+            class: "",
+        }),
+        _ => None,
+    };
     let add_href = target.as_ref().map_or_else(
         || "/variables/edit".to_owned(),
         |t| format!("/variables/edit?{}", target_qs(t)),
     );
     let view = Variables {
-        notice: None,
-        done: var_confirmation(&q, &add_href),
+        notice: access_failed.then(access_banner),
+        access_failed,
+        expiry_notice,
+        done: var_confirmation(&q, &add_href, changed),
         can_write: allows(a.user.role, Permission::VariablesWrite),
         add_href,
         scope: shown_scope,
@@ -1228,6 +1527,14 @@ async fn variables_get(
             })
             .collect(),
         q: needle,
+        state,
+        states,
+        caption: match state {
+            "expiring" => "Variables, expiring soon",
+            "expired" => "Variables, expired",
+            "disabled" => "Variables, disabled",
+            _ => "Variables",
+        },
         rows,
     };
     Ok(page(
@@ -1260,7 +1567,124 @@ fn scope_opts(selected: &str) -> Vec<ScopeOpt> {
     .collect()
 }
 
-/// The edit form. A plain variable's value is shown; a secured one never is.
+/// The lifetime part of the edit form as it is shown: the stored state, or what was just
+/// submitted.
+#[derive(Clone)]
+struct LifeForm {
+    /// What the form was loaded with, when it was loaded from a stored variable.
+    was: Option<Was>,
+    enabled: bool,
+    /// `none`, `30`, `90`, `365` or `custom`.
+    expiry: &'static str,
+    date: String,
+    time: String,
+    remind: Vec<u32>,
+}
+
+/// The stored lifetime a form was loaded with.
+#[derive(Clone, PartialEq, Eq)]
+struct Was {
+    enabled: bool,
+    expiry: Option<i64>,
+    reminders: Vec<u32>,
+}
+
+impl LifeForm {
+    fn new_variable() -> Self {
+        Self {
+            was: None,
+            enabled: true,
+            expiry: "none",
+            date: String::new(),
+            time: String::new(),
+            remind: Vec::new(),
+        }
+    }
+
+    /// A stored expiry is shown as a custom date, which keeps it when saved unchanged.
+    fn of(l: &LifecycleView) -> Self {
+        let was = Some(Was {
+            enabled: l.enabled,
+            expiry: l.expires_at,
+            reminders: l.reminders.clone(),
+        });
+        // An unreadable lifetime is shown as the default and locked; nothing is sent back.
+        let was = was.filter(|_| l.known);
+        match l.expires_at.filter(|_| l.known) {
+            Some(at) => {
+                let t = fmt_minute(at);
+                Self {
+                    was,
+                    enabled: l.enabled,
+                    expiry: "custom",
+                    date: t[..10].to_owned(),
+                    time: t[11..].to_owned(),
+                    remind: l.reminders.clone(),
+                }
+            }
+            None => Self {
+                was,
+                enabled: l.enabled,
+                ..Self::new_variable()
+            },
+        }
+    }
+}
+
+fn expiry_kind(s: &str) -> Option<&'static str> {
+    match s {
+        "none" => Some("none"),
+        "30" => Some("30"),
+        "90" => Some("90"),
+        "365" => Some("365"),
+        "custom" => Some("custom"),
+        _ => None,
+    }
+}
+
+/// The line under Expiry, for the state the form is shown in.
+fn expiry_result(life: &LifeForm, now: i64, failed: bool) -> String {
+    const UNSET: &str = "No expiry set yet. Fix the date above.";
+    if failed {
+        return UNSET.to_owned();
+    }
+    match life.expiry {
+        "none" => "No expiry. The value is served until you disable or delete it.".to_owned(),
+        "custom" => match (parse_date(&life.date), parse_time(&life.time)) {
+            (Some(d), Some(t)) => format!("Expires {} UTC", fmt_minute(d + t)),
+            _ => UNSET.to_owned(),
+        },
+        days => days.parse::<i64>().map_or_else(
+            |_| UNSET.to_owned(),
+            |d| {
+                format!(
+                    "Expires {} UTC",
+                    fmt_minute(now.div_euclid(60) * 60 + d * 86_400)
+                )
+            },
+        ),
+    }
+}
+
+fn reminder_opts(checked: &[u32]) -> Vec<ReminderOpt> {
+    [
+        (30, "30 days before"),
+        (14, "14 days before"),
+        (7, "7 days before"),
+        (3, "3 days before"),
+        (1, "1 day before"),
+    ]
+    .into_iter()
+    .map(|(days, label)| ReminderOpt {
+        days,
+        label,
+        checked: checked.contains(&days),
+    })
+    .collect()
+}
+
+/// The edit form. A plain variable's value is shown; a secured one never is. `life` is what
+/// was just submitted, or `None` to show the stored lifetime.
 #[allow(clippy::too_many_arguments)]
 async fn edit_view(
     st: &AppState,
@@ -1271,11 +1695,14 @@ async fn edit_view(
     name: Option<&str>,
     errors: Errors,
     secured_default: bool,
+    life: Option<LifeForm>,
 ) -> Result<VariableEdit, Response> {
     let target = parse_target(scope, repo, env).ok();
     let mut existing = false;
     let mut secured = secured_default;
     let mut value = String::new();
+    let mut stored = None;
+    let mut was = None;
     if let (Some(t), Some(n)) = (&target, name)
         && let Ok(n) = VariableName::new(n)
     {
@@ -1287,11 +1714,21 @@ async fn edit_view(
         if let Some(r) = list.iter().find(|r| r.name == n) {
             existing = true;
             secured = r.secured;
+            stored = Some(LifeForm::of(&r.lifecycle));
+            was = LifeForm::of(&r.lifecycle).was;
             if let (false, Some(v)) = (r.secured, &r.plain_value) {
                 value = v.expose_secret().to_owned();
             }
         }
     }
+    // The lifetime is locked while the access data fails its check. That is asked of the store
+    // once, here, and not taken from the request.
+    let vars = st.vars.clone();
+    let locked = !blocking(move || vars.access_verified()).await?;
+    // A form shown again after a refusal keeps what it was first loaded with.
+    let was = life.as_ref().map_or(was, |l| l.was.clone());
+    let life = life.or(stored).unwrap_or_else(LifeForm::new_variable);
+    let result = expiry_result(&life, st.clock.now(), errors.message("xd").is_some());
     let scope_s = match scope {
         "repository" | "environment" => scope,
         _ => "global",
@@ -1313,10 +1750,27 @@ async fn edit_view(
         .flatten();
     Ok(VariableEdit {
         errors,
+        locked,
+        was: was.map(|w| WasFields {
+            enabled: if w.enabled { "on" } else { "off" },
+            expiry: w.expiry.map_or_else(String::new, |t| t.to_string()),
+            reminders: w
+                .reminders
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        }),
         existing,
         key: name.unwrap_or("").to_owned(),
         value,
         secured,
+        enabled: life.enabled,
+        expiry: life.expiry,
+        expiry_date: life.date,
+        expiry_time: life.time,
+        reminders: reminder_opts(&life.remind),
+        result,
         scopes: scope_opts(scope_s),
         repo: repo.to_owned(),
         env: env.to_owned(),
@@ -1342,6 +1796,7 @@ async fn variable_edit_get(
         q.name.as_deref(),
         Errors::default(),
         false,
+        None,
     )
     .await?;
     Ok(page(
@@ -1364,8 +1819,161 @@ struct SetBody {
     repo: String,
     #[serde(default)]
     env: String,
+    /// Present (`1`) when the form carries the lifetime section: without it a request changes
+    /// the value and nothing else.
+    #[serde(default)]
+    lifecycle: String,
+    enabled: Option<String>,
+    #[serde(default)]
+    expiry: String,
+    #[serde(default)]
+    expiry_date: String,
+    #[serde(default)]
+    expiry_time: String,
+    /// What the form was loaded with (`on` or `off`; the expiry in Unix seconds or empty; the
+    /// reminder days). A save sends only what differs from this, so a stale form cannot undo
+    /// a change made since it was loaded.
+    enabled_was: Option<String>,
+    expiry_was: Option<String>,
+    reminders_was: Option<String>,
+    remind_30: Option<String>,
+    remind_14: Option<String>,
+    remind_7: Option<String>,
+    remind_3: Option<String>,
+    remind_1: Option<String>,
 }
 
+impl SetBody {
+    fn ticked(&self) -> Vec<u32> {
+        [
+            (30, &self.remind_30),
+            (14, &self.remind_14),
+            (7, &self.remind_7),
+            (3, &self.remind_3),
+            (1, &self.remind_1),
+        ]
+        .into_iter()
+        .filter(|(_, v)| v.is_some())
+        .map(|(d, _)| d)
+        .collect()
+    }
+
+    /// What the form was loaded with, if it says so (all three fields, well formed).
+    fn was(&self) -> Option<Was> {
+        let enabled = match self.enabled_was.as_deref()? {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        };
+        let expiry = match self.expiry_was.as_deref()? {
+            "" => None,
+            t => Some(t.parse::<i64>().ok()?),
+        };
+        let reminders = match self.reminders_was.as_deref()? {
+            "" => Vec::new(),
+            r => r
+                .split(',')
+                .map(|d| d.parse::<u32>().ok().filter(|d| REMINDER_DAYS.contains(d)))
+                .collect::<Option<Vec<_>>>()?,
+        };
+        Some(Was {
+            enabled,
+            expiry,
+            reminders,
+        })
+    }
+
+    /// The lifetime part as the form shows it again after a refusal.
+    fn life_form(&self) -> Option<LifeForm> {
+        (self.lifecycle == "1").then(|| LifeForm {
+            was: self.was(),
+            enabled: self.enabled.is_some(),
+            expiry: expiry_kind(&self.expiry).unwrap_or("none"),
+            date: self.expiry_date.clone(),
+            time: self.expiry_time.clone(),
+            remind: self.ticked(),
+        })
+    }
+}
+
+/// The lifecycle change a form asks for. `stored` is what the variable has now (`None` for a
+/// new variable).
+///
+/// Only what the user changed is sent: a part that equals what the form was loaded with is
+/// left alone, so a form that went stale (the variable was disabled, or given an expiry, in
+/// the meantime) does not undo that. A form without its loaded state sends every part.
+/// Reminders follow the boxes as ticked, except for a first expiry with none ticked, which
+/// gets the default.
+fn lifecycle_edit(
+    f: &SetBody,
+    stored: Option<&LifecycleView>,
+) -> Result<LifecycleEdit, (&'static str, String)> {
+    let Some(kind) = expiry_kind(&f.expiry) else {
+        return Err((
+            "x-none",
+            "Choose an expiry: No expiry, 30, 90 or 365 days, or a custom date and time."
+                .to_owned(),
+        ));
+    };
+    let ticked = f.ticked();
+    let was = f.was();
+    let (expiry, reminders) = match kind {
+        "none" if was.as_ref().is_some_and(|w| w.expiry.is_none()) => (ExpiryChoice::Keep, None),
+        "none" => (ExpiryChoice::Never, None),
+        "custom" => {
+            let (Some(d), Some(t)) = (parse_date(&f.expiry_date), parse_time(&f.expiry_time))
+            else {
+                return Err((
+                    "xd",
+                    "Enter the expiry date and time (UTC), or choose another expiry.".to_owned(),
+                ));
+            };
+            let at = d + t;
+            let same_minute = |s: &i64| s.div_euclid(60) == at.div_euclid(60);
+            // The expiry is shown to the minute: the same minute as the form was loaded with
+            // keeps it as it is, seconds and all.
+            match was.as_ref().map(|w| w.expiry) {
+                Some(Some(w)) if same_minute(&w) => (ExpiryChoice::Keep, None::<Vec<u32>>),
+                Some(_) => (ExpiryChoice::At(at), None),
+                None => {
+                    // No loaded state: the minute of what is stored now keeps it.
+                    let at = stored
+                        .and_then(|l| l.expires_at)
+                        .filter(same_minute)
+                        .unwrap_or(at);
+                    (ExpiryChoice::At(at), None)
+                }
+            }
+        }
+        days => (
+            ExpiryChoice::Days(days.parse().unwrap_or(0)),
+            None::<Vec<u32>>,
+        ),
+    };
+    let had_expiry = stored.is_some_and(|l| l.expires_at.is_some());
+    let reminders = if kind == "none" {
+        reminders
+    } else if was.as_ref().is_some_and(|w| w.reminders == ticked) {
+        // Unchanged: the store keeps them, or picks the default for a first expiry.
+        None
+    } else if was.is_some() || had_expiry || !ticked.is_empty() {
+        Some(ticked)
+    } else {
+        None
+    };
+    let enabled = f.enabled.is_some();
+    Ok(LifecycleEdit {
+        enabled: if was.as_ref().is_some_and(|w| w.enabled == enabled) {
+            None
+        } else {
+            Some(enabled)
+        },
+        expiry,
+        reminders,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
 async fn variable_set(
     State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
@@ -1375,6 +1983,7 @@ async fn variable_set(
     let a = need(&sess, &info)?;
     let cx = cx_of(&info, &sess);
     let secured = f.secured.is_some();
+    let life = f.life_form();
     // Never echo a typed value back: the form is shown again with an empty value field.
     let again = |field: &'static str, message: &str| {
         let st = st.clone();
@@ -1390,6 +1999,7 @@ async fn variable_set(
             in_shell: cx.in_shell,
         };
         let message = message.to_owned();
+        let life = life.clone();
         async move {
             let v = edit_view(
                 &st,
@@ -1400,6 +2010,7 @@ async fn variable_set(
                 Some(&key),
                 Errors::one(field, message),
                 secured,
+                life,
             )
             .await?;
             Ok::<Response, Response>(fragment(StatusCode::OK, &v))
@@ -1426,11 +2037,28 @@ async fn variable_set(
     } else {
         SecuredChoice::Plain
     };
+    let edit = if f.lifecycle == "1" {
+        let vars = st.vars.clone();
+        let (t2, n2) = (target.clone(), name.clone());
+        let stored = blocking(move || vars.list(&t2))
+            .await?
+            .map_err(|e| store_error(e, &cx))?
+            .into_iter()
+            .find(|r| r.name == n2)
+            .map(|r| r.lifecycle);
+        match lifecycle_edit(&f, stored.as_ref()) {
+            Ok(e) => e,
+            Err((field, m)) => return again(field, &m).await,
+        }
+    } else {
+        LifecycleEdit::default()
+    };
     let actor = ui_actor(&a, &info);
     let vars = st.vars.clone();
     let t2 = target.clone();
     let saved = name.as_str().to_owned();
-    let r = blocking(move || vars.set(&actor, &t2, &name, value.as_ref(), choice)).await?;
+    let n2 = name.clone();
+    let r = blocking(move || vars.set(&actor, &t2, &n2, value.as_ref(), choice, &edit)).await?;
     match r {
         Ok(_) => Ok(redirect(
             true,
@@ -1451,6 +2079,596 @@ async fn variable_set(
             .await
         }
         Err(VarStoreError::Invalid(m)) => again("k", m).await,
+        Err(VarStoreError::Refused(m)) => again("xd", &m).await,
+        Err(VarStoreError::AccessCheck) => again("k", &access_message(&saved)).await,
+        Err(e) => Err(store_error(e, &cx)),
+    }
+}
+
+// ---- one variable: the page, enable and disable ----------------------------
+
+/// The variable named by `scope`, `repo`, `env` and `name` of a query.
+fn target_and_name(
+    scope: Option<&str>,
+    repo: Option<&str>,
+    env: Option<&str>,
+    name: Option<&str>,
+) -> Option<(TargetRef, VariableName)> {
+    let t = parse_target(
+        scope.unwrap_or("global"),
+        repo.unwrap_or(""),
+        env.unwrap_or(""),
+    )
+    .ok()?;
+    let n = VariableName::new(name?).ok()?;
+    Some((t, n))
+}
+
+fn day_word(d: u32) -> String {
+    format!("{d} day{} before", if d == 1 { "" } else { "s" })
+}
+
+/// The reminders that are set, each with when it falls due. Whether one was sent or skipped
+/// is not shown here: that comes from the notices the scheduler keeps.
+fn reminder_lines(l: &LifecycleView) -> Vec<ReminderLine> {
+    let Some(at) = l.expires_at else {
+        return Vec::new();
+    };
+    l.reminders
+        .iter()
+        .map(|&d| ReminderLine {
+            text: format!(
+                "{} ({} UTC)",
+                day_word(d),
+                fmt_minute(at - i64::from(d) * 86_400)
+            ),
+        })
+        .collect()
+}
+
+/// One side of a `variable.expiry` audit detail: `enabled, expires 2026-12-10 12:00 UTC,
+/// reminders 30, 7 days before` (or `expires never`, `reminders none`).
+struct AuditLife {
+    enabled: bool,
+    /// `None`: never.
+    expires: Option<i64>,
+}
+
+fn parse_audit_life(s: &str) -> Option<AuditLife> {
+    let (enabled, rest) = s.split_once(", expires ")?;
+    let enabled = match enabled {
+        "enabled" => true,
+        "disabled" => false,
+        _ => return None,
+    };
+    let (when, _) = rest.split_once(", reminders ")?;
+    let expires = if when == "never" {
+        None
+    } else {
+        let t = when.strip_suffix(" UTC")?;
+        let (d, h) = t.split_once(' ')?;
+        Some(parse_date(d)? + parse_time(h)?)
+    };
+    Some(AuditLife { enabled, expires })
+}
+
+/// Withheld at `at`: disabled, or past its expiry.
+fn withheld_at(l: &AuditLife, at: i64) -> bool {
+    !l.enabled || l.expires.is_some_and(|e| e <= at)
+}
+
+/// The event and detail of one history row, in the words of the approved mockup (screen 17).
+/// An action the mockup has no phrase for is shown as its raw name with the store's detail.
+///
+/// `Value changed`, `Deleted` and `Runner refused: <reason>` are the approved phrases for
+/// `variable.set`, `variable.delete` and `variable.withheld`; a reminders-only change reads
+/// `Reminders changed: 30, 7 → 14, 3 days before expiry`.
+///
+/// The rows read by key, not position, after the UI's own `uid=`, `peer=` and `session=`
+/// words are dropped: `variable.enable` (`enabled expires=<unix>|none`),
+/// `variable.reminder` and `variable.expired` (`days=`, `expires=`, `outcome=`, `webhook=`)
+/// and `webhook.delivery` (`result=`, `attempts=`, `http=`, `reason=`). An older free-text row
+/// is shown as recorded.
+pub(crate) fn history_text(action: &str, detail: &str, at: i64) -> (String, String) {
+    let plain = history_detail(detail);
+    match action {
+        "variable.disable" => ("Disabled".to_owned(), format!("Runners get {NOT_FOUND}")),
+        "variable.enable" => ("Enabled".to_owned(), enable_detail(&plain, at)),
+        "variable.expiry" => {
+            let d = expiry_detail(&plain, at);
+            // A reminders-only change is its own phrase, in the Event column.
+            if d.starts_with("Reminders changed: ") {
+                (d, String::new())
+            } else {
+                ("Expiry changed".to_owned(), d)
+            }
+        }
+        "variable.reminder" => reminder_text(&plain),
+        "variable.expired" => expired_text(&plain),
+        "webhook.delivery" => ("Webhook".to_owned(), webhook_phrase(&plain)),
+        "variable.set" => ("Value changed".to_owned(), plain),
+        "variable.delete" => ("Deleted".to_owned(), String::new()),
+        "variable.withheld" => withheld_text(&plain),
+        other => (other.to_owned(), plain),
+    }
+}
+
+/// The `key=value` words of an audit detail (the first word, such as `enabled`, has none).
+fn kv_of(detail: &str) -> std::collections::HashMap<&str, &str> {
+    detail
+        .split_whitespace()
+        .filter_map(|w| w.split_once('='))
+        // `enabled expires=<unix>; generation 7`: the value ends before the semicolon.
+        .map(|(k, v)| (k, v.trim_end_matches(';')))
+        .collect()
+}
+
+/// `enabled expires=<unix>|none; generation <N>` (the older `enabled`): "Still expired" if the expiry had already passed when the row
+/// was written, nothing otherwise (and for the older free-text form).
+fn enable_detail(detail: &str, at: i64) -> String {
+    match kv_of(detail)
+        .get("expires")
+        .and_then(|e| e.parse::<i64>().ok())
+    {
+        Some(e) if e <= at => {
+            format!("Still expired: runners still get {NOT_FOUND}. Set a new expiry")
+        }
+        _ => String::new(),
+    }
+}
+
+/// ` Webhook: ...` for the `webhook=` key of a reminder or expiry row.
+fn webhook_key(kv: &std::collections::HashMap<&str, &str>) -> Option<&'static str> {
+    // `none`: no webhook is set up, nothing to say. `pending` has no approved text yet.
+    (kv.get("webhook").copied() == Some("pending")).then_some("Webhook: pending")
+}
+
+/// `variable.reminder`: `days=<N> expires=<unix> outcome=<sent|past|missed|disabled>
+/// webhook=<none|pending>`. The older free-text form is shown as recorded.
+fn reminder_text(detail: &str) -> (String, String) {
+    let kv = kv_of(detail);
+    let Some(days) = kv.get("days").and_then(|d| d.parse::<u32>().ok()) else {
+        return ("Reminder sent".to_owned(), detail.to_owned());
+    };
+    let before = day_word(days);
+    let (event, mut out) = match kv.get("outcome").copied() {
+        Some("sent") => ("Reminder sent", before),
+        // No approved wording for these three: the facts, in words.
+        Some("past") => (
+            "Reminder not sent",
+            format!("{before}. Already past when the expiry was set"),
+        ),
+        Some("missed") => ("Reminder not sent", format!("{before}. Missed")),
+        Some("disabled") => (
+            "Reminder not sent",
+            format!("{before}. The variable was disabled"),
+        ),
+        _ => return ("Reminder sent".to_owned(), detail.to_owned()),
+    };
+    if let Some(w) = webhook_key(&kv) {
+        out.push_str(". ");
+        out.push_str(w);
+    }
+    (event.to_owned(), out)
+}
+
+/// `variable.expired`: the same keys as a reminder, with `days=0`.
+fn expired_text(detail: &str) -> (String, String) {
+    let kv = kv_of(detail);
+    if !kv.contains_key("outcome") {
+        return ("Expired".to_owned(), detail.to_owned());
+    }
+    let mut out = format!("Runners get {NOT_FOUND}");
+    match kv.get("outcome").copied() {
+        Some("sent") => {}
+        // No approved wording: the fact.
+        Some("disabled") => out.push_str(". The variable was disabled"),
+        Some("past") => out.push_str(". Already past when the expiry was set"),
+        Some("missed") => out.push_str(". Missed"),
+        _ => return ("Expired".to_owned(), detail.to_owned()),
+    }
+    if let Some(w) = webhook_key(&kv) {
+        out.push_str(". ");
+        out.push_str(w);
+    }
+    ("Expired".to_owned(), out)
+}
+
+/// `webhook.delivery`: `result=<delivered|failed> attempts=<N> http=<code|none>
+/// reason=<blocked_address|dns_failed|connect_failed|timeout|tls_failed|bad_response|
+/// http_status|redirect|url_invalid|internal|none>`. Shown as its own row
+/// (the row has no link to the reminder it belongs to). Anything else as recorded.
+fn webhook_phrase(detail: &str) -> String {
+    let kv = kv_of(detail);
+    let http = kv
+        .get("http")
+        .filter(|h| h.bytes().all(|b| b.is_ascii_digit()) && !h.is_empty())
+        .map(|h| format!(" (HTTP {h})"));
+    match kv.get("result").copied() {
+        // Approved: "Webhook: delivered (HTTP 200)".
+        Some("delivered") => format!("Webhook: delivered{}", http.unwrap_or_default()),
+        // No approved wording for a failure: the facts, in words.
+        Some("failed") => {
+            // The codes are written with `_`; accept `-` too.
+            let code = kv.get("reason").map(|r| r.replace('-', "_"));
+            let reason = match code.as_deref() {
+                Some("timeout") => "it timed out",
+                Some("connect_failed") => "it could not connect",
+                Some("dns_failed") => "the name was not found",
+                Some("tls_failed") => "the TLS handshake failed",
+                Some("blocked_address") => "the address is not allowed",
+                Some("redirect") => "it answered with a redirect",
+                Some("http_status") => "it answered with an error status",
+                Some("bad_response") => "the response was not readable",
+                Some("url_invalid") => "the URL is not valid",
+                Some("internal") => "an internal error",
+                Some("none") | None => "no reason recorded",
+                // Not a reason this page knows.
+                Some(_) => "another reason",
+            };
+            let attempts = kv
+                .get("attempts")
+                .and_then(|a| a.parse::<u32>().ok())
+                .map_or_else(String::new, |n| {
+                    format!(" after {n} attempt{}", if n == 1 { "" } else { "s" })
+                });
+            format!(
+                "Webhook: failed{attempts}{}: {reason}",
+                http.unwrap_or_default()
+            )
+        }
+        _ => detail.to_owned(),
+    }
+}
+
+/// `Runner refused: disabled` or `Runner refused: expired`, from the `reason=` the store
+/// records on a `variable.withheld` row; `Runner refused` if the reason is missing or not one
+/// of those. The rest of the row (which runner, from where) stays out of the page; for an
+/// expired variable the detail gives when it expired.
+fn withheld_text(detail: &str) -> (String, String) {
+    // The store writes `<runner context>; <name> (<scope>); reason=…; <who>`. Take the last
+    // segment that starts with `reason=`, so text from the runner context cannot pick it.
+    let why = detail
+        .rsplit("; ")
+        .find(|part| part.starts_with("reason="))
+        .unwrap_or("");
+    let field = |key: &str| {
+        why.split(' ')
+            .find_map(|w| w.strip_prefix(key))
+            .map(|v| v.trim_end_matches(';'))
+    };
+    match field("reason=") {
+        Some("disabled") => ("Runner refused: disabled".to_owned(), String::new()),
+        Some("expired") => {
+            // `expired_at=2026-12-10 12:00 UTC`: the time is two words.
+            let when = why
+                .split_once("expired_at=")
+                .and_then(|(_, r)| r.split(';').next())
+                .map(str::trim)
+                .filter(|t| parse_audit_time(t.strip_suffix(" UTC").unwrap_or("")).is_some())
+                .map(|t| format!("Expired {t}"))
+                .unwrap_or_default();
+            ("Runner refused: expired".to_owned(), when)
+        }
+        _ => ("Runner refused".to_owned(), String::new()),
+    }
+}
+
+/// `2026-12-10 12:00` as the store writes a time, to Unix seconds.
+fn parse_audit_time(t: &str) -> Option<i64> {
+    let (d, h) = t.split_once(' ')?;
+    Some(parse_date(d)? + parse_time(h)?)
+}
+
+/// `30, 7 days before` or `none`, as the store writes the reminders, to the days.
+fn parse_audit_reminders(r: &str) -> Option<Vec<u32>> {
+    if r == "none" {
+        return Some(Vec::new());
+    }
+    r.strip_suffix(" days before")?
+        .split(", ")
+        .map(|d| d.parse().ok().filter(|d| REMINDER_DAYS.contains(d)))
+        .collect()
+}
+
+/// `Reminders changed: 30, 7 → 14, 3 days before expiry`. An empty list is `none`, and the
+/// unit is left off when the new list is empty.
+fn reminders_changed(old: &[u32], new: &[u32]) -> String {
+    let list = |l: &[u32]| {
+        if l.is_empty() {
+            "none".to_owned()
+        } else {
+            l.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let unit = match new {
+        [] => "",
+        [1] => " day before expiry",
+        _ => " days before expiry",
+    };
+    format!(
+        "Reminders changed: {} \u{2192} {}{unit}",
+        list(old),
+        list(new)
+    )
+}
+
+/// `2026-12-10 12:00 -> 2026-12-30 12:00 UTC. Runners can read it again`, from the audit
+/// detail of an expiry change; the detail itself if it is not in the store's usual form.
+fn expiry_detail(detail: &str, at: i64) -> String {
+    let parsed = detail.split_once(" -> ").and_then(|(o, n)| {
+        let (o, n) = (parse_audit_life(o)?, parse_audit_life(n)?);
+        let words = |l: &AuditLife| l.expires.map(fmt_minute);
+        Some((words(&o), words(&n), o, n))
+    });
+    let Some((old_at, new_at, old, new)) = parsed else {
+        return detail.to_owned();
+    };
+    if old_at == new_at {
+        // Only the reminders changed (or nothing the page can say more about).
+        let lists = detail.split_once(" -> ").and_then(|(o, n)| {
+            let r = |s: &str| {
+                s.split_once(", reminders ")
+                    .and_then(|(_, r)| parse_audit_reminders(r))
+            };
+            Some((r(o)?, r(n)?))
+        });
+        return lists.map_or_else(|| detail.to_owned(), |(o, n)| reminders_changed(&o, &n));
+    }
+    let mut out = match (old_at, new_at) {
+        (Some(o), Some(n)) => format!("{o} \u{2192} {n} UTC"),
+        (None, Some(n)) => format!("No expiry \u{2192} {n} UTC"),
+        (Some(o), None) => format!("{o} UTC \u{2192} No expiry"),
+        (None, None) => String::new(),
+    };
+    if withheld_at(&old, at) && !withheld_at(&new, at) {
+        out.push_str(". Runners can read it again");
+    }
+    out
+}
+
+/// Without the request details the UI adds to its own rows (`peer=`, `uid=`, `session=`).
+fn history_detail(detail: &str) -> String {
+    detail
+        .split(' ')
+        .filter(|w| !w.starts_with("uid=") && !w.starts_with("peer=") && !w.starts_with("session="))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn variable_view_get(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+    Query(q): Query<EditQuery>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let Some((target, name)) = target_and_name(
+        q.scope.as_deref(),
+        q.repo.as_deref(),
+        q.env.as_deref(),
+        q.name.as_deref(),
+    ) else {
+        return Ok(redirect(info.htmx, "/variables"));
+    };
+    let vars = st.vars.clone();
+    let (t2, n2) = (target.clone(), name.clone());
+    let row = blocking(move || vars.list(&t2))
+        .await?
+        .map_err(|e| store_error(e, &cx))?
+        .into_iter()
+        .find(|r| r.name == n2);
+    let Some(row) = row else {
+        return Ok(redirect(info.htmx, "/variables"));
+    };
+    let now = st.clock.now();
+    let vars = st.vars.clone();
+    let access_failed = !blocking(move || vars.access_verified()).await?;
+    // The history is a view of the audit log: only a role that may read it sees it.
+    let history = if allows(a.user.role, Permission::AuditRead) {
+        let vars = st.vars.clone();
+        let (t2, n2) = (target.clone(), name.clone());
+        let entries = blocking(move || vars.history(&t2, &n2, 50))
+            .await?
+            .map_err(|e| store_error(e, &cx))?;
+        Some(
+            entries
+                .iter()
+                .map(|e| {
+                    let (event, detail) = history_text(&e.action, &e.detail, e.at);
+                    HistoryRow {
+                        time: fmt_minute(e.at),
+                        actor: e.actor.strip_prefix("user:").unwrap_or(&e.actor).to_owned(),
+                        event,
+                        detail,
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let l = &row.lifecycle;
+    let state = vstate(l, now);
+    let (repo, env) = target_parts(&target);
+    let qs = target_qs(&target);
+    let view = VariableDetail {
+        notice: access_failed.then(access_banner),
+        unknown: !l.known,
+        name: name.to_string(),
+        scope_label: scope_label(&target),
+        back_href: format!("/variables?{qs}"),
+        can_write: allows(a.user.role, Permission::VariablesWrite),
+        edit_href: format!("/variables/edit?{qs}&name={name}"),
+        disable_href: format!("/variables/disable?{qs}&name={name}"),
+        can_disable: matches!(state, VState::Expiring | VState::Plain),
+        can_enable: state == VState::Disabled,
+        scope: scope_name(&target),
+        repo,
+        env,
+        value: if row.secured {
+            None
+        } else {
+            row.plain_value
+                .as_ref()
+                .map(|v| v.expose_secret().to_owned())
+        },
+        secured: row.secured,
+        enabled: l.enabled,
+        badge: badge_of(l, now),
+        expires: l.expires_at.map(fmt_minute),
+        reminders: reminder_lines(l),
+        runners_see: if !l.known {
+            "Nothing: runners are refused until the access data is checked."
+        } else if l.expires_at.is_some() {
+            "The value, until the expiry. After that, or while disabled: \u{201c}not found\u{201d}, and broader-scope variables of the same name stay hidden too."
+        } else {
+            "The value, until you disable or delete it. While disabled: \u{201c}not found\u{201d}, and broader-scope variables of the same name stay hidden too."
+        },
+        history,
+    };
+    Ok(page(
+        StatusCode::OK,
+        app_chrome(&a, "Variable", "variables"),
+        &view,
+    ))
+}
+
+#[derive(Deserialize)]
+struct LifecycleBody {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    env: String,
+    #[serde(default)]
+    key: String,
+}
+
+async fn variable_enable_post(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+    Form(f): Form<LifecycleBody>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let Some((target, name)) =
+        target_and_name(Some(&f.scope), Some(&f.repo), Some(&f.env), Some(&f.key))
+    else {
+        return Ok(redirect(true, "/variables"));
+    };
+    let actor = ui_actor(&a, &info);
+    let vars = st.vars.clone();
+    let (t2, n2) = (target.clone(), name.clone());
+    let r = blocking(move || {
+        vars.set_lifecycle(
+            &actor,
+            &t2,
+            &n2,
+            &LifecycleEdit {
+                enabled: Some(true),
+                ..LifecycleEdit::default()
+            },
+        )
+    })
+    .await?;
+    let qs = target_qs(&target);
+    match r {
+        Ok(_) => Ok(redirect(
+            true,
+            &format!("/variables?{qs}&done=enabled&name={name}"),
+        )),
+        // Deleted in the meantime, or the access check failed: the list shows what is there,
+        // and says why from the store's own state; nothing about it travels in the URL.
+        Err(VarStoreError::NotFound | VarStoreError::AccessCheck) => {
+            Ok(redirect(true, &format!("/variables?{qs}")))
+        }
+        Err(e) => Err(store_error(e, &cx)),
+    }
+}
+
+fn disable_view(t: &TargetRef, key: &str, errors: Errors) -> DisableConfirm {
+    let (repo, env) = target_parts(t);
+    DisableConfirm {
+        errors,
+        scope: scope_name(t),
+        repo,
+        env,
+        key: key.to_owned(),
+        back_href: format!("/variables/view?{}&name={key}", target_qs(t)),
+    }
+}
+
+async fn disable_get(
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+    Query(q): Query<EditQuery>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let Some((t, n)) = target_and_name(
+        q.scope.as_deref(),
+        q.repo.as_deref(),
+        q.env.as_deref(),
+        q.name.as_deref(),
+    ) else {
+        return Ok(redirect(info.htmx, "/variables"));
+    };
+    Ok(page(
+        StatusCode::OK,
+        app_chrome(&a, "Disable variable", "variables"),
+        &disable_view(&t, n.as_str(), Errors::default()),
+    ))
+}
+
+async fn disable_post(
+    State(st): State<AppState>,
+    Ex(info): Ex<ReqInfo>,
+    Ex(sess): Ex<Sess>,
+    Form(f): Form<LifecycleBody>,
+) -> Result<Response, Response> {
+    let a = need(&sess, &info)?;
+    let cx = cx_of(&info, &sess);
+    let Some((target, name)) =
+        target_and_name(Some(&f.scope), Some(&f.repo), Some(&f.env), Some(&f.key))
+    else {
+        return Ok(redirect(true, "/variables"));
+    };
+    let actor = ui_actor(&a, &info);
+    let vars = st.vars.clone();
+    let (t2, n2) = (target.clone(), name.clone());
+    let r = blocking(move || {
+        vars.set_lifecycle(
+            &actor,
+            &t2,
+            &n2,
+            &LifecycleEdit {
+                enabled: Some(false),
+                ..LifecycleEdit::default()
+            },
+        )
+    })
+    .await?;
+    let qs = target_qs(&target);
+    match r {
+        Ok(_) => Ok(redirect(
+            true,
+            &format!("/variables?{qs}&done=disabled&name={name}"),
+        )),
+        Err(VarStoreError::NotFound) => Ok(redirect(true, &format!("/variables?{qs}"))),
+        Err(VarStoreError::AccessCheck) => Ok(fragment(
+            StatusCode::OK,
+            &disable_view(
+                &target,
+                name.as_str(),
+                Errors::one("h", access_message(name.as_str())),
+            ),
+        )),
         Err(e) => Err(store_error(e, &cx)),
     }
 }
@@ -1543,9 +2761,21 @@ async fn delete_post(
     let vars = st.vars.clone();
     let t2 = target.clone();
     let deleted = name.as_str().to_owned();
-    blocking(move || vars.delete(&actor, &t2, &name))
-        .await?
-        .map_err(|e| store_error(e, &cx))?;
+    let r = blocking(move || vars.delete(&actor, &t2, &name)).await?;
+    match r {
+        Ok(_) => {}
+        Err(VarStoreError::AccessCheck) => {
+            return Ok(fragment(
+                StatusCode::OK,
+                &delete_view(
+                    &target,
+                    &deleted,
+                    Errors::one("d", access_message(&deleted)),
+                ),
+            ));
+        }
+        Err(e) => return Err(store_error(e, &cx)),
+    }
     Ok(redirect(
         true,
         &format!(
@@ -1609,7 +2839,7 @@ fn account_confirmation(done: Option<&str>) -> Option<Confirmation> {
     match done? {
         "password" => Some(Confirmation {
             title: "Password changed".to_owned(),
-            body: "You are signed in here only; every other session was signed out. Use the new password next time.",
+            body: "You are signed in here only; every other session was signed out. Use the new password next time.".to_owned(),
             link: None,
         }),
         _ => None,
@@ -1913,7 +3143,7 @@ fn runner_confirmation(q: &RunnersQuery) -> Option<Confirmation> {
     let name = IdentityName::new(q.name.as_deref()?).ok()?;
     Some(Confirmation {
         title: format!("{name} revoked"),
-        body: "Its certificates stopped working. It can enroll again with a new token; its rules are kept.",
+        body: "Its certificates stopped working. It can enroll again with a new token; its rules are kept.".to_owned(),
         link: None,
     })
 }

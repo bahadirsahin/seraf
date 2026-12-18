@@ -29,10 +29,11 @@ use tower::ServiceExt;
 
 use crate::guard::{ACCESS, Access, CSP, SetupStep};
 use crate::runners::{
-    MemoryRunners, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStoreError,
+    MemoryRunners, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStoreError, UiActor,
 };
 use crate::vars::{
-    MemoryVariables, RepositoryEntry, SecuredChoice, StoreStatus, TargetRef, VariableStore,
+    LifecycleEdit, MemoryVariables, RepositoryEntry, SecuredChoice, StoreStatus, TargetRef,
+    VariableStore,
 };
 use crate::{AppState, PeerInfo, router};
 
@@ -53,6 +54,10 @@ impl VariableStore for CountingVars {
         self.inner.status()
     }
 
+    fn access_verified(&self) -> bool {
+        self.inner.access_verified()
+    }
+
     fn targets(&self) -> Result<Vec<RepositoryEntry>, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.targets()
@@ -66,26 +71,53 @@ impl VariableStore for CountingVars {
         self.inner.list(t)
     }
 
+    fn overview(&self) -> Result<Vec<crate::vars::OverviewItem>, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.overview()
+    }
+
     fn set(
         &self,
-        actor: &crate::UiActor,
+        who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
         value: Option<&SecretValue>,
         choice: SecuredChoice,
+        edit: &LifecycleEdit,
     ) -> Result<crate::vars::SetResult, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.set(actor, t, name, value, choice)
+        self.inner.set(who, t, name, value, choice, edit)
+    }
+
+    fn set_lifecycle(
+        &self,
+        who: &UiActor,
+        t: &TargetRef,
+        name: &VariableName,
+        edit: &LifecycleEdit,
+    ) -> Result<crate::vars::LifecycleResult, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.set_lifecycle(who, t, name, edit)
     }
 
     fn delete(
         &self,
-        actor: &crate::UiActor,
+        who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
     ) -> Result<bool, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.delete(actor, t, name)
+        self.inner.delete(who, t, name)
+    }
+
+    fn history(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+        limit: usize,
+    ) -> Result<Vec<crate::vars::HistoryEntry>, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.history(t, name, limit)
     }
 }
 
@@ -459,7 +491,7 @@ fn name(v: &str) -> VariableName {
 fn put(env: &Env, key: &str, value: &str, secured: bool) {
     env.vars
         .set(
-            &crate::UiActor::bare(seraf_auth::audit::Actor::Container),
+            &UiActor::bare(seraf_auth::audit::Actor::Container),
             &TargetRef::Global,
             &name(key),
             Some(&plain(value)),
@@ -468,6 +500,7 @@ fn put(env: &Env, key: &str, value: &str, secured: bool) {
             } else {
                 SecuredChoice::Plain
             },
+            &LifecycleEdit::default(),
         )
         .unwrap();
 }
@@ -1172,6 +1205,8 @@ fn concrete(path: &str) -> String {
     match path {
         "/static/{name}" => "/static/seraf.css".to_owned(),
         "/variables/delete" => "/variables/delete?scope=global&name=K".to_owned(),
+        "/variables/view" => "/variables/view?scope=global&name=K".to_owned(),
+        "/variables/disable" => "/variables/disable?scope=global&name=K".to_owned(),
         p => p.to_owned(),
     }
 }
@@ -1185,6 +1220,8 @@ async fn every_route_for_every_role() {
         Actor::Role(Role::Admin),
     ] {
         let env = Env::new();
+        put(&env, "K", "v", false);
+        let before = env.vars.log().len();
         let mut c = match actor {
             Actor::None => Client::anon(),
             Actor::Setup => start_setup(&env, "sam", Role::User).await,
@@ -1199,10 +1236,14 @@ async fn every_route_for_every_role() {
             let r = if *method == "GET" {
                 c.get(&env, &url).await
             } else {
-                let fields: &[(&str, &str)] = if *path == "/variables/delete" {
-                    &[("scope", "global"), ("key", "K"), ("confirm", "wrong")]
-                } else {
-                    &[]
+                let fields: &[(&str, &str)] = match *path {
+                    "/variables/delete" => {
+                        &[("scope", "global"), ("key", "K"), ("confirm", "wrong")]
+                    }
+                    "/variables/enable" | "/variables/disable" => {
+                        &[("scope", "global"), ("key", "K")]
+                    }
+                    _ => &[],
                 };
                 // A POST that logs out must come last so the session survives the loop.
                 if *path == "/logout" {
@@ -1234,7 +1275,7 @@ async fn every_route_for_every_role() {
                 expected(*access, actor),
                 Outcome::Forbidden | Outcome::Login
             ) {
-                assert!(env.vars.log().is_empty());
+                assert_eq!(env.vars.log().len(), before, "{method} {path}");
             }
         }
         if actor != Actor::None {
@@ -1367,8 +1408,12 @@ enum Seen {
 const ROLE_MATRIX: &[(&str, &str, Seen, Seen)] = &[
     ("GET", "/", Seen::Allowed, Seen::Allowed),
     ("GET", "/variables", Seen::Allowed, Seen::Allowed),
+    ("GET", "/variables/view", Seen::Allowed, Seen::Allowed),
     ("GET", "/variables/edit", Seen::Refused, Seen::Allowed),
     ("POST", "/variables/set", Seen::Refused, Seen::Allowed),
+    ("POST", "/variables/enable", Seen::Refused, Seen::Allowed),
+    ("GET", "/variables/disable", Seen::Refused, Seen::Allowed),
+    ("POST", "/variables/disable", Seen::Refused, Seen::Allowed),
     ("GET", "/variables/delete", Seen::Refused, Seen::Allowed),
     ("POST", "/variables/delete", Seen::Refused, Seen::Allowed),
     ("GET", "/account", Seen::Allowed, Seen::Allowed),
@@ -1469,13 +1514,31 @@ const FORGED: &[(&str, &str, &str, &str)] = &[
     (
         "POST",
         "/variables/set",
-        "key=FOO&value=x&scope=global",
+        "key=FOO&value=x&scope=global&lifecycle=1&enabled=on&expiry=30",
         REFUSE_VARIABLES,
     ),
     (
         "POST",
         "/variables/delete",
         "key=FOO&confirm=FOO&scope=global",
+        REFUSE_VARIABLES,
+    ),
+    (
+        "POST",
+        "/variables/enable",
+        "key=FOO&scope=global",
+        REFUSE_VARIABLES,
+    ),
+    (
+        "GET",
+        "/variables/disable",
+        "scope=global&name=FOO",
+        REFUSE_VARIABLES,
+    ),
+    (
+        "POST",
+        "/variables/disable",
+        "key=FOO&scope=global",
         REFUSE_VARIABLES,
     ),
     ("GET", "/runners", "", REFUSE_RUNNERS),
@@ -1755,6 +1818,8 @@ async fn secured_values_never_appear_in_any_response() {
         let url = match *path {
             "/variables/edit" => "/variables/edit?scope=global&name=TOKEN_A".to_owned(),
             "/variables/delete" => "/variables/delete?scope=global&name=TOKEN_A".to_owned(),
+            "/variables/view" => "/variables/view?scope=global&name=TOKEN_A".to_owned(),
+            "/variables/disable" => "/variables/disable?scope=global&name=TOKEN_A".to_owned(),
             p => concrete(p),
         };
         let r = admin.get(&env, &url).await;
@@ -3413,4 +3478,1475 @@ async fn a_new_two_factor_key_is_confirmed() {
         r.body
     );
     assert_eq!(r.body.matches("<li>").count(), 10);
+}
+
+// ---- variable lifecycle (ADR 0024) ---------------------------------------------------
+
+const DAY: i64 = 86_400;
+
+/// A set-up environment with an admin signed in and the memory store's clock on the UI's.
+async fn lifecycle_env(role: Role) -> (Env, Client, i64) {
+    let env = Env::new();
+    let c = onboard(&env, "ada", role).await;
+    let now = env.clock.now_secs();
+    env.vars.set_now(now);
+    (env, c, now)
+}
+
+fn who() -> UiActor {
+    UiActor::bare(seraf_auth::audit::Actor::Container)
+}
+
+fn set_life(env: &Env, key: &str, edit: &LifecycleEdit) {
+    env.vars
+        .set_lifecycle(&who(), &TargetRef::Global, &name(key), edit)
+        .unwrap();
+}
+
+fn expiring_at(at: i64) -> LifecycleEdit {
+    LifecycleEdit {
+        expiry: crate::vars::ExpiryChoice::At(at),
+        ..LifecycleEdit::default()
+    }
+}
+
+fn switch(on: bool) -> LifecycleEdit {
+    LifecycleEdit {
+        enabled: Some(on),
+        ..LifecycleEdit::default()
+    }
+}
+
+/// The fields of the edit form for a global variable with a lifetime section.
+fn life_fields<'a>(key: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut f = vec![
+        ("key", key),
+        ("value", ""),
+        ("scope", "global"),
+        ("lifecycle", "1"),
+    ];
+    for (k, v) in extra {
+        match f.iter_mut().find(|(name, _)| name == k) {
+            Some(slot) => slot.1 = v,
+            None => f.push((k, v)),
+        }
+    }
+    f
+}
+
+#[tokio::test]
+async fn the_list_shows_state_badges_expiry_and_the_filters_with_counts() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    for k in ["PLAIN", "SOON", "LATER", "GONE", "OFF", "OFF_GONE"] {
+        put(&env, k, "v", false);
+    }
+    set_life(&env, "SOON", &expiring_at(now + 7 * DAY + 3600));
+    set_life(&env, "LATER", &expiring_at(now + 200 * DAY));
+    set_life(&env, "OFF", &switch(false));
+    set_life(&env, "OFF_GONE", &expiring_at(now + 100));
+    set_life(&env, "OFF_GONE", &switch(false));
+    set_life(&env, "GONE", &expiring_at(now + 100));
+    env.clock.advance(200);
+
+    let r = c.get(&env, "/variables").await;
+    assert_eq!(r.status, StatusCode::OK);
+    // Counts: 6 in all, 1 expiring soon, 1 expired, 2 disabled (disabled wins over expired).
+    for want in [
+        "All<span class=\"count\">(6)</span>",
+        "Expiring soon<span class=\"count\">(1)</span>",
+        "Expired<span class=\"count\">(1)</span>",
+        "Disabled<span class=\"count\">(2)</span>",
+    ] {
+        assert!(r.body.contains(want), "{want}: {}", r.body);
+    }
+    assert!(
+        r.body
+            .contains("<strong>1 variable expires within 30 days.</strong>")
+    );
+    assert!(r.body.contains("serafd var ls --expiring"));
+    assert!(r.body.contains("badge soon\">Expires in 7 days<"));
+    // More than 30 days out: the text, no highlight.
+    assert!(r.body.contains("class=\"badge\">Expires in 200 days<"));
+    assert!(r.body.contains("badge expired\">Expired<"));
+    assert!(r.body.contains("badge off\">Disabled<"));
+    assert!(r.body.contains("Expires (UTC)"));
+    assert!(
+        r.body
+            .contains(&crate::time::fmt_minute(now + 7 * DAY + 3600))
+    );
+    // Disable is offered for a served variable, Enable for a disabled one, and an expired
+    // one has neither.
+    let row = |key: &str| {
+        let i = r
+            .body
+            .find(&format!(
+                "<a href=\"/variables/view?scope=global&#38;name={key}\">{key}</a>"
+            ))
+            .unwrap_or_else(|| panic!("{key}: {}", r.body));
+        &r.body[i..i + r.body[i..].find("</tr>").unwrap()]
+    };
+    assert!(row("SOON").contains("/variables/disable?"));
+    assert!(row("OFF").contains("action=\"/variables/enable\""));
+    assert!(!row("OFF").contains("/variables/disable?"));
+    assert!(
+        !row("GONE").contains("/variables/disable?") && !row("GONE").contains("/variables/enable")
+    );
+
+    // The filters list across scopes and keep the search.
+    for (state, keys, absent) in [
+        ("expiring", vec!["SOON"], vec!["LATER", "GONE", "OFF"]),
+        ("expired", vec!["GONE"], vec!["SOON", "OFF"]),
+        ("disabled", vec!["OFF", "OFF_GONE"], vec!["GONE", "SOON"]),
+    ] {
+        let r = c
+            .get(&env, &format!("/variables?scope=global&state={state}"))
+            .await;
+        for k in keys {
+            assert!(r.body.contains(&format!(">{k}</a>")), "{state} {k}");
+        }
+        for k in absent {
+            assert!(!r.body.contains(&format!(">{k}</a>")), "{state} {k}");
+        }
+        assert!(r.body.contains("aria-current=\"true\""), "{state}");
+    }
+    let r = c.get(&env, "/variables?state=expiring").await;
+    assert!(
+        r.body
+            .contains("Showing the 1 variable that expires within 30 days.")
+    );
+    assert!(r.body.contains("Show all"));
+    let r = c.get(&env, "/variables?state=expired&q=nothing").await;
+    assert!(r.body.contains("No variables in this state"));
+    // An unknown state is All.
+    let r = c.get(&env, "/variables?state=bogus").await;
+    assert!(r.body.contains("(6)</span></a></li>") && r.body.contains("Expires in 7 days"));
+}
+
+#[tokio::test]
+async fn no_banner_when_nothing_expires_soon_and_the_user_sees_the_states_without_actions() {
+    let (env, mut c, now) = lifecycle_env(Role::User).await;
+    put(&env, "A", "v", false);
+    let r = c.get(&env, "/variables").await;
+    assert!(!r.body.contains("expire within 30 days"));
+    set_life(&env, "A", &expiring_at(now + 3 * DAY + 600));
+    let r = c.get(&env, "/variables").await;
+    // Both roles see the banner, the counts and the badges; only admins get the actions.
+    assert!(
+        r.body
+            .contains("<strong>1 variable expires within 30 days.</strong>")
+    );
+    assert!(r.body.contains("badge soon\">Expires in 3 days<"));
+    assert!(!r.body.contains("/variables/disable") && !r.body.contains("/variables/enable"));
+    assert!(!r.body.contains("/variables/edit"));
+}
+
+#[tokio::test]
+async fn disabling_needs_a_confirmation_and_enabling_does_not() {
+    let (env, mut c, _) = lifecycle_env(Role::Admin).await;
+    put(&env, "DB_PASSWORD", "v", true);
+    let page = c
+        .get(&env, "/variables/disable?scope=global&name=DB_PASSWORD")
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Disable DB_PASSWORD?"));
+    assert!(page.body.contains("Jobs that need it will fail."));
+    assert!(
+        page.body
+            .contains("Then it stays withheld until you set a new expiry.")
+    );
+    // The confirmation carries the variable in fields, never in the path, and no CSRF field.
+    for f in ["scope", "repo", "env", "key"] {
+        assert!(page.body.contains(&format!("name=\"{f}\"")), "{f}");
+    }
+    assert!(!page.body.to_lowercase().contains("csrf_token"));
+    assert!(page.body.contains("action=\"/variables/disable\""));
+    let before = env.vars.log().len();
+    let r = c
+        .post(
+            &env,
+            "/variables/disable",
+            &[("scope", "global"), ("key", "DB_PASSWORD")],
+        )
+        .await;
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=global&done=disabled&name=DB_PASSWORD")
+    );
+    assert_eq!(
+        env.vars.log()[before..],
+        [("user:ada".to_owned(), "variable.disable".to_owned())]
+    );
+    // The same request again changes nothing (and writes no entry).
+    let r = c
+        .post(
+            &env,
+            "/variables/disable",
+            &[("scope", "global"), ("key", "DB_PASSWORD")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(env.vars.log().len(), before + 1);
+    let done = c
+        .get(
+            &env,
+            "/variables?scope=global&done=disabled&name=DB_PASSWORD",
+        )
+        .await;
+    assert!(done.body.contains("Variable DB_PASSWORD disabled"));
+    assert!(
+        done.body
+            .contains("Runners get \u{201c}not found\u{201d} for it now.")
+    );
+    // Enable is one request.
+    let r = c
+        .post(
+            &env,
+            "/variables/enable",
+            &[("scope", "global"), ("key", "DB_PASSWORD")],
+        )
+        .await;
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=global&done=enabled&name=DB_PASSWORD")
+    );
+    assert_eq!(env.vars.log().last().unwrap().1, "variable.enable");
+    let done = c
+        .get(
+            &env,
+            "/variables?scope=global&done=enabled&name=DB_PASSWORD",
+        )
+        .await;
+    assert!(done.body.contains("Variable DB_PASSWORD enabled"));
+    assert!(done.body.contains("Runners get it on their next request."));
+    // No new value version, and the rows were written with the request's details.
+    assert_eq!(env.vars.list(&TargetRef::Global).unwrap()[0].version, 1);
+    let details = env.vars.details();
+    assert!(
+        details[before..]
+            .iter()
+            .all(|d| d.starts_with("uid=1000 session=") && !d.contains("session=none")),
+        "{details:?}"
+    );
+}
+
+#[tokio::test]
+async fn enabling_an_expired_variable_says_it_is_still_withheld() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "OLD", "v", false);
+    set_life(&env, "OLD", &expiring_at(now + 100));
+    set_life(&env, "OLD", &switch(false));
+    env.vars.set_now(now + 1000);
+    env.clock.advance(1000);
+    let r = c
+        .post(
+            &env,
+            "/variables/enable",
+            &[("scope", "global"), ("key", "OLD")],
+        )
+        .await;
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=global&done=enabled&name=OLD")
+    );
+    let page = c
+        .get(&env, "/variables?scope=global&done=enabled&name=OLD")
+        .await;
+    let expired = crate::time::fmt_minute(now + 100);
+    assert!(
+        page.body.contains(&format!(
+            "OLD is enabled, but it expired on {expired} UTC, so runners still get \u{201c}not found\u{201d}. Set a new expiry to serve it again."
+        )),
+        "{}",
+        page.body
+    );
+    // The state is Expired and the page offers no Disable.
+    assert!(page.body.contains("badge expired\">Expired<"));
+}
+
+#[tokio::test]
+async fn the_enable_and_disable_redirects_validate_names_and_targets() {
+    let (env, mut c, _) = lifecycle_env(Role::Admin).await;
+    put(&env, "KEEP", "v", false);
+    let calls = env.store_calls.load(Ordering::SeqCst);
+    for path in ["/variables/enable", "/variables/disable"] {
+        for fields in [
+            vec![("scope", "global"), ("key", "bad name")],
+            vec![("scope", "global"), ("key", "../x")],
+            vec![("scope", "repository"), ("repo", "!!"), ("key", "KEEP")],
+            vec![("scope", "nope"), ("key", "KEEP")],
+            vec![("scope", "global"), ("key", "")],
+        ] {
+            let r = c.post(&env, path, &fields).await;
+            assert_eq!(r.target(), Some("/variables"), "{path} {fields:?}");
+        }
+    }
+    assert_eq!(
+        env.store_calls.load(Ordering::SeqCst),
+        calls,
+        "no store call for a bad request"
+    );
+    // The same for the pages that show a variable.
+    for path in [
+        "/variables/disable?scope=global&name=bad%20name",
+        "/variables/view?scope=global&name=bad%20name",
+        "/variables/view?scope=global&name=MISSING",
+    ] {
+        let r = c.get(&env, path).await;
+        assert_eq!(r.target(), Some("/variables"), "{path}");
+    }
+    // A name in the confirmation line of the list is checked too, not shown raw.
+    let r = c
+        .get(&env, "/variables?done=enabled&name=%3Cb%3Ex%3C%2Fb%3E")
+        .await;
+    assert!(!r.body.contains("<b>x</b>") && !r.body.contains("enabled</h2>"));
+    // An unknown variable is not found, quietly: the list shows what is there.
+    let r = c
+        .post(
+            &env,
+            "/variables/enable",
+            &[("scope", "global"), ("key", "MISSING")],
+        )
+        .await;
+    assert_eq!(r.target(), Some("/variables?scope=global"));
+    assert_eq!(env.vars.log().len(), 1, "only the put");
+}
+
+#[tokio::test]
+async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    // 30 days from now, counted from saving, with the default reminders.
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &life_fields(
+                "TOKEN",
+                &[("value", "v"), ("enabled", "on"), ("expiry", "30")],
+            ),
+        )
+        .await;
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=global&done=saved&name=TOKEN")
+    );
+    let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
+    assert!(row.lifecycle.enabled);
+    assert_eq!(
+        row.lifecycle.expires_at,
+        Some(now.div_euclid(60) * 60 + 30 * DAY)
+    );
+    assert_eq!(row.lifecycle.reminders, [30, 7, 1]);
+    // Chosen reminders are kept as ticked, and none ticked is none once there was an expiry.
+    c.post(
+        &env,
+        "/variables/set",
+        &life_fields(
+            "TOKEN",
+            &[
+                ("enabled", "on"),
+                ("expiry", "custom"),
+                ("expiry_date", &crate::time::fmt_date(now + 40 * DAY)),
+                ("expiry_time", "09:30"),
+                ("remind_14", "on"),
+                ("remind_3", "on"),
+            ],
+        ),
+    )
+    .await;
+    let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
+    assert_eq!(row.lifecycle.reminders, [14, 3]);
+    assert_eq!(
+        row.lifecycle.expires_at,
+        Some(
+            crate::time::parse_date(&crate::time::fmt_date(now + 40 * DAY)).unwrap()
+                + 9 * 3600
+                + 30 * 60
+        )
+    );
+    c.post(
+        &env,
+        "/variables/set",
+        &life_fields("TOKEN", &[("enabled", "on"), ("expiry", "90")]),
+    )
+    .await;
+    assert!(
+        env.vars.list(&TargetRef::Global).unwrap()[0]
+            .lifecycle
+            .reminders
+            .is_empty()
+    );
+    // The switch off disables; No expiry removes the expiry and the reminders.
+    c.post(
+        &env,
+        "/variables/set",
+        &life_fields("TOKEN", &[("expiry", "none"), ("remind_7", "on")]),
+    )
+    .await;
+    let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
+    assert!(!row.lifecycle.enabled);
+    assert_eq!(row.lifecycle.expires_at, None);
+    assert!(row.lifecycle.reminders.is_empty());
+    // One version per value save: the lifetime alone never adds one beyond the save itself.
+    assert_eq!(row.version, 4);
+}
+
+#[tokio::test]
+async fn a_request_without_the_lifetime_section_changes_the_value_only() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "old", false);
+    set_life(&env, "A", &expiring_at(now + 5 * DAY));
+    set_life(&env, "A", &switch(false));
+    c.post(
+        &env,
+        "/variables/set",
+        &[("key", "A"), ("value", "new"), ("scope", "global")],
+    )
+    .await;
+    let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
+    assert_eq!(row.plain_value.as_ref().unwrap().expose_secret(), "new");
+    assert!(!row.lifecycle.enabled);
+    assert_eq!(row.lifecycle.expires_at, Some(now + 5 * DAY));
+}
+
+#[tokio::test]
+async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "v", false);
+    let before = env.vars.log().len();
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &life_fields(
+                "A",
+                &[
+                    ("enabled", "on"),
+                    ("expiry", "custom"),
+                    ("expiry_date", "2020-12-10"),
+                    ("expiry_time", "09:00"),
+                    ("remind_7", "on"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let msg = format!(
+        "The expiry must be in the future. 2020-12-10 09:00 UTC has already passed (now: {} UTC). Choose a later date, or No expiry.",
+        crate::time::fmt_minute(now)
+    );
+    assert!(r.body.contains(&msg), "{}", r.body);
+    // The summary links to the date field, the field is marked, and the form keeps what was typed.
+    assert!(r.body.contains("<a href=\"#xd\">"));
+    assert!(tag_of(&r.body, "xd").contains("aria-invalid=\"true\""));
+    assert!(tag_of(&r.body, "xd").contains("value=\"2020-12-10\""));
+    assert!(tag_of(&r.body, "xt").contains("value=\"09:00\""));
+    assert!(tag_of(&r.body, "x-custom").contains(" checked"));
+    assert!(
+        tag_of(&r.body, "r7").contains(" checked") && !tag_of(&r.body, "r30").contains(" checked")
+    );
+    assert!(r.body.contains("No expiry set yet. Fix the date above."));
+    assert_eq!(env.vars.log().len(), before, "nothing was written");
+    // More than ten years ahead.
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &life_fields(
+                "A",
+                &[
+                    ("expiry", "custom"),
+                    ("expiry_date", "2999-01-01"),
+                    ("expiry_time", "00:00"),
+                ],
+            ),
+        )
+        .await;
+    assert!(
+        r.body
+            .contains("The expiry must be within 10 years. Choose an earlier date, or No expiry.")
+    );
+    // A custom expiry with no date or an unreadable time.
+    for (d, t) in [
+        ("", ""),
+        ("2030-01-01", ""),
+        ("2030-01-01", "25:00"),
+        ("x", "09:00"),
+    ] {
+        let r = c
+            .post(
+                &env,
+                "/variables/set",
+                &life_fields(
+                    "A",
+                    &[("expiry", "custom"), ("expiry_date", d), ("expiry_time", t)],
+                ),
+            )
+            .await;
+        assert!(
+            r.body.contains("Enter the expiry date and time (UTC)"),
+            "{d:?} {t:?}"
+        );
+    }
+    assert_eq!(env.vars.log().len(), before);
+}
+
+#[tokio::test]
+async fn an_unchanged_past_expiry_is_kept_when_the_value_is_saved() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "v", false);
+    let at = (now + 120).div_euclid(60) * 60 + 17;
+    set_life(&env, "A", &expiring_at(at));
+    // The expiry passes. The form shows it as a custom date, to the minute.
+    env.vars.set_now(now + 300);
+    env.clock.advance(300);
+    let page = c.get(&env, "/variables/edit?scope=global&name=A").await;
+    let minute = crate::time::fmt_minute(at);
+    assert!(tag_of(&page.body, "x-custom").contains(" checked"));
+    assert!(tag_of(&page.body, "xd").contains(&format!("value=\"{}\"", &minute[..10])));
+    assert!(tag_of(&page.body, "xt").contains(&format!("value=\"{}\"", &minute[11..])));
+    assert!(page.body.contains(&format!("Expires {minute} UTC")));
+    // Saving it as shown keeps the stored time (with its seconds) and the passed date.
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &life_fields(
+                "A",
+                &[
+                    ("value", "new"),
+                    ("enabled", "on"),
+                    ("expiry", "custom"),
+                    ("expiry_date", &minute[..10]),
+                    ("expiry_time", &minute[11..]),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=global&done=saved&name=A")
+    );
+    let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
+    assert_eq!(row.lifecycle.expires_at, Some(at));
+    assert_eq!(row.plain_value.as_ref().unwrap().expose_secret(), "new");
+    // The confirmation says the value is saved but still withheld.
+    let done = c
+        .get(&env, "/variables?scope=global&done=saved&name=A")
+        .await;
+    assert!(
+        done.body
+            .contains("so runners still get \u{201c}not found\u{201d}")
+    );
+    // A changed date in the past is refused.
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &life_fields(
+                "A",
+                &[
+                    ("expiry", "custom"),
+                    ("expiry_date", &minute[..10]),
+                    ("expiry_time", "00:01"),
+                ],
+            ),
+        )
+        .await;
+    assert!(r.body.contains("The expiry must be in the future."));
+}
+
+#[tokio::test]
+async fn the_edit_form_has_the_lifetime_section_in_every_state() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    let new = c.get(&env, "/variables/edit?scope=global").await;
+    for want in [
+        "<h2 class=\"gap\">Lifetime</h2>",
+        "role=\"switch\"",
+        "<legend>Expiry</legend>",
+        "Custom date and time (UTC)",
+        "<legend>Remind before expiry</legend>",
+        "30 days before",
+        "1 day before",
+        "No expiry. The value is served until you disable or delete it.",
+        "Reminders need an expiry. Choose one above first.",
+        "name=\"lifecycle\"",
+    ] {
+        assert!(new.body.contains(want), "{want}");
+    }
+    // A new variable starts enabled with no expiry; nothing is disabled by script-less markup.
+    assert!(tag_of(&new.body, "en").contains(" checked"));
+    assert!(tag_of(&new.body, "x-none").contains(" checked"));
+    for id in ["xd", "xt", "r30", "r14", "r7", "r3", "r1"] {
+        assert!(!tag_of(&new.body, id).contains(" disabled"), "{id}");
+    }
+    // No hidden CSRF field: the token travels in the header.
+    assert!(!new.body.to_lowercase().contains("csrf_token"));
+    put(&env, "B", "v", false);
+    set_life(&env, "B", &switch(false));
+    set_life(&env, "B", &expiring_at(now + 10 * DAY));
+    let page = c.get(&env, "/variables/edit?scope=global&name=B").await;
+    assert!(!tag_of(&page.body, "en").contains(" checked"));
+    assert!(tag_of(&page.body, "x-custom").contains(" checked"));
+    assert!(tag_of(&page.body, "r30").contains(" checked"));
+    assert!(!tag_of(&page.body, "r14").contains(" checked"));
+    assert!(
+        page.body
+            .contains("An unchanged date is kept, even if it has passed.")
+    );
+    assert!(tag_of(&page.body, "xd").contains("aria-describedby=\"dh\""));
+}
+
+#[tokio::test]
+async fn the_variable_page_shows_the_lifetime_and_the_history_to_admins_only() {
+    let (env, mut admin, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "DB_PASSWORD", "hush", true);
+    set_life(&env, "DB_PASSWORD", &expiring_at(now + 12 * DAY));
+    set_life(
+        &env,
+        "DB_PASSWORD",
+        &LifecycleEdit {
+            reminders: Some(vec![30, 7, 1]),
+            ..LifecycleEdit::default()
+        },
+    );
+    env.vars.add_event(
+        &TargetRef::Global,
+        "DB_PASSWORD",
+        now,
+        "system",
+        "variable.reminder",
+        "7 days before webhook=none",
+    );
+    let page = admin
+        .get(&env, "/variables/view?scope=global&name=DB_PASSWORD")
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    let b = &page.body;
+    assert!(b.contains("<h1>DB_PASSWORD</h1>") && b.contains("Back to Variables"));
+    assert!(
+        b.contains("class=\"masked\"")
+            && b.contains("<span class=\"tag\">Secured</span>")
+            && !b.contains("hush")
+    );
+    assert!(b.contains("Enabled <span class=\"badge soon\">Expires in 12 days</span>"));
+    assert!(b.contains(&format!("{} UTC", crate::time::fmt_minute(now + 12 * DAY))));
+    // Reminders: the presets that are set, with when each falls due, and no status: whether
+    // one was sent or skipped is for the scheduler's notices to say.
+    assert!(b.contains(&format!(
+        "7 days before ({} UTC)",
+        crate::time::fmt_minute(now + 5 * DAY)
+    )));
+    assert!(b.contains(&format!(
+        "1 day before ({} UTC)",
+        crate::time::fmt_minute(now + 11 * DAY)
+    )));
+    assert!(b.contains(&format!(
+        "30 days before ({} UTC)",
+        crate::time::fmt_minute(now - 18 * DAY)
+    )));
+    for word in ["pending", "skipped", "due)"] {
+        assert!(!b.contains(word), "{word}");
+    }
+    assert!(b.contains("The value, until the expiry. After that, or while disabled: \u{201c}not found\u{201d}, and broader-scope variables of the same name stay hidden too."));
+    // Admins get the actions and the history, newest first.
+    assert!(b.contains("href=\"/variables/edit?scope=global&#38;name=DB_PASSWORD\">Edit</a>"));
+    assert!(
+        b.contains("href=\"/variables/disable?scope=global&#38;name=DB_PASSWORD\">Disable</a>")
+    );
+    assert!(
+        b.contains("<h2>History</h2>")
+            && b.contains("Expiry changed")
+            && b.contains("Reminder sent")
+    );
+    assert!(b.contains("<td role=\"cell\" data-label=\"Actor\">system</td>"));
+    assert!(b.contains("Values are never recorded."));
+    // A user gets the same page without the actions and without the history.
+    let mut user = onboard(&env, "uma", Role::User).await;
+    let page = user
+        .get(&env, "/variables/view?scope=global&name=DB_PASSWORD")
+        .await;
+    let b = &page.body;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(b.contains("Expires in 12 days") && b.contains("7 days before"));
+    assert!(
+        !b.contains("History</h2>")
+            && !b.contains("Expiry changed")
+            && !b.contains("Reminder sent")
+    );
+    assert!(b.contains("The change history is shown to admins only."));
+    assert!(
+        !b.contains(">Edit</a>")
+            && !b.contains("/variables/disable")
+            && !b.contains("/variables/enable")
+    );
+    // The store was asked for the history once, for the admin only.
+    let calls = env.store_calls.load(Ordering::SeqCst);
+    user.get(&env, "/variables/view?scope=global&name=DB_PASSWORD")
+        .await;
+    assert_eq!(
+        env.store_calls.load(Ordering::SeqCst) - calls,
+        1,
+        "one list call, no history"
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_variable_page_offers_enable() {
+    let (env, mut c, _) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "v", false);
+    set_life(&env, "A", &switch(false));
+    let page = c.get(&env, "/variables/view?scope=global&name=A").await;
+    assert!(
+        page.body
+            .contains("<span class=\"badge off\">Disabled</span>")
+    );
+    assert!(page.body.contains("action=\"/variables/enable\""));
+    assert!(!page.body.contains("/variables/disable?"));
+    assert!(page.body.contains("<span class=\"muted\">None</span>"));
+    assert!(page.body.contains("No expiry"));
+}
+
+#[tokio::test]
+async fn while_the_access_data_fails_its_check_changes_say_what_to_run() {
+    let (env, mut c, _) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "v", false);
+    env.vars.set_access_failed(true);
+    let msg = "Cannot change A: the access data failed its integrity check. Run `serafd access verify`, then `serafd access accept` or `serafd access reset`.";
+    // Enable: back on the list. The page works the failed check out for itself: the banner is
+    // there without anything in the URL.
+    let r = c
+        .post(
+            &env,
+            "/variables/enable",
+            &[("scope", "global"), ("key", "A")],
+        )
+        .await;
+    assert_eq!(r.target(), Some("/variables?scope=global"));
+    let page = c.get(&env, "/variables?scope=global").await;
+    assert!(
+        page.body
+            .contains("The access data failed its integrity check")
+    );
+    assert!(page.body.contains("<code>serafd access verify</code>"));
+    // A made-up `error=access` in the URL shows nothing without the failed check.
+    env.vars.set_access_failed(false);
+    let page = c
+        .get(&env, "/variables?scope=global&error=access&name=A")
+        .await;
+    assert!(!page.body.contains("integrity check"));
+    env.vars.set_access_failed(true);
+    // Disable: the confirmation again, with the refusal in the summary.
+    let r = c
+        .post(
+            &env,
+            "/variables/disable",
+            &[("scope", "global"), ("key", "A")],
+        )
+        .await;
+    assert!(r.body.contains(msg) && r.body.contains("error-summary"));
+    // Delete and save of a new variable too; updating the value alone still works.
+    let r = c
+        .post(
+            &env,
+            "/variables/delete",
+            &[("scope", "global"), ("key", "A"), ("confirm", "A")],
+        )
+        .await;
+    assert!(r.body.contains(msg));
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &life_fields("NEW", &[("value", "v"), ("expiry", "none")]),
+        )
+        .await;
+    assert!(
+        r.body
+            .contains("Cannot change NEW: the access data failed its integrity check.")
+    );
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &[("key", "A"), ("value", "again"), ("scope", "global")],
+        )
+        .await;
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=global&done=saved&name=A")
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_pages_use_the_mockups_texts_and_the_users_bare_changes_are_attributed() {
+    let (env, mut c, _) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "v", false);
+    let page = c.get(&env, "/variables").await;
+    assert!(page.body.contains("Runners get &ldquo;not found&rdquo; for a disabled or expired variable, and it also hides broader-scope variables of the same name: runners do not fall back to them. Expiring soon means enabled, not expired, and expiring within 30 days. Secured values can be replaced, never read back."));
+    let edit = c.get(&env, "/variables/edit?scope=global&name=A").await;
+    assert!(edit.body.contains("Runners get &ldquo;not found&rdquo; for a disabled or expired variable, also where a broader scope defines the same name: a disabled or expired variable hides the broader ones and runners do not fall back to them. Only this UI shows the real state."));
+    assert!(edit.body.contains("30, 90 and 365 days are counted from when you save. Runners can read the value until the expiry, then get &ldquo;not found&rdquo;."));
+    assert!(edit.body.contains("Each reminder is shown as an &ldquo;Expiring soon&rdquo; banner in this UI and sent to the webhook if one is set up in Settings. In the container: <code>serafd var ls --expiring</code>. Runners: <code>seraf ls --expiring</code>."));
+    // Every change by a user is attributed to the user with the peer and session.
+    c.post(
+        &env,
+        "/variables/set",
+        &life_fields("A", &[("value", "w"), ("enabled", "on"), ("expiry", "30")]),
+    )
+    .await;
+    for (actor, _) in env.vars.log().iter().skip(1) {
+        assert_eq!(actor, "user:ada");
+    }
+    assert!(
+        env.vars
+            .details()
+            .iter()
+            .skip(1)
+            .all(|d| d.starts_with("uid=1000 session="))
+    );
+}
+
+#[tokio::test]
+async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "v", false);
+    // The form is loaded: enabled, no expiry, no reminders.
+    let form = c.get(&env, "/variables/edit?scope=global&name=A").await;
+    for want in [
+        "name=\"enabled_was\" value=\"on\"",
+        "name=\"expiry_was\" value=\"\"",
+        "name=\"reminders_was\" value=\"\"",
+    ] {
+        assert!(form.body.contains(want), "{want}");
+    }
+    // Meanwhile it is disabled and given an expiry.
+    set_life(&env, "A", &switch(false));
+    set_life(&env, "A", &expiring_at(now + 20 * DAY));
+    let before = env
+        .vars
+        .list(&TargetRef::Global)
+        .unwrap()
+        .remove(0)
+        .lifecycle;
+    // The stale form is saved with a new value and nothing else changed.
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &life_fields(
+                "A",
+                &[
+                    ("value", "w"),
+                    ("enabled", "on"),
+                    ("expiry", "none"),
+                    ("enabled_was", "on"),
+                    ("expiry_was", ""),
+                    ("reminders_was", ""),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=global&done=saved&name=A")
+    );
+    let row = env.vars.list(&TargetRef::Global).unwrap().remove(0);
+    assert_eq!(row.plain_value.as_ref().unwrap().expose_secret(), "w");
+    assert!(!row.lifecycle.enabled, "still disabled");
+    assert_eq!(row.lifecycle.expires_at, before.expires_at, "expiry kept");
+    assert_eq!(row.lifecycle.reminders, before.reminders);
+    // What the user did change is still sent: ticking the switch enables it.
+    c.post(
+        &env,
+        "/variables/set",
+        &life_fields(
+            "A",
+            &[
+                ("enabled", "on"),
+                ("expiry", "none"),
+                ("enabled_was", "off"),
+                ("expiry_was", ""),
+                ("reminders_was", ""),
+            ],
+        ),
+    )
+    .await;
+    let row = env.vars.list(&TargetRef::Global).unwrap().remove(0);
+    assert!(row.lifecycle.enabled);
+    // ... and choosing No expiry on a form loaded with an expiry removes it.
+    c.post(
+        &env,
+        "/variables/set",
+        &life_fields(
+            "A",
+            &[
+                ("enabled", "on"),
+                ("expiry", "none"),
+                ("enabled_was", "on"),
+                ("expiry_was", &before.expires_at.unwrap().to_string()),
+                ("reminders_was", "30,7,1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        env.vars.list(&TargetRef::Global).unwrap()[0]
+            .lifecycle
+            .expires_at,
+        None
+    );
+    // A form with nothing changed writes no lifecycle entry at all.
+    let log = env.vars.log().len();
+    c.post(
+        &env,
+        "/variables/set",
+        &life_fields(
+            "A",
+            &[
+                ("value", "x"),
+                ("enabled", "on"),
+                ("expiry", "none"),
+                ("enabled_was", "on"),
+                ("expiry_was", ""),
+                ("reminders_was", ""),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(env.vars.log().len(), log + 1, "only the value");
+    // A form shown again after a refusal keeps the state it was first loaded with.
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &life_fields(
+                "A",
+                &[
+                    ("enabled", "on"),
+                    ("expiry", "custom"),
+                    ("expiry_date", "2020-01-01"),
+                    ("expiry_time", "09:00"),
+                    ("enabled_was", "off"),
+                    ("expiry_was", "123"),
+                    ("reminders_was", "7,1"),
+                ],
+            ),
+        )
+        .await;
+    assert!(r.body.contains("name=\"enabled_was\" value=\"off\""));
+    assert!(r.body.contains("name=\"expiry_was\" value=\"123\""));
+    assert!(r.body.contains("name=\"reminders_was\" value=\"7,1\""));
+}
+
+#[tokio::test]
+async fn a_stale_form_that_changes_the_expiry_still_keeps_what_it_did_not_touch() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "v", false);
+    let at = (now + 10 * DAY).div_euclid(60) * 60 + 11;
+    set_life(&env, "A", &expiring_at(at));
+    let minute = crate::time::fmt_minute(at);
+    // Loaded with this expiry; disabled since. The same expiry saved: still disabled, the
+    // expiry keeps its seconds.
+    set_life(&env, "A", &switch(false));
+    c.post(
+        &env,
+        "/variables/set",
+        &life_fields(
+            "A",
+            &[
+                ("enabled", "on"),
+                ("expiry", "custom"),
+                ("expiry_date", &minute[..10]),
+                ("expiry_time", &minute[11..]),
+                ("enabled_was", "on"),
+                ("expiry_was", &at.to_string()),
+                ("reminders_was", "30,7,1"),
+                ("remind_30", "on"),
+                ("remind_7", "on"),
+                ("remind_1", "on"),
+            ],
+        ),
+    )
+    .await;
+    let l = env
+        .vars
+        .list(&TargetRef::Global)
+        .unwrap()
+        .remove(0)
+        .lifecycle;
+    assert!(!l.enabled);
+    assert_eq!(l.expires_at, Some(at));
+    assert_eq!(l.reminders, [30, 7, 1]);
+    // A changed expiry is applied and the unchanged switch is not.
+    c.post(
+        &env,
+        "/variables/set",
+        &life_fields(
+            "A",
+            &[
+                ("enabled", "on"),
+                ("expiry", "90"),
+                ("enabled_was", "on"),
+                ("expiry_was", &at.to_string()),
+                ("reminders_was", "30,7,1"),
+                ("remind_30", "on"),
+                ("remind_7", "on"),
+                ("remind_1", "on"),
+            ],
+        ),
+    )
+    .await;
+    let l = env
+        .vars
+        .list(&TargetRef::Global)
+        .unwrap()
+        .remove(0)
+        .lifecycle;
+    assert!(!l.enabled, "the switch was not touched");
+    assert_ne!(l.expires_at, Some(at));
+}
+
+#[tokio::test]
+async fn while_the_access_data_fails_its_check_nothing_is_shown_as_enabled() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "v", false);
+    put(&env, "S", "hush", true);
+    set_life(&env, "A", &expiring_at(now + 5 * DAY));
+    set_life(&env, "S", &switch(false));
+    env.vars.set_access_failed(true);
+    // The list: a banner with the next step, State Unknown, no counts, no Enable or Disable.
+    let r = c.get(&env, "/variables").await;
+    let b = &r.body;
+    assert!(b.contains("The access data failed its integrity check"));
+    assert!(b.contains("<code>serafd access verify</code>"));
+    assert!(b.contains("Runners are refused until the access data is checked."));
+    assert!(b.matches("badge\">Unknown<").count() == 2, "{b}");
+    assert!(!b.contains("Enabled</span>") && !b.contains("Expires in") && !b.contains("Disabled<"));
+    assert!(b.contains("All<span class=\"count\">(2)</span>"));
+    assert!(!b.contains("Expiring soon") && !b.contains("(0)"));
+    assert!(!b.contains("expire within 30 days"));
+    assert!(!b.contains("/variables/disable?") && !b.contains("action=\"/variables/enable\""));
+    assert!(!b.contains("hides broader-scope"));
+    // A state filter in the URL is not honoured.
+    let r = c.get(&env, "/variables?state=disabled").await;
+    assert!(r.body.contains(">S</a>") && r.body.contains(">A</a>"));
+    // The variable page.
+    let r = c.get(&env, "/variables/view?scope=global&name=A").await;
+    let b = &r.body;
+    assert!(b.contains("The access data failed its integrity check"));
+    assert!(b.contains("<span class=\"badge\">Unknown</span>"));
+    assert!(!b.contains("Enabled") && !b.contains("Expires in"));
+    assert!(b.contains("Nothing: runners are refused until the access data is checked."));
+    assert!(!b.contains("/variables/disable?") && !b.contains("action=\"/variables/enable\""));
+    // The edit form: the lifetime controls are disabled and nothing of it is sent.
+    let r = c.get(&env, "/variables/edit?scope=global&name=A").await;
+    let b = &r.body;
+    assert!(b.contains("The lifetime cannot be changed while the access data fails"));
+    for id in [
+        "en", "x-none", "x-30", "x-90", "x-365", "x-custom", "xd", "xt", "r30", "r1",
+    ] {
+        assert!(tag_of(b, id).contains(" disabled"), "{id}");
+    }
+    assert!(!b.contains("name=\"lifecycle\"") && !b.contains("expiry_was"));
+    // A new variable's form is locked too.
+    let r = c.get(&env, "/variables/edit?scope=global").await;
+    assert!(tag_of(&r.body, "x-30").contains(" disabled"));
+    // Saving the value alone still works; a forged lifetime in it is refused.
+    let r = c
+        .post(
+            &env,
+            "/variables/set",
+            &[("key", "A"), ("value", "n"), ("scope", "global")],
+        )
+        .await;
+    assert_eq!(
+        r.target(),
+        Some("/variables?scope=global&done=saved&name=A")
+    );
+    // The confirmation after it does not claim that runners get it.
+    let r = c
+        .get(&env, "/variables?scope=global&done=saved&name=A")
+        .await;
+    assert!(r.body.contains("its state cannot be told"));
+    assert!(!r.body.contains("Runners get it on their next request."));
+    // Once the check passes, everything is back.
+    env.vars.set_access_failed(false);
+    let r = c.get(&env, "/variables").await;
+    assert!(r.body.contains("Expires in 5 days") && r.body.contains("badge off\">Disabled<"));
+    assert!(!r.body.contains("integrity check") && !r.body.contains("Unknown"));
+}
+
+#[tokio::test]
+async fn the_history_uses_the_mockups_phrases_and_never_invents_one() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "A", "v", false);
+    let t = TargetRef::Global;
+    let at = |s: i64| crate::time::fmt_minute(s);
+    // As the store writes them.
+    let t1 = now - 3 * DAY;
+    env.vars
+        .add_event(&t, "A", t1, "user:ada", "variable.disable", "disabled");
+    env.vars
+        .add_event(&t, "A", t1 + 60, "user:ada", "variable.enable", "enabled");
+    let old = now - 4 * DAY;
+    let new = now + 20 * DAY;
+    env.vars.add_event(
+        &t,
+        "A",
+        t1 + 120,
+        "user:ada",
+        "variable.expiry",
+        &format!(
+            "enabled, expires {} UTC, reminders 30, 7, 1 days before -> enabled, expires {} UTC, reminders 30, 7, 1 days before",
+            at(old), at(new)
+        ),
+    );
+    // Only the reminders changed.
+    env.vars.add_event(
+        &t, "A", t1 + 180, "user:ada", "variable.expiry",
+        &format!("enabled, expires {} UTC, reminders none -> enabled, expires {} UTC, reminders 7 days before", at(new), at(new)),
+    );
+    // No expiry before; an expiry on a disabled variable does not make it readable.
+    env.vars.add_event(
+        &t,
+        "A",
+        t1 + 240,
+        "user:ada",
+        "variable.expiry",
+        &format!(
+            "disabled, expires never, reminders none -> disabled, expires {} UTC, reminders none",
+            at(new)
+        ),
+    );
+    env.vars.add_event(
+        &t,
+        "A",
+        t1 + 300,
+        "user:ada",
+        "variable.expiry",
+        &format!(
+            "enabled, expires {} UTC, reminders none -> enabled, expires never, reminders none",
+            at(new)
+        ),
+    );
+    // A detail in a form the page does not know is shown as recorded.
+    env.vars.add_event(
+        &t,
+        "A",
+        t1 + 360,
+        "user:ada",
+        "variable.expiry",
+        "lifecycle removed with the variable: x",
+    );
+    env.vars
+        .add_event(&t, "A", t1 + 400, "user:ada", "variable.withheld", "asked");
+    let page = c.get(&env, "/variables/view?scope=global&name=A").await;
+    let b = &page.body;
+    assert!(b.contains("<td role=\"cell\" class=\"title\">Disabled</td><td role=\"cell\" data-label=\"Detail\">Runners get \u{201c}not found\u{201d}</td>"), "{b}");
+    // "Enabled" has no phrase the row can back: no claim about what runners get.
+    assert!(b.contains("<td role=\"cell\" class=\"title\">Enabled</td><td role=\"cell\" data-label=\"Detail\"></td>"));
+    assert!(!b.contains("Still expired"));
+    assert!(b.contains(&format!(
+        "{} \u{2192} {} UTC. Runners can read it again",
+        at(old),
+        at(new)
+    )));
+    assert!(b.contains("Reminders changed: none \u{2192} 7 days before expiry"));
+    assert!(
+        b.contains(&format!("No expiry \u{2192} {} UTC<", at(new))),
+        "disabled stays withheld"
+    );
+    assert!(b.contains(&format!("{} UTC \u{2192} No expiry<", at(new))));
+    assert!(b.contains("lifecycle removed with the variable: x"));
+    // The raw action name for what the mockup has no phrase for.
+    assert!(b.contains(">Runner refused<"));
+    assert!(!b.contains(">variable.withheld<"));
+    // A raw action name is still what an action with no phrase shows.
+    assert_eq!(
+        super::pages::history_text("variable.other", "x", 0).0,
+        "variable.other"
+    );
+    assert!(!b.contains("Value saved") && !b.contains("Asked for while withheld"));
+}
+
+#[tokio::test]
+async fn an_empty_history_says_when_recording_began() {
+    let (env, mut c, _) = lifecycle_env(Role::Admin).await;
+    env.vars
+        .set_lifecycle(
+            &who(),
+            &TargetRef::Global,
+            &name("A"),
+            &LifecycleEdit::default(),
+        )
+        .ok();
+    put(&env, "A", "v", false);
+    env.vars.clear_events();
+    let page = c.get(&env, "/variables/view?scope=global&name=A").await;
+    assert!(
+        page.body
+            .contains("No changes recorded since the 0.3.0 upgrade.")
+    );
+}
+
+#[test]
+fn history_phrases_follow_the_approved_texts() {
+    use crate::pages::history_text;
+    let at = 1_800_000_000;
+    let text = |action: &str, detail: &str| history_text(action, detail, at);
+    let line = |old: &str, new: &str| {
+        format!(
+            "enabled, expires 2030-01-01 00:00 UTC, reminders {old} -> enabled, expires 2030-01-01 00:00 UTC, reminders {new}"
+        )
+    };
+    // Reminders only: the whole phrase is the event, the detail is empty.
+    assert_eq!(
+        text(
+            "variable.expiry",
+            &line("30, 7 days before", "14, 3 days before")
+        ),
+        (
+            "Reminders changed: 30, 7 \u{2192} 14, 3 days before expiry".to_owned(),
+            String::new()
+        )
+    );
+    // Empty lists read "none"; the unit follows the new list only.
+    assert_eq!(
+        text("variable.expiry", &line("none", "7 days before")).0,
+        "Reminders changed: none \u{2192} 7 days before expiry"
+    );
+    assert_eq!(
+        text("variable.expiry", &line("30, 7 days before", "none")).0,
+        "Reminders changed: 30, 7 \u{2192} none"
+    );
+    assert_eq!(
+        text("variable.expiry", &line("7 days before", "1 days before")).0,
+        "Reminders changed: 7 \u{2192} 1 day before expiry"
+    );
+    // A reminder list the page cannot read is shown as recorded, not guessed.
+    let odd = line("2 days before", "7 days before");
+    assert_eq!(
+        text("variable.expiry", &odd),
+        ("Expiry changed".to_owned(), odd)
+    );
+    // Value, delete.
+    assert_eq!(text("variable.set", "value").0, "Value changed");
+    assert_eq!(
+        text("variable.delete", "deleted"),
+        ("Deleted".to_owned(), String::new())
+    );
+    // A refused runner: the recorded reason, and nothing about who asked.
+    let ctx = "ci-runner-01 @ 10.0.0.9:5555; DB_PASSWORD (Global)";
+    let (event, detail) = text(
+        "variable.withheld",
+        &format!("{ctx}; reason=disabled; peer=1"),
+    );
+    assert_eq!(
+        (event.as_str(), detail.as_str()),
+        ("Runner refused: disabled", "")
+    );
+    let (event, detail) = text(
+        "variable.withheld",
+        &format!("{ctx}; reason=expired expired_at=2026-12-10 12:00 UTC; peer=1"),
+    );
+    assert_eq!(event, "Runner refused: expired");
+    assert_eq!(detail, "Expired 2026-12-10 12:00 UTC");
+    for bad in [
+        "reason=weird",
+        "no reason here",
+        "reason=",
+        "reason=expired expired_at=junk UTC; x",
+    ] {
+        let (event, detail) = text("variable.withheld", bad);
+        assert!(event.starts_with("Runner refused"), "{bad}");
+        assert!(
+            !detail.contains("junk") && !detail.contains("ci-runner"),
+            "{bad}: {detail}"
+        );
+    }
+    assert_eq!(
+        text("variable.withheld", "reason=weird").0,
+        "Runner refused"
+    );
+    assert_eq!(text("variable.withheld", "").0, "Runner refused");
+    // Text in the runner context cannot pick the reason or the time: the store's own
+    // `reason=` segment comes later and wins.
+    let spoof = "x reason=expired expired_at=2001-01-01 00:00 UTC @ 10.0.0.9:5555; DB (Global)";
+    assert_eq!(
+        text(
+            "variable.withheld",
+            &format!("{spoof}; reason=disabled; peer=1")
+        ),
+        ("Runner refused: disabled".to_owned(), String::new())
+    );
+    let (event, detail) = text(
+        "variable.withheld",
+        &format!("{spoof}; reason=expired expired_at=2026-12-10 12:00 UTC; peer=1"),
+    );
+    assert_eq!(event, "Runner refused: expired");
+    assert_eq!(detail, "Expired 2026-12-10 12:00 UTC");
+}
+
+#[test]
+fn a_webhook_reason_written_with_hyphens_reads_the_same() {
+    let at = 1_800_000_000;
+    let event = |d: &str| crate::pages::history_text("webhook.delivery", d, at).1;
+    assert_eq!(
+        event("result=failed attempts=2 http=none reason=connect-failed"),
+        event("result=failed attempts=2 http=none reason=connect_failed")
+    );
+    assert!(
+        event("result=failed attempts=1 http=none reason=dns-failed")
+            .ends_with(": the name was not found")
+    );
+}
+
+const NF: &str = "\u{201c}not found\u{201d}";
+
+#[test]
+fn history_reads_the_lane_a_formats_by_key() {
+    use crate::pages::history_text;
+    let at = 1_800_000_000;
+    let text = |action: &str, detail: &str| history_text(action, detail, at);
+    let still = format!("Still expired: runners still get {NF}. Set a new expiry");
+    let disabled = ("Disabled".to_owned(), format!("Runners get {NF}"));
+    // Enable and disable as the access path stores them: the keys, `; generation N`, then the
+    // UI's own suffix (either spelling), or no suffix.
+    for tail in [
+        "; generation 7",
+        "; generation 7 uid=1000 session=ab12cd34",
+        "; generation 7 peer=1000 session=ab12cd34",
+    ] {
+        let enable = |expires: &str| {
+            text(
+                "variable.enable",
+                &format!("enabled expires={expires}{tail}"),
+            )
+        };
+        // Still expired only if the expiry right after the change is not after the row.
+        assert_eq!(
+            enable("1700000000"),
+            ("Enabled".to_owned(), still.clone()),
+            "{tail}"
+        );
+        assert_eq!(enable(&at.to_string()).1, still);
+        assert_eq!(enable("1900000000"), ("Enabled".to_owned(), String::new()));
+        assert_eq!(enable("none"), ("Enabled".to_owned(), String::new()));
+        assert_eq!(
+            text("variable.disable", &format!("disabled expires=none{tail}")),
+            disabled
+        );
+        assert_eq!(
+            text(
+                "variable.disable",
+                &format!("disabled expires=1900000000{tail}")
+            ),
+            disabled
+        );
+    }
+    // Without the generation tail, and the older free text: nothing claimed beyond the keys.
+    assert_eq!(
+        text("variable.enable", "enabled expires=1700000000").1,
+        still
+    );
+    assert_eq!(
+        text("variable.enable", "enabled"),
+        ("Enabled".to_owned(), String::new())
+    );
+    // Reminders: by key, in any order, with or without the suffix.
+    for suffix in [
+        "",
+        " uid=1000 session=ab12cd34",
+        " peer=1000 session=ab12cd34",
+    ] {
+        let reminder = |d: &str| text("variable.reminder", &format!("{d}{suffix}"));
+        assert_eq!(
+            reminder("days=1 expires=1800086400 outcome=sent webhook=none"),
+            ("Reminder sent".to_owned(), "1 day before".to_owned())
+        );
+        assert_eq!(
+            reminder("webhook=none outcome=sent expires=1 days=7").1,
+            "7 days before"
+        );
+        assert_eq!(
+            reminder("days=7 expires=1 outcome=sent webhook=pending").1,
+            "7 days before. Webhook: pending"
+        );
+        for (outcome, detail) in [
+            (
+                "past",
+                "3 days before. Already past when the expiry was set",
+            ),
+            ("missed", "3 days before. Missed"),
+            ("disabled", "3 days before. The variable was disabled"),
+        ] {
+            assert_eq!(
+                reminder(&format!("days=3 expires=1 outcome={outcome} webhook=none")),
+                ("Reminder not sent".to_owned(), detail.to_owned())
+            );
+        }
+        // Expired.
+        let expired = |d: &str| text("variable.expired", &format!("{d}{suffix}"));
+        assert_eq!(
+            expired("days=0 expires=1 outcome=sent webhook=none"),
+            ("Expired".to_owned(), format!("Runners get {NF}"))
+        );
+        assert_eq!(
+            expired("days=0 expires=1 outcome=sent webhook=pending").1,
+            format!("Runners get {NF}. Webhook: pending")
+        );
+        assert_eq!(
+            expired("days=0 expires=1 outcome=disabled webhook=none").1,
+            format!("Runners get {NF}. The variable was disabled")
+        );
+        // Webhook delivery.
+        let hook = |d: &str| text("webhook.delivery", &format!("{d}{suffix}"));
+        assert_eq!(
+            hook("result=delivered attempts=1 http=200 reason=none"),
+            (
+                "Webhook".to_owned(),
+                "Webhook: delivered (HTTP 200)".to_owned()
+            )
+        );
+        assert_eq!(
+            hook("result=delivered attempts=2 http=none reason=none").1,
+            "Webhook: delivered"
+        );
+        for (reason, words) in [
+            ("timeout", "it timed out"),
+            ("connect_failed", "it could not connect"),
+            ("dns_failed", "the name was not found"),
+            ("tls_failed", "the TLS handshake failed"),
+            ("blocked_address", "the address is not allowed"),
+            ("redirect", "it answered with a redirect"),
+            ("http_status", "it answered with an error status"),
+            ("bad_response", "the response was not readable"),
+            ("url_invalid", "the URL is not valid"),
+            ("internal", "an internal error"),
+            ("none", "no reason recorded"),
+            ("odd", "another reason"),
+        ] {
+            assert_eq!(
+                hook(&format!(
+                    "result=failed attempts=3 http=none reason={reason}"
+                ))
+                .1,
+                format!("Webhook: failed after 3 attempts: {words}")
+            );
+        }
+        assert_eq!(
+            hook("result=failed attempts=1 http=502 reason=http_status").1,
+            "Webhook: failed after 1 attempt (HTTP 502): it answered with an error status"
+        );
+    }
+    // Older free text is shown as recorded.
+    assert_eq!(
+        text("variable.reminder", "something old"),
+        ("Reminder sent".to_owned(), "something old".to_owned())
+    );
+    assert_eq!(
+        text("variable.expired", "old words"),
+        ("Expired".to_owned(), "old words".to_owned())
+    );
+    assert_eq!(text("webhook.delivery", "odd text").1, "odd text");
 }

@@ -495,23 +495,24 @@ fn the_ui_serves_over_its_socket_and_the_allowlist_decides_who_gets_a_byte() {
 #[test]
 fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
     use seraf_core::{RepositorySlug, SecretValue, VariableName};
-    use seraf_web::{SecuredChoice, TargetRef, VariableStore};
+    use seraf_web::{LifecycleEdit, SecuredChoice, TargetRef, UiActor, VariableStore};
 
     let store = unsealed_store();
     let vars = ui::StoreVariables::new(Arc::clone(&store));
-    let actor = seraf_web::UiActor {
+    let who = UiActor {
         actor: Actor::User(Username::parse("alice").unwrap()),
-        peer_uid: Some(501),
+        peer_uid: Some(1000),
         session: Some("ab12cd34".to_owned()),
     };
     let repo = RepositorySlug::new("web").unwrap();
     let key = VariableName::new("TOKEN").unwrap();
     vars.set(
-        &actor,
+        &who,
         &TargetRef::Repository(repo.clone()),
         &key,
         Some(&SecretValue::new("s3cret-value".to_owned()).unwrap()),
         SecuredChoice::Secured,
+        &LifecycleEdit::default(),
     )
     .unwrap();
     // The secured value never comes back, and the target list shows the new repository.
@@ -520,9 +521,10 @@ fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
     assert!(rows[0].secured && rows[0].plain_value.is_none());
     assert_eq!(vars.targets().unwrap()[0].slug.as_str(), "web");
     let events = store.audit_events(10).unwrap();
+    // The row says who, and from where: the peer's uid and the short session id.
     assert!(events.iter().any(|e| e.action == "variable.set"
         && e.actor == "user:alice"
-        && e.detail.ends_with(" uid=501 session=ab12cd34")));
+        && e.detail.ends_with(" uid=1000 session=ab12cd34")));
     assert!(
         events
             .iter()
@@ -537,6 +539,94 @@ fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
         Err(seraf_web::VarStoreError::Sealed)
     ));
     assert_eq!(vars.status(), seraf_web::StoreStatus::Sealed);
+}
+
+#[test]
+fn the_variable_adapter_changes_the_lifecycle_as_the_signed_in_user() {
+    use seraf_core::{RepositorySlug, SecretValue, VariableName};
+    use seraf_web::{
+        ExpiryChoice, LifecycleEdit, SecuredChoice, TargetRef, UiActor, VarStoreError,
+        VariableStore, WithheldNow,
+    };
+
+    let store = unsealed_store();
+    let vars = ui::StoreVariables::new(Arc::clone(&store));
+    let who = UiActor {
+        actor: Actor::User(Username::parse("alice").unwrap()),
+        peer_uid: Some(1000),
+        session: Some("ab12cd34".to_owned()),
+    };
+    let t = TargetRef::Repository(RepositorySlug::new("web").unwrap());
+    let key = VariableName::new("TOKEN").unwrap();
+    let value = SecretValue::new("s3cret-value".to_owned()).unwrap();
+    let set =
+        |edit: LifecycleEdit| vars.set(&who, &t, &key, Some(&value), SecuredChoice::Secured, &edit);
+
+    // A new variable with an expiry: enabled, 30 days out, with the default reminders.
+    let r = set(LifecycleEdit {
+        expiry: ExpiryChoice::Days(30),
+        ..LifecycleEdit::default()
+    })
+    .unwrap();
+    assert_eq!(r.withheld, None);
+    let row = vars.list(&t).unwrap().remove(0);
+    assert!(row.lifecycle.enabled && row.lifecycle.expires_at.is_some());
+    assert_eq!(row.lifecycle.reminders, [30, 7, 1]);
+    assert_eq!(vars.overview().unwrap().len(), 1);
+
+    // A past expiry is refused with the store's message and changes nothing.
+    let err = set(LifecycleEdit {
+        expiry: ExpiryChoice::At(1_000_000_000),
+        ..LifecycleEdit::default()
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&err, VarStoreError::Refused(m) if m.starts_with("The expiry must be in the future.")),
+        "{err}"
+    );
+
+    // Disable and enable: no new version, an audit row each, as the user, with the detail.
+    let off = LifecycleEdit {
+        enabled: Some(false),
+        ..LifecycleEdit::default()
+    };
+    let version = vars.list(&t).unwrap()[0].version;
+    let r = vars.set_lifecycle(&who, &t, &key, &off).unwrap();
+    assert_eq!(r.withheld, Some(WithheldNow::Disabled));
+    assert_eq!(vars.list(&t).unwrap()[0].version, version);
+    let on = LifecycleEdit {
+        enabled: Some(true),
+        ..LifecycleEdit::default()
+    };
+    assert_eq!(
+        vars.set_lifecycle(&who, &t, &key, &on).unwrap().withheld,
+        None
+    );
+    let events = store.audit_events(50).unwrap();
+    for action in ["variable.disable", "variable.enable", "variable.expiry"] {
+        assert!(
+            events.iter().any(|e| e.action == action
+                && e.actor == "user:alice"
+                && e.detail.ends_with(" uid=1000 session=ab12cd34")),
+            "{action}"
+        );
+    }
+
+    // The history is the audit rows about this variable, never a read of it.
+    let history = vars.history(&t, &key, 50).unwrap();
+    let actions: Vec<&str> = history.iter().map(|h| h.action.as_str()).collect();
+    assert!(actions.contains(&"variable.set") && actions.contains(&"variable.disable"));
+    assert!(history.iter().all(|h| !h.detail.contains("s3cret-value")));
+
+    // An unknown variable is not found, and the expiry of the variable is kept.
+    let other = VariableName::new("OTHER").unwrap();
+    assert!(matches!(
+        vars.set_lifecycle(&who, &t, &other, &off),
+        Err(VarStoreError::NotFound)
+    ));
+    // Deleting removes the lifecycle with the variable.
+    assert!(vars.delete(&who, &t, &key).unwrap());
+    assert_eq!(vars.overview().unwrap().len(), 0);
 }
 
 #[test]
@@ -773,4 +863,148 @@ fn the_runner_adapter_makes_tokens_and_revokes_like_the_cli() {
         runners.revoke(&actor, &name).unwrap_err(),
         RunnerStoreError::Sealed
     );
+}
+
+/// While the access data fails its integrity check the adapter fails closed: nothing is
+/// reported as enabled, a lifecycle change is refused, and the value alone can still be saved.
+#[test]
+fn the_variable_adapter_fails_closed_while_the_access_check_fails() {
+    use seraf_core::{IdentityKind, IdentityName, SecretValue, VariableName};
+    use seraf_web::{
+        ExpiryChoice, LifecycleEdit, SecuredChoice, TargetRef, UiActor, VarStoreError,
+        VariableStore, WithheldNow,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seraf.db");
+    {
+        let store = Store::open(&path).unwrap();
+        store
+            .initialize(
+                &Passphrase::from_bytes(PW).unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        store
+            .create_identity(&IdentityName::new("ci-1").unwrap(), IdentityKind::Runner)
+            .unwrap();
+        let vars = ui::StoreVariables::new(Arc::new(store));
+        let actor = Actor::User(Username::parse("alice").unwrap());
+        let who = UiActor::bare(actor);
+        let key = VariableName::new("TOKEN").unwrap();
+        let value = SecretValue::new("s3cret-value".to_owned()).unwrap();
+        vars.set(
+            &who,
+            &TargetRef::Global,
+            &key,
+            Some(&value),
+            SecuredChoice::Plain,
+            &LifecycleEdit {
+                enabled: Some(false),
+                expiry: ExpiryChoice::Days(30),
+                ..LifecycleEdit::default()
+            },
+        )
+        .unwrap();
+        assert!(vars.access_verified());
+    }
+    // A hand edit of the access data.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE identities SET kind = 3 - kind", [])
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    store.unseal(&Passphrase::from_bytes(PW).unwrap()).unwrap();
+    let vars = ui::StoreVariables::new(Arc::new(store));
+    let actor = Actor::User(Username::parse("alice").unwrap());
+    let who = UiActor::bare(actor);
+    let key = VariableName::new("TOKEN").unwrap();
+
+    assert!(!vars.access_verified());
+    // Unknown, not "enabled, no expiry".
+    let rows = vars.list(&TargetRef::Global).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].lifecycle.known);
+    assert_eq!(
+        rows[0].lifecycle.withheld(0),
+        Some(WithheldNow::Unknown),
+        "withheld, not served"
+    );
+    let overview = vars.overview().unwrap();
+    assert!(overview.iter().all(|o| !o.lifecycle.known));
+    // A lifecycle change is refused; so is enabling.
+    assert_eq!(
+        vars.set_lifecycle(
+            &who,
+            &TargetRef::Global,
+            &key,
+            &LifecycleEdit {
+                enabled: Some(true),
+                ..LifecycleEdit::default()
+            }
+        ),
+        Err(VarStoreError::AccessCheck)
+    );
+    // The value alone can still be saved, and the result does not say "served".
+    let value = SecretValue::new("new-value".to_owned()).unwrap();
+    let r = vars
+        .set(
+            &who,
+            &TargetRef::Global,
+            &key,
+            Some(&value),
+            SecuredChoice::Plain,
+            &LifecycleEdit::default(),
+        )
+        .unwrap();
+    assert_eq!(r.withheld, Some(WithheldNow::Unknown));
+}
+
+/// The history is read by subject: other variables' rows never crowd it out, the audited reads
+/// of a secured value are left out, and it is newest first and bounded by the limit.
+#[test]
+fn the_variable_history_is_queried_by_subject_and_not_crowded_out() {
+    use seraf_core::{RepositorySlug, SecretValue, VariableName};
+    use seraf_web::{
+        ExpiryChoice, LifecycleEdit, SecuredChoice, TargetRef, UiActor, VariableStore,
+    };
+
+    let store = unsealed_store();
+    let vars = ui::StoreVariables::new(Arc::clone(&store));
+    let who = UiActor::bare(Actor::User(Username::parse("alice").unwrap()));
+    let a = VariableName::new("A").unwrap();
+    let b = VariableName::new("B").unwrap();
+    let value = SecretValue::new("v".to_owned()).unwrap();
+    let t = TargetRef::Repository(RepositorySlug::new("web").unwrap());
+    let put = |name: &VariableName, edit: LifecycleEdit| {
+        vars.set(&who, &t, name, Some(&value), SecuredChoice::Secured, &edit)
+            .unwrap();
+    };
+    put(
+        &a,
+        LifecycleEdit {
+            expiry: ExpiryChoice::Days(30),
+            ..LifecycleEdit::default()
+        },
+    );
+    // Many rows about another variable come after: a scan of the newest rows would lose A.
+    for _ in 0..80 {
+        put(&b, LifecycleEdit::default());
+    }
+    let h = vars.history(&t, &a, 50).unwrap();
+    assert!(h.iter().any(|e| e.action == "variable.set"), "{h:?}");
+    assert!(h.iter().any(|e| e.action == "variable.expiry"), "{h:?}");
+    assert!(h.windows(2).all(|w| w[0].at >= w[1].at), "newest first");
+    // Bounded by the limit, and B's history is B's own.
+    assert_eq!(vars.history(&t, &b, 5).unwrap().len(), 5);
+    assert!(
+        vars.history(&t, &b, 500)
+            .unwrap()
+            .iter()
+            .all(|e| e.action != "variable.read")
+    );
+    // Works while sealed (the audit log needs no key).
+    store.seal();
+    assert!(vars.history(&t, &a, 50).unwrap().len() >= 2);
 }
