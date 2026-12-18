@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64ct.workspace = true
 getrandom.workspace = true
 zeroize.workspace = true
 

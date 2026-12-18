@@ -8,9 +8,11 @@ use std::fmt;
 use std::path::Path;
 
 use rusqlite::{Connection, Transaction, params};
-use seraf_core::{EnvironmentName, IdentityName, RepositorySlug, Scope, VariableName};
+use seraf_core::{
+    EnvironmentName, FileName, IdentityName, RepositorySlug, Scope, ValueFormat, VariableName,
+};
 
-use crate::aad::{VariableContext, variable_context};
+use crate::aad::{VariableContext, variable_context_for};
 use crate::crypto::{MasterKey, open_value, reseal_value};
 use crate::error::StoreError;
 use crate::recovery::RecoveryKeyId;
@@ -254,7 +256,7 @@ impl ValueRow {
 }
 
 const ROW_SQL: &str = "SELECT v.scope, v.repository_id, v.environment_id, v.name, v.secured, \
-        r.slug, e.name, vv.value_blob \
+        r.slug, e.name, vv.value_blob, vv.format, vv.file_name \
      FROM variable_versions vv \
      JOIN variables v ON v.id = vv.variable_id \
      LEFT JOIN repositories r ON r.id = v.repository_id \
@@ -289,6 +291,7 @@ fn scope_of(tag: i64) -> Option<Scope> {
 
 /// Reads one value version and builds its context from the stored columns, through
 /// [`variable_context`], the same function the write path uses.
+#[allow(clippy::too_many_lines, reason = "one row, read and described")]
 fn value_row(conn: &Connection, variable_id: i64, version: u32) -> Result<ValueRow, StoreError> {
     #[allow(clippy::type_complexity)]
     let raw: (
@@ -300,6 +303,8 @@ fn value_row(conn: &Connection, variable_id: i64, version: u32) -> Result<ValueR
         Option<String>,
         Option<String>,
         Vec<u8>,
+        i64,
+        Option<String>,
     ) = conn.query_row(ROW_SQL, params![variable_id, version], |r| {
         Ok((
             r.get(0)?,
@@ -310,9 +315,22 @@ fn value_row(conn: &Connection, variable_id: i64, version: u32) -> Result<ValueR
             r.get(5)?,
             r.get(6)?,
             r.get_ref(7)?.as_blob()?.to_vec(),
+            r.get(8)?,
+            r.get(9)?,
         ))
     })?;
-    let (scope_tag, repository_id, environment_id, name, secured, slug, env_name, blob) = raw;
+    let (
+        scope_tag,
+        repository_id,
+        environment_id,
+        name,
+        secured,
+        slug,
+        env_name,
+        blob,
+        format,
+        file_name,
+    ) = raw;
     let scope = scope_of(scope_tag);
     let slug_text = slug.clone().unwrap_or_default();
     let env_text = env_name.clone().unwrap_or_default();
@@ -354,20 +372,31 @@ fn value_row(conn: &Connection, variable_id: i64, version: u32) -> Result<ValueR
     let context = (|| {
         let scope = scope?;
         let name = VariableName::new(&name).ok()?;
-        variable_context(&VariableContext {
-            scope,
-            repository_id: u64::try_from(repository_id.unwrap_or(0)).ok()?,
-            environment_id: u64::try_from(environment_id.unwrap_or(0)).ok()?,
-            repository_slug: &slug_text,
-            environment_name: &env_text,
-            secured: match secured {
-                0 => false,
-                1 => true,
-                _ => return None,
+        // Each version is bound to its own format and file name (ADR 0026); a stored pair that
+        // is not valid builds no context, like any other invalid column.
+        let format = ValueFormat::from_code(u8::try_from(format).ok()?)?;
+        let file_name = file_name
+            .map(|n| FileName::from_stored(&n))
+            .transpose()
+            .ok()?;
+        variable_context_for(
+            &VariableContext {
+                scope,
+                repository_id: u64::try_from(repository_id.unwrap_or(0)).ok()?,
+                environment_id: u64::try_from(environment_id.unwrap_or(0)).ok()?,
+                repository_slug: &slug_text,
+                environment_name: &env_text,
+                secured: match secured {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                },
+                version,
+                name: &name,
             },
-            version,
-            name: &name,
-        })
+            format,
+            file_name.as_ref().map(FileName::as_str),
+        )
         .ok()
     })();
     Ok(ValueRow {

@@ -1330,6 +1330,11 @@ const COLUMNS: &[(&str, &str, &str)] = &[
         "re-encrypted: rekey::reencrypt_values",
     ),
     (
+        "variable_versions",
+        "file_name",
+        "plain; bound into the context of a File value, which is rebuilt per version",
+    ),
+    (
         "variables",
         "name",
         "plain; bound into every value's context, which is rebuilt",

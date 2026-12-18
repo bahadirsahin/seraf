@@ -153,7 +153,7 @@ impl Store {
         Self::from_connection(db::open_in_memory()?)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+    pub(crate) fn from_connection(conn: Connection) -> Result<Self, StoreError> {
         // Only whether a row exists matters here; a damaged row fails later, on unseal.
         let exists: bool =
             conn.query_row("SELECT EXISTS (SELECT 1 FROM keystore)", [], |r| r.get(0))?;

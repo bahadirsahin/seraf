@@ -8,6 +8,14 @@ use std::str::FromStr;
 
 use zeroize::Zeroizing;
 
+mod value_format;
+
+pub use value_format::{
+    Checked, FileName, FileNameError, FormatChangeError, MAX_FILE_BYTES, MAX_FILE_NAME_LEN,
+    Normalized, UnknownFormat, ValueFormat, ValueRuleError, Warning, Warnings, check_new_value,
+    count_lines, has_line_break, inspect_kept,
+};
+
 /// Maximum length of a variable name, in bytes.
 pub const MAX_NAME_LEN: usize = 128;
 

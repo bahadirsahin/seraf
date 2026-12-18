@@ -1719,6 +1719,7 @@ dependencies = [
 name = "seraf-core"
 version = "0.3.0"
 dependencies = [
+ "base64ct",
  "getrandom 0.4.4",
  "zeroize",
 ]

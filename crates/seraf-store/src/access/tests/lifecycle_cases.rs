@@ -700,6 +700,87 @@ fn a_withheld_name_does_the_same_work_as_a_missing_one() {
 }
 
 #[test]
+fn withheld_and_missing_names_read_neither_the_value_nor_the_format_columns() {
+    // ADR 0026: the format and the file name are read with the served winner's value, after
+    // the lifecycle decision, so a withheld name costs what a missing one does.
+    use crate::variables::ValueChange;
+    use seraf_core::{FileName, ValueFormat};
+
+    let f = fixture();
+    let c = ctx("web", None);
+    let web = f.store.ensure_repository(&repo("web")).unwrap();
+    let file = FileName::new("release.jks").unwrap();
+    let put = |name: &str, value: &str, format: ValueFormat, file_name: Option<&FileName>| {
+        f.store
+            .put_variable_change(
+                &Target::Repository(web.clone()),
+                &var(name),
+                ValueChange::New {
+                    value: &val(value),
+                    format,
+                    file_name,
+                },
+                crate::SecuredChoice::Plain,
+            )
+            .unwrap();
+    };
+    put("FILE_OFF", "AAEC", ValueFormat::File, Some(&file));
+    put("FILE_OLD", "AAEC", ValueFormat::File, None);
+    put("ML_OFF", "a\nb\n", ValueFormat::Multiline, None);
+    put("FILE_ON", "AAEC", ValueFormat::File, Some(&file));
+    disable(&f.store, &t_repo(), "FILE_OFF");
+    disable(&f.store, &t_repo(), "ML_OFF");
+    change(&f.store, &t_repo(), "FILE_OLD", in_days(30)).unwrap();
+    force_row(&f.store, "expires_at = 1", "FILE_OLD");
+
+    let measure = |name: &str| {
+        crate::probe::reset();
+        let got = get(&f, &c, name);
+        (got, crate::probe::read())
+    };
+    for withheld_or_missing in ["NOPE", "FILE_OFF", "FILE_OLD", "ML_OFF"] {
+        let (got, work) = measure(withheld_or_missing);
+        assert_eq!(got, None, "{withheld_or_missing}");
+        assert_eq!(work, crate::probe::Work::default(), "{withheld_or_missing}");
+        assert_eq!(work.format_reads, 0);
+    }
+    for names in [&["NOPE"][..], &["FILE_OFF"], &["FILE_OLD"], &["ML_OFF"]] {
+        crate::probe::reset();
+        assert!(bulk(&f, &c, names).is_empty());
+        assert_eq!(crate::probe::read(), crate::probe::Work::default());
+    }
+
+    // A served name reads its value and its format together, once.
+    crate::probe::reset();
+    let served = f
+        .store
+        .read_variable(&f.principal, &c, &var("FILE_ON"), None, peer())
+        .unwrap()
+        .unwrap();
+    let work = crate::probe::read();
+    assert_eq!(served.format, ValueFormat::File);
+    assert_eq!(
+        served.file_name.as_ref().map(FileName::as_str),
+        Some("release.jks")
+    );
+    assert_eq!(
+        (work.value_reads, work.format_reads, work.decryptions),
+        (1, 1, 1)
+    );
+
+    // The names list reads the format of each served name and of no other, and opens nothing.
+    crate::probe::reset();
+    let names = listed(&f, &c);
+    let work = crate::probe::read();
+    assert!(names.contains(&"FILE_ON".to_owned()));
+    for hidden in ["FILE_OFF", "FILE_OLD", "ML_OFF"] {
+        assert!(!names.contains(&hidden.to_owned()), "{hidden}");
+    }
+    assert_eq!(work.format_reads, u64::try_from(names.len()).unwrap());
+    assert_eq!((work.value_reads, work.decryptions), (0, 0));
+}
+
+#[test]
 fn refusals_are_queued_and_written_by_a_flush_with_the_reason_and_the_subject() {
     let f = fixture();
     let c = ctx("web", None);

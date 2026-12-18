@@ -4,7 +4,7 @@
 //! of `x`. Every variable-length field is length-prefixed, so the encodings
 //! are unambiguous.
 
-use seraf_core::{Scope, VariableName};
+use seraf_core::{Scope, ValueFormat, VariableName};
 
 use crate::error::StoreError;
 use crate::kdf::{KDF_ARGON2ID_V19, KdfParams};
@@ -52,7 +52,7 @@ pub(crate) struct VariableContext<'a> {
     pub name: &'a VariableName,
 }
 
-/// Context bytes of a variable value.
+/// Context bytes of a Text variable value: ADR 0015's context, unchanged since format version 1.
 ///
 /// `lp8("variable") | scope (u8) | repository_id (u64) | environment_id (u64)
 /// | lp8(repository_slug) | lp8(environment_name) | secured (u8) | version (u32)
@@ -60,8 +60,28 @@ pub(crate) struct VariableContext<'a> {
 ///
 /// The slug and environment name are bound because lookups go by those
 /// unauthenticated columns: swapping them in the database must not authenticate.
+#[cfg(test)]
 pub(crate) fn variable_context(ctx: &VariableContext<'_>) -> Result<Vec<u8>, StoreError> {
-    let mut out = Vec::with_capacity(32 + ctx.name.as_str().len());
+    variable_context_for(ctx, ValueFormat::Text, None)
+}
+
+/// Context bytes of a variable value of `format` (ADR 0026).
+///
+/// Text appends nothing: it is [`variable_context`] byte for byte, so every value written
+/// before formats existed stays readable. Multiline and File append
+/// `format (u8) | lp8(file_name, empty if none)`. The base context ends with a
+/// length-prefixed field, so a context with the suffix never equals one without it. A
+/// Text value has no file name, and only a File has one.
+pub(crate) fn variable_context_for(
+    ctx: &VariableContext<'_>,
+    format: ValueFormat,
+    file_name: Option<&str>,
+) -> Result<Vec<u8>, StoreError> {
+    if (format != ValueFormat::File && file_name.is_some()) || file_name.is_some_and(str::is_empty)
+    {
+        return Err(StoreError::Integrity);
+    }
+    let mut out = Vec::with_capacity(36 + ctx.name.as_str().len() + file_name.map_or(0, str::len));
     put_lp8(&mut out, VARIABLE_LABEL)?;
     out.push(scope_tag(ctx.scope));
     out.extend_from_slice(&ctx.repository_id.to_be_bytes());
@@ -71,6 +91,10 @@ pub(crate) fn variable_context(ctx: &VariableContext<'_>) -> Result<Vec<u8>, Sto
     out.push(u8::from(ctx.secured));
     out.extend_from_slice(&ctx.version.to_be_bytes());
     put_lp8(&mut out, ctx.name.as_str().as_bytes())?;
+    if format != ValueFormat::Text {
+        out.push(format.code());
+        put_lp8(&mut out, file_name.unwrap_or("").as_bytes())?;
+    }
     Ok(out)
 }
 
@@ -156,6 +180,103 @@ mod tests {
         expected.push(11);
         expected.extend_from_slice(b"DB_PASSWORD");
         assert_eq!(ctx, expected);
+    }
+
+    fn base_context(n: &VariableName) -> VariableContext<'_> {
+        VariableContext {
+            scope: Scope::Global,
+            repository_id: 0,
+            environment_id: 0,
+            repository_slug: "",
+            environment_name: "",
+            secured: true,
+            version: 2,
+            name: n,
+        }
+    }
+
+    /// Frozen bytes of a Text context: the format of ADR 0015, which ADR 0026 leaves unchanged.
+    const TEXT_CONTEXT_A: [u8; 35] = [
+        8, b'v', b'a', b'r', b'i', b'a', b'b', b'l', b'e', // lp8("variable")
+        1,    // scope: global
+        0, 0, 0, 0, 0, 0, 0, 0, // repository_id
+        0, 0, 0, 0, 0, 0, 0, 0, // environment_id
+        0, 0, // empty slug, empty environment
+        1, // secured
+        0, 0, 0, 2, // version
+        1, b'A', // lp8(name)
+    ];
+
+    #[test]
+    fn a_text_context_is_byte_for_byte_the_old_one() {
+        let n = name("A");
+        let ctx = base_context(&n);
+        assert_eq!(variable_context(&ctx).unwrap(), TEXT_CONTEXT_A);
+        assert_eq!(
+            variable_context_for(&ctx, ValueFormat::Text, None).unwrap(),
+            TEXT_CONTEXT_A
+        );
+    }
+
+    #[test]
+    fn multiline_and_file_contexts_have_the_exact_suffix() {
+        let n = name("A");
+        let ctx = base_context(&n);
+        // Multiline: format 2, then an empty lp8 for the file name.
+        let mut expected = TEXT_CONTEXT_A.to_vec();
+        expected.extend_from_slice(&[2, 0]);
+        assert_eq!(
+            variable_context_for(&ctx, ValueFormat::Multiline, None).unwrap(),
+            expected
+        );
+        // A File without a name: format 3, empty lp8.
+        let mut expected = TEXT_CONTEXT_A.to_vec();
+        expected.extend_from_slice(&[3, 0]);
+        assert_eq!(
+            variable_context_for(&ctx, ValueFormat::File, None).unwrap(),
+            expected
+        );
+        // A File with a name: format 3, lp8(name).
+        let mut expected = TEXT_CONTEXT_A.to_vec();
+        expected.extend_from_slice(&[3, 11]);
+        expected.extend_from_slice(b"release.jks");
+        assert_eq!(
+            variable_context_for(&ctx, ValueFormat::File, Some("release.jks")).unwrap(),
+            expected
+        );
+        // The longest name fits its length byte.
+        let long = "n".repeat(128);
+        let got = variable_context_for(&ctx, ValueFormat::File, Some(&long)).unwrap();
+        assert_eq!(got.len(), TEXT_CONTEXT_A.len() + 2 + 128);
+        assert_eq!(got[TEXT_CONTEXT_A.len() + 1], 128);
+    }
+
+    #[test]
+    fn the_contexts_of_the_three_formats_all_differ() {
+        let n = name("A");
+        let ctx = base_context(&n);
+        let all = [
+            variable_context_for(&ctx, ValueFormat::Text, None).unwrap(),
+            variable_context_for(&ctx, ValueFormat::Multiline, None).unwrap(),
+            variable_context_for(&ctx, ValueFormat::File, None).unwrap(),
+            variable_context_for(&ctx, ValueFormat::File, Some("a")).unwrap(),
+            variable_context_for(&ctx, ValueFormat::File, Some("b")).unwrap(),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_name_outside_a_file_is_refused() {
+        let n = name("A");
+        let ctx = base_context(&n);
+        for format in [ValueFormat::Text, ValueFormat::Multiline] {
+            assert!(variable_context_for(&ctx, format, Some("a")).is_err());
+        }
+        assert!(variable_context_for(&ctx, ValueFormat::File, Some("")).is_err());
     }
 
     #[test]

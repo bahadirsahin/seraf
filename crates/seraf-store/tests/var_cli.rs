@@ -146,16 +146,19 @@ fn set_delete_and_create_are_audited_with_names_only() {
         ("environment.create", "environment myapp/production"),
         (
             "variable.set",
-            "environment myapp/production DB version 1 plain; created",
+            "environment myapp/production DB version 1 plain; created; format=text",
         ),
         (
             "variable.set",
-            "environment myapp/production DB version 2 secured; now secured",
+            "environment myapp/production DB version 2 secured; now secured; format=text",
         ),
-        ("variable.set", "global G version 1 secured; created"),
         (
             "variable.set",
-            "repository myapp R version 1 secured; created",
+            "global G version 1 secured; created; format=text",
+        ),
+        (
+            "variable.set",
+            "repository myapp R version 1 secured; created; format=text",
         ),
         ("variable.delete", "environment myapp/production DB"),
     ];
