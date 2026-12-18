@@ -900,6 +900,24 @@ impl Store {
         audit::recent(&lock(&self.conn), limit)
     }
 
+    /// The newest `limit` audit entries about `subject` (see
+    /// [`variable_audit_subject`](crate::variable_audit_subject)), newest first,
+    /// leaving out entries whose action is in `exclude_actions` (at most 16 are
+    /// honoured). Uses the `audit_log_subject` index, so rows about other
+    /// subjects never crowd the result out. Works while sealed.
+    ///
+    /// # Errors
+    ///
+    /// A database error, [`StoreError::Integrity`] for an unknown outcome.
+    pub fn audit_events_for_subject(
+        &self,
+        subject: &str,
+        exclude_actions: &[&str],
+        limit: u32,
+    ) -> Result<Vec<AuditEvent>, StoreError> {
+        audit::for_subject(&lock(&self.conn), subject, exclude_actions, limit)
+    }
+
     /// Records a failed attempt (best effort) and hands the error back.
     fn audit_failure(&self, audit_action: &str, err: StoreError) -> StoreError {
         let (outcome, detail) = failure_entry(&err);

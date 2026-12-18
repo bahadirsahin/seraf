@@ -347,6 +347,20 @@ pub(crate) fn subject_in_context(
     audit::subject(scope, &names.repository, &names.environment, name.as_str())
 }
 
+/// The audit subject of variable `name` at `scope`, as the store records it
+/// (`variable:<scope>:<repository>:<environment>:<name>`), for
+/// [`Store::audit_events_for_subject`]. `repository` and `environment` are
+/// ignored where the scope does not use them.
+#[must_use]
+pub fn variable_audit_subject(
+    scope: Scope,
+    repository: &RepositorySlug,
+    environment: Option<&EnvironmentName>,
+    name: &VariableName,
+) -> String {
+    subject_in_context(scope, repository, environment, name)
+}
+
 /// Cross-checks the names of `target` against the rows its ids point to.
 ///
 /// Returns the target's own names (the ones that go into the context) if the
