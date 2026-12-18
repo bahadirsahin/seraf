@@ -131,10 +131,7 @@ impl fmt::Display for FileNameError {
                 f,
                 "The file name is {len} bytes long. Give a file name of at most {MAX_FILE_NAME_LEN} bytes."
             ),
-            Self::ControlCharacter => f.write_str(
-                "The file name contains a control character. Give a file name made of printable characters.",
-            ),
-            Self::HiddenCharacter => f.write_str(
+            Self::ControlCharacter | Self::HiddenCharacter => f.write_str(
                 "The file name contains a hidden character. Rename the file and try again.",
             ),
             Self::Dots => f.write_str(
@@ -429,7 +426,7 @@ impl fmt::Display for ValueRuleError {
             }
             Self::FileEmpty => f.write_str("The file is empty. Choose a file that has content."),
             Self::FileNotBase64 => f.write_str(
-                "The file content is not canonical base64 (standard alphabet, padded, one line). Choose the file again.",
+                "The file could not be read. Choose the file again.",
             ),
             Self::FileNameWithoutFile => f.write_str(
                 "A file name only goes with the File format. Remove the file name, or choose File.",
