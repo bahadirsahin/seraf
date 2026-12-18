@@ -1,4 +1,4 @@
-//! The control socket framing (version 8).
+//! The control socket framing (version 9).
 //!
 //! Request: `"SRFC"`, version, opcode, payload length (u32 big-endian), payload.
 //! The payload limit is per opcode and checked before anything is allocated.
@@ -64,7 +64,18 @@
 //!   URL can hold a token and is held in zeroizing memory. The answers of `SHOW` and the
 //!   secret-bearing `SET` and `ROTATE` are described in [`crate::control::webhook`].
 //!
-//! Version 7 and older are no longer accepted: client and daemon are always the same binary.
+//! - Version 9 (ADR 0026, multiline and file variables). `VAR_SET` (9) carries a format block
+//!   between its lifecycle block and the value: the format (u8: 1 text, 2 multiline, 3 file;
+//!   any other code is malformed) and the file name as `lp8` (length 0: none; at most 255
+//!   bytes on the wire, 128 once validated). A File's value travels as its base64 text, which
+//!   is at most [`MAX_VALUE_LEN`] bytes, like any other value. The body of a successful
+//!   `VAR_SET` is a [`SetSummary`]: the format written, what normalization changed and the
+//!   warnings (never content, never a size). Each `VAR_LIST` entry adds the format (u8), the
+//!   file name as `lp8` and the size of a File as a `u64`: the size is zero, and the name
+//!   empty, for the other formats, and no size or line count of a Text or Multiline value is
+//!   ever sent.
+//!
+//! Version 8 and older are no longer accepted: client and daemon are always the same binary.
 //! The answers of opcodes 12, 16, 18, 20 and the status request carry structured
 //! bodies, defined in [`crate::control::records`]. A body is held in zeroizing memory,
 //! because the answer to `TOKEN_CREATE` carries the token.
@@ -77,14 +88,14 @@ use std::path::{Path, PathBuf};
 
 use seraf_auth::{Role, Username};
 use seraf_core::{
-    EnvironmentName, IdentityKind, IdentityName, MAX_ENVIRONMENT_LEN, MAX_NAME_LEN, MAX_SLUG_LEN,
-    MAX_VALUE_LEN, RepositorySlug, VariableName,
+    EnvironmentName, FileName, IdentityKind, IdentityName, MAX_ENVIRONMENT_LEN, MAX_NAME_LEN,
+    MAX_SLUG_LEN, MAX_VALUE_LEN, Normalized, RepositorySlug, ValueFormat, VariableName, Warning,
 };
 use seraf_store::{ExpirySpec, LifecycleChange, Pattern, Rule, SealState, SecuredChoice};
 use zeroize::Zeroizing;
 
 const MAGIC: [u8; 4] = *b"SRFC";
-const VERSION: u8 = 8;
+const VERSION: u8 = 9;
 /// Longest payload on the wire (the store enforces its own, lower limits).
 pub const MAX_PAYLOAD: usize = 4096;
 /// Longest single field of a payload.
@@ -160,8 +171,16 @@ const MAX_NAME_FIELD: usize = 1 + MAX_NAME_LEN;
 const MAX_LIST_PAYLOAD: usize = MAX_SELECTOR;
 /// The lifecycle block: switch, expiry kind, expiry argument (`i64`), reminders.
 const LIFECYCLE_BLOCK: usize = 1 + 1 + 8 + 1;
-const MIN_SET_PAYLOAD: usize = MIN_SELECTOR + MIN_NAME_FIELD + 1 + LIFECYCLE_BLOCK;
-const MAX_SET_PAYLOAD: usize = MAX_SELECTOR + MAX_NAME_FIELD + 1 + LIFECYCLE_BLOCK + MAX_VALUE_LEN;
+/// The format block of a set: the format and the file name's length byte, then the name.
+const MIN_FORMAT_BLOCK: usize = 1 + 1;
+/// The longest file name a request may carry: its length is one byte. A name over 128 bytes is
+/// refused by the daemon with the file-name text, not by the framing.
+pub const MAX_FILE_NAME_WIRE: usize = 255;
+const MAX_FORMAT_BLOCK: usize = 1 + 1 + MAX_FILE_NAME_WIRE;
+const MIN_SET_PAYLOAD: usize =
+    MIN_SELECTOR + MIN_NAME_FIELD + 1 + LIFECYCLE_BLOCK + MIN_FORMAT_BLOCK;
+const MAX_SET_PAYLOAD: usize =
+    MAX_SELECTOR + MAX_NAME_FIELD + 1 + LIFECYCLE_BLOCK + MAX_FORMAT_BLOCK + MAX_VALUE_LEN;
 const MIN_DELETE_PAYLOAD: usize = MIN_SELECTOR + MIN_NAME_FIELD;
 const MAX_DELETE_PAYLOAD: usize = MAX_SELECTOR + MAX_NAME_FIELD;
 const MIN_EXPIRE_PAYLOAD: usize = MIN_DELETE_PAYLOAD + LIFECYCLE_BLOCK;
@@ -398,7 +417,11 @@ pub enum Request {
         create: bool,
         /// What to change about the switch, the expiry and the reminders (ADR 0024).
         lifecycle: LifecycleChange,
-        /// The value, UTF-8 not yet checked.
+        /// The format the value is entered in (ADR 0026). The daemon enforces its rules.
+        format: ValueFormat,
+        /// The file name of a File, as given: the daemon validates it. Only with the File format.
+        file_name: Option<String>,
+        /// The value, UTF-8 not yet checked; for a File, its base64 text.
         value: Secret,
     },
     /// Change a variable's expiry and reminders without a new value (ADR 0024). The change
@@ -768,6 +791,8 @@ impl PartialEq for Request {
                     secured: s1,
                     create: c1,
                     lifecycle: l1,
+                    format: f1,
+                    file_name: m1,
                     value: v1,
                 },
                 Self::VarSet {
@@ -776,9 +801,20 @@ impl PartialEq for Request {
                     secured: s2,
                     create: c2,
                     lifecycle: l2,
+                    format: f2,
+                    file_name: m2,
                     value: v2,
                 },
-            ) => t1 == t2 && n1 == n2 && s1 == s2 && c1 == c2 && l1 == l2 && v1 == v2,
+            ) => {
+                t1 == t2
+                    && n1 == n2
+                    && s1 == s2
+                    && c1 == c2
+                    && l1 == l2
+                    && f1 == f2
+                    && m1 == m2
+                    && v1 == v2
+            }
             (
                 Self::VarExpire {
                     target: t1,
@@ -1428,7 +1464,7 @@ fn write_header(w: &mut impl Write, op: u8, payload_len: usize) -> Result<(), Pr
 /// Writes a variable request. The value, if any, goes out with its own
 /// `write_all`, never through a formatter or a copy.
 fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolError> {
-    let mut head = Vec::with_capacity(MAX_SELECTOR + MAX_NAME_FIELD + 1);
+    let mut head = Vec::with_capacity(MAX_SELECTOR + MAX_NAME_FIELD + 1 + MAX_FORMAT_BLOCK);
     let (op, value): (u8, &[u8]) = match req {
         Request::VarList(selector) => {
             selector.write_to(&mut head);
@@ -1440,6 +1476,8 @@ fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
             secured,
             create,
             lifecycle,
+            format,
+            file_name,
             value,
         } => {
             if matches!(target, Selector::All) || (*create && matches!(target, Selector::Global)) {
@@ -1447,6 +1485,11 @@ fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
             }
             if value.len() > MAX_VALUE_LEN {
                 return Err(ProtocolError::BadLength(value.len()));
+            }
+            // A name is 1 to 255 bytes; "none" is the length 0, never an empty name.
+            let name_bytes = file_name.as_deref().map(str::as_bytes);
+            if name_bytes.is_some_and(|n| n.is_empty() || n.len() > MAX_FILE_NAME_WIRE) {
+                return Err(ProtocolError::BadFields);
             }
             target.write_to(&mut head);
             head.push(u8::try_from(name.as_str().len()).unwrap_or(u8::MAX));
@@ -1458,6 +1501,10 @@ fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
             };
             head.push(choice | if *create { FLAG_CREATE } else { 0 });
             put_lifecycle(&mut head, lifecycle);
+            head.push(format.code());
+            let name_bytes = name_bytes.unwrap_or_default();
+            head.push(u8::try_from(name_bytes.len()).unwrap_or(u8::MAX));
+            head.extend_from_slice(name_bytes);
             (OP_VAR_SET, value.as_slice())
         }
         Request::VarExpire {
@@ -2005,6 +2052,12 @@ fn read_var_set(r: &mut impl Read, len: usize) -> Result<Request, ProtocolError>
         return Err(ProtocolError::BadFields);
     }
     let lifecycle = cursor.lifecycle()?;
+    // An unknown format code is malformed, never read as Text.
+    let format = ValueFormat::from_code(cursor.u8()?).ok_or(ProtocolError::BadFields)?;
+    let file_name = match cursor.lp8()? {
+        [] => None,
+        bytes => Some(utf8(bytes)?.to_owned()),
+    };
     // The value is the rest of the payload, copied into a buffer of its exact size.
     let mut value = Zeroizing::new(Vec::with_capacity(cursor.rest.len()));
     value.extend_from_slice(cursor.rest);
@@ -2014,6 +2067,8 @@ fn read_var_set(r: &mut impl Read, len: usize) -> Result<Request, ProtocolError>
         secured,
         create,
         lifecycle,
+        format,
+        file_name,
         value,
     })
 }
@@ -2332,6 +2387,14 @@ pub struct VarEntry {
     pub version: u32,
     /// When the newest version was written, Unix seconds (UTC).
     pub updated_at: i64,
+    /// The format of the newest version (ADR 0026).
+    pub format: ValueFormat,
+    /// The file name of a File, if it has one; `None` for the other formats.
+    pub file_name: Option<FileName>,
+    /// The size of a File in bytes, from the stored blob's length (up to 2 bytes above the
+    /// file's size). `None` for Text and Multiline, whatever their size: the size or line count
+    /// of a secured Text value is never sent, shown or logged.
+    pub file_size: Option<u64>,
     /// Its lifecycle; `None` while the access data failed its check, so the lifecycle is not
     /// trusted and is not shown.
     pub lifecycle: Option<VarLifecycle>,
@@ -2347,15 +2410,18 @@ pub struct VarListing {
     pub entries: Vec<VarEntry>,
 }
 
-/// The smallest encoded entry: kind, three empty lp8 names, flag, version, time, and the
-/// lifecycle (known, enabled, expiry flag, expiry).
-const MIN_ENTRY: usize = 1 + 3 + 1 + 4 + 8 + (3 + 8);
+/// The smallest encoded entry: kind, three empty lp8 names, flag, version, time, the format
+/// block (format, an empty lp8 file name, size), and the lifecycle (known, enabled, expiry
+/// flag, expiry).
+const MIN_ENTRY: usize = 1 + 3 + 1 + 4 + 8 + (1 + 1 + 8) + (3 + 8);
 /// The count and the daemon's time at the start of a listing.
 const LIST_HEADER: usize = 4 + 8;
 
 /// Encodes a listing: count (u32), the daemon's time `now` (`i64`), then each entry as kind
 /// (1 global, 2 repository, 3 environment), repository, environment, name (each a u8 length
-/// and bytes), secured (u8), version (u32), updated (`i64`) and the lifecycle: known (u8:
+/// and bytes), secured (u8), version (u32), updated (`i64`), the format block (format code
+/// (u8), file name (u8 length and bytes) and file size (u64); the name is empty and the size
+/// zero unless the format is File) and the lifecycle: known (u8:
 /// 0 when the access data is not trusted), enabled (u8), expiry flag (u8) and expiry (`i64`,
 /// zero without the flag). The lifecycle fields are zero when it is not known.
 ///
@@ -2380,6 +2446,19 @@ pub fn encode_list(entries: &[VarEntry], now: i64) -> Result<Vec<u8>, ProtocolEr
         out.push(u8::from(e.secured));
         out.extend_from_slice(&e.version.to_be_bytes());
         out.extend_from_slice(&e.updated_at.to_be_bytes());
+        // Only a File has a name and a size on the wire.
+        let (file_name, file_size) = match (e.format, &e.file_name, e.file_size) {
+            (ValueFormat::File, name, Some(size)) => (name.as_ref(), size),
+            (ValueFormat::File, ..) | (_, Some(_), _) | (_, _, Some(_)) => {
+                return Err(ProtocolError::BadBody);
+            }
+            (_, None, None) => (None, 0),
+        };
+        out.push(e.format.code());
+        let name = file_name.map_or("", FileName::as_str);
+        out.push(u8::try_from(name.len()).unwrap_or(u8::MAX));
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&file_size.to_be_bytes());
         match e.lifecycle {
             None => out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             Some(lc) => {
@@ -2429,6 +2508,23 @@ pub fn decode_list(body: &[u8]) -> Result<VarListing, ProtocolError> {
         let secured = flag(&mut cursor)?;
         let version = u32::from_be_bytes(cursor.array()?);
         let updated_at = i64::from_be_bytes(cursor.array()?);
+        let format =
+            ValueFormat::from_code(cursor.u8().map_err(bad_body)?).ok_or(ProtocolError::BadBody)?;
+        let raw_name = cursor.lp8().map_err(bad_body)?;
+        let size = u64::from_be_bytes(cursor.array()?);
+        let (file_name, file_size) = match (format, raw_name.is_empty(), size) {
+            (ValueFormat::File, true, size) => (None, Some(size)),
+            (ValueFormat::File, false, size) => {
+                let name = std::str::from_utf8(raw_name)
+                    .ok()
+                    .and_then(|n| FileName::from_stored(n).ok())
+                    .ok_or(ProtocolError::BadBody)?;
+                (Some(name), Some(size))
+            }
+            // The other formats have neither a name nor a size.
+            (_, true, 0) => (None, None),
+            _ => return Err(ProtocolError::BadBody),
+        };
         let known = flag(&mut cursor)?;
         let enabled = flag(&mut cursor)?;
         let has_expiry = flag(&mut cursor)?;
@@ -2452,11 +2548,79 @@ pub fn decode_list(body: &[u8]) -> Result<VarListing, ProtocolError> {
             secured,
             version,
             updated_at,
+            format,
+            file_name,
+            file_size,
             lifecycle,
         });
     }
     cursor.finish().map_err(|_| ProtocolError::BadBody)?;
     Ok(VarListing { now, entries: out })
+}
+
+fn bad_body(_: ProtocolError) -> ProtocolError {
+    ProtocolError::BadBody
+}
+
+/// What a successful `VAR_SET` reports back (ADR 0026): the format written, what
+/// normalization changed and the warnings of the checks. It names no content, and no size or
+/// line count: those of a secured Text value are never sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetSummary {
+    /// The format of the version just written.
+    pub format: ValueFormat,
+    /// What normalization of a new Multiline value changed.
+    pub normalized: Normalized,
+    /// The warnings of the checks, in the order of [`Warning::ALL`].
+    pub warnings: Vec<Warning>,
+}
+
+const NORMALIZED_CRLF: u8 = 1;
+const NORMALIZED_BOM: u8 = 2;
+
+impl SetSummary {
+    /// The body of the answer: the format code, the normalization bits (1 CRLF, 2 byte order
+    /// mark) and the warning bits (bit `i` is `Warning::ALL[i]`), one byte each.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let normalized = (u8::from(self.normalized.crlf) * NORMALIZED_CRLF)
+            | (u8::from(self.normalized.bom) * NORMALIZED_BOM);
+        let warnings = Warning::ALL
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| self.warnings.contains(w))
+            .fold(0_u8, |bits, (i, _)| bits | (1 << i));
+        vec![self.format.code(), normalized, warnings]
+    }
+
+    /// Decodes [`SetSummary::encode`]'s output.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadBody`] for a wrong length, an unknown format code or an unknown bit.
+    pub fn decode(body: &[u8]) -> Result<Self, ProtocolError> {
+        let [format, normalized, warnings] = *body else {
+            return Err(ProtocolError::BadBody);
+        };
+        let known_warnings = (1_u8 << Warning::ALL.len()) - 1;
+        if normalized & !(NORMALIZED_CRLF | NORMALIZED_BOM) != 0 || warnings & !known_warnings != 0
+        {
+            return Err(ProtocolError::BadBody);
+        }
+        Ok(Self {
+            format: ValueFormat::from_code(format).ok_or(ProtocolError::BadBody)?,
+            normalized: Normalized {
+                crlf: normalized & NORMALIZED_CRLF != 0,
+                bom: normalized & NORMALIZED_BOM != 0,
+            },
+            warnings: Warning::ALL
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| warnings & (1 << i) != 0)
+                .map(|(_, w)| *w)
+                .collect(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2564,6 +2728,8 @@ mod tests {
                 secured: SecuredChoice::Secured,
                 create: true,
                 lifecycle: LifecycleChange::default(),
+                format: ValueFormat::Text,
+                file_name: None,
                 value: secret(b"value stand-in"),
             },
             Request::VarSet {
@@ -2576,6 +2742,8 @@ mod tests {
                     expiry: ExpirySpec::At(1_805_378_400),
                     reminders: Some(Reminders::DEFAULT),
                 },
+                format: ValueFormat::Text,
+                file_name: None,
                 value: secret(b"value stand-in"),
             },
             Request::VarDelete {
@@ -2653,7 +2821,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x08\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
+        assert_eq!(wire, b"SRFC\x09\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
     }
 
     #[test]
@@ -2731,7 +2899,7 @@ mod tests {
             Err(ProtocolError::BadVersion(2))
         ));
         // Versions 3 to 7 are no longer spoken, nor is one that does not exist yet.
-        for old in [3, 4, 5, 6, 7, 9] {
+        for old in [3, 4, 5, 6, 7, 8, 10] {
             assert!(matches!(
                 read(&frame(old, 1, 0, b"")),
                 Err(ProtocolError::BadVersion(v)) if v == old
@@ -2818,7 +2986,7 @@ mod tests {
     #[test]
     fn rejects_truncated_frames() {
         assert!(matches!(read(b""), Err(ProtocolError::Truncated)));
-        assert!(matches!(read(b"SRFC\x08"), Err(ProtocolError::Truncated)));
+        assert!(matches!(read(b"SRFC\x09"), Err(ProtocolError::Truncated)));
         assert!(matches!(
             read(&frame(VERSION, 3, 10, b"short")),
             Err(ProtocolError::Truncated)
@@ -2830,7 +2998,7 @@ mod tests {
     #[test]
     fn rejects_malformed_responses() {
         let build = |status: u8, state: u8, rec: u8, id: [u8; 4], len: u32, msg: &[u8]| {
-            let mut f = b"SRFC\x08".to_vec();
+            let mut f = b"SRFC\x09".to_vec();
             f.extend_from_slice(&[status, state, rec]);
             f.extend_from_slice(&id);
             f.extend_from_slice(&len.to_be_bytes());
@@ -2905,14 +3073,14 @@ mod tests {
         assert!(sink.is_empty());
 
         // A header that claims too much is refused before anything is allocated or read.
-        let mut f = b"SRFC\x08\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
+        let mut f = b"SRFC\x09\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
         f.extend_from_slice(&u32::try_from(MAX_BODY + 1).unwrap().to_be_bytes());
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::BadLength(n)) if n == MAX_BODY + 1
         ));
         // A body shorter than it claims is a truncated frame.
-        let f = b"SRFC\x08\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
+        let f = b"SRFC\x09\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::Truncated)
@@ -2933,7 +3101,7 @@ mod tests {
     fn the_rekey_requests_have_their_own_opcodes_and_layout() {
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::RekeyPlan).unwrap();
-        assert_eq!(wire, b"SRFC\x08\x21\x00\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x09\x21\x00\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -2946,7 +3114,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             wire,
-            b"SRFC\x08\x22\x00\x00\x00\x0b\x00\x02ab\x00\x01c\x00\x02de"
+            b"SRFC\x09\x22\x00\x00\x00\x0b\x00\x02ab\x00\x01c\x00\x02de"
         );
         // 32 is reserved for another request: it is not a rekey and not served here.
         assert!(matches!(
@@ -2997,7 +3165,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x08\x23\x00\x00\x00\x01\x01");
+        assert_eq!(wire, b"SRFC\x09\x23\x00\x00\x00\x01\x01");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3007,7 +3175,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x08\x23\x00\x00\x00\x08\x00/backup");
+        assert_eq!(wire, b"SRFC\x09\x23\x00\x00\x00\x08\x00/backup");
         let longest = PathBuf::from(format!("/{}", "d".repeat(MAX_FIELD - 1)));
         let req = Request::Backup {
             dir: Some(longest),
@@ -3090,26 +3258,26 @@ mod tests {
             write_request(&mut wire, &Request::Webhook(req.clone())).unwrap();
             wire
         };
-        assert_eq!(wire(&WebhookRequest::Show), b"SRFC\x08\x2a\x00\x00\x00\x00");
+        assert_eq!(wire(&WebhookRequest::Show), b"SRFC\x09\x2a\x00\x00\x00\x00");
         assert_eq!(
             wire(&WebhookRequest::Set {
                 url: Zeroizing::new("https://a.b/c".to_owned()),
                 allow_internal: true,
             }),
-            b"SRFC\x08\x2b\x00\x00\x00\x0e\x01https://a.b/c"
+            b"SRFC\x09\x2b\x00\x00\x00\x0e\x01https://a.b/c"
         );
         assert_eq!(
             wire(&WebhookRequest::Enable(true)),
-            b"SRFC\x08\x2c\x00\x00\x00\x01\x01"
+            b"SRFC\x09\x2c\x00\x00\x00\x01\x01"
         );
         assert_eq!(
             wire(&WebhookRequest::Rotate),
-            b"SRFC\x08\x2d\x00\x00\x00\x00"
+            b"SRFC\x09\x2d\x00\x00\x00\x00"
         );
-        assert_eq!(wire(&WebhookRequest::Test), b"SRFC\x08\x2e\x00\x00\x00\x00");
+        assert_eq!(wire(&WebhookRequest::Test), b"SRFC\x09\x2e\x00\x00\x00\x00");
         assert_eq!(
             wire(&WebhookRequest::Clear),
-            b"SRFC\x08\x2f\x00\x00\x00\x00"
+            b"SRFC\x09\x2f\x00\x00\x00\x00"
         );
         // 48 is not served.
         assert!(matches!(
@@ -3190,7 +3358,7 @@ mod tests {
         // Opcodes 36 to 39 (ADR 0023); 32 stays reserved.
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::CaPlan(CaAction::Replace)).unwrap();
-        assert_eq!(wire, b"SRFC\x08\x24\x00\x00\x00\x01\x03");
+        assert_eq!(wire, b"SRFC\x09\x24\x00\x00\x00\x01\x03");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3201,16 +3369,16 @@ mod tests {
         .unwrap();
         assert_eq!(
             wire,
-            b"SRFC\x08\x25\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x01\x02"
+            b"SRFC\x09\x25\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x01\x02"
         );
         // The rollover: the same payload as the replace, its own opcodes, and the plan
         // actions 1 (rotate) and 2 (activate).
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::CaPlan(CaAction::Rotate)).unwrap();
-        assert_eq!(wire, b"SRFC\x08\x24\x00\x00\x00\x01\x01");
+        assert_eq!(wire, b"SRFC\x09\x24\x00\x00\x00\x01\x01");
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::CaPlan(CaAction::Activate)).unwrap();
-        assert_eq!(wire, b"SRFC\x08\x24\x00\x00\x00\x01\x02");
+        assert_eq!(wire, b"SRFC\x09\x24\x00\x00\x00\x01\x02");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3219,7 +3387,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x08\x26\x00\x00\x00\x05\x01\x00\x00\x00\x01");
+        assert_eq!(wire, b"SRFC\x09\x26\x00\x00\x00\x05\x01\x00\x00\x00\x01");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3230,7 +3398,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             wire,
-            b"SRFC\x08\x27\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x00\x02"
+            b"SRFC\x09\x27\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x00\x02"
         );
         assert_eq!(
             read(&wire).unwrap(),
@@ -3377,6 +3545,8 @@ mod tests {
 
     /// A lifecycle block that changes nothing: no switch, no expiry, the reminders kept.
     const KEEP: &[u8] = b"\x00\x00\0\0\0\0\0\0\0\0\xff";
+    /// The format block of a Text value without a file name.
+    const TEXT_BLOCK: &[u8] = b"\x01\x00";
 
     fn all_selectors() -> Vec<Selector> {
         vec![
@@ -3398,6 +3568,8 @@ mod tests {
             secured,
             create,
             lifecycle: LifecycleChange::default(),
+            format: ValueFormat::Text,
+            file_name: None,
             value: secret(value),
         }
     }
@@ -3467,12 +3639,15 @@ mod tests {
             secured: SecuredChoice::Plain,
             create: true,
             lifecycle: LifecycleChange::default(),
+            format: ValueFormat::File,
+            // The longest name the framing carries; the daemon refuses one over 128 bytes.
+            file_name: Some("f".repeat(MAX_FILE_NAME_WIRE)),
             value: secret(&vec![b'v'; MAX_VALUE_LEN]),
         };
         let mut wire = Vec::new();
         write_request(&mut wire, &req).unwrap();
         assert_eq!(wire.len(), REQUEST_HEADER + MAX_SET_PAYLOAD);
-        assert_eq!(MAX_SET_PAYLOAD, 65_872);
+        assert_eq!(MAX_SET_PAYLOAD, 66_129);
         assert_eq!(read(&wire).unwrap(), req);
     }
 
@@ -3491,22 +3666,25 @@ mod tests {
                     expiry: ExpirySpec::At(0x0102_0304_0506_0708),
                     reminders: Some(Reminders::DEFAULT),
                 },
+                format: ValueFormat::Text,
+                file_name: None,
                 value: secret(b"abc"),
             },
         )
         .unwrap();
-        let mut want = b"SRFC\x08\x09".to_vec();
+        let mut want = b"SRFC\x09\x09".to_vec();
         // kind 3, repo "app", env "prod", name "KEY", flags secured|create, then the lifecycle
-        // block (disable, a time, the time, reminders 30, 7 and 1), then the value.
+        // block (disable, a time, the time, reminders 30, 7 and 1), then the format block (Text,
+        // no file name), then the value.
         let payload =
-            b"\x03\x03app\x04prod\x03KEY\x05\x02\x03\x01\x02\x03\x04\x05\x06\x07\x08\x15abc";
+            b"\x03\x03app\x04prod\x03KEY\x05\x02\x03\x01\x02\x03\x04\x05\x06\x07\x08\x15\x01\x00abc";
         want.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
         want.extend_from_slice(payload);
         assert_eq!(wire, want);
 
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::VarList(Selector::All)).unwrap();
-        assert_eq!(wire, b"SRFC\x08\x08\x00\x00\x00\x03\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x09\x08\x00\x00\x00\x03\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3516,7 +3694,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x08\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
+        assert_eq!(wire, b"SRFC\x09\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
     }
 
     #[test]
@@ -3572,6 +3750,7 @@ mod tests {
     fn malformed_variable_payloads_are_refused() {
         let mut ok_set = b"\x01\x00\x00\x01K\x01".to_vec();
         ok_set.extend_from_slice(KEEP);
+        ok_set.extend_from_slice(TEXT_BLOCK);
         ok_set.push(b'v');
         assert!(
             read(&frame(
@@ -3705,6 +3884,7 @@ mod tests {
             if op == OP_VAR_SET && payload.last() == Some(&b'v') {
                 payload.pop();
                 payload.extend_from_slice(KEEP);
+                payload.extend_from_slice(TEXT_BLOCK);
                 payload.push(b'v');
             }
             let wire = frame(VERSION, op, u32::try_from(payload.len()).unwrap(), &payload);
@@ -3797,6 +3977,9 @@ mod tests {
             secured: name.len().is_multiple_of(2),
             version: 7,
             updated_at: 1_797_424_496,
+            format: ValueFormat::Text,
+            file_name: None,
+            file_size: None,
             lifecycle: Some(VarLifecycle {
                 enabled: true,
                 expires_at: None,
@@ -3926,6 +4109,377 @@ mod tests {
         assert_eq!(&body[body.len() - 11..], &[0; 11]);
     }
 
+    // ---- Formats and file names (ADR 0026, protocol version 9) ----
+
+    fn format_req(format: ValueFormat, file_name: Option<&str>, value: &[u8]) -> Request {
+        Request::VarSet {
+            target: Selector::Repository(slug("myapp")),
+            name: vname("KEYSTORE"),
+            secured: SecuredChoice::Keep,
+            create: false,
+            lifecycle: LifecycleChange::default(),
+            format,
+            file_name: file_name.map(str::to_owned),
+            value: secret(value),
+        }
+    }
+
+    #[test]
+    fn every_format_and_file_name_roundtrips() {
+        for format in [ValueFormat::Text, ValueFormat::Multiline, ValueFormat::File] {
+            for name in [None, Some("release.jks"), Some("ünï code.p12"), Some("a")] {
+                for value in [&b""[..], b"x", b"line 1\nline 2\n"] {
+                    let req = format_req(format, name, value);
+                    assert_eq!(roundtrip(&req), req);
+                }
+            }
+        }
+        // The format and the name are part of the request's identity.
+        assert_ne!(
+            format_req(ValueFormat::Text, None, b"v"),
+            format_req(ValueFormat::Multiline, None, b"v")
+        );
+        assert_ne!(
+            format_req(ValueFormat::File, Some("a"), b"v"),
+            format_req(ValueFormat::File, Some("b"), b"v")
+        );
+        assert_ne!(
+            format_req(ValueFormat::File, None, b"v"),
+            format_req(ValueFormat::File, Some("a"), b"v")
+        );
+    }
+
+    #[test]
+    fn a_file_set_frame_is_byte_exact() {
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &format_req(ValueFormat::File, Some("k.p12"), b"AAEC"),
+        )
+        .unwrap();
+        let mut want = b"SRFC\x09\x09".to_vec();
+        // kind 2, repo "myapp", no environment, name "KEYSTORE", flags 0, the lifecycle block
+        // that keeps everything, the format block (3, "k.p12"), then the value.
+        let payload = [
+            &b"\x02\x05myapp\x00\x08KEYSTORE\x00"[..],
+            KEEP,
+            b"\x03\x05k.p12AAEC",
+        ]
+        .concat();
+        want.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+        want.extend_from_slice(&payload);
+        assert_eq!(wire, want);
+    }
+
+    #[test]
+    fn the_largest_file_frame_fits_the_set_limit() {
+        // The framing's limit holds the largest value (a file's base64) and the longest name
+        // the daemon accepts, with the longest scope and variable names.
+        let longest_valid = REQUEST_HEADER
+            + MAX_SELECTOR
+            + MAX_NAME_FIELD
+            + 1
+            + LIFECYCLE_BLOCK
+            + 1
+            + (1 + seraf_core::MAX_FILE_NAME_LEN)
+            + MAX_VALUE_LEN;
+        assert!(longest_valid <= REQUEST_HEADER + MAX_SET_PAYLOAD);
+        assert_eq!(seraf_core::MAX_FILE_BYTES / 3 * 4, MAX_VALUE_LEN);
+        let req = Request::VarSet {
+            target: Selector::Environment(
+                slug(&"r".repeat(MAX_SLUG_LEN)),
+                env(&"e".repeat(MAX_ENVIRONMENT_LEN)),
+            ),
+            name: vname(&"N".repeat(MAX_NAME_LEN)),
+            secured: SecuredChoice::Secured,
+            create: true,
+            lifecycle: LifecycleChange::default(),
+            format: ValueFormat::File,
+            file_name: Some("f".repeat(seraf_core::MAX_FILE_NAME_LEN)),
+            value: secret(&vec![b'A'; MAX_VALUE_LEN]),
+        };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &req).unwrap();
+        assert_eq!(wire.len(), longest_valid);
+        assert_eq!(read(&wire).unwrap(), req);
+    }
+
+    #[test]
+    fn an_unknown_format_code_is_malformed_never_read_as_text() {
+        let mut good = Vec::new();
+        write_request(&mut good, &format_req(ValueFormat::Text, None, b"v")).unwrap();
+        // The format byte sits before the empty name's length byte and the one-byte value.
+        let at = good.len() - 3;
+        assert_eq!(good[at], 1);
+        for code in [0_u8, 4, 5, 255] {
+            let mut bad = good.clone();
+            bad[at] = code;
+            assert!(
+                matches!(read(&bad), Err(ProtocolError::BadFields)),
+                "format code {code}"
+            );
+        }
+        for code in [1_u8, 2, 3] {
+            let mut ok = good.clone();
+            ok[at] = code;
+            assert!(read(&ok).is_ok(), "format code {code}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_file_name_field_is_refused() {
+        let head = [&b"\x02\x05myapp\x00\x08KEYSTORE\x00"[..], KEEP].concat();
+        let set = |block: &[u8], value: &[u8]| {
+            let payload = [&head[..], block, value].concat();
+            read(&frame(
+                VERSION,
+                OP_VAR_SET,
+                u32::try_from(payload.len()).unwrap(),
+                &payload,
+            ))
+        };
+        assert!(set(b"\x03\x01a", b"v").is_ok());
+        // A length past the end of the payload.
+        assert!(matches!(
+            set(b"\x03\x09ab", b""),
+            Err(ProtocolError::BadFields)
+        ));
+        // A name that is not UTF-8.
+        assert!(matches!(
+            set(b"\x03\x02\xff\xfe", b"v"),
+            Err(ProtocolError::BadFields)
+        ));
+        // No format block at all.
+        assert!(matches!(
+            set(b"", b""),
+            Err(ProtocolError::BadFields | ProtocolError::BadLength(_))
+        ));
+        assert!(matches!(set(b"\x03", b""), Err(ProtocolError::BadFields)));
+        // The longest length byte is carried; the daemon judges the name.
+        let long = [&b"\x03\xff"[..], &[b'a'; 255]].concat();
+        assert!(set(&long, b"v").is_ok());
+    }
+
+    #[test]
+    fn a_truncated_or_oversized_set_frame_is_refused() {
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &format_req(ValueFormat::File, Some("a"), b"AAEC"),
+        )
+        .unwrap();
+        for cut in [REQUEST_HEADER - 1, REQUEST_HEADER, wire.len() - 1] {
+            assert!(
+                matches!(read(&wire[..cut]), Err(ProtocolError::Truncated)),
+                "cut at {cut}"
+            );
+        }
+        // Past the limit, from the header alone.
+        let len = u32::try_from(MAX_SET_PAYLOAD + 1).unwrap();
+        assert!(matches!(
+            read(&frame(VERSION, OP_VAR_SET, len, b"")),
+            Err(ProtocolError::BadLength(_))
+        ));
+    }
+
+    #[test]
+    fn a_version_8_set_frame_is_refused() {
+        // A version 8 set has no format block: it is refused for its version, never read.
+        let payload = [&b"\x01\x00\x00\x01K\x01"[..], KEEP, b"v"].concat();
+        assert!(matches!(
+            read(&frame(
+                8,
+                OP_VAR_SET,
+                u32::try_from(payload.len()).unwrap(),
+                &payload
+            )),
+            Err(ProtocolError::BadVersion(8))
+        ));
+        assert!(matches!(
+            read_response(&mut &b"SRFC\x08\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\0"[..]),
+            Err(ProtocolError::BadVersion(8))
+        ));
+    }
+
+    #[test]
+    fn writing_refuses_a_file_name_the_reader_would() {
+        let mut sink = Vec::new();
+        assert!(matches!(
+            write_request(&mut sink, &format_req(ValueFormat::File, Some(""), b"v")),
+            Err(ProtocolError::BadFields)
+        ));
+        assert!(matches!(
+            write_request(
+                &mut sink,
+                &format_req(
+                    ValueFormat::File,
+                    Some(&"a".repeat(MAX_FILE_NAME_WIRE + 1)),
+                    b"v"
+                )
+            ),
+            Err(ProtocolError::BadFields)
+        ));
+        assert!(sink.is_empty());
+    }
+
+    #[test]
+    fn a_value_and_its_file_name_are_not_in_debug_output() {
+        let req = format_req(ValueFormat::File, Some("marker-name.p12"), b"marker-value");
+        let shown = format!("{req:?}");
+        assert!(!shown.contains("marker"), "{shown}");
+    }
+
+    #[test]
+    fn the_set_summary_roundtrips_and_has_one_encoding() {
+        for format in [ValueFormat::Text, ValueFormat::Multiline, ValueFormat::File] {
+            for crlf in [false, true] {
+                for bom in [false, true] {
+                    for warnings in [
+                        vec![],
+                        vec![Warning::PrivateKey],
+                        vec![Warning::NoFinalNewline],
+                        vec![Warning::PemInvalid],
+                        vec![Warning::PrivateKey, Warning::PemInvalid],
+                        Warning::ALL.to_vec(),
+                    ] {
+                        let summary = SetSummary {
+                            format,
+                            normalized: Normalized { crlf, bom },
+                            warnings,
+                        };
+                        let body = summary.encode();
+                        assert_eq!(body.len(), 3);
+                        assert_eq!(SetSummary::decode(&body).unwrap(), summary);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            SetSummary {
+                format: ValueFormat::Multiline,
+                normalized: Normalized {
+                    crlf: true,
+                    bom: false
+                },
+                warnings: vec![Warning::NoFinalNewline],
+            }
+            .encode(),
+            [2, 1, 2]
+        );
+        for bad in [
+            &[][..],
+            &[1, 0],
+            &[1, 0, 0, 0],
+            &[0, 0, 0],
+            &[4, 0, 0],
+            &[1, 4, 0],
+            &[1, 0, 8],
+            &[1, 0, 255],
+        ] {
+            assert!(
+                matches!(SetSummary::decode(bad), Err(ProtocolError::BadBody)),
+                "{bad:?}"
+            );
+        }
+    }
+
+    fn file_entry(name: Option<&str>, size: u64) -> VarEntry {
+        VarEntry {
+            format: ValueFormat::File,
+            file_name: name.map(|n| FileName::new(n).unwrap()),
+            file_size: Some(size),
+            ..entry(Some("myapp"), None, "KEYSTORE")
+        }
+    }
+
+    #[test]
+    fn the_listing_carries_the_format_and_a_files_name_and_size() {
+        let entries = vec![
+            entry(None, None, "T"),
+            VarEntry {
+                format: ValueFormat::Multiline,
+                ..entry(None, None, "M")
+            },
+            file_entry(Some("release.jks"), 49_152),
+            file_entry(None, 1),
+            file_entry(Some(&"n".repeat(seraf_core::MAX_FILE_NAME_LEN)), 0),
+        ];
+        let listing = decode_list(&encode_list(&entries, 5).unwrap()).unwrap();
+        assert_eq!(listing.entries, entries);
+        // No size or line count of a Text or Multiline value is on the wire.
+        assert_eq!(listing.entries[0].file_size, None);
+        assert_eq!(listing.entries[1].file_size, None);
+        // A name and a size without the File format cannot be encoded.
+        for bad in [
+            VarEntry {
+                file_name: Some(FileName::new("a").unwrap()),
+                ..entry(None, None, "K")
+            },
+            VarEntry {
+                file_size: Some(3),
+                ..entry(None, None, "K")
+            },
+            VarEntry {
+                file_size: None,
+                ..file_entry(Some("a"), 1)
+            },
+        ] {
+            assert!(matches!(
+                encode_list(&[bad], 0),
+                Err(ProtocolError::BadBody)
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_format_blocks_in_a_listing_are_refused() {
+        // After the header (12 bytes): kind, repository "r" (2), no environment (1), name "KEY"
+        // (4), secured, version (4), updated (8); then the format block.
+        let text = encode_list(&[entry(Some("r"), None, "KEY")], 5).unwrap();
+        let at = 12 + 1 + 2 + 1 + 4 + 1 + 4 + 8;
+        assert_eq!(text[at], 1);
+        assert!(decode_list(&text).is_ok());
+        let patch = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut body = text.clone();
+            edit(&mut body);
+            decode_list(&body)
+        };
+        for code in [0_u8, 4, 255] {
+            assert!(
+                matches!(patch(&|b| b[at] = code), Err(ProtocolError::BadBody)),
+                "format {code}"
+            );
+        }
+        // A size on a Text entry.
+        assert!(matches!(
+            patch(&|b| b[at + 2 + 7] = 1),
+            Err(ProtocolError::BadBody)
+        ));
+        // A name on a Text entry (the length byte and a name byte, then the size).
+        assert!(matches!(
+            patch(&|b| {
+                b[at + 1] = 1;
+                b.insert(at + 2, b'a');
+            }),
+            Err(ProtocolError::BadBody)
+        ));
+        // A File entry: a name with a path in it, or that is not UTF-8, or not canonical.
+        for bad_name in [&b"/etc/x"[..], b"a\xffb", b"\x01", b" "] {
+            let mut body = encode_list(&[file_entry(Some("a"), 9)], 5).unwrap();
+            // Find the name: the lp8 "a" before the 8-byte size and the 11-byte lifecycle.
+            let name_at = body.len() - 11 - 8 - 2;
+            assert_eq!(&body[name_at..name_at + 2], b"\x01a");
+            body.splice(
+                name_at..name_at + 2,
+                [&[u8::try_from(bad_name.len()).unwrap()][..], bad_name].concat(),
+            );
+            assert!(
+                matches!(decode_list(&body), Err(ProtocolError::BadBody)),
+                "{bad_name:?}"
+            );
+        }
+    }
+
     // ---- The lifecycle block and the opcodes 40 and 41 (ADR 0024) ----
 
     fn changes() -> Vec<LifecycleChange> {
@@ -3967,6 +4521,8 @@ mod tests {
                 secured: SecuredChoice::Keep,
                 create: false,
                 lifecycle: change,
+                format: ValueFormat::Text,
+                file_name: None,
                 value: secret(b"v"),
             };
             assert_eq!(roundtrip(&req), req);
@@ -4014,7 +4570,7 @@ mod tests {
         // Global, name "K", no switch change, kind 2 with 90, reminders 14 and 3.
         assert_eq!(
             wire,
-            b"SRFC\x08\x28\x00\x00\x00\x10\x01\x00\x00\x01K\x00\x02\0\0\0\0\0\0\0\x5a\x0a"
+            b"SRFC\x09\x28\x00\x00\x00\x10\x01\x00\x00\x01K\x00\x02\0\0\0\0\0\0\0\x5a\x0a"
         );
         let mut wire = Vec::new();
         write_request(
@@ -4026,7 +4582,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x08\x29\x00\x00\x00\x07\x02\x01r\x00\x01K\x01");
+        assert_eq!(wire, b"SRFC\x09\x29\x00\x00\x00\x07\x02\x01r\x00\x01K\x01");
         // A version 7 client, which had neither, is refused with the version.
         assert!(matches!(
             read(&frame(7, OP_VAR_ENABLE, 7, b"\x02\x01r\x00\x01K\x01")),
@@ -4081,6 +4637,7 @@ mod tests {
         ] {
             let mut payload = b"\x01\x00\x00\x01K\x01".to_vec();
             payload.extend_from_slice(block);
+            payload.extend_from_slice(TEXT_BLOCK);
             payload.push(b'v');
             let len = u32::try_from(payload.len()).unwrap();
             assert!(matches!(
@@ -4173,6 +4730,8 @@ mod tests {
             secured: SecuredChoice::Keep,
             create: false,
             lifecycle,
+            format: ValueFormat::Text,
+            file_name: None,
             value: secret(b"v"),
         };
         assert_eq!(
@@ -4427,11 +4986,11 @@ mod tests {
                 name: identity("ci"),
                 kind: IdentityKind::Personal
             }),
-            b"SRFC\x08\x0b\x00\x00\x00\x04\x02ci\x02"
+            b"SRFC\x09\x0b\x00\x00\x00\x04\x02ci\x02"
         );
         assert_eq!(
             wire(&Request::IdentityList),
-            b"SRFC\x08\x0c\x00\x00\x00\x00"
+            b"SRFC\x09\x0c\x00\x00\x00\x00"
         );
         // The rule: kind 3, flags any env | allow protected, repository "web", no environment.
         assert_eq!(
@@ -4443,18 +5002,18 @@ mod tests {
                     allow_protected: true,
                 }
             }),
-            b"SRFC\x08\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
+            b"SRFC\x09\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
         );
         assert_eq!(
             wire(&Request::RuleList(None)),
-            b"SRFC\x08\x10\x00\x00\x00\x01\x00"
+            b"SRFC\x09\x10\x00\x00\x00\x01\x00"
         );
         assert_eq!(
             wire(&Request::TokenCreate {
                 identity: identity("ci"),
                 ttl_secs: 900
             }),
-            b"SRFC\x08\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
+            b"SRFC\x09\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
         );
         assert_eq!(
             wire(&Request::EnvProtect {
@@ -4462,18 +5021,18 @@ mod tests {
                 repository: slug("w"),
                 environment: env("p")
             }),
-            b"SRFC\x08\x13\x00\x00\x00\x05\x01\x01w\x01p"
+            b"SRFC\x09\x13\x00\x00\x00\x05\x01\x01w\x01p"
         );
         assert_eq!(
             wire(&Request::AccessAccept {
                 generation: 3,
                 fingerprint: "ab".into()
             }),
-            b"SRFC\x08\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
+            b"SRFC\x09\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
         );
         assert_eq!(
             wire(&Request::AccessReset { generation: 5 }),
-            b"SRFC\x08\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
+            b"SRFC\x09\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
         );
     }
 

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use seraf_auth::{Role, Username};
-use seraf_core::{EnvironmentName, IdentityName, RepositorySlug};
+use seraf_core::{EnvironmentName, IdentityName, RepositorySlug, ValueFormat};
 use seraf_store::{Pattern, Rule};
 
 use crate::control::Selector;
@@ -757,9 +757,22 @@ pub struct VarSetArgs {
     /// Make a new variable plain; an existing variable keeps its flag, and a secured one cannot be made plain.
     #[arg(long)]
     pub plain: bool,
-    /// Read the value from standard input instead of the terminal; stored byte for byte.
+    /// Read the value from standard input instead of the terminal. Text and Multiline are stored
+    /// as entered, except that for Multiline Windows line endings (CRLF) are changed to LF and a
+    /// byte order mark at the start is removed; a note on standard error says so. To keep the
+    /// bytes exactly, use --format file (at most 48 KiB). A File is stored as base64.
     #[arg(long)]
     pub stdin: bool,
+    /// How the value is entered and delivered: text (no line break), multiline (SSH keys, PEM,
+    /// kubeconfig) or file (a binary file of at most 48 KiB, such as a .p12 or .jks).
+    /// Multiline and file need --stdin. Left out, input with a line break is multiline and
+    /// anything else is text.
+    #[arg(long, value_name = "FORMAT", value_parser = clap::value_parser!(ValueFormat))]
+    pub format: Option<ValueFormat>,
+    /// The original name of a file value, such as release.jks (only the part after the last / or
+    /// \ is kept). Only with --format file; runners show it and use its extension.
+    #[arg(long, value_name = "NAME")]
+    pub file_name: Option<String>,
     /// Create the repository and environment if they do not exist.
     #[arg(long, requires = "repo", conflicts_with = "global")]
     pub create: bool,

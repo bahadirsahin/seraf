@@ -613,14 +613,18 @@ fn the_var_commands_against_a_running_daemon_never_leak_a_value() {
     assert!(stderr.contains("environment myapp/production will be created"));
     assert!(stderr.contains("new, secured"));
 
-    // A plain variable with a trailing newline: stored as is, with a note.
+    // A plain variable with a trailing newline: stored as is, with a note. Text refuses a line
+    // break, so it is Multiline; runners get the same bytes as in 0.3.0.
     let with_newline = format!("{MARKER}\n");
     let (code, stdout, stderr) = var(
         &["set", "--repo", "myapp", "--plain", "--stdin", "LOG_LEVEL"],
         Some(with_newline.as_bytes()),
     );
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stdout.ends_with("version 1 (plain, new)"), "{stdout}");
+    assert!(
+        stdout.ends_with("version 1 (plain, new, multiline)"),
+        "{stdout}"
+    );
     assert!(stderr.contains("ends with a newline"));
     assert!(!stderr.contains("will be created"));
     // A global variable, and a second version of it.
@@ -1057,7 +1061,10 @@ fn the_var_lifecycle_commands_against_a_running_daemon() {
     assert_eq!(code, Some(0));
     let header = stdout.lines().next().unwrap();
     assert!(
-        header.contains("STATE") && header.ends_with("EXPIRES (UTC)"),
+        header.contains("STATE")
+            && header.contains("EXPIRES (UTC)")
+            && header.split_whitespace().rev().take(3).collect::<Vec<_>>()
+                == ["NAME", "FILE", "SIZE"],
         "{header}"
     );
     assert!(

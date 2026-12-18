@@ -13,7 +13,7 @@ use seraf_auth::password::PasswordParams;
 use seraf_auth::service::{AuthConfig, Authenticator, LoginForm, RequestContext};
 use seraf_auth::session::MemorySessionStore;
 use seraf_auth::{Role, Username};
-use seraf_core::{EnvironmentName, RepositorySlug, VariableName};
+use seraf_core::{EnvironmentName, RepositorySlug, ValueFormat, VariableName};
 use seraf_store::{AuthStore, KdfParams, RecoveryKey, SealState, SecuredChoice, Store, Target};
 use serafd::ca::{self, CaState};
 use serafd::control::records::{RekeyOutcomeRecord, RekeyPlanRecord};
@@ -113,6 +113,8 @@ impl Rig {
             secured,
             create,
             lifecycle: seraf_store::LifecycleChange::default(),
+            format: ValueFormat::Text,
+            file_name: None,
             value: secret(value.as_bytes()),
         });
         assert_eq!(r.status, Status::Ok, "{}", r.message);

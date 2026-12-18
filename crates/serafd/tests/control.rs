@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use seraf_core::{EnvironmentName, MAX_VALUE_LEN, RepositorySlug, VariableName};
+use seraf_core::{EnvironmentName, MAX_VALUE_LEN, RepositorySlug, ValueFormat, VariableName};
 use seraf_store::{
     ExpirySpec, KdfParams, LifecycleChange, RecoveryKey, SealState, SecuredChoice, Store, Target,
 };
@@ -208,12 +208,15 @@ fn variables_over_the_socket_including_the_largest_value() {
         secured: SecuredChoice::Keep,
         create: true,
         lifecycle: LifecycleChange::default(),
+        // 64 KiB with line breaks: Multiline, the format that holds them.
+        format: ValueFormat::Multiline,
+        file_name: None,
         value: secret(value.as_bytes()),
     });
     assert_eq!(r.status, Status::Ok, "{}", r.message);
     assert_eq!(
         r.message,
-        "BIG set in environment myapp/production: version 1 (secured, new)"
+        "BIG set in environment myapp/production: version 1 (secured, new, multiline)"
     );
     // The stored value is byte for byte what was sent.
     let repo = store
@@ -241,7 +244,7 @@ fn variables_over_the_socket_including_the_largest_value() {
 
     // A set frame past the limit is refused from its header alone.
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"SRFC\x08\x09\x00\x02\x00\x00").unwrap();
+    raw.write_all(b"SRFC\x09\x09\x00\x02\x00\x00").unwrap();
     let resp = read_response(&mut raw).unwrap();
     assert_eq!(resp.status, Status::BadRequest);
     drop(raw);
@@ -272,7 +275,7 @@ fn a_version_2_client_is_refused() {
 }
 
 #[test]
-fn a_version_5_client_is_refused_and_a_version_8_one_is_served() {
+fn a_version_5_client_is_refused_and_a_version_9_one_is_served() {
     let dir = short_dir();
     let socket = dir.path().join("c.sock");
     let store = new_store();
@@ -282,9 +285,9 @@ fn a_version_5_client_is_refused_and_a_version_8_one_is_served() {
     let resp = read_response(&mut raw).unwrap();
     assert_eq!(resp.status, Status::BadRequest);
     assert!(resp.message.contains("version 5"), "{}", resp.message);
-    // The same request in version 8 is a status request.
+    // The same request in version 9 is a status request.
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"SRFC\x08\x01\0\0\0\0").unwrap();
+    raw.write_all(b"SRFC\x09\x01\0\0\0\0").unwrap();
     assert_eq!(read_response(&mut raw).unwrap().status, Status::Ok);
     handle.join().unwrap();
 }
@@ -348,6 +351,35 @@ fn a_version_7_client_is_refused_with_the_version_message() {
     handle.join().unwrap();
 }
 
+// ADR 0026: version 9 added the format block of `VAR_SET` and the format and file columns of the
+// listing, so a client of version 8 is told to use the command of the daemon's version.
+#[test]
+fn a_version_8_client_is_refused_with_the_version_message() {
+    let dir = short_dir();
+    let socket = dir.path().join("c.sock");
+    let store = new_store();
+    let handle = serve_n(bind(&socket, &store).unwrap(), 3);
+    for frame in [
+        &b"SRFC\x08\x01\0\0\0\0"[..],
+        // A version 8 `var set` of K in global (no format block), and a listing request.
+        b"SRFC\x08\x09\0\0\0\x13\x01\0\0\x01K\x01\0\0\0\0\0\0\0\0\xffv",
+        b"SRFC\x08\x08\0\0\0\x03\0\0\0",
+    ] {
+        let mut raw = UnixStream::connect(&socket).unwrap();
+        raw.write_all(frame).unwrap();
+        let resp = read_response(&mut raw).unwrap();
+        assert_eq!(resp.status, Status::BadRequest);
+        assert!(resp.message.contains("version 8"), "{}", resp.message);
+        assert!(
+            resp.message
+                .contains("use the `serafd` command of the same version as the daemon"),
+            "{}",
+            resp.message
+        );
+    }
+    handle.join().unwrap();
+}
+
 /// The lifecycle commands over the real socket, end to end with the store (ADR 0024).
 #[test]
 fn the_variable_lifecycle_over_the_socket() {
@@ -367,6 +399,8 @@ fn the_variable_lifecycle_over_the_socket() {
         secured: SecuredChoice::Keep,
         create: true,
         lifecycle,
+        format: ValueFormat::Text,
+        file_name: None,
         value: secret(b"v1"),
     };
     // A new variable with a 90 day expiry and the default reminders.
