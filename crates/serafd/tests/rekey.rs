@@ -112,6 +112,7 @@ impl Rig {
             name: VariableName::new(name).unwrap(),
             secured,
             create,
+            lifecycle: seraf_store::LifecycleChange::default(),
             value: secret(value.as_bytes()),
         });
         assert_eq!(r.status, Status::Ok, "{}", r.message);

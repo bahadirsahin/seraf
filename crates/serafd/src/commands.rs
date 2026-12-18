@@ -1246,6 +1246,7 @@ mod tests {
                 ca: CaWire::Unknown,
                 listener: Listener::Closed(ListenerReason::NotStarted),
                 cas: Vec::new(),
+                variables: None,
             };
             Response::new(Status::Ok, WireState::Unsealed, "ok").with_body(info.encode())
         };

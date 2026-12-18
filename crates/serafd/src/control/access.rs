@@ -697,11 +697,13 @@ pub(crate) fn status_with(store: &Store, api: Option<&ListenerStatus>) -> Respon
     } else {
         Vec::new()
     };
+    let variables = super::vars::counts(store, ca::now_secs());
     let info = StatusInfo {
         access,
         ca,
         listener,
         cas,
+        variables,
     };
     ok(store, "ok").with_body(info.encode())
 }

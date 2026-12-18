@@ -13,10 +13,11 @@ use serafd::ca::CaError;
 use serafd::commands;
 use serafd::control::cas::{CaListEntry, CaPlanRecord, CaReplaceRecord, texts};
 use serafd::control::{ClientError, ProtocolError, ServeError};
+use serafd::expiry::texts as expiry_texts;
 use serafd::tty::TtyError;
 
 /// Phrases that start a next step when no command is named.
-const STEPS: [&str; 24] = [
+const STEPS: [&str; 29] = [
     "try again",
     "start again",
     "restore",
@@ -41,6 +42,11 @@ const STEPS: [&str; 24] = [
     "check the paths",
     "use the `serafd` command of the same version",
     "run its command again",
+    "use 30d",
+    "use a UTC time",
+    "use days from",
+    "use a whole number",
+    "use --remind none",
 ];
 
 #[allow(clippy::too_many_lines)] // one line per message
@@ -143,6 +149,7 @@ fn catalogue() -> Vec<String> {
         ProtocolError::BadMagic,
         ProtocolError::BadVersion(5),
         ProtocolError::BadVersion(6),
+        ProtocolError::BadVersion(7),
         ProtocolError::BadOpcode(99),
         ProtocolError::BadCode,
         ProtocolError::BadLength(7),
@@ -184,6 +191,8 @@ fn catalogue() -> Vec<String> {
     );
     all.push(texts::too_many_rows(40));
     all.push(commands::ca_replace_unknown_outcome(Some("sha256:0123")));
+    // The variable lifecycle commands (ADR 0024).
+    all.extend(lifecycle_messages());
     // `backup` and `restore` (ADR 0022).
     let io = std::io::Error::other("x");
     let path = std::path::Path::new("/data/.seraf-backup-0123456789abcdef.tmp");
@@ -199,6 +208,52 @@ fn catalogue() -> Vec<String> {
         backup::staging_file_left(path, &io),
     ]);
     all
+}
+
+/// Every message of `var set --expires`, `var expire`, `var enable`, `var disable` and
+/// `var ls`: the fixed texts and the ones with names and times in them.
+fn lifecycle_messages() -> Vec<String> {
+    use expiry_texts as t;
+    let (at, now) = (1_797_000_000, 1_797_424_496);
+    let mut out: Vec<String> = [
+        t::BAD_EXPIRES,
+        t::BAD_AT,
+        t::BAD_IN,
+        t::BAD_REMIND,
+        t::REMIND_NONE_ALONE,
+        t::BAD_WITHIN,
+        t::REMINDERS_NEED_EXPIRY,
+        t::UNVERIFIED_FILTER,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    for never in ["--expires never", "--never"] {
+        out.push(t::expiry_in_past(at, now, never));
+        out.push(t::expiry_too_far(never));
+    }
+    out.extend([
+        t::bad_preset(60),
+        t::bad_reminder(5),
+        t::access_failed("DB_PASSWORD"),
+        t::no_such_variable("DB_PASSWORD", "environment myapp/production"),
+        t::no_such_repository("myapp"),
+        t::no_such_environment("myapp", "production"),
+        t::enabled_but_expired("DB_PASSWORD", at),
+        t::is_disabled("DB_PASSWORD"),
+        t::nothing_to_change("DB_PASSWORD", "global", "enabled"),
+    ]);
+    // A refused date option, with the value shown and not shown.
+    for (flag, text) in [
+        ("--expires", t::BAD_EXPIRES),
+        ("--at", t::BAD_AT),
+        ("--in", t::BAD_IN),
+        ("--remind", t::BAD_REMIND),
+        ("--within", t::BAD_WITHIN),
+    ] {
+        out.push(t::rejected(flag, Some("2027-03-18 14:00"), text));
+        out.push(t::rejected(flag, None, text));
+    }
+    out
 }
 
 /// Flags of other programs that a message may name (`docker run --mount`).
@@ -400,4 +455,58 @@ fn ca_replace_exists_and_the_rekey_blocker_names_it() {
     named_things_exist("run `serafd ca replace`, then `serafd ca show`");
     let text = StoreError::RekeyRefused(RekeyBlocker::CaSet).to_string();
     assert!(text.contains("`serafd ca replace`"), "{text}");
+}
+
+/// The lifecycle commands and their flags are part of the command tree, and the texts that name
+/// them name only what exists.
+#[test]
+fn the_lifecycle_commands_and_flags_exist() {
+    named_things_exist(
+        "run `serafd var expire`, `serafd var enable`, `serafd var disable` or `serafd var ls --expiring --within`",
+    );
+    named_things_exist(
+        "use `serafd var set --expires --disabled --remind`, or `serafd var expire --at --in --never --remind`",
+    );
+    named_things_exist("see `serafd var ls --disabled` and `serafd var ls --expired`");
+}
+
+/// The refusals about the access data name the commands that fix it, in the order the ADR gives.
+#[test]
+fn the_access_failure_names_verify_before_accept_and_reset() {
+    let text = expiry_texts::access_failed("DB_PASSWORD");
+    let verify = text.find("`serafd access verify`").unwrap();
+    let accept = text.find("`serafd access accept`").unwrap();
+    let reset = text.find("`serafd access reset`").unwrap();
+    assert!(verify < accept && accept < reset, "{text}");
+    named_things_exist(&text);
+}
+
+/// A refused value is shown only when it has one of the exact date shapes.
+#[test]
+fn a_refused_date_option_never_shows_a_secret() {
+    for secret in [
+        "hunter2",
+        "a b c",
+        "the-password-1",
+        "123456",
+        "2027",
+        "dZtT",
+        "1,2,3,4,5,6",
+        "d d d",
+        "483920174",
+        "x".repeat(60).as_str(),
+        "",
+    ] {
+        assert_eq!(serafd::expiry::showable(secret), None, "{secret}");
+    }
+    for date in [
+        "2027-03-18T14:00Z",
+        "2027-01-02T03:04:05Z",
+        "90d",
+        "30,7,1",
+        "never",
+        "2027-03-18 14:00+03:00",
+    ] {
+        assert_eq!(serafd::expiry::showable(date), Some(date));
+    }
 }

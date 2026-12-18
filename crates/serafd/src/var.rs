@@ -1,4 +1,5 @@
-//! `serafd var set`, `ls` and `rm`: the client side of the variable requests.
+//! `serafd var set`, `ls`, `rm`, `expire`, `enable` and `disable`: the client side of the
+//! variable requests.
 //!
 //! A value is read only from the terminal (typed twice, never shown) or from
 //! standard input with `--stdin`; it is never an argument. It lives in
@@ -21,17 +22,21 @@ use std::path::Path;
 use seraf_core::{MAX_VALUE_LEN, VariableName, format_utc};
 use zeroize::Zeroizing;
 
-use crate::cli::{VarLsArgs, VarRmArgs, VarSetArgs};
+use crate::cli::{
+    DEFAULT_WITHIN_DAYS, VarExpireArgs, VarLsArgs, VarRmArgs, VarSetArgs, VarSwitchArgs,
+};
 use crate::commands::{
     EXIT_DENIED, EXIT_ERROR, EXIT_OK, Kind, exit_code_for_error, exit_code_for_response,
 };
 use crate::control::protocol::decode_list;
 use crate::control::{
-    ClientError, Request, Response, Secret, Selector, Status, Timeouts, VarEntry, call_with,
+    ClientError, Request, Response, Secret, Selector, Status, Timeouts, VarEntry, VarLifecycle,
+    VarListing, call_with,
 };
+use crate::expiry::{self, texts};
 use crate::interactive::{Attempts, MAX_ATTEMPTS, tty_exit};
 use crate::tty::{TtyError, prompt_line, prompt_value};
-use seraf_store::SecuredChoice;
+use seraf_store::{ExpirySpec, LifecycleChange, MAX_EXPIRY_SECS, SecuredChoice};
 
 /// A usage error: the arguments are wrong, nothing was tried.
 pub const EXIT_USAGE: u8 = 2;
@@ -166,9 +171,123 @@ fn scope_word(e: &VarEntry) -> &'static str {
     }
 }
 
-/// The listing as a table: SCOPE, REPOSITORY, ENVIRONMENT, NAME, SECURED, VERSION, UPDATED (UTC).
-pub(crate) fn render_table(entries: &[VarEntry]) -> String {
-    let mut rows: Vec<[String; 7]> = vec![[
+/// What a variable's lifecycle makes of it at a time, for the STATE column and the filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifeState {
+    /// The access data failed its check, so the lifecycle is not known.
+    Unverified,
+    /// Switched on and with no expiry.
+    Enabled,
+    /// Switched on, and expiring in this many days (rounded up) at this time.
+    Expiring { days: i64, at: i64 },
+    /// Past its expiry and switched on.
+    Expired,
+    /// Switched off; `expired` if its expiry has passed as well.
+    Disabled { expired: bool },
+}
+
+/// The days from `now` to `at`, rounded up, so "expires in 1 day" is the last 24 hours.
+fn days_until(at: i64, now: i64) -> i64 {
+    (at - now + 86_399).div_euclid(86_400)
+}
+
+/// The state of a lifecycle at `now`, the daemon's time.
+pub(crate) fn life_state(lifecycle: Option<VarLifecycle>, now: i64) -> LifeState {
+    let Some(lc) = lifecycle else {
+        return LifeState::Unverified;
+    };
+    let expired = lc.expires_at.is_some_and(|at| at <= now);
+    match (lc.enabled, lc.expires_at) {
+        (false, _) => LifeState::Disabled { expired },
+        (true, Some(_)) if expired => LifeState::Expired,
+        (true, Some(at)) => LifeState::Expiring {
+            days: days_until(at, now),
+            at,
+        },
+        (true, None) => LifeState::Enabled,
+    }
+}
+
+impl LifeState {
+    /// The STATE column.
+    fn text(self) -> String {
+        match self {
+            Self::Unverified => "(unverified)".into(),
+            Self::Enabled => "enabled".into(),
+            Self::Expiring { days: 1, .. } => "expires in 1 day".into(),
+            Self::Expiring { days, .. } => format!("expires in {days} days"),
+            Self::Expired => "expired".into(),
+            Self::Disabled { expired: false } => "disabled".into(),
+            Self::Disabled { expired: true } => "disabled, expired".into(),
+        }
+    }
+}
+
+/// Which variables `var ls` shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LsFilter {
+    All,
+    /// Enabled, not expired, expiring within this many days.
+    Expiring(u32),
+    /// Switched off.
+    Disabled,
+    /// Past the expiry, whether switched on or off.
+    Expired,
+}
+
+impl LsFilter {
+    pub(crate) fn from_args(args: &VarLsArgs) -> Self {
+        if args.expiring {
+            Self::Expiring(args.within.unwrap_or(DEFAULT_WITHIN_DAYS))
+        } else if args.disabled {
+            Self::Disabled
+        } else if args.expired {
+            Self::Expired
+        } else {
+            Self::All
+        }
+    }
+
+    /// Whether a variable with this lifecycle is shown at `now`. A lifecycle that is not
+    /// known matches no filter; the caller refuses to filter when any is unknown.
+    pub(crate) fn matches(self, lifecycle: Option<VarLifecycle>, now: i64) -> bool {
+        let state = life_state(lifecycle, now);
+        match self {
+            Self::All => true,
+            Self::Expiring(within) => matches!(
+                state,
+                LifeState::Expiring { at, .. } if at - now <= i64::from(within) * 86_400
+            ),
+            Self::Disabled => matches!(state, LifeState::Disabled { .. }),
+            Self::Expired => matches!(
+                state,
+                LifeState::Expired | LifeState::Disabled { expired: true }
+            ),
+        }
+    }
+
+    /// What an empty result is called.
+    fn nothing(self) -> String {
+        match self {
+            Self::All => "no variables: add one with `serafd var set`".into(),
+            Self::Expiring(days) => format!(
+                "no variables expire within {days} days: see all of them with `serafd var ls`"
+            ),
+            Self::Disabled => {
+                "no variables are disabled: see all of them with `serafd var ls`".into()
+            }
+            Self::Expired => {
+                "no variables have expired: see all of them with `serafd var ls`".into()
+            }
+        }
+    }
+}
+
+/// The listing as a table: SCOPE, REPOSITORY, ENVIRONMENT, NAME, SECURED, VERSION, UPDATED
+/// (UTC), STATE and EXPIRES (UTC). `now` is the daemon's time.
+pub(crate) fn render_table(entries: &[VarEntry], now: i64) -> String {
+    const COLUMNS: usize = 9;
+    let mut rows: Vec<[String; COLUMNS]> = vec![[
         "SCOPE".into(),
         "REPOSITORY".into(),
         "ENVIRONMENT".into(),
@@ -176,6 +295,8 @@ pub(crate) fn render_table(entries: &[VarEntry]) -> String {
         "SECURED".into(),
         "VERSION".into(),
         "UPDATED (UTC)".into(),
+        "STATE".into(),
+        "EXPIRES (UTC)".into(),
     ]];
     for e in entries {
         rows.push([
@@ -190,9 +311,13 @@ pub(crate) fn render_table(entries: &[VarEntry]) -> String {
             if e.secured { "yes" } else { "no" }.into(),
             e.version.to_string(),
             format_utc(e.updated_at),
+            life_state(e.lifecycle, now).text(),
+            e.lifecycle
+                .and_then(|lc| lc.expires_at)
+                .map_or_else(|| "-".into(), format_utc),
         ]);
     }
-    let mut widths = [0_usize; 7];
+    let mut widths = [0_usize; COLUMNS];
     for row in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(cell.chars().count());
@@ -272,8 +397,8 @@ fn parse_name(raw: &OsStr) -> Result<VariableName, u8> {
 
 /// What the daemon said about a target.
 enum Listing {
-    /// The target exists; these are its variables.
-    Found(Vec<VarEntry>),
+    /// The target exists; these are its variables and the daemon's time.
+    Found(VarListing),
     /// A repository or environment does not exist (the daemon's words).
     Missing(String),
 }
@@ -293,7 +418,7 @@ fn list(socket: &Path, kind: Kind, selector: &Selector) -> Result<Listing, u8> {
         Timeouts::INTERACTIVE,
     ) {
         Ok(resp) if resp.status == Status::Ok => match decode_list(&resp.body) {
-            Ok(entries) => Ok(Listing::Found(entries)),
+            Ok(listing) => Ok(Listing::Found(listing)),
             Err(e) => {
                 eprintln!("serafd: {}", ClientError::Protocol(e));
                 Err(EXIT_ERROR)
@@ -341,6 +466,7 @@ fn set(args: &VarSetArgs) -> Result<u8, u8> {
     }
     let name = parse_name(&args.name)?;
     let target = args.scope.selector();
+    let lifecycle = lifecycle_change(args)?;
     let choice = if args.secured {
         SecuredChoice::Secured
     } else if args.plain {
@@ -358,10 +484,17 @@ fn set(args: &VarSetArgs) -> Result<u8, u8> {
     let words = describe(&target);
     let mut notes: Vec<String> = Vec::new();
     let existing = match list(socket, Kind::VarSet, &target)? {
-        Listing::Found(entries) => entries
-            .iter()
-            .find(|e| lives_at(e, &target) && e.name == name)
-            .map(|e| (e.version, e.secured)),
+        Listing::Found(listing) => {
+            let found = listing
+                .entries
+                .iter()
+                .find(|e| lives_at(e, &target) && e.name == name);
+            // A past date is refused now, before the value is typed; the daemon checks it again.
+            let stored = found.and_then(|e| e.lifecycle).and_then(|lc| lc.expires_at);
+            precheck_expiry(lifecycle.expiry, stored, listing.now, "--expires never")
+                .map_err(|why| fail(&why))?;
+            found.map(|e| (e.version, e.secured))
+        }
         Listing::Missing(why) => {
             if !args.create {
                 // The daemon's words already say what to do next.
@@ -393,12 +526,55 @@ fn set(args: &VarSetArgs) -> Result<u8, u8> {
         name,
         secured: choice,
         create: args.create,
+        lifecycle,
         value,
     };
     Ok(conclude(
         Kind::VarSet,
         call_with(socket, &request, Timeouts::INTERACTIVE),
     ))
+}
+
+/// The lifecycle that the flags of `var set` ask for.
+fn lifecycle_change(args: &VarSetArgs) -> Result<LifecycleChange, u8> {
+    let reminders = expiry::reminders_from_args(&args.remind).map_err(|why| usage(&why))?;
+    Ok(LifecycleChange {
+        enabled: args.disabled.then_some(false),
+        expiry: args
+            .expires
+            .map_or(ExpirySpec::Keep, expiry::ExpiryArg::spec),
+        reminders,
+    })
+}
+
+/// Reports a usage error (a fixed text, never an argument) and returns the exit code.
+fn usage(message: &str) -> u8 {
+    eprintln!("serafd: {message}");
+    EXIT_USAGE
+}
+
+/// Refuses a new expiry that is not in the future, or too far ahead, by the daemon's time
+/// `now`. An expiry that is already stored is kept as it is, even if it has passed. The
+/// daemon makes the same check; this one runs before anything is typed.
+pub(crate) fn precheck_expiry(
+    spec: ExpirySpec,
+    stored: Option<i64>,
+    now: i64,
+    never: &str,
+) -> Result<(), String> {
+    let ExpirySpec::At(at) = spec else {
+        return Ok(());
+    };
+    if stored == Some(at) {
+        return Ok(());
+    }
+    if at <= now {
+        return Err(texts::expiry_in_past(at, now, never));
+    }
+    if at > now.saturating_add(MAX_EXPIRY_SECS) {
+        return Err(texts::expiry_too_far(never));
+    }
+    Ok(())
 }
 
 /// For `--create`: which of the repository and the environment will be created.
@@ -487,18 +663,78 @@ fn enter_value(name: &VariableName, allow_empty: bool) -> Result<Secret, u8> {
 #[must_use]
 pub fn run_ls(args: &VarLsArgs) -> u8 {
     let selector = args.scope.selector();
+    let filter = LsFilter::from_args(args);
     match list(&args.socket, Kind::VarList, &selector) {
-        Ok(Listing::Found(entries)) if entries.is_empty() => {
-            eprintln!("no variables: add one with `serafd var set`");
-            EXIT_OK
-        }
-        Ok(Listing::Found(entries)) => {
-            let _ = write!(io::stdout(), "{}", render_table(&entries));
-            EXIT_OK
-        }
+        Ok(Listing::Found(listing)) => show(&listing, filter),
         Ok(Listing::Missing(why)) => fail(&why),
         Err(code) => code,
     }
+}
+
+fn show(listing: &VarListing, filter: LsFilter) -> u8 {
+    // The expiry dates are not trusted while the access data fails its check: a filter on
+    // them would be a guess.
+    if filter != LsFilter::All && listing.entries.iter().any(|e| e.lifecycle.is_none()) {
+        return fail(texts::UNVERIFIED_FILTER);
+    }
+    let shown: Vec<VarEntry> = listing
+        .entries
+        .iter()
+        .filter(|e| filter.matches(e.lifecycle, listing.now))
+        .cloned()
+        .collect();
+    if shown.is_empty() {
+        eprintln!("{}", filter.nothing());
+        return EXIT_OK;
+    }
+    let _ = write!(io::stdout(), "{}", render_table(&shown, listing.now));
+    if shown.iter().any(|e| e.lifecycle.is_none()) {
+        eprintln!(
+            "note: the access data failed its integrity check, so the state of these variables is not shown: run `serafd access verify`"
+        );
+    }
+    EXIT_OK
+}
+
+/// `serafd var expire`.
+#[must_use]
+pub fn run_expire(args: &VarExpireArgs) -> u8 {
+    expire(args).unwrap_or_else(|code| code)
+}
+
+fn expire(args: &VarExpireArgs) -> Result<u8, u8> {
+    let name = parse_name(&args.name)?;
+    let reminders = expiry::reminders_from_args(&args.remind).map_err(|why| usage(&why))?;
+    let request = Request::VarExpire {
+        target: args.scope.selector(),
+        name,
+        change: LifecycleChange {
+            enabled: None,
+            expiry: args.expiry().spec(),
+            reminders,
+        },
+    };
+    Ok(conclude(
+        Kind::VarSet,
+        call_with(&args.socket, &request, Timeouts::INTERACTIVE),
+    ))
+}
+
+/// `serafd var enable` and `serafd var disable`.
+#[must_use]
+pub fn run_switch(args: &VarSwitchArgs, enable: bool) -> u8 {
+    let Ok(name) = parse_name(&args.name) else {
+        return EXIT_USAGE;
+    };
+    let request = Request::VarEnable {
+        target: args.scope.selector(),
+        name,
+        enable,
+    };
+    conclude(
+        Kind::VarSet,
+        call_with(&args.socket, &request, Timeouts::INTERACTIVE),
+    )
 }
 
 /// `serafd var rm`.
@@ -513,7 +749,7 @@ fn rm(args: &VarRmArgs) -> Result<u8, u8> {
     let socket = args.socket.as_path();
     let words = describe(&target);
     let entries = match list(socket, Kind::VarDelete, &target)? {
-        Listing::Found(entries) => entries,
+        Listing::Found(listing) => listing.entries,
         Listing::Missing(why) => return Err(fail(&why)),
     };
     let Some(entry) = entries
@@ -563,6 +799,10 @@ mod tests {
 
     use super::*;
 
+    /// The daemon's time in these tests: 2026-12-18 10:30 UTC.
+    const NOW: i64 = 1_797_589_800;
+    const DAY: i64 = 86_400;
+
     fn n(s: &str) -> VariableName {
         VariableName::new(s).unwrap()
     }
@@ -575,6 +815,10 @@ mod tests {
             secured,
             version: 3,
             updated_at: 951_782_400,
+            lifecycle: Some(VarLifecycle {
+                enabled: true,
+                expires_at: None,
+            }),
         }
     }
 
@@ -704,11 +948,11 @@ mod tests {
             entry(Some("myapp"), None, "API_KEY", true),
             entry(Some("myapp"), Some("production"), "DB_PASSWORD", true),
         ];
-        let table = render_table(&entries);
+        let table = render_table(&entries, NOW);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 4);
         assert!(lines[0].starts_with("SCOPE"));
-        assert!(lines[0].ends_with("UPDATED (UTC)"));
+        assert!(lines[0].ends_with("STATE    EXPIRES (UTC)"), "{}", lines[0]);
         assert_eq!(
             lines[1].split_whitespace().collect::<Vec<_>>(),
             [
@@ -719,7 +963,9 @@ mod tests {
                 "no",
                 "3",
                 "2000-02-29",
-                "00:00"
+                "00:00",
+                "enabled",
+                "-"
             ]
         );
         assert_eq!(
@@ -732,7 +978,9 @@ mod tests {
                 "yes",
                 "3",
                 "2000-02-29",
-                "00:00"
+                "00:00",
+                "enabled",
+                "-"
             ]
         );
         // The columns line up: the NAME column starts at the same offset on every row.
@@ -776,6 +1024,166 @@ mod tests {
         assert!(parse_name(OsStr::new("DB_PASSWORD")).is_ok());
         for bad in ["", "1X", "a b", "hunter2 is my password"] {
             assert_eq!(parse_name(&OsString::from(bad)), Err(EXIT_USAGE));
+        }
+    }
+
+    #[allow(clippy::unnecessary_wraps)] // the listing field is an `Option`
+    fn lc(enabled: bool, expires_at: Option<i64>) -> Option<VarLifecycle> {
+        Some(VarLifecycle {
+            enabled,
+            expires_at,
+        })
+    }
+
+    #[test]
+    fn the_state_follows_the_switch_and_the_expiry() {
+        let at = |secs: i64| NOW + secs;
+        assert_eq!(life_state(None, NOW), LifeState::Unverified);
+        assert_eq!(life_state(lc(true, None), NOW), LifeState::Enabled);
+        // At the expiry second itself it is expired; one second before, it is not.
+        assert_eq!(life_state(lc(true, Some(NOW)), NOW), LifeState::Expired);
+        assert_eq!(
+            life_state(lc(true, Some(at(1))), NOW),
+            LifeState::Expiring { days: 1, at: at(1) }
+        );
+        // Days are rounded up: 30 days and one second is 31, exactly 30 days is 30.
+        for (secs, days) in [(DAY, 1), (DAY + 1, 2), (30 * DAY, 30), (30 * DAY + 1, 31)] {
+            assert!(matches!(
+                life_state(lc(true, Some(at(secs))), NOW),
+                LifeState::Expiring { days: d, .. } if d == days
+            ));
+        }
+        // Disabled wins over expired, and says both.
+        assert_eq!(
+            life_state(lc(false, None), NOW),
+            LifeState::Disabled { expired: false }
+        );
+        assert_eq!(
+            life_state(lc(false, Some(at(-1))), NOW),
+            LifeState::Disabled { expired: true }
+        );
+        assert_eq!(
+            life_state(lc(false, Some(at(DAY))), NOW),
+            LifeState::Disabled { expired: false }
+        );
+    }
+
+    #[test]
+    fn the_state_column_says_it_in_words() {
+        let text = |l| life_state(l, NOW).text();
+        assert_eq!(text(None), "(unverified)");
+        assert_eq!(text(lc(true, None)), "enabled");
+        assert_eq!(text(lc(true, Some(NOW + 3600))), "expires in 1 day");
+        assert_eq!(text(lc(true, Some(NOW + 12 * DAY))), "expires in 12 days");
+        assert_eq!(text(lc(true, Some(NOW - 1))), "expired");
+        assert_eq!(text(lc(false, None)), "disabled");
+        assert_eq!(text(lc(false, Some(NOW - 1))), "disabled, expired");
+    }
+
+    #[test]
+    fn the_table_shows_state_and_expiry() {
+        let mut rows = vec![
+            entry(None, None, "OFF", false),
+            entry(None, None, "SOON", false),
+            entry(None, None, "GONE", false),
+            entry(None, None, "UNKNOWN", false),
+        ];
+        rows[0].lifecycle = lc(false, None);
+        rows[1].lifecycle = lc(true, Some(NOW + 12 * DAY));
+        rows[2].lifecycle = lc(true, Some(NOW - DAY));
+        rows[3].lifecycle = None;
+        let table = render_table(&rows, NOW);
+        let lines: Vec<Vec<&str>> = table
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        // The UPDATED column is a date and a time, so the STATE column starts at the ninth word.
+        assert_eq!(&lines[1][8..], ["disabled", "-"]);
+        assert_eq!(
+            &lines[2][8..],
+            ["expires", "in", "12", "days", "2026-12-30", "10:30"]
+        );
+        assert_eq!(&lines[3][8..9], ["expired"]);
+        assert_eq!(&lines[4][8..], ["(unverified)", "-"]);
+    }
+
+    #[test]
+    fn each_filter_picks_its_variables() {
+        let day = |d: i64| lc(true, Some(NOW + d * DAY));
+        let cases = [
+            ("never expires", lc(true, None)),
+            ("soon", day(5)),
+            ("at the edge", day(30)),
+            ("past the edge", lc(true, Some(NOW + 30 * DAY + 1))),
+            ("expired", lc(true, Some(NOW - 1))),
+            ("expires now", lc(true, Some(NOW))),
+            ("disabled", lc(false, None)),
+            ("disabled, expiring", lc(false, Some(NOW + DAY))),
+            ("disabled, expired", lc(false, Some(NOW - DAY))),
+        ];
+        let picked = |filter: LsFilter| -> Vec<&str> {
+            cases
+                .iter()
+                .filter(|(_, l)| filter.matches(*l, NOW))
+                .map(|(what, _)| *what)
+                .collect()
+        };
+        assert_eq!(picked(LsFilter::All).len(), cases.len());
+        // Expiring: enabled, not expired, within the window (the edge is in).
+        assert_eq!(picked(LsFilter::Expiring(30)), ["soon", "at the edge"]);
+        assert_eq!(picked(LsFilter::Expiring(7)), ["soon"]);
+        assert_eq!(
+            picked(LsFilter::Expiring(31)),
+            ["soon", "at the edge", "past the edge"]
+        );
+        assert_eq!(
+            picked(LsFilter::Disabled),
+            ["disabled", "disabled, expiring", "disabled, expired"]
+        );
+        assert_eq!(
+            picked(LsFilter::Expired),
+            ["expired", "expires now", "disabled, expired"]
+        );
+        // A lifecycle that is not trusted matches nothing.
+        for f in [
+            LsFilter::Expiring(30),
+            LsFilter::Disabled,
+            LsFilter::Expired,
+        ] {
+            assert!(!f.matches(None, NOW));
+        }
+    }
+
+    #[test]
+    fn a_new_expiry_is_checked_against_the_daemons_time() {
+        let at = ExpirySpec::At;
+        let check = |spec, stored| precheck_expiry(spec, stored, NOW, "--expires never");
+        assert!(check(at(NOW + 1), None).is_ok());
+        assert!(check(ExpirySpec::Keep, Some(NOW - DAY)).is_ok());
+        assert!(check(ExpirySpec::Never, None).is_ok());
+        assert!(check(ExpirySpec::Days(90), None).is_ok());
+        let past = check(at(NOW - DAY), None).unwrap_err();
+        assert!(past.contains("must be in the future"), "{past}");
+        assert!(past.contains("(now: 2026-12-18 10:30 UTC)"), "{past}");
+        assert!(past.contains("--expires never"), "{past}");
+        assert!(check(at(NOW), None).is_err());
+        // An unchanged expiry is kept, even in the past.
+        assert!(check(at(NOW - DAY), Some(NOW - DAY)).is_ok());
+        assert!(check(at(NOW - DAY), Some(NOW - 2 * DAY)).is_err());
+        let far = check(at(NOW + MAX_EXPIRY_SECS + 1), None).unwrap_err();
+        assert!(far.contains("within 10 years"), "{far}");
+        assert!(check(at(NOW + MAX_EXPIRY_SECS), None).is_ok());
+    }
+
+    #[test]
+    fn empty_results_name_the_next_step() {
+        for f in [
+            LsFilter::All,
+            LsFilter::Expiring(30),
+            LsFilter::Disabled,
+            LsFilter::Expired,
+        ] {
+            assert!(f.nothing().contains("`serafd var "), "{}", f.nothing());
         }
     }
 }

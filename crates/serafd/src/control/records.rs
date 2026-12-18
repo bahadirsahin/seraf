@@ -14,7 +14,9 @@
 //! | status | access state, generation (u64), last change (`i64`, zero without one), CA state, `lp8(pin or reason)`, `not_after`, listening, reason |
 //! | CA | `lp8(pin)`, `not_after` |
 //!
-//! The status body ends with the list of every CA (see [`crate::control::cas`]).
+//! The status body ends with the list of every CA (see [`crate::control::cas`]) and then the
+//! variable counts (ADR 0024): a flag (0 unknown, 1 known) and, with it, three `u32`: the
+//! variables expiring within 30 days, the expired ones and the disabled ones.
 //! | token | `lp8(token text)`, `expires_at`, `lp8(pin)`, `lp8(first server name)` |
 //! | rule change | change (0 added, 1 updated, 2 unchanged), warned (0 or 1) |
 //! | generation | u64 |
@@ -431,6 +433,31 @@ pub enum Listener {
     Closed(ListenerReason),
 }
 
+/// How many variables are expiring soon, expired or disabled (ADR 0024).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VarCounts {
+    /// Enabled variables that expire within [`crate::cli::DEFAULT_WITHIN_DAYS`] days.
+    pub expiring: u32,
+    /// Variables whose expiry has passed.
+    pub expired: u32,
+    /// Variables that are switched off.
+    pub disabled: u32,
+}
+
+impl VarCounts {
+    /// `variables: 3 expiring within 30 days, 1 expired, 1 disabled`.
+    #[must_use]
+    pub fn line(self) -> String {
+        format!(
+            "variables: {} expiring within {} days, {} expired, {} disabled",
+            self.expiring,
+            crate::cli::DEFAULT_WITHIN_DAYS,
+            self.expired,
+            self.disabled
+        )
+    }
+}
+
 /// What `status` reports besides the seal state and the recovery key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusInfo {
@@ -443,6 +470,9 @@ pub struct StatusInfo {
     /// Every stored CA with its state, read without decrypting anything (ADR 0023). Empty
     /// while sealed.
     pub cas: Vec<CaListEntry>,
+    /// The variables that are expiring, expired or disabled; `None` while the store is
+    /// sealed or the access data failed its check, when the lifecycle is not known.
+    pub variables: Option<VarCounts>,
 }
 
 /// The longest pin or reason text in a status body.
@@ -492,6 +522,15 @@ impl StatusInfo {
             out.truncate(mark);
             out.extend_from_slice(&0_u32.to_be_bytes());
         }
+        match self.variables {
+            None => out.push(0),
+            Some(v) => {
+                out.push(1);
+                for n in [v.expiring, v.expired, v.disabled] {
+                    out.extend_from_slice(&n.to_be_bytes());
+                }
+            }
+        }
         out
     }
 
@@ -540,12 +579,25 @@ impl StatusInfo {
             _ => return Err(ProtocolError::BadBody),
         };
         let cas = get_cas(&mut cursor)?;
+        let variables = match bad(cursor.u8())? {
+            0 => None,
+            1 => {
+                let mut count = || bad(cursor.array()).map(u32::from_be_bytes);
+                Some(VarCounts {
+                    expiring: count()?,
+                    expired: count()?,
+                    disabled: count()?,
+                })
+            }
+            _ => return Err(ProtocolError::BadBody),
+        };
         bad(cursor.finish())?;
         Ok(Self {
             access,
             ca,
             listener,
             cas,
+            variables,
         })
     }
 
@@ -591,6 +643,7 @@ impl StatusInfo {
                 .map(|c| c.line(now)),
         );
         lines.push(listener);
+        lines.extend(self.variables.map(VarCounts::line));
         lines
     }
 }
@@ -1402,6 +1455,7 @@ mod tests {
                         ca: ca.clone(),
                         listener,
                         cas: Vec::new(),
+                        variables: None,
                     });
                 }
             }
@@ -1424,6 +1478,7 @@ mod tests {
             ca: CaWire::Missing,
             listener: Listener::Listening,
             cas: Vec::new(),
+            variables: None,
         };
         let body = base.encode();
         // A generation while sealed.
@@ -1435,8 +1490,9 @@ mod tests {
         sealed_change[16] = 1;
         assert!(StatusInfo::decode(&sealed_change).is_err());
         // An unknown access state, an unknown CA state, a reason while listening.
-        // The CA list (a u32 count) ends the body, so the reason is the fifth byte from the end.
-        for (at, value) in [(0, 9), (17, 9), (body.len() - 5, 1)] {
+        // The CA list (a u32 count) and the variables flag end the body, so the reason is the
+        // sixth byte from the end.
+        for (at, value) in [(0, 9), (17, 9), (body.len() - 6, 1)] {
             let mut broken = body.clone();
             broken[at] = value;
             assert!(StatusInfo::decode(&broken).is_err(), "byte {at}");
@@ -1449,6 +1505,63 @@ mod tests {
             StatusInfo::decode(&body[..body.len() - 1]).is_err(),
             "truncated"
         );
+    }
+
+    #[test]
+    fn the_variable_counts_roundtrip_and_print_the_status_line() {
+        let base = StatusInfo {
+            access: AccessWire::Empty,
+            ca: CaWire::Missing,
+            listener: Listener::Listening,
+            cas: Vec::new(),
+            variables: None,
+        };
+        for counts in [
+            VarCounts::default(),
+            VarCounts {
+                expiring: 3,
+                expired: 1,
+                disabled: 1,
+            },
+            VarCounts {
+                expiring: u32::MAX,
+                expired: u32::MAX,
+                disabled: u32::MAX,
+            },
+        ] {
+            let info = StatusInfo {
+                variables: Some(counts),
+                ..base.clone()
+            };
+            assert_eq!(StatusInfo::decode(&info.encode()).unwrap(), info);
+        }
+        // The last line, as the design words it; nothing for an unknown lifecycle.
+        let info = StatusInfo {
+            variables: Some(VarCounts {
+                expiring: 3,
+                expired: 1,
+                disabled: 1,
+            }),
+            ..base.clone()
+        };
+        assert_eq!(
+            info.lines(0).last().unwrap(),
+            "variables: 3 expiring within 30 days, 1 expired, 1 disabled"
+        );
+        assert!(base.lines(0).iter().all(|l| !l.starts_with("variables:")));
+        // The flag is 0 or 1, the counts are all or nothing, and nothing follows them.
+        let known = info.encode();
+        let mut broken = known.clone();
+        let flag = broken.len() - 13;
+        broken[flag] = 2;
+        assert!(StatusInfo::decode(&broken).is_err());
+        assert!(StatusInfo::decode(&known[..known.len() - 1]).is_err());
+        let mut trailing = known.clone();
+        trailing.push(0);
+        assert!(StatusInfo::decode(&trailing).is_err());
+        let mut unknown_with_counts = base.encode();
+        unknown_with_counts.extend_from_slice(&[0; 12]);
+        assert!(StatusInfo::decode(&unknown_with_counts).is_err());
     }
 
     #[test]
@@ -1468,6 +1581,7 @@ mod tests {
             ca: CaWire::Missing,
             listener: Listener::Closed(ListenerReason::AccessFailed),
             cas: Vec::new(),
+            variables: None,
         }
         .lines(0);
         assert!(lines[0].contains("`serafd access verify`"), "{lines:?}");
@@ -1484,6 +1598,7 @@ mod tests {
             },
             listener: Listener::Listening,
             cas: Vec::new(),
+            variables: None,
         }
         .lines(0);
         assert_eq!(ready[0], "access: verified, generation 2");
@@ -1495,6 +1610,7 @@ mod tests {
             ca: CaWire::Missing,
             listener: Listener::Listening,
             cas: Vec::new(),
+            variables: None,
         }
         .lines(0);
         assert_eq!(
@@ -1519,6 +1635,7 @@ mod tests {
             ca: CaWire::Damaged(why),
             listener: Listener::Closed(ListenerReason::CaDamaged),
             cas: Vec::new(),
+            variables: None,
         };
         let CaWire::Damaged(text) = StatusInfo::decode(&info.encode()).unwrap().ca else {
             panic!("not damaged")
