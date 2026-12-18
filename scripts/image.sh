@@ -33,7 +33,26 @@ fi
 sde="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
 created="$(date -u -r "$sde" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$sde" +%Y-%m-%dT%H:%M:%SZ)"
 
+# The cargo target cache is shared by every checkout, so each RUN that mounts it (or runs cargo
+# build) must first set the sources' mtimes to now (docker/Dockerfile explains why).
+check_fresh_sources() {
+    local bad
+    bad="$(awk -v touch='find . -path ./target -prune -o -type f -exec touch -c {} +;' '
+        /^[[:space:]]*#/ { next }
+        { line = $0; sub(/\\$/, "", line); ins = ins " " line }
+        !/\\$/ {
+            if (index(ins, "id=serafd-target-") || match(ins, /cargo[^;]* b(uild)?[[:space:]]/)) {
+                t = index(ins, touch); c = match(ins, /cargo[[:space:]]/)
+                if (t == 0 || (c && c < t)) print NR
+            }
+            ins = ""
+        }
+    ' docker/Dockerfile | tr '\n' ' ')"
+    [ -z "$bad" ] || fail "docker/Dockerfile: the step(s) ending on line(s) ${bad% } must first touch the sources (see the comment above the build step)"
+}
+
 build() {
+    check_fresh_sources
     if ! docker buildx inspect "$BUILDER" >/dev/null 2>&1; then
         docker buildx create --name "$BUILDER" --driver docker-container \
             --driver-opt "image=$BUILDKIT_IMAGE" --bootstrap >/dev/null
@@ -105,6 +124,7 @@ release() {
     local out="target/release/$arch"
     image="serafd:release-$arch"
     tarball="$out/serafd-image.oci.tar"
+    check_fresh_sources
     rm -rf "$out"
     mkdir -p "$out/bin"
     # A fresh builder per run: no cargo or layer cache from earlier builds.

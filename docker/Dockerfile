@@ -44,12 +44,20 @@ RUN --mount=type=cache,id=serafd-cargo-registry,target=/usr/local/cargo/registry
 # embedded in the binary, so nothing else is copied; the UI stays closed unless `serve --ui`.
 # target/ is a per-arch cache mount (empty on CI and release builders),
 # so the results are copied out into /out/rootfs: the files the image gets, with final owners/modes.
+# The cache is shared by every local checkout and worktree, and cargo trusts a crate when its
+# outputs are newer than its sources. COPY keeps the host's mtimes, so an older checkout would
+# reuse crates compiled from another tree. Each compile step therefore first sets every context
+# file's mtime (target/ excluded) to now, in the same RUN (a cached touch layer would be stale).
+# Binaries don't carry source mtimes, so the image and release bytes are unchanged. The cost: each
+# compile step rebuilds all workspace crates. It relies on the builder's clock moving forward.
+# scripts/image.sh checks this rule.
 ARG SOURCE_DATE_EPOCH
 ARG TARGETARCH
 RUN --network=none \
     --mount=type=cache,id=serafd-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=serafd-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=serafd-target-${TARGETARCH},target=/src/target,sharing=locked \
+    find . -path ./target -prune -o -type f -exec touch -c {} +; \
     CARGO_NET_OFFLINE=true cargo auditable build --release --frozen --package serafd --features ui; \
     install -d -m 0755 /out/rootfs; \
     install -m 0555 target/release/serafd /out/rootfs/serafd; \
@@ -115,6 +123,7 @@ RUN --network=none \
     --mount=type=cache,id=serafd-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=serafd-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=serafd-target-${TARGETARCH},target=/src/target,sharing=locked \
+    find . -path ./target -prune -o -type f -exec touch -c {} +; \
     CARGO_NET_OFFLINE=true cargo auditable build --release --frozen --package seraf; \
     install -d -m 0755 /out/cli; \
     install -m 0555 target/release/seraf /out/cli/seraf
