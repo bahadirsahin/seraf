@@ -1,6 +1,6 @@
 # 20. Admin UI and operator authentication
 
-- Status: Accepted (amends ADR 0007); amended by [ADR 0022](0022-master-key-rotation-backup-and-restore.md)
+- Status: Accepted (amends ADR 0007); amended by [ADR 0022](0022-master-key-rotation-backup-and-restore.md) and [ADR 0025](0025-merge-editor-and-viewer-into-one-user-role.md) (role table superseded)
 - Date: 2026-12-16
 
 ## Context
@@ -226,6 +226,8 @@ A Unix socket gives no client address. Failed sign-ins are counted per submitted
 
 ### Roles
 
+> **Superseded by [ADR 0025](0025-merge-editor-and-viewer-into-one-user-role.md).** The roles are now `user` (the former viewer) and `admin`. The table below is kept for history.
+
 | Permission | viewer | editor | admin |
 |---|---|---|---|
 | Variable names, metadata and plain values | yes | yes | yes |
@@ -343,3 +345,10 @@ Every POST, successful or denied, and every sign-in attempt is audited. Page loa
 ### Amendment (2026-12-17, actor on access changes)
 
 - **Actor.** Access changes made from the UI carry the signed-in user as the actor, not `container`: the store has `_as(actor, ...)` variants of every access write (`create_identity_as`, `revoke_identity_as`, `delete_identity_as`, `delete_identity_if_as`, `add_rule_as`, `remove_rule_as`, `set_environment_protected_as`, `put_enrollment_token_as`, `put_enrollment_token_for_as`, `accept_access_as`, `reset_access_as`). The actor goes into the store's own audit entry, written in the same transaction, so one change is one row. The old names remain as the container's calls until the M6 API cleanup. The UI switches to the `_as` variants in a follow-up; until then the entries described in the Runners page amendment keep the actor `container`.
+
+### Amendment (2026-12-18, ADR 0025)
+
+- **Roles.** `viewer` and `editor` are merged into the read-only `user`. `user add` and `user set-role` take `admin|user`.
+- **Errors.** The missing-permission text changes to the texts of ADR 0025.
+- **Upgrade.** Migration 0005 and the first unseal convert every editor and viewer, raise their epochs and write one `user.role.merge` entry each.
+- **Consequences.** A stolen `user` cookie can no longer change variables.

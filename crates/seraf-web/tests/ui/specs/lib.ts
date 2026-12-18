@@ -5,7 +5,7 @@ import type { Page } from '@playwright/test';
 export const CONTROL = 'http://127.0.0.1:18091';
 export const CREDS_FILE = '/tmp/ui-creds.json';
 
-export type Role = 'admin' | 'editor' | 'viewer';
+export type Role = 'admin' | 'user';
 export interface Cred {
   username: string;
   password: string;
@@ -87,7 +87,7 @@ export async function signIn(page: Page, who: Cred): Promise<void> {
 }
 
 /** A new user at the first sign-in (a fixed name when it shows on screen): signed in with the temporary password at the password step. */
-export async function startSetup(page: Page, role: Role = 'viewer', fixedName?: string): Promise<string> {
+export async function startSetup(page: Page, role: Role = 'user', fixedName?: string): Promise<string> {
   const name = fixedName ?? randomName('new');
   const temp = await control(`/user?name=${name}&role=${role}`);
   await tick();

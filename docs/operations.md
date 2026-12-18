@@ -438,7 +438,7 @@ Every change to the access data (for example `identity.create`, `token.create`, 
 ```sh
 docker exec serafd /serafd user add alice --role admin       # prints the temporary password
 docker exec serafd /serafd user list
-docker exec serafd /serafd user set-role alice editor
+docker exec serafd /serafd user set-role alice user
 docker exec serafd /serafd user disable alice
 docker exec serafd /serafd user enable alice
 docker exec serafd /serafd user reset alice                  # a lost password or authenticator
@@ -447,13 +447,15 @@ docker exec serafd /serafd user remove alice
 
 | Command | What it does |
 |---|---|
-| `user add NAME --role admin\|editor\|viewer [--expires DURATION]` | Creates the account in the state `pending_setup` and shows its temporary password once. Names are a lowercase letter, then lowercase letters, digits, `.`, `_` or `-`, 32 characters at most |
+| `user add NAME --role admin\|user [--expires DURATION]` | Creates the account in the state `pending_setup` and shows its temporary password once. Names are a lowercase letter, then lowercase letters, digits, `.`, `_` or `-`, 32 characters at most |
 | `user reset NAME [--expires DURATION]` | Issues a new temporary password and deletes the password, the authenticator and the recovery codes. It covers a lost password and a lost authenticator |
-| `user set-role NAME ROLE` | Changes the role |
+| `user set-role NAME ROLE` | Changes the role to `admin` or `user` |
 | `user disable NAME`, `user enable NAME` | Blocks or allows sign-in |
 | `user remove NAME` | Deletes the account; alias `rm` |
 | `user list` | NAME, ROLE, STATE, DISABLED, LAST SIGN-IN and TEMP EXPIRES (UTC); alias `ls` |
 
+- **Roles.** `admin` changes variables, manages runners and reads the audit log. `user` is read-only: it sees variable names, metadata and plain values, and its own account page. Secured values are never shown to anyone. `--role editor` and `--role viewer` are refused with a message that names `user` and `admin` (ADR 0025).
+- **Upgrading from a version with `editor` and `viewer`.** Take a backup first (section 9). The new version merges both roles into `user` in two steps: starting `serve` migrates the database, and the first `unseal` (or `recover` of a sealed store) converts each account, ends its sessions and writes one `user.role.merge` entry per account (actor `container`). The answer of `unseal` names the former editors, who can no longer change variables; promote the ones that must with `serafd user set-role NAME admin`. An account that could not be converted says so and cannot sign in until `serafd user reset NAME`. If no enabled admin is left, the answer warns. Restoring an older backup converts its accounts again at the next unseal.
 - **Through the daemon only.** The commands talk to the running `serafd serve` over its control socket and never open the database, because the daemon holds it and keeps the UI's sessions in memory. They do not unseal: a sealed or uninitialized store gives exit 4 and says to unseal (or init) first, then to run the command again. Work with a build that has the `ui` feature; one that has not exits 2 and names the feature. `serve` does not need `--ui` for these commands.
 - **The temporary password** is 24 characters in six groups of four. It goes to standard output, alone on its line; everything else, including the advice below, goes to standard error. It is never logged or audited and cannot be shown again: if it is lost or expires, run `user reset`. `--expires` takes `5m` to `24h` (`Ns`, `Nm` or `Nh`) and defaults to 24 hours. Capture it without a terminal log, for example `PASSWORD="$(docker exec serafd /serafd user add alice --role admin)"`, and give it to the person over a separate, secure channel.
 - **Handing over.** The person opens the UI with `seraf ui --host <tunnel account>@<host>` and signs in with the name and the temporary password. It works once: the first sign-in sets a new password, an authenticator and ten recovery codes. An account whose setup was abandoned needs `user reset`.

@@ -35,8 +35,8 @@
 //! - Opcodes 26 to 31 (operator accounts, ADR 0020): `USER_ADD` (`lp8(name)`, role,
 //!   expiry in seconds as u32), `USER_LIST` (no payload), `USER_RESET` (`lp8(name)`, expiry
 //!   as u32), `USER_SET_ROLE` (`lp8(name)`, role), `USER_DISABLE` (`lp8(name)`, flag: 1
-//!   disable, 0 enable) and `USER_REMOVE` (`lp8(name)`). The role is a u8: 0 viewer,
-//!   1 editor, 2 admin. The answers of `USER_ADD` and `USER_RESET` carry the temporary
+//!   disable, 0 enable) and `USER_REMOVE` (`lp8(name)`). The role is a u8: 0 user,
+//!   2 admin; 1 was the editor and is refused as malformed, never reused (ADR 0025). The answers of `USER_ADD` and `USER_RESET` carry the temporary
 //!   password in the body, and `USER_LIST` the accounts; see [`crate::control::users`].
 //!
 //! Version 5 and older are no longer accepted: client and daemon are always the same binary.
@@ -1289,11 +1289,11 @@ fn write_access_request(w: &mut impl Write, req: &Request) -> Result<(), Protoco
     Ok(())
 }
 
-/// The wire code of a role: 0 viewer, 1 editor, 2 admin.
+/// The wire code of a role: 0 user, 2 admin. Code 1 was the editor (ADR 0025) and is never
+/// reused.
 pub(super) const fn role_code(role: Role) -> u8 {
     match role {
-        Role::Viewer => 0,
-        Role::Editor => 1,
+        Role::User => 0,
         Role::Admin => 2,
     }
 }
@@ -1301,8 +1301,7 @@ pub(super) const fn role_code(role: Role) -> u8 {
 /// The role of a wire code; `None` for one that does not exist.
 pub(super) const fn role_from_code(code: u8) -> Option<Role> {
     Some(match code {
-        0 => Role::Viewer,
-        1 => Role::Editor,
+        0 => Role::User,
         2 => Role::Admin,
         _ => return None,
     })
@@ -3544,6 +3543,20 @@ mod tests {
     }
 
     #[test]
+    fn role_codes_are_0_user_and_2_admin_and_1_is_never_reused() {
+        assert_eq!(role_code(Role::User), 0);
+        assert_eq!(role_code(Role::Admin), 2);
+        assert_eq!(role_from_code(0), Some(Role::User));
+        assert_eq!(role_from_code(2), Some(Role::Admin));
+        for code in [1, 3, 4, 127, 255] {
+            assert_eq!(role_from_code(code), None, "code {code}");
+        }
+        for role in Role::ALL {
+            assert_eq!(role_from_code(role_code(role)), Some(role));
+        }
+    }
+
+    #[test]
     fn the_user_opcodes_are_26_to_31() {
         let ops: Vec<u8> = user_requests()
             .iter()
@@ -3586,7 +3599,24 @@ mod tests {
             .concat()
         };
         assert!(send(OP_USER_ADD, &add(b"alice", 2, &secs)).is_ok());
+        assert!(send(OP_USER_ADD, &add(b"alice", 0, &secs)).is_ok());
+        refused(
+            OP_USER_ADD,
+            &add(b"alice", 1, &secs),
+            "the retired editor code",
+        );
         refused(OP_USER_ADD, &add(b"alice", 3, &secs), "an unknown role");
+        refused(OP_USER_ADD, &add(b"alice", 255, &secs), "an unknown role");
+        let set_role = |role: u8| [&[5_u8][..], b"alice", &[role]].concat();
+        assert!(send(OP_USER_SET_ROLE, &set_role(0)).is_ok());
+        assert!(send(OP_USER_SET_ROLE, &set_role(2)).is_ok());
+        for code in [1, 3, 4, 255] {
+            refused(
+                OP_USER_SET_ROLE,
+                &set_role(code),
+                "a role code that is not 0 or 2",
+            );
+        }
         refused(OP_USER_ADD, &add(b"Alice", 2, &secs), "an upper-case name");
         refused(
             OP_USER_ADD,

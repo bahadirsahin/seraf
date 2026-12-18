@@ -11,6 +11,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Body;
@@ -39,6 +40,82 @@ const T0: i64 = 1_700_000_010;
 const HOST: &str = "localhost:8090";
 const PASSWORD: &str = "correct horse battery staple";
 
+/// A variable store that counts every call that touches data, reads included, then forwards
+/// it. `status()` is not counted: the sealed gate asks it on every request, before anything
+/// is authorized, and it returns no data.
+struct CountingVars {
+    inner: Arc<MemoryVariables>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl VariableStore for CountingVars {
+    fn status(&self) -> StoreStatus {
+        self.inner.status()
+    }
+
+    fn targets(&self) -> Result<Vec<RepositoryEntry>, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.targets()
+    }
+
+    fn list(
+        &self,
+        t: &TargetRef,
+    ) -> Result<Vec<crate::vars::VariableRow>, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.list(t)
+    }
+
+    fn set(
+        &self,
+        actor: &seraf_auth::audit::Actor,
+        t: &TargetRef,
+        name: &VariableName,
+        value: Option<&SecretValue>,
+        choice: SecuredChoice,
+    ) -> Result<crate::vars::SetResult, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.set(actor, t, name, value, choice)
+    }
+
+    fn delete(
+        &self,
+        actor: &seraf_auth::audit::Actor,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<bool, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete(actor, t, name)
+    }
+}
+
+/// The same for the runner store.
+struct CountingRunners {
+    inner: Arc<MemoryRunners>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl crate::runners::RunnerStore for CountingRunners {
+    fn list(&self) -> Result<Vec<RunnerRow>, RunnerStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.list()
+    }
+
+    fn issue_token(
+        &self,
+        who: &crate::runners::TokenFor,
+        ttl_secs: u32,
+    ) -> Result<crate::runners::IssuedToken, RunnerStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.issue_token(who, ttl_secs)
+    }
+
+    fn revoke(&self, name: &seraf_core::IdentityName) -> Result<(), RunnerStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.revoke(name)
+    }
+}
+
 struct Env {
     app: Router,
     auth: Arc<Authenticator>,
@@ -47,6 +124,8 @@ struct Env {
     runners: Arc<MemoryRunners>,
     clock: Arc<ManualClock>,
     sessions: Arc<MemorySessionStore>,
+    /// Every call the router made into the variable and runner stores.
+    store_calls: Arc<AtomicUsize>,
 }
 
 impl Env {
@@ -74,30 +153,32 @@ impl Env {
         );
         let vars = Arc::new(MemoryVariables::new());
         let runners = Arc::new(MemoryRunners::new());
-        let state = AppState {
-            auth: auth.clone(),
-            vars: vars.clone(),
-            runners: runners.clone(),
-            audit: audit.clone(),
-            audit_reader: audit.clone(),
-            clock: clock.clone(),
-        };
-        Self {
-            app: router(state).layer(axum::Extension(ConnectInfo(PeerInfo { uid: Some(uid) }))),
+        let mut env = Self {
+            app: Router::new(),
             auth,
             audit,
             vars,
             runners,
             clock,
             sessions,
-        }
+            store_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        env.app =
+            router(env.state()).layer(axum::Extension(ConnectInfo(PeerInfo { uid: Some(uid) })));
+        env
     }
 
     fn state(&self) -> AppState {
         AppState {
             auth: self.auth.clone(),
-            vars: self.vars.clone(),
-            runners: self.runners.clone(),
+            vars: Arc::new(CountingVars {
+                inner: self.vars.clone(),
+                calls: self.store_calls.clone(),
+            }),
+            runners: Arc::new(CountingRunners {
+                inner: self.runners.clone(),
+                calls: self.store_calls.clone(),
+            }),
             audit: self.audit.clone(),
             audit_reader: self.audit.clone(),
             clock: self.clock.clone(),
@@ -395,7 +476,7 @@ const FORM_EXPIRED: &str =
 #[tokio::test]
 async fn first_login_flow_works_end_to_end() {
     let env = Env::new();
-    let mut c = start_setup(&env, "ada", Role::Editor).await;
+    let mut c = start_setup(&env, "ada", Role::Admin).await;
     // The first cookie has exactly the ADR's attributes.
     let r = env
         .send(post(
@@ -457,10 +538,7 @@ async fn first_login_flow_works_end_to_end() {
 #[tokio::test]
 async fn session_cookie_has_exact_attributes() {
     let env = Env::new();
-    let (_, temp) = env
-        .auth
-        .add_user(&uname("cy"), Role::Viewer, 86_400)
-        .unwrap();
+    let (_, temp) = env.auth.add_user(&uname("cy"), Role::User, 86_400).unwrap();
     let r = env
         .send(post(
             "/login",
@@ -489,7 +567,7 @@ async fn qr_endpoint_only_in_the_totp_step() {
     let r = env.send(get("/setup/totp/qr.svg", None)).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     // Password step.
-    let mut c = start_setup(&env, "qa", Role::Viewer).await;
+    let mut c = start_setup(&env, "qa", Role::User).await;
     let r = c.get(&env, "/setup/totp/qr.svg").await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.target(), Some("/setup/password"));
@@ -506,7 +584,7 @@ async fn qr_endpoint_only_in_the_totp_step() {
     assert_eq!(r.header("cache-control"), Some("no-store"));
     assert!(r.body.contains("<svg"));
     // A full session does not get it.
-    let full = onboard(&env, "qb", Role::Viewer).await;
+    let full = onboard(&env, "qb", Role::User).await;
     let r = env
         .send(get("/setup/totp/qr.svg", full.cookie.as_deref()))
         .await;
@@ -518,7 +596,7 @@ async fn qr_endpoint_only_in_the_totp_step() {
 #[tokio::test]
 async fn failed_login_gives_one_generic_message() {
     let env = Env::new();
-    onboard(&env, "dee", Role::Viewer).await;
+    onboard(&env, "dee", Role::User).await;
     let mut seen = Vec::new();
     for (u, p) in [("dee", "wrong password here"), ("nobody", PASSWORD)] {
         let mut c = Client::anon();
@@ -570,7 +648,7 @@ async fn sixth_failure_is_rate_limited_without_a_cookie() {
 #[tokio::test]
 async fn expired_and_used_temporary_passwords_name_the_next_step() {
     let env = Env::new();
-    let (_, temp) = env.auth.add_user(&uname("tim"), Role::Viewer, 300).unwrap();
+    let (_, temp) = env.auth.add_user(&uname("tim"), Role::User, 300).unwrap();
     env.clock.advance(301);
     let mut c = Client::anon();
     let r = c
@@ -607,7 +685,7 @@ async fn expired_and_used_temporary_passwords_name_the_next_step() {
 #[tokio::test]
 async fn idle_and_absolute_expiry_show_their_messages() {
     let env = Env::new();
-    let mut c = onboard(&env, "ida", Role::Viewer).await;
+    let mut c = onboard(&env, "ida", Role::User).await;
     env.clock.advance(1801);
     let r = c.get(&env, "/variables").await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
@@ -619,7 +697,7 @@ async fn idle_and_absolute_expiry_show_their_messages() {
             .contains("Your session expired after 30 minutes without activity. Sign in again.")
     );
 
-    let mut c = onboard(&env, "abe", Role::Viewer).await;
+    let mut c = onboard(&env, "abe", Role::User).await;
     for _ in 0..17 {
         env.clock.advance(1700);
         let r = c.get(&env, "/variables").await;
@@ -639,7 +717,7 @@ async fn idle_and_absolute_expiry_show_their_messages() {
 #[tokio::test]
 async fn revoked_message_and_cookie_after_logout() {
     let env = Env::new();
-    let mut c = onboard(&env, "lou", Role::Viewer).await;
+    let mut c = onboard(&env, "lou", Role::User).await;
     let old = c.cookie.clone().unwrap();
     let r = c.post(&env, "/logout", &[]).await;
     assert_eq!(r.target(), Some("/login"));
@@ -658,7 +736,7 @@ async fn revoked_message_and_cookie_after_logout() {
 #[tokio::test]
 async fn a_session_of_another_peer_is_refused() {
     let env = Env::new();
-    let c = onboard(&env, "pat", Role::Viewer).await;
+    let c = onboard(&env, "pat", Role::User).await;
     let r = Resp::from(
         env.other_peer(2000)
             .oneshot(get("/variables", c.cookie.as_deref()))
@@ -675,8 +753,8 @@ async fn a_session_of_another_peer_is_refused() {
 #[tokio::test]
 async fn csrf_missing_wrong_or_foreign_is_form_expired() {
     let env = Env::new();
-    let mut a = onboard(&env, "ann", Role::Editor).await;
-    let b = onboard(&env, "bob", Role::Editor).await;
+    let mut a = onboard(&env, "ann", Role::Admin).await;
+    let b = onboard(&env, "bob", Role::Admin).await;
     let body = form(&[("key", "K1"), ("value", "v"), ("scope", "global")]);
     let cases = [
         None,
@@ -871,7 +949,7 @@ async fn json_bodies_and_big_bodies_are_refused() {
 #[tokio::test]
 async fn security_headers_are_on_every_response() {
     let env = Env::new();
-    let c = onboard(&env, "hal", Role::Viewer).await;
+    let c = onboard(&env, "hal", Role::User).await;
     let mut responses = vec![
         ("login", env.send(get("/login", None)).await),
         ("404", env.send(get("/nope", None)).await),
@@ -1098,14 +1176,13 @@ async fn every_route_for_every_role() {
     for actor in [
         Actor::None,
         Actor::Setup,
-        Actor::Role(Role::Viewer),
-        Actor::Role(Role::Editor),
+        Actor::Role(Role::User),
         Actor::Role(Role::Admin),
     ] {
         let env = Env::new();
         let mut c = match actor {
             Actor::None => Client::anon(),
-            Actor::Setup => start_setup(&env, "sam", Role::Viewer).await,
+            Actor::Setup => start_setup(&env, "sam", Role::User).await,
             Actor::Role(r) => onboard(&env, "rob", r).await,
         };
         // One page load for a token when nobody is signed in is not needed.
@@ -1177,51 +1254,70 @@ fn every_route_has_an_access_entry() {
     // The table agrees with the permission function.
     assert!(
         !allows(Role::Admin, Permission::VariablesRead)
-            || allows(Role::Viewer, Permission::VariablesRead)
+            || allows(Role::User, Permission::VariablesRead)
     );
 }
 
+/// Refusal texts of ADR 0025, written out, one per permission.
+const REFUSE_VARIABLES: &str =
+    "Only admins can change variables. Your role (user) is read-only. Ask an admin.";
+const REFUSE_AUDIT: &str = "Only admins can read the audit log. Ask an admin.";
+const REFUSE_RUNNERS: &str = "Only admins can see and manage runners. Ask an admin.";
+const REFUSE_OTHER: &str = "Only admins can do this. Ask an admin.";
+
 #[tokio::test]
-async fn viewer_gets_no_edit_controls() {
+async fn a_user_gets_no_write_controls_and_an_admin_gets_all_of_them() {
     let env = Env::new();
     put(&env, "PLAIN_ONE", "visible-value", false);
     put(&env, "SECRET_ONE", "hidden-value", true);
-    for (role, edit) in [
-        (Role::Viewer, false),
-        (Role::Editor, true),
-        (Role::Admin, true),
-    ] {
+    for (role, admin) in [(Role::User, false), (Role::Admin, true)] {
         let mut c = onboard(&env, &format!("u-{}", role.as_str()), role).await;
         let r = c.get(&env, "/variables").await;
         assert!(r.body.contains("PLAIN_ONE") && r.body.contains("visible-value"));
         assert!(r.body.contains("SECRET_ONE") && r.body.contains("Secured"));
+        assert!(!r.body.contains("hidden-value"));
         for ctl in [
             "Add variable",
             "/variables/edit",
             "/variables/delete",
             ">Edit<",
             ">Delete<",
+            "href=\"/runners\"",
+            "href=\"/audit\"",
         ] {
-            assert_eq!(r.body.contains(ctl), edit, "{role:?} {ctl}");
+            assert_eq!(r.body.contains(ctl), admin, "{role:?} {ctl}");
         }
-        // Navigation follows the role.
-        assert_eq!(r.body.contains("href=\"/audit\""), role == Role::Admin);
-        assert_eq!(r.body.contains("href=\"/runners\""), role == Role::Admin);
     }
 }
 
 #[tokio::test]
-async fn viewer_cannot_set_and_is_told_what_to_do() {
+async fn the_empty_list_says_what_a_user_can_do() {
     let env = Env::new();
-    let mut c = onboard(&env, "vic", Role::Viewer).await;
+    let mut user = onboard(&env, "emp-user", Role::User).await;
+    let r = user.get(&env, "/variables").await;
+    assert!(r.body.contains("No variables yet"));
+    assert!(r.body.contains("No variables in this scope yet."));
+    assert!(!r.body.contains("Variables you add appear here"));
+    let mut admin = onboard(&env, "emp-admin", Role::Admin).await;
+    let r = admin.get(&env, "/variables").await;
+    assert!(
+        r.body
+            .contains("Variables you add appear here and are served to runners.")
+    );
+    assert!(!r.body.contains("No variables in this scope yet."));
+}
+
+#[tokio::test]
+async fn a_user_is_refused_with_the_text_of_the_permission() {
+    let env = Env::new();
+    let mut c = onboard(&env, "vic", Role::User).await;
     let r = c
         .post(&env, "/variables/set", &[("key", "A"), ("value", "b")])
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    assert!(
-        r.body
-            .contains("Your role (viewer) cannot change variables. Ask an admin.")
-    );
+    assert!(r.body.contains(REFUSE_VARIABLES));
+    assert!(r.body.contains("Not allowed"));
+    assert!(r.body.contains("Back to Variables"));
     assert!(env.vars.log().is_empty());
     let denied = env
         .audit
@@ -1231,10 +1327,391 @@ async fn viewer_cannot_set_and_is_told_what_to_do() {
         .count();
     assert_eq!(denied, 1);
     let r = c.get(&env, "/audit").await;
-    assert!(
-        r.body
-            .contains("Your role (viewer) cannot read the audit log. Ask an admin.")
+    assert!(r.body.contains(REFUSE_AUDIT));
+}
+
+#[test]
+fn the_fallback_refusal_text_and_the_role_in_the_variables_text() {
+    use crate::pages::forbidden_text;
+    assert_eq!(
+        forbidden_text(Permission::VariablesRead, Role::User),
+        REFUSE_OTHER
     );
+    assert_eq!(
+        forbidden_text(Permission::VariablesWrite, Role::User),
+        REFUSE_VARIABLES
+    );
+    assert_eq!(
+        forbidden_text(Permission::AuditRead, Role::User),
+        REFUSE_AUDIT
+    );
+    for perm in [Permission::RunnersRead, Permission::RunnersWrite] {
+        assert_eq!(forbidden_text(perm, Role::User), REFUSE_RUNNERS);
+    }
+}
+
+/// How a route behaves for a signed-in user (full session), written out by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Allowed,
+    Refused,
+}
+
+/// Every route a full session can reach, with what a `user` and an `admin` see. Nothing here
+/// is derived from `allows`: a change to the permission table must change this table too.
+const ROLE_MATRIX: &[(&str, &str, Seen, Seen)] = &[
+    ("GET", "/", Seen::Allowed, Seen::Allowed),
+    ("GET", "/variables", Seen::Allowed, Seen::Allowed),
+    ("GET", "/variables/edit", Seen::Refused, Seen::Allowed),
+    ("POST", "/variables/set", Seen::Refused, Seen::Allowed),
+    ("GET", "/variables/delete", Seen::Refused, Seen::Allowed),
+    ("POST", "/variables/delete", Seen::Refused, Seen::Allowed),
+    ("GET", "/account", Seen::Allowed, Seen::Allowed),
+    ("POST", "/account/password", Seen::Allowed, Seen::Allowed),
+    (
+        "POST",
+        "/account/recovery-codes",
+        Seen::Allowed,
+        Seen::Allowed,
+    ),
+    ("POST", "/account/totp", Seen::Allowed, Seen::Allowed),
+    (
+        "POST",
+        "/account/sessions/revoke-others",
+        Seen::Allowed,
+        Seen::Allowed,
+    ),
+    ("GET", "/audit", Seen::Refused, Seen::Allowed),
+    ("GET", "/runners", Seen::Refused, Seen::Allowed),
+    ("GET", "/runners/tokens/new", Seen::Refused, Seen::Allowed),
+    ("POST", "/runners/tokens", Seen::Refused, Seen::Allowed),
+    ("GET", "/runners/revoke", Seen::Refused, Seen::Allowed),
+    ("POST", "/runners/revoke", Seen::Refused, Seen::Allowed),
+];
+
+#[test]
+fn the_role_matrix_lists_every_route_a_full_session_reaches() {
+    let mut from_table: Vec<(&str, &str)> = ACCESS
+        .iter()
+        .filter(|(_, _, a)| matches!(a, Access::FullSession | Access::Perm(_)))
+        .map(|(p, m, _)| (*p, *m))
+        .collect();
+    let mut written: Vec<(&str, &str)> = ROLE_MATRIX.iter().map(|(m, p, _, _)| (*p, *m)).collect();
+    from_table.sort_unstable();
+    written.sort_unstable();
+    assert_eq!(
+        written, from_table,
+        "a route was added or removed: update ROLE_MATRIX"
+    );
+}
+
+#[tokio::test]
+async fn every_route_for_both_roles_against_the_written_table() {
+    for (role, column) in [(Role::User, 0), (Role::Admin, 1)] {
+        let env = Env::new();
+        let mut c = onboard(&env, "mat", role).await;
+        for (method, path, user, admin) in ROLE_MATRIX {
+            let want = [*user, *admin][column];
+            let url = concrete(path);
+            let r = if *method == "GET" {
+                c.get(&env, &url).await
+            } else {
+                c.post(&env, &url, &[]).await
+            };
+            let refused = r.status == StatusCode::FORBIDDEN && r.body.contains("Ask an admin");
+            assert_eq!(
+                if refused {
+                    Seen::Refused
+                } else {
+                    Seen::Allowed
+                },
+                want,
+                "{method} {path} as {role:?}: {} {}",
+                r.status,
+                r.target().unwrap_or("")
+            );
+            // HEAD is answered like GET: refused exactly when GET is.
+            if *method == "GET" {
+                let mut req = get(&url, c.cookie.as_deref());
+                *req.method_mut() = Method::HEAD;
+                let h = env.send(req).await;
+                assert_eq!(
+                    h.status == StatusCode::FORBIDDEN,
+                    want == Seen::Refused,
+                    "HEAD {path} as {role:?}: {}",
+                    h.status
+                );
+            }
+        }
+    }
+}
+
+/// A request a `user` could forge by hand, with a realistic query or form body.
+const FORGED: &[(&str, &str, &str, &str)] = &[
+    // (method, path, query or form body, text the refusal must contain)
+    (
+        "GET",
+        "/variables/edit",
+        "scope=global&name=FOO",
+        REFUSE_VARIABLES,
+    ),
+    (
+        "GET",
+        "/variables/delete",
+        "scope=global&name=FOO",
+        REFUSE_VARIABLES,
+    ),
+    (
+        "POST",
+        "/variables/set",
+        "key=FOO&value=x&scope=global",
+        REFUSE_VARIABLES,
+    ),
+    (
+        "POST",
+        "/variables/delete",
+        "key=FOO&confirm=FOO&scope=global",
+        REFUSE_VARIABLES,
+    ),
+    ("GET", "/runners", "", REFUSE_RUNNERS),
+    ("GET", "/runners/tokens/new", "", REFUSE_RUNNERS),
+    (
+        "POST",
+        "/runners/tokens",
+        "name=r1&lifetime=900",
+        REFUSE_RUNNERS,
+    ),
+    ("GET", "/runners/revoke", "name=r1", REFUSE_RUNNERS),
+    ("POST", "/runners/revoke", "name=r1", REFUSE_RUNNERS),
+    ("GET", "/audit", "", REFUSE_AUDIT),
+];
+
+/// The routes a `user` is refused, from the access table: what the forged requests must cover.
+fn user_refused_routes() -> Vec<(&'static str, &'static str)> {
+    ACCESS
+        .iter()
+        .filter(|(_, _, a)| matches!(a, Access::Perm(p) if !allows(Role::User, *p)))
+        .map(|(p, m, _)| (*m, *p))
+        .collect()
+}
+
+fn forged_request(
+    method: &str,
+    path: &str,
+    data: &str,
+    cookie: &str,
+    csrf: Option<&str>,
+    htmx: bool,
+) -> Request<Body> {
+    let mut req = if method == "POST" {
+        let mut r = post(path, Some(cookie), csrf, data.to_owned());
+        r.headers_mut()
+            .insert("sec-fetch-site", "same-origin".parse().unwrap());
+        r
+    } else {
+        let uri = if data.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{path}?{data}")
+        };
+        let mut r = get(&uri, Some(cookie));
+        if htmx {
+            r.headers_mut()
+                .insert("hx-request", "true".parse().unwrap());
+        }
+        r
+    };
+    if method == "POST" && !htmx {
+        req.headers_mut().remove("hx-request");
+    }
+    req
+}
+
+#[test]
+fn the_forged_requests_cover_every_route_a_user_is_refused() {
+    let mut written: Vec<_> = FORGED.iter().map(|(m, p, _, _)| (*m, *p)).collect();
+    let mut generated = user_refused_routes();
+    written.sort_unstable();
+    generated.sort_unstable();
+    assert_eq!(
+        written, generated,
+        "a route a user cannot reach has no forged request (or the other way round)"
+    );
+}
+
+#[tokio::test]
+async fn a_user_who_forges_a_request_is_refused_audited_once_and_changes_nothing() {
+    let env = Env::new();
+    put(&env, "FOO", "keep", false);
+    let mut c = onboard(&env, "fry", Role::User).await;
+    // A page load for the CSRF token, before anything is counted.
+    c.get(&env, "/variables").await;
+    let cookie = c.cookie.clone().unwrap();
+    let csrf = c.csrf.clone().unwrap();
+    let seen_before = env.vars.log().len();
+    for (method, path, data, text) in FORGED {
+        // A POST must come with HX-Request to get past the guard; a GET is tried both ways.
+        let variants: &[bool] = if *method == "POST" {
+            &[true]
+        } else {
+            &[false, true]
+        };
+        for htmx in variants {
+            let records_before = env.audit.records().len();
+            let calls_before = env.store_calls.load(Ordering::SeqCst);
+            let req = forged_request(method, path, data, &cookie, Some(&csrf), *htmx);
+            let r = env.send(req).await;
+            let what = format!("{method} {path} htmx={htmx}");
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{what}");
+            assert!(r.body.contains(text), "{what}: {}", r.body);
+            if !htmx {
+                assert!(r.body.contains("Not allowed"), "{what}");
+            }
+            // No store call at all: not a read, not a write.
+            assert_eq!(
+                env.store_calls.load(Ordering::SeqCst),
+                calls_before,
+                "{what}"
+            );
+            assert_eq!(env.vars.log().len(), seen_before, "{what}");
+            assert!(env.runners.log().is_empty(), "{what}");
+            // Exactly one new audit record: the denial, by this user, with the fixed fields.
+            let new: Vec<_> = env
+                .audit
+                .records()
+                .into_iter()
+                .skip(records_before)
+                .collect();
+            assert_eq!(new.len(), 1, "{what}: {new:?}");
+            let rec = &new[0];
+            assert_eq!(rec.action, "ui.request.denied", "{what}");
+            assert_eq!(rec.actor.to_string(), "user:fry", "{what}");
+            assert_eq!(rec.outcome, AuditOutcome::Denied, "{what}");
+            let fields: Vec<&str> = rec.detail.split(' ').collect();
+            assert!(
+                fields.contains(&"reason=permission"),
+                "{what}: {}",
+                rec.detail
+            );
+            assert!(fields.contains(&"peer=1000"), "{what}: {}", rec.detail);
+            let session = fields
+                .iter()
+                .find_map(|f| f.strip_prefix("session="))
+                .unwrap();
+            assert!(
+                session.len() == 8 && session.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{what}: {}",
+                rec.detail
+            );
+        }
+    }
+    // No change record of any kind exists: only the sign-in ones and the denials.
+    for rec in env.audit.records() {
+        assert!(
+            !rec.action.starts_with("variable.")
+                && !rec.action.starts_with("repository.")
+                && !rec.action.starts_with("environment.")
+                && !rec.action.starts_with("identity.")
+                && !rec.action.starts_with("token.")
+                && !rec.action.starts_with("ui.runner."),
+            "{}",
+            rec.action
+        );
+    }
+    // The variable is as it was.
+    let mut admin = onboard(&env, "boss", Role::Admin).await;
+    assert!(admin.get(&env, "/variables").await.body.contains("keep"));
+}
+
+#[tokio::test]
+async fn forged_posts_without_a_valid_csrf_token_are_form_expired_for_a_user() {
+    let env = Env::new();
+    let mut c = onboard(&env, "gus", Role::User).await;
+    c.get(&env, "/variables").await;
+    let cookie = c.cookie.clone().unwrap();
+    for (method, path, data, _) in FORGED.iter().filter(|(m, ..)| *m == "POST") {
+        for csrf in [None, Some("not-the-token"), Some("")] {
+            let records_before = env.audit.records().len();
+            let calls_before = env.store_calls.load(Ordering::SeqCst);
+            let req = forged_request(method, path, data, &cookie, csrf, true);
+            let r = env.send(req).await;
+            let what = format!("{path} csrf={csrf:?}");
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{what}");
+            assert!(r.body.contains(FORM_EXPIRED), "{what}");
+            assert_eq!(
+                env.store_calls.load(Ordering::SeqCst),
+                calls_before,
+                "{what}"
+            );
+            assert!(
+                env.vars.log().is_empty() && env.runners.log().is_empty(),
+                "{what}"
+            );
+            let new: Vec<_> = env
+                .audit
+                .records()
+                .into_iter()
+                .skip(records_before)
+                .collect();
+            assert_eq!(new.len(), 1, "{what}: {new:?}");
+            assert_eq!(new[0].action, "ui.request.denied", "{what}");
+            assert_eq!(new[0].actor.to_string(), "user:gus", "{what}");
+            assert!(
+                new[0].detail.contains("reason=csrf"),
+                "{what}: {}",
+                new[0].detail
+            );
+        }
+    }
+}
+
+/// POST routes that are not a role's business: sign-in, sign-out, first-time setup and the
+/// account of whoever is signed in.
+fn own_business(path: &str) -> bool {
+    path == "/login"
+        || path == "/login/recovery"
+        || path == "/logout"
+        || path.starts_with("/setup/")
+        || path.starts_with("/account/")
+}
+
+#[test]
+fn every_write_route_needs_an_admin_permission_or_is_the_users_own() {
+    for (path, method, access) in ACCESS {
+        if *method != "POST" {
+            continue;
+        }
+        match access {
+            Access::Perm(p) => assert!(
+                !allows(Role::User, *p),
+                "POST {path}: a user holds {p:?}, so a write route would open to users"
+            ),
+            Access::FullSession | Access::AnySession | Access::Public | Access::Setup(_) => {
+                assert!(
+                    own_business(path),
+                    "POST {path} is open to any signed-in user: give it a permission"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_admin_who_is_demoted_loses_the_session_at_the_next_request() {
+    let env = Env::new();
+    let mut c = onboard(&env, "dem", Role::Admin).await;
+    assert_eq!(c.get(&env, "/audit").await.status, StatusCode::OK);
+    env.auth.set_role(&uname("dem"), Role::User).unwrap();
+    let r = c.get(&env, "/audit").await;
+    assert!(
+        r.target().is_some_and(|t| t.starts_with("/login")),
+        "{}",
+        r.status
+    );
+    // A fresh sign-in is a user: the page is refused.
+    let mut again = Client::anon();
+    let r = again.get(&env, "/login").await;
+    assert_eq!(r.status, StatusCode::OK);
 }
 
 // ---- variables -------------------------------------------------------------------
@@ -1303,7 +1780,7 @@ async fn secured_values_never_appear_in_any_response() {
 async fn plain_values_are_escaped() {
     let env = Env::new();
     put(&env, "XSS", "<script>alert(1)</script>", false);
-    let mut c = onboard(&env, "esc", Role::Viewer).await;
+    let mut c = onboard(&env, "esc", Role::User).await;
     let r = c.get(&env, "/variables").await;
     assert!(!r.body.contains("<script>alert"));
     assert!(r.body.contains("&#60;script&#62;alert(1)"));
@@ -1312,7 +1789,7 @@ async fn plain_values_are_escaped() {
 #[tokio::test]
 async fn setting_and_scoping_variables() {
     let env = Env::new();
-    let mut c = onboard(&env, "ed", Role::Editor).await;
+    let mut c = onboard(&env, "ed", Role::Admin).await;
     let r = c
         .post(
             &env,
@@ -1359,7 +1836,7 @@ async fn setting_and_scoping_variables() {
 async fn delete_needs_the_typed_key() {
     let env = Env::new();
     put(&env, "OLD_KEY", "v", false);
-    let mut c = onboard(&env, "del", Role::Editor).await;
+    let mut c = onboard(&env, "del", Role::Admin).await;
     let page = c
         .get(&env, "/variables/delete?scope=global&name=OLD_KEY")
         .await;
@@ -1426,7 +1903,7 @@ async fn get_requests_change_nothing() {
 #[tokio::test]
 async fn sealed_store_shows_only_the_sealed_page() {
     let env = Env::new();
-    let c = onboard(&env, "sue", Role::Viewer).await;
+    let c = onboard(&env, "sue", Role::User).await;
     env.vars.set_status(StoreStatus::Sealed);
     for p in ["/login", "/variables", "/audit", "/runners", "/nope"] {
         let r = env.send(get(p, c.cookie.as_deref())).await;
@@ -1550,7 +2027,7 @@ async fn runners_page_shows_an_empty_state() {
 async fn runners_page_is_for_admins_only() {
     let env = Env::new();
     env.runners.set(vec![runner("ci-runner-01", None)]);
-    for (name, role) in [("rv", Role::Viewer), ("re", Role::Editor)] {
+    for (name, role) in [("rv", Role::User)] {
         let mut c = onboard(&env, name, role).await;
         let r = c.get(&env, "/runners").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{role:?}");
@@ -1901,7 +2378,7 @@ async fn runner_writes_are_for_admins_and_need_a_csrf_token() {
     let env = Env::new();
     env.runners.set(vec![runner("ci-runner-01", None)]);
     let before = env.audit.records().len();
-    for (name, role) in [("rv", Role::Viewer), ("re", Role::Editor)] {
+    for (name, role) in [("rv", Role::User)] {
         let mut c = onboard(&env, name, role).await;
         for path in ["/runners/tokens/new", "/runners/revoke?name=ci-runner-01"] {
             assert_eq!(
@@ -1986,14 +2463,14 @@ async fn audit_page_lists_entries_for_admins_only() {
     assert!(r.body.contains("ui.setup.complete"));
     let r = admin.get(&env, "/audit?action=ui.login&actor=nobody").await;
     assert!(r.body.contains("No entries"));
-    let mut ed = onboard(&env, "edd", Role::Editor).await;
-    assert_eq!(ed.get(&env, "/audit").await.status, StatusCode::FORBIDDEN);
+    let mut user = onboard(&env, "edd", Role::User).await;
+    assert_eq!(user.get(&env, "/audit").await.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn account_changes_need_the_password_and_a_code() {
     let env = Env::new();
-    let mut c = onboard(&env, "acc", Role::Editor).await;
+    let mut c = onboard(&env, "acc", Role::Admin).await;
     let r = c.get(&env, "/account").await;
     assert!(r.body.contains("10 of 10 codes left"));
     let r = c
@@ -2074,7 +2551,7 @@ async fn serves_over_a_unix_socket_and_records_the_peer_uid() {
 #[tokio::test]
 async fn recovery_codes_page_has_the_hint_and_the_required_checkbox() {
     let env = Env::new();
-    let mut c = start_setup(&env, "hint", Role::Viewer).await;
+    let mut c = start_setup(&env, "hint", Role::User).await;
     c.post(
         &env,
         "/setup/password",
@@ -2099,7 +2576,7 @@ async fn recovery_codes_page_has_the_hint_and_the_required_checkbox() {
 #[tokio::test]
 async fn cross_site_requests_do_not_extend_the_idle_timer() {
     let env = Env::new();
-    let mut c = onboard(&env, "idle", Role::Viewer).await;
+    let mut c = onboard(&env, "idle", Role::User).await;
     env.clock.advance(1000);
     let mut req = get("/variables", c.cookie.as_deref());
     req.headers_mut()
@@ -2114,7 +2591,7 @@ async fn cross_site_requests_do_not_extend_the_idle_timer() {
     );
 
     // The same request from the same origin does extend it.
-    let mut c = onboard(&env, "idle2", Role::Viewer).await;
+    let mut c = onboard(&env, "idle2", Role::User).await;
     env.clock.advance(1000);
     let mut req = get("/variables", c.cookie.as_deref());
     req.headers_mut()
@@ -2127,7 +2604,7 @@ async fn cross_site_requests_do_not_extend_the_idle_timer() {
 #[tokio::test]
 async fn error_fragments_use_the_layout_of_the_page_they_land_in() {
     let env = Env::new();
-    let mut c = onboard(&env, "shell", Role::Viewer).await;
+    let mut c = onboard(&env, "shell", Role::User).await;
     let put = |from: &str| {
         Request::builder()
             .method(Method::PUT)
@@ -2163,7 +2640,7 @@ async fn error_fragments_use_the_layout_of_the_page_they_land_in() {
 #[tokio::test]
 async fn the_rotated_csrf_token_is_the_one_the_next_request_carries() {
     let env = Env::new();
-    let mut c = start_setup(&env, "rot", Role::Viewer).await;
+    let mut c = start_setup(&env, "rot", Role::User).await;
     c.post(
         &env,
         "/setup/password",
@@ -2212,7 +2689,7 @@ async fn the_rotated_csrf_token_is_the_one_the_next_request_carries() {
 #[tokio::test]
 async fn head_and_wrong_methods_are_not_server_errors() {
     let env = Env::new();
-    let mut c = onboard(&env, "hd", Role::Viewer).await;
+    let mut c = onboard(&env, "hd", Role::User).await;
     let head = |p: &str, cookie: Option<&str>| {
         let mut b = Request::builder()
             .method(Method::HEAD)
@@ -2268,7 +2745,7 @@ async fn posts_need_the_form_content_type() {
 #[tokio::test]
 async fn variable_tabs_are_built_from_validated_values() {
     let env = Env::new();
-    let mut c = onboard(&env, "tabs", Role::Viewer).await;
+    let mut c = onboard(&env, "tabs", Role::User).await;
     let r = c
         .get(
             &env,
@@ -2575,7 +3052,7 @@ fn assert_error_summary(body: &str, fields: &[&str]) {
 #[tokio::test]
 async fn failed_sign_in_summary_is_generic_and_links_to_the_username_only() {
     let env = Env::new();
-    onboard(&env, "gen", Role::Viewer).await;
+    onboard(&env, "gen", Role::User).await;
     for (path, extra) in [
         ("/login", ("totp", "123456")),
         ("/login/recovery", ("recovery_code", "AAAA-BBBB")),
@@ -2637,7 +3114,7 @@ async fn rate_limit_is_a_notice_not_a_field_error() {
 #[tokio::test]
 async fn setup_forms_show_error_summaries() {
     let env = Env::new();
-    let mut c = start_setup(&env, "sum", Role::Viewer).await;
+    let mut c = start_setup(&env, "sum", Role::User).await;
     let r = c
         .post(
             &env,
@@ -2687,7 +3164,7 @@ async fn setup_forms_show_error_summaries() {
 async fn variable_edit_errors_name_the_failing_field() {
     let env = Env::new();
     put(&env, "SEALED_ONE", "v", true);
-    let mut c = onboard(&env, "vedit", Role::Editor).await;
+    let mut c = onboard(&env, "vedit", Role::Admin).await;
     let page = c.get(&env, "/variables/edit?scope=global").await;
     assert_described_by_targets_exist(&page.body);
     assert!(!page.body.contains("There is a problem"));
@@ -2738,7 +3215,7 @@ async fn variable_edit_errors_name_the_failing_field() {
 async fn delete_confirm_mismatch_has_an_error_summary() {
     let env = Env::new();
     put(&env, "KEEP_ME", "v", false);
-    let mut c = onboard(&env, "delerr", Role::Editor).await;
+    let mut c = onboard(&env, "delerr", Role::Admin).await;
     let page = c
         .get(&env, "/variables/delete?scope=global&name=KEEP_ME")
         .await;
@@ -2756,7 +3233,7 @@ async fn delete_confirm_mismatch_has_an_error_summary() {
 #[tokio::test]
 async fn account_form_errors_go_to_the_form_that_failed() {
     let env = Env::new();
-    let mut c = onboard(&env, "accerr", Role::Editor).await;
+    let mut c = onboard(&env, "accerr", Role::Admin).await;
     let page = c.get(&env, "/account").await;
     assert_described_by_targets_exist(&page.body);
     assert!(!page.body.contains("There is a problem"));
@@ -2815,7 +3292,7 @@ async fn account_form_errors_go_to_the_form_that_failed() {
 #[tokio::test]
 async fn saving_and_deleting_a_variable_is_confirmed_with_the_next_step() {
     let env = Env::new();
-    let mut c = onboard(&env, "conf", Role::Editor).await;
+    let mut c = onboard(&env, "conf", Role::Admin).await;
     let r = c
         .post(
             &env,
@@ -2869,7 +3346,7 @@ async fn saving_and_deleting_a_variable_is_confirmed_with_the_next_step() {
 #[tokio::test]
 async fn changing_the_password_is_confirmed() {
     let env = Env::new();
-    let (mut c, key) = onboard_with_key(&env, "chpw", Role::Editor).await;
+    let (mut c, key) = onboard_with_key(&env, "chpw", Role::Admin).await;
     env.clock.advance(30);
     let code = totp::current_code(&key, env.clock.now_secs());
     let new = "another long passphrase 42";
@@ -2900,7 +3377,7 @@ async fn changing_the_password_is_confirmed() {
 #[tokio::test]
 async fn new_recovery_codes_are_confirmed() {
     let env = Env::new();
-    let (mut c, key) = onboard_with_key(&env, "newcodes", Role::Editor).await;
+    let (mut c, key) = onboard_with_key(&env, "newcodes", Role::Admin).await;
     env.clock.advance(30);
     let code = totp::current_code(&key, env.clock.now_secs());
     let r = c
@@ -2919,7 +3396,7 @@ async fn new_recovery_codes_are_confirmed() {
 #[tokio::test]
 async fn a_new_two_factor_key_is_confirmed() {
     let env = Env::new();
-    let (mut c, key) = onboard_with_key(&env, "newkey", Role::Editor).await;
+    let (mut c, key) = onboard_with_key(&env, "newkey", Role::Admin).await;
     env.clock.advance(30);
     let code = totp::current_code(&key, env.clock.now_secs());
     let r = c

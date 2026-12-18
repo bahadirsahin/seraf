@@ -18,6 +18,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_recovery_key_and_audit_log.sql"),
     include_str!("../migrations/0003_identities_and_access.sql"),
     include_str!("../migrations/0004_operator_accounts.sql"),
+    include_str!("../migrations/0005_user_role.sql"),
 ];
 
 /// Opens (creating if needed) the database file and migrates it.
@@ -167,7 +168,8 @@ pub(crate) fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result
 
 /// The transactional part of [`migrate_with`]; foreign keys must already be off.
 fn migrate_unchecked(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
-    // Renames of a rebuilt table must not rewrite references in other tables.
+    // Modern ALTER TABLE semantics. A rebuild must create the new table, drop the old one and
+    // then rename the new one: no other table refers to the new name, so nothing is rewritten.
     conn.pragma_update(None, "legacy_alter_table", "OFF")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let app_id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
@@ -343,7 +345,7 @@ mod tests {
     #[test]
     fn real_migrations_create_the_schema() {
         let conn = open_in_memory().unwrap();
-        assert_eq!(user_version(&conn), 4);
+        assert_eq!(user_version(&conn), 5);
         for table in [
             "keystore",
             "recovery_key",
@@ -361,6 +363,7 @@ mod tests {
             "access_integrity",
             "operator_users",
             "operator_recovery_codes",
+            "operator_role_merge",
         ] {
             let n: i64 = conn
                 .query_row(

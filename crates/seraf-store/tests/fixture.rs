@@ -24,6 +24,7 @@ use seraf_store::{
 const FIXTURE: &str = include_str!("fixtures/v1.sql");
 const FIXTURE_V2: &str = include_str!("fixtures/v2.sql");
 const FIXTURE_V3: &str = include_str!("fixtures/v3.sql");
+const FIXTURE_V4: &str = include_str!("fixtures/v4.sql");
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_recovery_key_and_audit_log.sql");
 const FIXTURE_PASSPHRASE: &str = "seraf fixture passphrase v1"; // gitleaks:allow
@@ -428,7 +429,7 @@ fn the_v2_fixture_migrates_to_the_current_schema_with_empty_access_data() {
     let (_dir, path) = open_v2();
     let store = Store::open(&path).unwrap();
     drop(store);
-    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 4);
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 5);
     for table in [
         "identities",
         "access_rules",
@@ -619,4 +620,221 @@ fn the_v2_fixture_recovers_with_the_recovery_key() {
     check_sample_data(&store);
     store.seal();
     store.unseal(&new).unwrap();
+}
+
+// ---- the version-4 fixture: operator accounts, still with the editor and viewer roles ----
+
+const FIXTURE_PASSPHRASE_V4: &str = "correct horse battery staple"; // gitleaks:allow
+
+/// What the code that wrote `fixtures/v4.sql` put in it, frozen: id, name, the role it had, the
+/// password (the temporary one for `cy`), the TOTP key (none for `cy`) and the epoch.
+type V4Account = (
+    i64,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<[u8; 20]>,
+    u32,
+);
+const V4_ACCOUNTS: [V4Account; 4] = [
+    (
+        1,
+        "ann",
+        "admin",
+        "pw-NFRRRXWKJ0EGRPQ9PB56MG8S", // gitleaks:allow
+        Some([
+            0x30, 0x47, 0x23, 0xed, 0xfa, 0x0e, 0x4e, 0x03, 0x0e, 0xae, 0xe2, 0xe6, 0x3e, 0x99,
+            0x3b, 0xe9, 0x52, 0x6a, 0xd4, 0xb7,
+        ]),
+        1,
+    ),
+    (
+        2,
+        "bob",
+        "editor",
+        "pw-7DZ8K5RC22V0PS34E2PH4R6B", // gitleaks:allow
+        Some([
+            0x15, 0xb4, 0x1e, 0x75, 0x1c, 0x17, 0xda, 0x35, 0xd4, 0xcd, 0x7e, 0xb7, 0x8e, 0x49,
+            0x45, 0x24, 0xfd, 0x86, 0x7a, 0xb4,
+        ]),
+        1,
+    ),
+    (
+        3,
+        "cy",
+        "viewer",
+        "ZNGDV4DE71YV7FX0ASXP0BMM", // gitleaks:allow
+        None,
+        0,
+    ),
+    (
+        4,
+        "di",
+        "editor",
+        "pw-K9RT826F6GC0QV9Y4AB4S7SP", // gitleaks:allow
+        Some([
+            0x0f, 0x8c, 0x9f, 0x7b, 0x35, 0x30, 0x37, 0xff, 0x79, 0x02, 0x9d, 0x94, 0x8b, 0xa4,
+            0x4b, 0xd6, 0xf2, 0xe9, 0x0f, 0x3a,
+        ]),
+        2,
+    ),
+];
+
+fn open_v4() -> (tempfile::TempDir, std::path::PathBuf) {
+    let (dir, path) = new_db();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(FIXTURE_V4)
+        .unwrap();
+    (dir, path)
+}
+
+fn v4_epochs(path: &std::path::Path) -> Vec<(i64, String, u32)> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT id, role, auth_epoch FROM operator_users ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Opening the fixture migrates it (0005) and writes the markers, and nothing is converted
+/// before an unseal.
+#[test]
+fn the_v4_fixture_migrates_and_waits_for_the_first_unseal() {
+    let (_dir, path) = open_v4();
+    drop(Store::open(&path).unwrap());
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 5);
+    assert_eq!(
+        v4_epochs(&path),
+        [
+            (1, "admin".to_owned(), 1),
+            (2, "user".to_owned(), 1),
+            (3, "user".to_owned(), 0),
+            (4, "user".to_owned(), 2),
+        ]
+    );
+    let conn = Connection::open(&path).unwrap();
+    let markers: Vec<(i64, String)> = conn
+        .prepare("SELECT user_id, old_role FROM operator_role_merge ORDER BY user_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        markers,
+        [
+            (2, "editor".to_owned()),
+            (3, "viewer".to_owned()),
+            (4, "editor".to_owned())
+        ]
+    );
+    // The recovery codes of every account are still there, and the id of the removed account
+    // (5) is not handed out again.
+    let codes: Vec<(i64, i64)> = conn
+        .prepare(
+            "SELECT user_id, count(*) FROM operator_recovery_codes GROUP BY user_id ORDER BY 1",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(codes, [(1, 10), (2, 10), (4, 10)]);
+    conn.execute(
+        "INSERT INTO operator_users (username, role, state, disabled, auth_epoch, created_at, \
+         password_blob, totp_blob) VALUES ('new', 'user', 'active', 0, 0, 1, x'00', x'00')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(conn.last_insert_rowid(), 6);
+}
+
+#[test]
+fn the_v4_fixture_is_converted_at_unseal_and_everyone_still_signs_in() {
+    use seraf_auth::password::{Hasher, PasswordParams};
+    use seraf_auth::store::UserStore;
+    use seraf_auth::types::UserId;
+    use seraf_store::{AuthStore, FormerRole};
+
+    let (_dir, path) = open_v4();
+    let store = std::sync::Arc::new(Store::open(&path).unwrap());
+    let passphrase = Passphrase::from_bytes(FIXTURE_PASSPHRASE_V4.as_bytes()).unwrap();
+    store.unseal(&passphrase).unwrap();
+    let report = store.take_role_merge_report().unwrap();
+    assert_eq!(
+        report.converted,
+        [
+            ("bob".to_owned(), FormerRole::Editor),
+            ("cy".to_owned(), FormerRole::Viewer),
+            ("di".to_owned(), FormerRole::Editor),
+        ]
+    );
+    assert_eq!(report.former_editors(), ["bob", "di"]);
+    assert!(report.failed.is_empty() && report.admin_left && !report.transaction_failed);
+
+    // Passwords, TOTP keys and the pending account's temporary password all still open.
+    let users = AuthStore::new(store.clone());
+    let hasher = Hasher::new(PasswordParams::insecure_for_tests()).unwrap();
+    for (id, name, _, password, totp, _) in V4_ACCOUNTS {
+        let c = users.credentials(UserId(id)).unwrap().unwrap();
+        assert!(hasher.verify(password, &c.password_hash).unwrap(), "{name}");
+        assert_eq!(c.totp.map(|t| *t.expose()), totp, "{name}");
+        let user = users.get(UserId(id)).unwrap().unwrap();
+        assert_eq!(user.username.as_str(), name);
+    }
+    assert_eq!(
+        users.get(UserId(1)).unwrap().unwrap().role.as_str(),
+        "admin"
+    );
+    for id in [2, 3, 4] {
+        assert_eq!(
+            users.get(UserId(id)).unwrap().unwrap().role.as_str(),
+            "user"
+        );
+    }
+    assert!(users.get(UserId(4)).unwrap().unwrap().disabled);
+    drop((users, store));
+
+    // Epochs: one more for the converted accounts, the admin untouched.
+    for ((id, role, epoch), (want_id, name, old, _, _, old_epoch)) in
+        v4_epochs(&path).into_iter().zip(V4_ACCOUNTS)
+    {
+        assert_eq!(id, want_id);
+        let converted = old != "admin";
+        assert_eq!(role, if converted { "user" } else { "admin" }, "{name}");
+        assert_eq!(epoch, old_epoch + u32::from(converted), "{name}");
+    }
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM operator_role_merge", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let rows: Vec<(String, String, String)> = conn
+        .prepare("SELECT actor, outcome, detail FROM audit_log WHERE action = 'user.role.merge' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("container", "success", "user=bob role=user from=editor"),
+            ("container", "success", "user=cy role=user from=viewer"),
+            ("container", "success", "user=di role=user from=editor"),
+        ]
+        .map(|(a, o, d)| (a.to_owned(), o.to_owned(), d.to_owned()))
+    );
+    drop(conn);
+
+    // A second unseal finds nothing to do.
+    let store = Store::open(&path).unwrap();
+    store.unseal(&passphrase).unwrap();
+    assert!(store.take_role_merge_report().is_none());
 }

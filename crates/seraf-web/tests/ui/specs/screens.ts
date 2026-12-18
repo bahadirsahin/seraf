@@ -75,7 +75,7 @@ async function atCodes(page: Page) {
 }
 
 async function accountError(page: Page, form: string, fields: Record<string, string>) {
-  await signIn(page, creds().editor);
+  await signIn(page, creds().admin);
   await page.goto('/account');
   for (const [id, v] of Object.entries(fields)) await page.fill(id, v);
   await submitBad(page, form);
@@ -128,41 +128,41 @@ export const screens: Screen[] = [
   },
 
   // Variables.
-  { id: 'variables-global', prepare: as('editor', '/variables') },
-  { id: 'variables-repository', prepare: as('editor', '/variables?scope=repository&repo=payments') },
-  { id: 'variables-environment', prepare: as('editor', '/variables?scope=environment&repo=payments&env=prod') },
-  { id: 'variables-empty', prepare: as('editor', '/variables?scope=repository&repo=website') },
-  { id: 'variables-viewer', prepare: as('viewer', '/variables') },
-  { id: 'variables-saved', prepare: as('editor', '/variables?scope=global&done=saved&name=REGION') },
-  { id: 'variables-deleted', prepare: as('editor', '/variables?scope=global&done=deleted&name=REGION') },
-  { id: 'variable-new', prepare: as('editor', '/variables/edit?scope=global') },
-  { id: 'variable-edit-plain', prepare: as('editor', '/variables/edit?scope=global&name=REGION') },
-  { id: 'variable-edit-secured', prepare: as('editor', '/variables/edit?scope=global&name=REGISTRY_TOKEN') },
+  { id: 'variables-global', prepare: as('admin', '/variables') },
+  { id: 'variables-repository', prepare: as('admin', '/variables?scope=repository&repo=payments') },
+  { id: 'variables-environment', prepare: as('admin', '/variables?scope=environment&repo=payments&env=prod') },
+  { id: 'variables-empty', prepare: as('admin', '/variables?scope=repository&repo=website') },
+  { id: 'variables-user', prepare: as('user', '/variables') },
+  { id: 'variables-saved', prepare: as('admin', '/variables?scope=global&done=saved&name=REGION') },
+  { id: 'variables-deleted', prepare: as('admin', '/variables?scope=global&done=deleted&name=REGION') },
+  { id: 'variable-new', prepare: as('admin', '/variables/edit?scope=global') },
+  { id: 'variable-edit-plain', prepare: as('admin', '/variables/edit?scope=global&name=REGION') },
+  { id: 'variable-edit-secured', prepare: as('admin', '/variables/edit?scope=global&name=REGISTRY_TOKEN') },
   {
     id: 'variable-new-error',
     errors: true,
     prepare: async (p) => {
-      await as('editor', '/variables/edit?scope=repository')(p);
+      await as('admin', '/variables/edit?scope=repository')(p);
       await p.fill('#k', '1BAD');
       await p.fill('#v', 'x');
       await p.fill('#r', '!!');
       await submitBad(p, 'form[action="/variables/set"]');
     },
   },
-  { id: 'delete-confirm', prepare: as('editor', '/variables/delete?scope=global&name=LOG_LEVEL') },
+  { id: 'delete-confirm', prepare: as('admin', '/variables/delete?scope=global&name=LOG_LEVEL') },
   {
     id: 'delete-confirm-error',
     errors: true,
     prepare: async (p) => {
-      await as('editor', '/variables/delete?scope=global&name=LOG_LEVEL')(p);
+      await as('admin', '/variables/delete?scope=global&name=LOG_LEVEL')(p);
       await p.fill('#d', 'nope');
       await submitBad(p, 'form[action="/variables/delete"]');
     },
   },
 
   // Account.
-  { id: 'account', prepare: as('editor', '/account') },
-  { id: 'account-password-changed', prepare: as('editor', '/account?done=password') },
+  { id: 'account', prepare: as('admin', '/account') },
+  { id: 'account-password-changed', prepare: as('admin', '/account?done=password') },
   {
     id: 'account-password-error',
     errors: true,
@@ -188,7 +188,7 @@ export const screens: Screen[] = [
     id: 'account-new-codes',
     mask: SECRETS,
     prepare: async (p) => {
-      const c = creds().viewer;
+      const c = creds().user;
       await signIn(p, c);
       await p.goto('/account');
       await p.fill('#rp', c.password);
@@ -201,7 +201,7 @@ export const screens: Screen[] = [
     id: 'account-new-key',
     mask: SECRETS,
     prepare: async (p) => {
-      const c = creds().viewer;
+      const c = creds().user;
       await signIn(p, c);
       await p.goto('/account');
       await p.fill('#tp', c.password);
@@ -239,6 +239,6 @@ export const screens: Screen[] = [
     },
   },
   { id: 'runner-revoke-confirm', prepare: as('admin', '/runners/revoke?name=legacy-box') },
-  { id: 'forbidden', prepare: as('viewer', '/audit') },
-  { id: 'not-found', prepare: as('editor', '/no-such-page') },
+  { id: 'forbidden', prepare: as('user', '/audit') },
+  { id: 'not-found', prepare: as('admin', '/no-such-page') },
 ];

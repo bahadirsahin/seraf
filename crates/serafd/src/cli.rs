@@ -180,7 +180,7 @@ pub enum UserCommand {
 /// Options of `user add`.
 #[derive(Debug, Args)]
 pub struct UserAddArgs {
-    /// The account's role: admin, editor or viewer.
+    /// The account's role: admin or user.
     #[arg(long, value_name = "ROLE", value_parser = parse_role)]
     pub role: Role,
     /// How long the temporary password works: Ns, Nm or Nh, from 5m to 24h.
@@ -228,7 +228,7 @@ pub struct UserSetRoleArgs {
     /// The account's name.
     #[arg(value_name = "NAME", value_parser = parse_username)]
     pub name: Username,
-    /// The new role: admin, editor or viewer.
+    /// The new role: admin or user.
     #[arg(value_name = "ROLE", value_parser = parse_role)]
     pub role: Role,
 }
@@ -478,9 +478,16 @@ fn parse_username(text: &str) -> Result<Username, String> {
 
 fn parse_role(text: &str) -> Result<Role, String> {
     text.parse().map_err(|_| {
-        "not a role: use admin, editor or viewer (`admin` can also read the audit log and \
-         manage runners; `editor` can change variables; `viewer` is read-only)"
-            .to_owned()
+        if matches!(text, "editor" | "viewer") {
+            // ADR 0025: the two roles no longer exist; say where they went.
+            "`editor` and `viewer` were merged into the role `user`, which is read-only: use \
+             `user`, or `admin` for someone who must change variables"
+                .to_owned()
+        } else {
+            "not a role: use `admin` or `user` (`admin` changes variables, manages runners and \
+             reads the audit log; `user` is read-only)"
+                .to_owned()
+        }
     })
 }
 
@@ -1374,19 +1381,18 @@ mod tests {
             (a.name.as_str(), a.role, a.expires),
             ("alice", Role::Admin, 86_400)
         );
-        let UserCommand::Add(a) = user(&["add", "bob", "--role", "viewer", "--expires", "5m"])
-        else {
+        let UserCommand::Add(a) = user(&["add", "bob", "--role", "user", "--expires", "5m"]) else {
             panic!("not add")
         };
-        assert_eq!((a.role, a.expires), (Role::Viewer, 300));
+        assert_eq!((a.role, a.expires), (Role::User, 300));
         let UserCommand::Reset(a) = user(&["reset", "bob", "--expires", "24h"]) else {
             panic!("not reset")
         };
         assert_eq!(a.expires, 86_400);
-        let UserCommand::SetRole(a) = user(&["set-role", "bob", "editor"]) else {
+        let UserCommand::SetRole(a) = user(&["set-role", "bob", "user"]) else {
             panic!("not set-role")
         };
-        assert_eq!(a.role, Role::Editor);
+        assert_eq!(a.role, Role::User);
         assert!(matches!(user(&["disable", "bob"]), UserCommand::Disable(_)));
         assert!(matches!(user(&["enable", "bob"]), UserCommand::Enable(_)));
         for word in ["remove", "rm"] {

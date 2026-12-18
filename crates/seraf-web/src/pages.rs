@@ -231,21 +231,27 @@ pub fn form_expired(cx: &ErrCtx) -> Response {
     )
 }
 
+/// The refusal text of ADR 0025: who may do it, and what to do.
+pub(crate) fn forbidden_text(perm: Permission, role: Role) -> String {
+    match perm {
+        Permission::VariablesWrite => format!(
+            "Only admins can change variables. Your role ({}) is read-only. Ask an admin.",
+            role.as_str()
+        ),
+        Permission::AuditRead => "Only admins can read the audit log. Ask an admin.".to_owned(),
+        Permission::RunnersRead | Permission::RunnersWrite => {
+            "Only admins can see and manage runners. Ask an admin.".to_owned()
+        }
+        _ => "Only admins can do this. Ask an admin.".to_owned(),
+    }
+}
+
 pub fn forbidden(cx: &ErrCtx, perm: Permission, role: Role) -> Response {
-    let what = match perm {
-        Permission::VariablesWrite => "change variables",
-        Permission::AuditRead => "read the audit log",
-        Permission::RunnersRead | Permission::RunnersWrite => "manage runners",
-        _ => "do this",
-    };
     error_response(
         StatusCode::FORBIDDEN,
         cx,
         "Not allowed",
-        Notice::text(format!(
-            "Your role ({}) cannot {what}. Ask an admin.",
-            role.as_str()
-        )),
+        Notice::text(forbidden_text(perm, role)),
         Some(Link {
             href: "/variables".to_owned(),
             label: "Back to Variables",

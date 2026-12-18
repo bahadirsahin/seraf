@@ -278,7 +278,7 @@ fn hasher_refuses_when_queue_is_full() {
 #[test]
 fn stored_weaker_parameters_are_rehashed_after_sign_in() {
     let e = Env::with(PasswordParams::custom_for_tests(16, 1, 1));
-    let acct = e.onboard("rehash", Role::Viewer);
+    let acct = e.onboard("rehash", Role::User);
     // Replace the stored hash by one made with weaker parameters.
     let weak = Hasher::new(PasswordParams::insecure_for_tests()).unwrap();
     let id = e.users.find(&acct.name).unwrap().unwrap().id;
@@ -355,10 +355,10 @@ impl SessionStore for RevokedOnInsert {
 #[test]
 fn a_session_revoked_during_sign_in_is_recorded_after_the_spent_credential() {
     let e = Env::new();
-    let acct = e.onboard("sam", Role::Viewer);
+    let acct = e.onboard("sam", Role::User);
     let (_, temp) = e
         .auth
-        .add_user(&uname("tom"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("tom"), Role::User, TEMP_DEFAULT)
         .unwrap();
     let racing = Authenticator::new(
         AuthConfig {
@@ -579,7 +579,7 @@ impl Env {
 #[test]
 fn login_success_gives_full_session_and_audit() {
     let e = Env::new();
-    let acct = e.onboard("alice", Role::Editor);
+    let acct = e.onboard("alice", Role::Admin);
     let before = e.audit.records().len();
     let issued = e.signin(&acct).unwrap();
     assert_eq!(issued.session.stage, Stage::Full);
@@ -595,7 +595,7 @@ fn login_success_gives_full_session_and_audit() {
 #[test]
 fn failed_logins_are_indistinguishable() {
     let e = Env::new();
-    let acct = e.onboard("bob", Role::Viewer);
+    let acct = e.onboard("bob", Role::User);
     let code = e.fresh_code(&acct);
     let wrong_code = if code == "000000" { "000001" } else { "000000" };
     let results = [
@@ -634,7 +634,7 @@ fn unknown_user_runs_the_hasher_once() {
 #[test]
 fn disabled_user_message_only_after_all_factors() {
     let e = Env::new();
-    let acct = e.onboard("carol", Role::Viewer);
+    let acct = e.onboard("carol", Role::User);
     e.auth.set_disabled(&acct.name, true).unwrap();
     let code = e.fresh_code(&acct);
     let err = e
@@ -654,7 +654,7 @@ fn disabled_user_message_only_after_all_factors() {
 #[test]
 fn replayed_code_is_refused() {
     let e = Env::new();
-    let acct = e.onboard("dave", Role::Viewer);
+    let acct = e.onboard("dave", Role::User);
     let code = e.fresh_code(&acct);
     let f = || form("dave", &acct.password, &code);
     assert!(e.auth.login(&ctx(), &f()).is_ok());
@@ -665,7 +665,7 @@ fn replayed_code_is_refused() {
 #[test]
 fn code_from_an_older_step_is_refused() {
     let e = Env::new();
-    let acct = e.onboard("erin", Role::Viewer);
+    let acct = e.onboard("erin", Role::User);
     e.clock.advance(TOTP_PERIOD);
     let old = totp::current_code(&acct.secret, e.clock.now());
     e.clock.advance(TOTP_PERIOD);
@@ -686,7 +686,7 @@ fn code_from_an_older_step_is_refused() {
 #[test]
 fn code_outside_window_is_refused() {
     let e = Env::new();
-    let acct = e.onboard("fred", Role::Viewer);
+    let acct = e.onboard("fred", Role::User);
     e.clock.advance(TOTP_PERIOD * 5);
     let far = totp::current_code(&acct.secret, e.clock.now() + 5 * TOTP_PERIOD);
     let err = e
@@ -699,7 +699,7 @@ fn code_outside_window_is_refused() {
 #[test]
 fn two_threads_with_one_code_give_one_success() {
     let e = Env::new();
-    let acct = e.onboard("gina", Role::Viewer);
+    let acct = e.onboard("gina", Role::User);
     let code = e.fresh_code(&acct);
     let wins: usize = std::thread::scope(|s| {
         let handles: Vec<_> = (0..2)
@@ -721,7 +721,7 @@ fn two_threads_with_one_code_give_one_success() {
 #[test]
 fn store_accepts_a_step_once_even_across_threads() {
     let e = Env::new();
-    e.onboard("hank", Role::Viewer);
+    e.onboard("hank", Role::User);
     let id = e.user("hank").id;
     let step = 10_u64.pow(9);
     let wins: usize = std::thread::scope(|s| {
@@ -741,7 +741,7 @@ fn temp_password_works_once_and_reuse_is_reported_after_factors() {
     let e = Env::new();
     let (_, temp) = e
         .auth
-        .add_user(&uname("ivy"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("ivy"), Role::User, TEMP_DEFAULT)
         .unwrap();
     let first = e
         .auth
@@ -774,7 +774,7 @@ fn spending_a_credential_writes_its_login_entry_once_and_refusals_write_none() {
     // Temporary password: one success entry with the session id, none for the reuse.
     let (_, temp) = e
         .auth
-        .add_user(&uname("tess"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("tess"), Role::User, TEMP_DEFAULT)
         .unwrap();
     let first = e
         .auth
@@ -801,7 +801,7 @@ fn spending_a_credential_writes_its_login_entry_once_and_refusals_write_none() {
         .unwrap_err();
     assert_eq!(logins(), 1);
     // Recovery code: the entry exists after use; a refused use writes nothing.
-    let acct = e.onboard("rex", Role::Viewer);
+    let acct = e.onboard("rex", Role::User);
     let id = e.user("rex").id;
     let before = e.audit.records().len();
     let wrong = crockford::canonicalize("0000000000000000", 16).unwrap();
@@ -836,7 +836,7 @@ fn temp_password_use_survives_a_restart() {
     let e = Env::new();
     let (_, temp) = e
         .auth
-        .add_user(&uname("jack"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("jack"), Role::User, TEMP_DEFAULT)
         .unwrap();
     e.auth
         .login(&ctx(), &form("jack", &temp.to_string(), ""))
@@ -853,7 +853,7 @@ fn expired_temp_password_is_reported_only_when_correct() {
     let e = Env::new();
     let (_, temp) = e
         .auth
-        .add_user(&uname("kim"), Role::Viewer, TEMP_MIN)
+        .add_user(&uname("kim"), Role::User, TEMP_MIN)
         .unwrap();
     e.clock.advance(TEMP_MIN);
     let err = e
@@ -875,7 +875,7 @@ fn temp_password_accepts_case_hyphens_and_lookalikes() {
         let name = format!("tmp{i}");
         let (_, temp) = e
             .auth
-            .add_user(&uname(&name), Role::Viewer, TEMP_DEFAULT)
+            .add_user(&uname(&name), Role::User, TEMP_DEFAULT)
             .unwrap();
         let typed = match variant {
             "lower" => temp.to_string().to_lowercase(),
@@ -905,7 +905,7 @@ fn temp_validity_is_bounded() {
     let e = Env::new();
     for bad in [TEMP_MIN - 1, TEMP_MAX + 1, 0, -5] {
         assert!(matches!(
-            e.auth.add_user(&uname("lee"), Role::Viewer, bad),
+            e.auth.add_user(&uname("lee"), Role::User, bad),
             Err(AuthError::InvalidArgument(_))
         ));
     }
@@ -914,7 +914,7 @@ fn temp_validity_is_bounded() {
 #[test]
 fn setup_password_rotates_token_and_stores_nothing() {
     let e = Env::new();
-    let (_, issued) = e.start_setup("mia", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("mia", Role::User, TEMP_DEFAULT);
     let a = e.authed(&issued);
     let before = e
         .users
@@ -948,7 +948,7 @@ fn setup_password_rotates_token_and_stores_nothing() {
 #[test]
 fn setup_password_rejects_bad_choices() {
     let e = Env::new();
-    let (temp, issued) = e.start_setup("neil", Role::Viewer, TEMP_DEFAULT);
+    let (temp, issued) = e.start_setup("neil", Role::User, TEMP_DEFAULT);
     let a = e.authed(&issued);
     let pw = rand_pw();
     let c = ctx();
@@ -973,7 +973,7 @@ fn setup_password_rejects_bad_choices() {
 #[test]
 fn confirm_totp_writes_everything_at_once() {
     let e = Env::new();
-    let (_, issued) = e.start_setup("olga", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("olga", Role::User, TEMP_DEFAULT);
     let a = e.authed(&issued);
     let pw = rand_pw();
     let a = e.authed(&e.auth.setup_password(&ctx(), &a, &pw, &pw).unwrap());
@@ -1007,7 +1007,7 @@ fn confirm_totp_writes_everything_at_once() {
 #[test]
 fn ten_wrong_setup_codes_replace_the_pending_key() {
     let e = Env::new();
-    let (_, issued) = e.start_setup("pete", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("pete", Role::User, TEMP_DEFAULT);
     let pw = rand_pw();
     let a = e.authed(&issued);
     let issued = e.auth.setup_password(&ctx(), &a, &pw, &pw).unwrap();
@@ -1043,7 +1043,7 @@ fn ten_wrong_setup_codes_replace_the_pending_key() {
 #[test]
 fn abandoned_setup_leaves_pending_user_and_temp_stays_used() {
     let e = Env::new();
-    let (temp, issued) = e.start_setup("quin", Role::Viewer, TEMP_DEFAULT);
+    let (temp, issued) = e.start_setup("quin", Role::User, TEMP_DEFAULT);
     let pw = rand_pw();
     let a = e.authed(&issued);
     e.auth.setup_password(&ctx(), &a, &pw, &pw).unwrap();
@@ -1064,7 +1064,7 @@ fn abandoned_setup_leaves_pending_user_and_temp_stays_used() {
 #[test]
 fn recovery_codes_pending_user_signs_in_to_the_codes_stage() {
     let e = Env::new();
-    let (_, issued) = e.start_setup("rosa", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("rosa", Role::User, TEMP_DEFAULT);
     let pw = rand_pw();
     let a = e.authed(&issued);
     let a = e.authed(&e.auth.setup_password(&ctx(), &a, &pw, &pw).unwrap());
@@ -1108,7 +1108,7 @@ fn recovery_codes_pending_user_signs_in_to_the_codes_stage() {
 fn setup_sessions_expire_and_cannot_outlive_the_temp_password() {
     let e = Env::new();
     // Idle: 10 minutes.
-    let (_, issued) = e.start_setup("sam", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("sam", Role::User, TEMP_DEFAULT);
     e.clock.advance(SETUP_IDLE - 1);
     assert!(
         e.auth
@@ -1122,7 +1122,7 @@ fn setup_sessions_expire_and_cannot_outlive_the_temp_password() {
         Err(AuthError::SessionInvalid(SessionEnd::Idle))
     ));
     // Absolute: 20 minutes even with activity.
-    let (_, issued) = e.start_setup("sue", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("sue", Role::User, TEMP_DEFAULT);
     for _ in 0..(SETUP_MAX / 300) {
         e.clock.advance(300);
         let r = e
@@ -1138,7 +1138,7 @@ fn setup_sessions_expire_and_cannot_outlive_the_temp_password() {
         }
     }
     // Bounded by the temporary password's expiry.
-    let (_, issued) = e.start_setup("sid", Role::Viewer, TEMP_MIN);
+    let (_, issued) = e.start_setup("sid", Role::User, TEMP_MIN);
     assert_eq!(issued.session.expires_at, e.clock.now() + TEMP_MIN);
     e.clock.advance(TEMP_MIN - 1);
     assert!(
@@ -1184,7 +1184,7 @@ fn partial_session_has_no_full_access() {
 #[test]
 fn full_session_idle_and_absolute_expiry() {
     let e = Env::new();
-    let acct = e.onboard("uma", Role::Viewer);
+    let acct = e.onboard("uma", Role::User);
     let issued = e.signin(&acct).unwrap();
     // Activity extends the idle limit.
     for _ in 0..4 {
@@ -1224,7 +1224,7 @@ fn full_session_idle_and_absolute_expiry() {
 #[test]
 fn logout_ends_the_session() {
     let e = Env::new();
-    let acct = e.onboard("vic", Role::Viewer);
+    let acct = e.onboard("vic", Role::User);
     let issued = e.signin(&acct).unwrap();
     let a = e.authed(&issued);
     e.auth.logout(&ctx(), &a).unwrap();
@@ -1239,8 +1239,8 @@ fn logout_ends_the_session() {
 #[test]
 fn credential_and_role_changes_end_that_users_sessions_only() {
     let e = Env::new();
-    let target = e.onboard("wes", Role::Editor);
-    let bystander = e.onboard("xia", Role::Editor);
+    let target = e.onboard("wes", Role::Admin);
+    let bystander = e.onboard("xia", Role::Admin);
     let bs = e.signin(&bystander).unwrap();
     let ended = |token: &Issued| {
         matches!(
@@ -1250,7 +1250,7 @@ fn credential_and_role_changes_end_that_users_sessions_only() {
         )
     };
     let ws = e.signin(&target).unwrap();
-    e.auth.set_role(&target.name, Role::Viewer).unwrap();
+    e.auth.set_role(&target.name, Role::User).unwrap();
     assert!(ended(&ws));
     let ws = e.signin(&target).unwrap();
     e.auth.set_disabled(&target.name, true).unwrap();
@@ -1265,7 +1265,7 @@ fn credential_and_role_changes_end_that_users_sessions_only() {
 #[test]
 fn store_change_without_deleting_sessions_still_revokes_by_epoch() {
     let e = Env::new();
-    let acct = e.onboard("yan", Role::Editor);
+    let acct = e.onboard("yan", Role::Admin);
     let issued = e.signin(&acct).unwrap();
     let a = e.authed(&issued);
     let audit = AuditRecord {
@@ -1286,7 +1286,7 @@ fn store_change_without_deleting_sessions_still_revokes_by_epoch() {
 #[test]
 fn change_password_needs_current_password_and_fresh_code() {
     let e = Env::new();
-    let acct = e.onboard("zed", Role::Editor);
+    let acct = e.onboard("zed", Role::Admin);
     let issued = e.signin(&acct).unwrap();
     let other = e.signin(&acct).unwrap();
     let a = e.authed(&issued);
@@ -1351,7 +1351,7 @@ fn change_password_needs_current_password_and_fresh_code() {
 #[test]
 fn peer_uid_must_match() {
     let e = Env::new();
-    let acct = e.onboard("abe", Role::Viewer);
+    let acct = e.onboard("abe", Role::User);
     let issued = e.signin(&acct).unwrap();
     let mut other = ctx();
     other.peer_uid = Some(1001);
@@ -1378,7 +1378,7 @@ fn peer_uid_must_match() {
 #[test]
 fn session_caps_evict_the_oldest() {
     let e = Env::new();
-    let acct = e.onboard("bea", Role::Viewer);
+    let acct = e.onboard("bea", Role::User);
     let mut tokens = Vec::new();
     for _ in 0..=MAX_SESSIONS_PER_USER {
         tokens.push(e.signin(&acct).unwrap());
@@ -1435,7 +1435,7 @@ fn dummy_session(n: i64, user: i64) -> Session {
 #[test]
 fn session_keys_are_the_blake2_of_the_token() {
     let e = Env::new();
-    let acct = e.onboard("cal", Role::Viewer);
+    let acct = e.onboard("cal", Role::User);
     let issued = e.signin(&acct).unwrap();
     let mut h = Blake2b::<U32>::new();
     h.update([16_u8]);
@@ -1478,7 +1478,7 @@ fn csrf_token_matching() {
 #[test]
 fn csrf_is_per_session_and_rotates_with_the_stage() {
     let e = Env::new();
-    let acct = e.onboard("dee", Role::Viewer);
+    let acct = e.onboard("dee", Role::User);
     let one = e.signin(&acct).unwrap();
     let two = e.signin(&acct).unwrap();
     let a1 = e.authed(&one);
@@ -1514,7 +1514,7 @@ fn unknown_tokens_are_never_adopted_and_malformed_ones_fail_cleanly() {
 #[test]
 fn with_several_tokens_only_a_valid_one_for_this_peer_is_used() {
     let e = Env::new();
-    let acct = e.onboard("eli", Role::Viewer);
+    let acct = e.onboard("eli", Role::User);
     let good = e.signin(&acct).unwrap();
     let mut other_peer = ctx();
     other_peer.peer_uid = Some(2000);
@@ -1547,7 +1547,7 @@ fn with_several_tokens_only_a_valid_one_for_this_peer_is_used() {
 #[test]
 fn sign_in_deletes_sessions_the_request_presented() {
     let e = Env::new();
-    let acct = e.onboard("fay", Role::Viewer);
+    let acct = e.onboard("fay", Role::User);
     let old = e.signin(&acct).unwrap();
     let mut c = ctx();
     c.presented_tokens = vec![
@@ -1576,16 +1576,16 @@ fn user_ids_are_never_reused() {
     let e = Env::new();
     let (first, _) = e
         .auth
-        .add_user(&uname("gus"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("gus"), Role::User, TEMP_DEFAULT)
         .unwrap();
     assert!(e.auth.remove_user(&uname("gus")).unwrap());
     let (second, _) = e
         .auth
-        .add_user(&uname("gus"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("gus"), Role::User, TEMP_DEFAULT)
         .unwrap();
     assert_ne!(first, second);
     assert!(matches!(
-        e.auth.add_user(&uname("gus"), Role::Viewer, TEMP_DEFAULT),
+        e.auth.add_user(&uname("gus"), Role::User, TEMP_DEFAULT),
         Err(AuthError::Storage(StorageError::Conflict))
     ));
 }
@@ -1635,7 +1635,7 @@ fn recovery_codes_format_and_hashing() {
 #[test]
 fn recovery_sign_in_consumes_the_code_and_forces_reenrollment() {
     let e = Env::new();
-    let acct = e.onboard("hal", Role::Editor);
+    let acct = e.onboard("hal", Role::Admin);
     let code = acct.codes[0].clone();
     let rf = |c: &str| RecoveryLoginForm {
         username: "hal".to_owned(),
@@ -1672,7 +1672,7 @@ fn recovery_sign_in_consumes_the_code_and_forces_reenrollment() {
 #[test]
 fn recovery_sign_in_counts_as_the_step_up_for_one_reenrollment() {
     let e = Env::new();
-    let acct = e.onboard("ida", Role::Editor);
+    let acct = e.onboard("ida", Role::Admin);
     let rf = RecoveryLoginForm {
         username: "ida".to_owned(),
         password: Zeroizing::new(acct.password.clone()),
@@ -1718,7 +1718,7 @@ fn recovery_sign_in_counts_as_the_step_up_for_one_reenrollment() {
 #[test]
 fn full_session_needs_step_up_for_a_new_totp_key() {
     let e = Env::new();
-    let acct = e.onboard("jo", Role::Editor);
+    let acct = e.onboard("jo", Role::Admin);
     let issued = e.signin(&acct).unwrap();
     let a = e.authed(&issued);
     // Wrong password and wrong code are refused.
@@ -1764,7 +1764,7 @@ fn full_session_needs_step_up_for_a_new_totp_key() {
 fn recovery_sign_in_is_refused_for_inactive_or_disabled_accounts() {
     let e = Env::new();
     // Pending setup.
-    let (temp, _) = e.start_setup("kay", Role::Viewer, TEMP_DEFAULT);
+    let (temp, _) = e.start_setup("kay", Role::User, TEMP_DEFAULT);
     let rf = |name: &str, pw: &str, code: &str| RecoveryLoginForm {
         username: name.to_owned(),
         password: Zeroizing::new(pw.to_owned()),
@@ -1776,7 +1776,7 @@ fn recovery_sign_in_is_refused_for_inactive_or_disabled_accounts() {
         Err(AuthError::InvalidCredentials)
     ));
     // Disabled.
-    let acct = e.onboard("lou", Role::Viewer);
+    let acct = e.onboard("lou", Role::User);
     e.auth.set_disabled(&acct.name, true).unwrap();
     assert!(matches!(
         e.auth
@@ -1802,7 +1802,7 @@ fn recovery_sign_in_is_refused_for_inactive_or_disabled_accounts() {
 #[test]
 fn step_up_sets_the_window_and_refuses_used_steps() {
     let e = Env::new();
-    let acct = e.onboard("max", Role::Editor);
+    let acct = e.onboard("max", Role::Admin);
     let issued = e.signin(&acct).unwrap();
     let a = e.authed(&issued);
     assert!(!e.auth.recently_reauthenticated(&a));
@@ -1826,7 +1826,7 @@ fn step_up_sets_the_window_and_refuses_used_steps() {
 #[test]
 fn five_failed_step_ups_end_the_session() {
     let e = Env::new();
-    let acct = e.onboard("nan", Role::Editor);
+    let acct = e.onboard("nan", Role::Admin);
     let issued = e.signin(&acct).unwrap();
     for i in 1..=REAUTH_MAX_WRONG {
         e.clock.advance(1);
@@ -1851,7 +1851,7 @@ fn five_failed_step_ups_end_the_session() {
 #[test]
 fn regenerate_codes_replaces_the_set_and_needs_step_up() {
     let e = Env::new();
-    let acct = e.onboard("oli", Role::Editor);
+    let acct = e.onboard("oli", Role::Admin);
     let issued = e.signin(&acct).unwrap();
     let a = e.authed(&issued);
     assert!(
@@ -1878,7 +1878,7 @@ fn regenerate_codes_replaces_the_set_and_needs_step_up() {
 #[test]
 fn revoke_other_sessions_keeps_only_this_one() {
     let e = Env::new();
-    let acct = e.onboard("pam", Role::Viewer);
+    let acct = e.onboard("pam", Role::User);
     let one = e.signin(&acct).unwrap();
     let two = e.signin(&acct).unwrap();
     let a = e.authed(&one);
@@ -1907,7 +1907,7 @@ fn fail_login(e: &Env, name: &str) -> AuthError {
 #[test]
 fn username_backoff_trips_grows_and_resets() {
     let e = Env::new();
-    let acct = e.onboard("quo", Role::Viewer);
+    let acct = e.onboard("quo", Role::User);
     // Five failures are free.
     for _ in 0..USER_FREE_FAILURES {
         assert!(matches!(
@@ -2065,7 +2065,7 @@ fn global_bucket_refuses_the_31st_and_refills() {
 #[test]
 fn refused_attempts_are_audited_once_per_window() {
     let e = Env::new();
-    e.onboard("rex", Role::Viewer);
+    e.onboard("rex", Role::User);
     let count = || {
         e.audit
             .records()
@@ -2142,7 +2142,7 @@ fn audit_never_holds_secrets() {
         .unwrap();
     let (_, temp) = e
         .auth
-        .add_user(&uname("tmpuser"), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname("tmpuser"), Role::User, TEMP_DEFAULT)
         .unwrap();
     let mut needles = vec![
         acct.password.clone(),
@@ -2169,7 +2169,7 @@ fn audit_never_holds_secrets() {
 fn container_commands_are_audited_with_the_container_actor() {
     let e = Env::new();
     let n = uname("tom");
-    e.auth.add_user(&n, Role::Viewer, TEMP_DEFAULT).unwrap();
+    e.auth.add_user(&n, Role::User, TEMP_DEFAULT).unwrap();
     e.auth.reset_user(&n, TEMP_DEFAULT).unwrap();
     e.auth.set_role(&n, Role::Admin).unwrap();
     e.auth.set_disabled(&n, true).unwrap();
@@ -2204,30 +2204,45 @@ fn container_commands_are_audited_with_the_container_actor() {
 fn every_role_and_permission_pair_matches_the_adr() {
     use Permission::*;
     use Role::*;
+    // Written out by hand, not derived from `allows`: [user, admin].
     let table = [
-        (VariablesRead, [true, true, true]),
-        (VariablesWrite, [false, true, true]),
-        (AuditRead, [false, false, true]),
-        (RunnersRead, [false, false, true]),
-        (RunnersWrite, [false, false, true]),
+        (VariablesRead, [true, true]),
+        (VariablesWrite, [false, true]),
+        (AuditRead, [false, true]),
+        (RunnersRead, [false, true]),
+        (RunnersWrite, [false, true]),
     ];
-    for (perm, [viewer, editor, admin]) in table {
-        assert_eq!(allows(Viewer, perm), viewer, "{perm:?} viewer");
-        assert_eq!(allows(Editor, perm), editor, "{perm:?} editor");
+    for (perm, [user, admin]) in table {
+        assert_eq!(allows(User, perm), user, "{perm:?} user");
         assert_eq!(allows(Admin, perm), admin, "{perm:?} admin");
     }
     assert_eq!(table.len(), Permission::ALL.len());
 }
 
 #[test]
+fn role_names_round_trip_and_the_merged_names_do_not_parse() {
+    assert_eq!(Role::ALL, [Role::User, Role::Admin]);
+    for role in Role::ALL {
+        assert_eq!(role.as_str().parse::<Role>().unwrap(), role);
+    }
+    assert_eq!(Role::User.as_str(), "user");
+    assert_eq!(Role::Admin.as_str(), "admin");
+    for bad in [
+        "editor", "viewer", "Viewer", "User", "ADMIN", "", "user ", "root",
+    ] {
+        assert!(bad.parse::<Role>().is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn require_reports_the_role_that_was_refused() {
     let e = Env::new();
-    let acct = e.onboard("una", Role::Viewer);
+    let acct = e.onboard("una", Role::User);
     let a = e.authed(&e.signin(&acct).unwrap());
     assert!(e.auth.require(&a, Permission::VariablesRead).is_ok());
     match e.auth.require(&a, Permission::AuditRead) {
         Err(AuthError::Forbidden { permission, role }) => {
-            assert_eq!((permission, role), (Permission::AuditRead, Role::Viewer));
+            assert_eq!((permission, role), (Permission::AuditRead, Role::User));
         }
         other => panic!("{other:?}"),
     }
@@ -2273,7 +2288,7 @@ fn debug_output_is_redacted() {
         "LoginForm(..)"
     );
     let e = Env::new();
-    let acct = e.onboard("vee", Role::Viewer);
+    let acct = e.onboard("vee", Role::User);
     let issued = e.signin(&acct).unwrap();
     let dbg = format!("{:?} {:?}", issued, issued.session);
     assert!(!dbg.contains(issued.token.as_str()));
@@ -2283,7 +2298,7 @@ fn debug_output_is_redacted() {
 #[test]
 fn sealed_store_stops_sign_in_and_on_sealed_empties_sessions() {
     let e = Env::new();
-    let acct = e.onboard("wyn", Role::Viewer);
+    let acct = e.onboard("wyn", Role::User);
     let issued = e.signin(&acct).unwrap();
     e.users.set_sealed(true);
     let code = e.fresh_code(&acct);
@@ -2303,7 +2318,7 @@ fn sealed_store_stops_sign_in_and_on_sealed_empties_sessions() {
 #[test]
 fn purge_removes_expired_and_idle_sessions() {
     let e = Env::new();
-    let acct = e.onboard("xed", Role::Viewer);
+    let acct = e.onboard("xed", Role::User);
     let _ = e.signin(&acct).unwrap();
     assert_eq!(e.auth.purge_expired().unwrap(), 0);
     e.clock.advance(SESSION_IDLE);
@@ -2349,7 +2364,7 @@ fn request_context_debug_shows_only_uid_and_token_count() {
 #[test]
 fn five_parallel_failed_step_ups_end_the_session() {
     let e = Env::new();
-    let acct = e.onboard("par", Role::Editor);
+    let acct = e.onboard("par", Role::Admin);
     let issued = e.signin(&acct).unwrap();
     let a = e.authed(&issued);
     std::thread::scope(|s| {
@@ -2370,7 +2385,7 @@ fn five_parallel_failed_step_ups_end_the_session() {
 #[test]
 fn requests_in_between_do_not_reset_the_step_up_counter() {
     let e = Env::new();
-    let acct = e.onboard("cnt", Role::Editor);
+    let acct = e.onboard("cnt", Role::Admin);
     let issued = e.signin(&acct).unwrap();
     let stale = e.authed(&issued);
     for _ in 0..2 {
@@ -2393,7 +2408,7 @@ fn requests_in_between_do_not_reset_the_step_up_counter() {
 #[test]
 fn wrong_setup_code_reset_is_not_undone_by_other_requests() {
     let e = Env::new();
-    let (_, issued) = e.start_setup("cnt2", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("cnt2", Role::User, TEMP_DEFAULT);
     let pw = rand_pw();
     let issued = e
         .auth
@@ -2419,7 +2434,7 @@ fn wrong_setup_code_reset_is_not_undone_by_other_requests() {
 #[test]
 fn freshness_controls_the_idle_timer() {
     let e = Env::new();
-    let acct = e.onboard("frs", Role::Viewer);
+    let acct = e.onboard("frs", Role::User);
     let issued = e.signin(&acct).unwrap();
     let t0 = e.clock.now();
     e.clock.advance(100);
@@ -2460,7 +2475,7 @@ fn freshness_controls_the_idle_timer() {
 fn revoked_sessions_do_not_come_back() {
     // on_sealed during setup_password: no session survives.
     let e = Env::new();
-    let (_, issued) = e.start_setup("rv1", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("rv1", Role::User, TEMP_DEFAULT);
     let a = e.authed(&issued);
     e.auth.on_sealed().unwrap();
     let pw = rand_pw();
@@ -2471,14 +2486,14 @@ fn revoked_sessions_do_not_come_back() {
     assert_eq!(e.sessions.len(), 0);
 
     // revoke --all during setup_password.
-    let (_, issued) = e.start_setup("rv2", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("rv2", Role::User, TEMP_DEFAULT);
     let a = e.authed(&issued);
     e.auth.revoke_sessions(None).unwrap();
     assert!(e.auth.setup_password(&ctx(), &a, &pw, &pw).is_err());
     assert_eq!(e.sessions.len(), 0);
 
     // confirm_totp after a revoke does not change the account.
-    let (_, issued) = e.start_setup("rv3", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("rv3", Role::User, TEMP_DEFAULT);
     let issued = e
         .auth
         .setup_password(&ctx(), &e.authed(&issued), &pw, &pw)
@@ -2495,7 +2510,7 @@ fn revoked_sessions_do_not_come_back() {
     assert_eq!(e.sessions.len(), 0);
 
     // change_password after a revoke does not change the password.
-    let acct = e.onboard("rv4", Role::Editor);
+    let acct = e.onboard("rv4", Role::Admin);
     let a = e.authed(&e.signin(&acct).unwrap());
     let before = e
         .users
@@ -2580,7 +2595,7 @@ fn revocation_counters_are_per_user_except_remove_all() {
 fn temp_form(e: &Env, name: &str) -> LoginForm {
     let (_, temp) = e
         .auth
-        .add_user(&uname(name), Role::Viewer, TEMP_DEFAULT)
+        .add_user(&uname(name), Role::User, TEMP_DEFAULT)
         .unwrap();
     form(name, &temp.to_string(), "")
 }
@@ -2603,7 +2618,7 @@ fn seal_during_sign_in_fails_it_before_a_one_time_credential_is_spent() {
     assert!(e.auth.login(&ctx(), &f).is_ok());
 
     // The same for a recovery code.
-    let acct = e.onboard("sly", Role::Editor);
+    let acct = e.onboard("sly", Role::Admin);
     let rf = RecoveryLoginForm {
         username: "sly".to_owned(),
         password: Zeroizing::new(acct.password.clone()),
@@ -2621,7 +2636,7 @@ fn seal_during_sign_in_fails_it_before_a_one_time_credential_is_spent() {
     assert!(e.auth.login_recovery(&ctx(), &rf).is_ok());
 
     // And for a regular sign-in: the TOTP step is not spent.
-    let acct = e.onboard("slz", Role::Editor);
+    let acct = e.onboard("slz", Role::Admin);
     let code = e.fresh_code(&acct);
     let sessions = e.sessions.clone();
     e.sessions.on_next_generation_check(Box::new(move || {
@@ -2643,7 +2658,7 @@ fn seal_during_sign_in_fails_it_before_a_one_time_credential_is_spent() {
 fn other_users_revocations_do_not_fail_a_sign_in() {
     let e = Env::new();
     let admin = e.onboard("adm", Role::Admin);
-    e.onboard("vct", Role::Viewer);
+    e.onboard("vct", Role::User);
     let victim_id = e.user("vct").id;
     let admin_sessions: Vec<_> = (0..2).map(|_| e.signin(&admin).unwrap()).collect();
     let keep = admin_sessions[0].session.id;
@@ -2670,7 +2685,7 @@ fn other_users_revocations_do_not_fail_a_sign_in() {
 #[test]
 fn signing_out_other_sessions_in_a_loop_cannot_block_sign_ins() {
     let e = Env::new();
-    let viewer = e.onboard("vwr", Role::Viewer);
+    let viewer = e.onboard("vwr", Role::User);
     let issued = e.signin(&viewer).unwrap();
     let a = e.authed(&issued);
     let forms: Vec<LoginForm> = (0..10).map(|i| temp_form(&e, &format!("new{i}"))).collect();
@@ -2696,7 +2711,7 @@ fn signing_out_other_sessions_in_a_loop_cannot_block_sign_ins() {
 #[test]
 fn recovery_sign_in_always_does_the_same_lookup() {
     let e = Env::new();
-    let acct = e.onboard("rcv", Role::Editor);
+    let acct = e.onboard("rcv", Role::Admin);
     let rf = |name: &str, pw: &str, code: &str| RecoveryLoginForm {
         username: name.to_owned(),
         password: Zeroizing::new(pw.to_owned()),
@@ -2737,7 +2752,7 @@ fn recovery_sign_in_always_does_the_same_lookup() {
 #[test]
 fn failed_sign_ins_name_existing_accounts_only() {
     let e = Env::new();
-    let acct = e.onboard("nmx", Role::Viewer);
+    let acct = e.onboard("nmx", Role::User);
     let _ = e.auth.login(&ctx(), &form("nmx", &rand_pw(), "123456"));
     let _ = e
         .auth
@@ -2766,7 +2781,7 @@ fn failed_sign_ins_name_existing_accounts_only() {
 #[test]
 fn account_pages_need_a_full_session() {
     let e = Env::new();
-    let (_, issued) = e.start_setup("stg", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("stg", Role::User, TEMP_DEFAULT);
     let a = e.authed(&issued);
     assert!(matches!(
         e.auth.revoke_other_sessions(&ctx(), &a),
@@ -2776,7 +2791,7 @@ fn account_pages_need_a_full_session() {
         e.auth.codes_left(&a),
         Err(AuthError::WrongStage(_))
     ));
-    let acct = e.onboard("stg2", Role::Viewer);
+    let acct = e.onboard("stg2", Role::User);
     let a = e.authed(&e.signin(&acct).unwrap());
     assert_eq!(e.auth.codes_left(&a).unwrap(), 10);
 }
@@ -2784,7 +2799,7 @@ fn account_pages_need_a_full_session() {
 #[test]
 fn setup_keeps_its_20_minute_lifetime_through_the_totp_step() {
     let e = Env::new();
-    let (_, issued) = e.start_setup("lif", Role::Viewer, TEMP_DEFAULT);
+    let (_, issued) = e.start_setup("lif", Role::User, TEMP_DEFAULT);
     let start = issued.session.created_at;
     e.clock.advance(300);
     let pw = rand_pw();
@@ -2806,7 +2821,7 @@ fn setup_keeps_its_20_minute_lifetime_through_the_totp_step() {
 #[test]
 fn rate_limited_step_up_is_audited_under_the_user() {
     let e = Env::new();
-    let acct = e.onboard("rls", Role::Editor);
+    let acct = e.onboard("rls", Role::Admin);
     let first = e.signin(&acct).unwrap();
     let second = e.signin(&acct).unwrap();
     for _ in 0..REAUTH_MAX_WRONG {

@@ -1,5 +1,6 @@
 //! The daemon side of the control socket.
 
+use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use seraf_store::{
     AccessError, KdfParams, Passphrase, PassphraseError, RecoveryKey, RecoveryKeyError,
-    RecoveryOutcome, RecoveryStatus, SealState, Store, StoreError,
+    RecoveryOutcome, RecoveryStatus, RoleMergeReport, SealState, Store, StoreError,
 };
 use tracing::{debug, error, info, warn};
 
@@ -343,7 +344,18 @@ fn log_outcome(response: &Response, peer: PeerCred) {
             pid = ?peer.pid,
             "recovery key attempt failed: the client asks again; after too many attempts run the command again"
         ),
-        Status::Ok => info!(state = response.state.as_str(), "{}", response.message),
+        Status::Ok => {
+            // The answer of an unseal can have a line per fact (ADR 0025): one log line each.
+            let mut lines = response.message.lines();
+            info!(
+                state = response.state.as_str(),
+                "{}",
+                lines.next().unwrap_or("")
+            );
+            for line in lines {
+                info!("{line}");
+            }
+        }
         _ => warn!(
             uid = peer.uid,
             pid = ?peer.pid,
@@ -615,6 +627,72 @@ fn backup_reply(
     }
 }
 
+/// The most names a note lists; the rest are counted.
+const NOTE_NAMES: usize = 5;
+
+/// `a, b and 3 more`.
+fn names_list<S: AsRef<str>>(names: &[S]) -> String {
+    let shown: Vec<&str> = names.iter().take(NOTE_NAMES).map(AsRef::as_ref).collect();
+    let mut out = shown.join(", ");
+    if names.len() > NOTE_NAMES {
+        let _ = write!(out, " and {} more", names.len() - NOTE_NAMES);
+    }
+    out
+}
+
+/// What an unseal says about the conversion of the operator roles (ADR 0025): empty when it
+/// had nothing to do. One line per fact, each with the command that acts on it.
+pub(crate) fn role_merge_note(report: &RoleMergeReport) -> String {
+    let mut out = String::new();
+    if !report.converted.is_empty() {
+        let n = report.converted.len();
+        let _ = write!(
+            out,
+            "\n{n} operator account{} became `user` (read-only).",
+            if n == 1 { "" } else { "s" }
+        );
+        let editors = report.former_editors();
+        if !editors.is_empty() {
+            let _ = write!(
+                out,
+                "\nFormer editors, who can no longer change variables: {}. \
+                 To promote one: serafd user set-role NAME admin",
+                names_list(&editors)
+            );
+        }
+    }
+    if !report.failed.is_empty() {
+        let _ = write!(
+            out,
+            "\nNot converted, so they cannot sign in until reset: {}. \
+             Run: serafd user reset NAME",
+            names_list(&report.failed)
+        );
+    }
+    if report.transaction_failed {
+        out.push_str(
+            "\nThe conversion of the operator roles failed and was rolled back, so accounts \
+             that were editors or viewers cannot sign in yet. Free disk space if it is full, \
+             then seal and unseal again.",
+        );
+    } else if !report.admin_left {
+        out.push_str(
+            "\nWarning: no enabled admin is left, so nobody can change variables in the UI. \
+             Promote an account with: serafd user set-role NAME admin",
+        );
+    }
+    out
+}
+
+/// `base` with the note of the role conversion, if the unseal did one.
+fn with_role_merge_note(base: &str, store: &Store) -> String {
+    let mut message = base.to_owned();
+    if let Some(report) = store.take_role_merge_report() {
+        message.push_str(&role_merge_note(&report));
+    }
+    message
+}
+
 /// Passphrases are validated before recovery keys.
 fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure> {
     match req {
@@ -641,7 +719,7 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         Request::Unseal(raw) => {
             store.unseal(&Passphrase::from_bytes(&raw)?)?;
             ca::check_after_unseal(store);
-            Ok("unsealed".into())
+            Ok(with_role_merge_note("unsealed", store))
         }
         Request::Seal => {
             store.seal();
@@ -656,11 +734,13 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
             Ok(match store.recover(&recovery, &new_passphrase, kdf)? {
                 RecoveryOutcome::Unsealed => {
                     ca::check_after_unseal(store);
-                    "unsealed with the recovery key; the passphrase was replaced"
+                    with_role_merge_note(
+                        "unsealed with the recovery key; the passphrase was replaced",
+                        store,
+                    )
                 }
-                RecoveryOutcome::PassphraseReplaced => "the passphrase was replaced",
-            }
-            .into())
+                RecoveryOutcome::PassphraseReplaced => "the passphrase was replaced".into(),
+            })
         }
         Request::ChangePassphrase { current, new } => {
             let current = Passphrase::from_bytes(&current)?;
@@ -803,6 +883,7 @@ pub(crate) fn clear_stale_socket(socket: &Path) -> Result<(), ServeError> {
 
 #[cfg(test)]
 mod tests {
+    use seraf_store::FormerRole;
     use zeroize::Zeroizing;
 
     use super::*;
@@ -1398,5 +1479,171 @@ mod tests {
         assert_eq!(r.status, Status::Error);
         assert_eq!(r.message, blocker.to_string());
         assert!(r.message.contains("`serafd access verify`"));
+    }
+
+    fn report(
+        converted: &[(&str, FormerRole)],
+        failed: &[&str],
+        admin_left: bool,
+    ) -> RoleMergeReport {
+        RoleMergeReport {
+            converted: converted
+                .iter()
+                .map(|(n, r)| ((*n).to_owned(), *r))
+                .collect(),
+            failed: failed.iter().map(|n| (*n).to_owned()).collect(),
+            transaction_failed: false,
+            admin_left,
+        }
+    }
+
+    #[test]
+    fn the_note_names_former_editors_failures_and_a_missing_admin() {
+        // Everything fine: how many, and who lost the right to change variables.
+        let note = role_merge_note(&report(
+            &[
+                ("bob", FormerRole::Editor),
+                ("cy", FormerRole::Viewer),
+                ("di", FormerRole::Editor),
+            ],
+            &[],
+            true,
+        ));
+        assert!(
+            note.contains("3 operator accounts became `user` (read-only)."),
+            "{note}"
+        );
+        assert!(
+            note.contains("Former editors, who can no longer change variables: bob, di."),
+            "{note}"
+        );
+        assert!(note.contains("serafd user set-role NAME admin"), "{note}");
+        assert!(!note.contains("cy,") && !note.contains(": cy"), "{note}");
+        assert!(
+            !note.contains("Not converted") && !note.contains("Warning"),
+            "{note}"
+        );
+
+        // Only viewers: no list of editors.
+        let note = role_merge_note(&report(&[("cy", FormerRole::Viewer)], &[], true));
+        assert!(note.contains("1 operator account became `user`"), "{note}");
+        assert!(!note.contains("Former editors"), "{note}");
+
+        // Failures name the repair; no enabled admin is a warning with the command.
+        let note = role_merge_note(&report(
+            &[("cy", FormerRole::Viewer)],
+            &["x", "\"a\\nb\""],
+            false,
+        ));
+        assert!(
+            note.contains("Not converted, so they cannot sign in until reset: x, \"a\\nb\"."),
+            "{note}"
+        );
+        assert!(note.contains("Run: serafd user reset NAME"), "{note}");
+        assert!(note.contains("Warning: no enabled admin is left"), "{note}");
+        assert!(note.contains("serafd user set-role NAME admin"), "{note}");
+
+        // A failed transaction says what to do and does not claim a missing admin.
+        let note = role_merge_note(&RoleMergeReport {
+            transaction_failed: true,
+            ..RoleMergeReport::default()
+        });
+        assert!(
+            note.contains("rolled back") && note.contains("seal and unseal again"),
+            "{note}"
+        );
+        assert!(!note.contains("Warning"), "{note}");
+    }
+
+    #[test]
+    fn long_lists_are_cut_so_the_answer_fits() {
+        let names: Vec<String> = (0..40)
+            .map(|i| format!("a-user-name-{i:02}-xxxxxxxx"))
+            .collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let converted: Vec<(&str, FormerRole)> =
+            refs.iter().map(|n| (*n, FormerRole::Editor)).collect();
+        let note = role_merge_note(&report(&converted, &refs, false));
+        assert!(note.contains("and 35 more"), "{note}");
+        assert!(
+            note.len() < crate::control::protocol::MAX_MESSAGE - 20,
+            "{}",
+            note.len()
+        );
+    }
+
+    #[test]
+    fn unseal_and_recover_answers_carry_the_note_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seraf.db");
+        let key = RecoveryKey::generate().unwrap();
+        {
+            let s = Store::open(&path).unwrap();
+            s.initialize(&Passphrase::from_bytes(PW).unwrap(), &key, kdf())
+                .unwrap();
+        }
+        // A former viewer whose blobs do not open (garbage), and one account that is fine
+        // as it is: the answer reports the failure and the missing admin.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO operator_users (id, username, role, state, disabled, auth_epoch, \
+                 created_at, password_blob, totp_blob) \
+                 VALUES (1, 'cy', 'user', 'active', 0, 0, 1, x'00', x'00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operator_role_merge (user_id, old_role) VALUES (1, 'viewer')",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let r = dispatch(&s, kdf(), unseal_req(PW));
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert!(r.message.starts_with("unsealed\n"), "{}", r.message);
+        assert!(
+            r.message
+                .contains("Not converted, so they cannot sign in until reset: cy."),
+            "{}",
+            r.message
+        );
+        assert!(
+            r.message.contains("serafd user reset NAME"),
+            "{}",
+            r.message
+        );
+        assert!(
+            r.message.contains("Warning: no enabled admin is left"),
+            "{}",
+            r.message
+        );
+        // Said once: the next unseal and a plain status do not repeat it.
+        dispatch(&s, kdf(), Request::Seal);
+        let r = dispatch(&s, kdf(), unseal_req(PW));
+        assert_eq!(r.message, "unsealed");
+
+        // The same through recover, when it unseals.
+        {
+            let conn_path = path.clone();
+            drop(s);
+            let conn = rusqlite::Connection::open(&conn_path).unwrap();
+            conn.execute(
+                "INSERT INTO operator_role_merge (user_id, old_role) VALUES (1, 'editor')",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let r = dispatch(&s, kdf(), recover_req(&key, b"a replacement passphrase"));
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert!(
+            r.message
+                .starts_with("unsealed with the recovery key; the passphrase was replaced\n"),
+            "{}",
+            r.message
+        );
+        assert!(r.message.contains("Not converted"), "{}", r.message);
     }
 }

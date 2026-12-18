@@ -33,10 +33,10 @@ impl Permission {
 #[must_use]
 pub const fn allows(role: Role, perm: Permission) -> bool {
     match perm {
-        Permission::VariablesRead => matches!(role, Role::Viewer | Role::Editor | Role::Admin),
-        Permission::VariablesWrite => matches!(role, Role::Editor | Role::Admin),
-        Permission::AuditRead | Permission::RunnersRead | Permission::RunnersWrite => {
-            matches!(role, Role::Admin)
-        }
+        Permission::VariablesRead => matches!(role, Role::User | Role::Admin),
+        Permission::VariablesWrite
+        | Permission::AuditRead
+        | Permission::RunnersRead
+        | Permission::RunnersWrite => matches!(role, Role::Admin),
     }
 }

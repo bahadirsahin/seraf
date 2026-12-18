@@ -24,6 +24,7 @@ const FIXTURE_V2: &str = include_str!("fixtures/v2.sql");
 const FIXTURE_V3: &str = include_str!("fixtures/v3.sql");
 const FIXTURE_PASSPHRASE_V1: &str = "seraf fixture passphrase v1"; // gitleaks:allow
 const FIXTURE_PASSPHRASE_V2: &str = "seraf fixture passphrase v2"; // gitleaks:allow
+const FIXTURE_V4: &str = include_str!("fixtures/v4.sql");
 const FIXTURE_PASSPHRASE_V3: &str = "seraf fixture passphrase v3"; // gitleaks:allow
 
 /// A live, initialized, unsealed store on disk with some data and access data.
@@ -457,7 +458,7 @@ fn restore_into_an_empty_directory_round_trips() {
     let target = private_dir();
     let db = target.path().join("seraf.db");
     let summary = restore_bytes(&bytes, &db).unwrap();
-    assert_eq!(summary.schema_version, 4);
+    assert_eq!(summary.schema_version, 5);
     assert_eq!(summary.generation, Some(live_generation));
     assert_eq!(summary.counts.variables, 2);
     assert_eq!(summary.recovery_key, Some(live.recovery.id()));
@@ -645,7 +646,7 @@ fn restore_refuses_bad_inputs_without_leaving_files() {
         assert_refused_cleanly(&newer),
         StoreError::BackupTooNew {
             found: 99,
-            supported: 4
+            supported: 5
         }
     ));
     // Another application id.
@@ -816,8 +817,54 @@ fn old_schema_versions_restore_without_migration_and_migrate_on_open() {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(migrated, 4, "v{version}");
+        assert_eq!(migrated, 5, "v{version}");
     }
+}
+
+/// A backup of version 4 holds editors and viewers: restore keeps it as it is, `serve` migrates
+/// it, and its first unseal converts the accounts, whatever the access check said. The access
+/// data of this fixture is empty, so the restore zeroes nothing here; the conversion does not
+/// depend on it either way.
+#[test]
+fn a_version_4_backup_restores_then_migrates_then_converts_at_unseal() {
+    let bytes = dump_fixture(FIXTURE_V4);
+    let target = private_dir();
+    let db = target.path().join("seraf.db");
+    let summary = restore_bytes(&bytes, &db).unwrap();
+    assert_eq!(summary.schema_version, 4);
+    // Restore never migrates: the roles are the old ones.
+    let roles = |path: &Path| -> Vec<String> {
+        Connection::open(path)
+            .unwrap()
+            .prepare("SELECT role FROM operator_users ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(roles(&db), ["admin", "editor", "viewer", "editor"]);
+
+    let store = Store::open(&db).unwrap();
+    store
+        .unseal(&Passphrase::from_bytes(b"correct horse battery staple").unwrap())
+        .unwrap();
+    let report = store.take_role_merge_report().unwrap();
+    assert_eq!(report.converted.len(), 3);
+    assert!(report.failed.is_empty());
+    drop(store);
+    assert_eq!(roles(&db), ["admin", "user", "user", "user"]);
+    // Rolled back to the same backup again, it is converted again: editor does not come back.
+    let again = private_dir();
+    let db2 = again.path().join("seraf.db");
+    restore_bytes(&bytes, &db2).unwrap();
+    let store = Store::open(&db2).unwrap();
+    store
+        .unseal(&Passphrase::from_bytes(b"correct horse battery staple").unwrap())
+        .unwrap();
+    assert_eq!(store.take_role_merge_report().unwrap().converted.len(), 3);
+    drop(store);
+    assert_eq!(roles(&db2), ["admin", "user", "user", "user"]);
 }
 
 #[test]
@@ -974,10 +1021,11 @@ fn restore_refuses_crafted_internal_tables() {
         assert_refused_cleanly(&stats),
         StoreError::BackupInvalid(why) if why.contains("statistics")
     ));
+    // Migration 0005 leaves an `operator_users` entry (seq 0) in every database.
     // A sequence at the top of the range, one for a table without AUTOINCREMENT, one
     // below the highest id, and a duplicate.
     for sql in [
-        "INSERT INTO sqlite_sequence (name, seq) VALUES ('operator_users', 9223372036854775807);",
+        "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'operator_users';",
         "INSERT INTO sqlite_sequence (name, seq) VALUES ('variables', 3);",
         "INSERT INTO operator_users (username, role, state, disabled, auth_epoch, created_at, \
          password_blob, totp_blob) VALUES ('ann', 'admin', 'active', 0, 0, 1, x'00', x'00'); \
@@ -994,8 +1042,7 @@ fn restore_refuses_crafted_internal_tables() {
     }
     let crafted = tamper(
         &bytes,
-        "INSERT INTO sqlite_sequence (name, seq) VALUES ('operator_users', 4); \
-         INSERT INTO sqlite_sequence (name, seq) VALUES ('operator_users', 5);",
+        "INSERT INTO sqlite_sequence (name, seq) VALUES ('operator_users', 5);",
     );
     assert!(matches!(
         assert_refused_cleanly(&crafted),
@@ -1004,7 +1051,7 @@ fn restore_refuses_crafted_internal_tables() {
     // A legitimate high-water mark above the highest id (after deletes) is fine.
     let ok = tamper(
         &bytes,
-        "INSERT INTO sqlite_sequence (name, seq) VALUES ('operator_users', 5);",
+        "UPDATE sqlite_sequence SET seq = 5 WHERE name = 'operator_users';",
     );
     let target = private_dir();
     restore_bytes(&ok, &target.path().join("seraf.db")).unwrap();

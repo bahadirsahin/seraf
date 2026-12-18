@@ -28,6 +28,7 @@ use crate::rekey::{
     RekeyBlocker, RekeyOutcome, RekeyPlan, Stage, check_values, disk_numbers, reencrypt_values,
     space_blocker, stored_recovery_id,
 };
+use crate::role_merge::{ACTION_ROLE_MERGE, RoleMergeReport, merge_roles};
 
 /// The master key id of a new keystore.
 const INITIAL_MASTER_KEY_ID: u32 = 1;
@@ -112,6 +113,8 @@ pub struct Store {
     pub(crate) throttle: Mutex<HashMap<(IdentityId, &'static str), i64>>,
     /// A value the daemon keeps with the unsealed store (the state of the CA). Dropped at seal.
     pub(crate) note: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+    /// What the role conversion of the last unseal did, until [`Store::take_role_merge_report`].
+    role_merge_report: Mutex<Option<RoleMergeReport>>,
     /// A fault to inject into the next rekey, and whether it aborts the process (tests only).
     #[cfg(any(test, feature = "test-util"))]
     rekey_fault: Mutex<Option<(crate::rekey::RekeyFault, bool)>>,
@@ -161,6 +164,7 @@ impl Store {
             access: RwLock::new(AccessState::Sealed),
             throttle: Mutex::new(HashMap::new()),
             note: Mutex::new(None),
+            role_merge_report: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             rekey_fault: Mutex::new(None),
         })
@@ -286,8 +290,48 @@ impl Store {
         let mut keys = self.keys_write();
         // The access data is verified now, but a failure never stops the unseal.
         self.load_access(&mk);
+        // The same for the conversion of the operator roles (ADR 0025).
+        self.merge_operator_roles(&mk);
         *keys = KeyState::Unsealed(mk);
         Ok(())
+    }
+
+    /// What the role conversion (ADR 0025) did at the last unseal, once. `None` if it had
+    /// nothing to do or the report was already taken. The caller adds it to its answer.
+    pub fn take_role_merge_report(&self) -> Option<RoleMergeReport> {
+        lock(&self.role_merge_report).take()
+    }
+
+    /// Runs the conversion of ADR 0025 while the key is in hand. A failure never stops the
+    /// unseal: it is rolled back, logged and audited, and runs again at the next unseal.
+    fn merge_operator_roles(&self, mk: &MasterKey) {
+        let outcome = {
+            let mut conn = lock(&self.conn);
+            let outcome = merge_roles(&mut conn, mk);
+            if outcome.is_err() {
+                audit::record_best_effort(
+                    &conn,
+                    ACTION_ROLE_MERGE,
+                    AuditOutcome::Error,
+                    "reason=transaction; it runs again at the next unseal",
+                );
+            }
+            outcome
+        };
+        let report = match outcome {
+            Ok(report) => report,
+            Err(e) => {
+                tracing::error!(
+                    "the conversion of the operator roles failed and was rolled back: {e}; \
+                     free disk space if it is full, then seal and unseal again"
+                );
+                RoleMergeReport {
+                    transaction_failed: true,
+                    ..RoleMergeReport::default()
+                }
+            }
+        };
+        *lock(&self.role_merge_report) = (!report.is_empty()).then_some(report);
     }
 
     /// Seals the store: the master key is dropped (and zeroized). An
@@ -456,6 +500,7 @@ impl Store {
         }
         if prior_sealed {
             self.load_access(&mk);
+            self.merge_operator_roles(&mk);
             *keys = KeyState::Unsealed(mk);
             Ok(RecoveryOutcome::Unsealed)
         } else {

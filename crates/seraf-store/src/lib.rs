@@ -19,6 +19,7 @@ mod passphrase;
 mod recovery;
 mod rekey;
 mod restore;
+mod role_merge;
 mod store;
 mod variables;
 
@@ -41,6 +42,7 @@ pub use recovery::{RecoveryKey, RecoveryKeyError, RecoveryKeyId, RecoveryKeyText
 pub use rekey::RekeyFault;
 pub use rekey::{RekeyBlocker, RekeyOutcome, RekeyPlan};
 pub use restore::{RestoreSummary, clean_stale_restores, restore};
+pub use role_merge::{FormerRole, RoleMergeReport};
 pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
 pub use variables::{
     EnvironmentId, ListedVariable, RepositoryId, RepositoryListing, SecuredChoice, SetOutcome,
