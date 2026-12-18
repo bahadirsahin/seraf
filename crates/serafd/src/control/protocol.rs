@@ -56,6 +56,13 @@
 //!   and zero for the others), and the reminders (u8: 255 keep, else a mask of 1, 3, 7, 14 and
 //!   30 days as bits 0 to 4). `VAR_EXPIRE` carries no switch change and must change the expiry.
 //!
+//! - Webhook requests (ADR 0024), opcodes 42 to 47: `WEBHOOK_SHOW` (42), `WEBHOOK_SET` (43: a
+//!   flags byte, bit 0 allow internal targets, then the URL as the rest of the payload, 1 to
+//!   2048 bytes), `WEBHOOK_ENABLE` (44: a flag, 1 enable, 0 disable), `WEBHOOK_ROTATE` (45),
+//!   `WEBHOOK_TEST` (46) and `WEBHOOK_CLEAR` (47); all but 43 and 44 carry no payload. The
+//!   URL can hold a token and is held in zeroizing memory. The answers of `SHOW` and the
+//!   secret-bearing `SET` and `ROTATE` are described in [`crate::control::webhook`].
+//!
 //! Version 7 and older are no longer accepted: client and daemon are always the same binary.
 //! The answers of opcodes 12, 16, 18, 20 and the status request carry structured
 //! bodies, defined in [`crate::control::records`]. A body is held in zeroizing memory,
@@ -124,6 +131,14 @@ const OP_CA_REPLACE: u8 = 37;
 // 38 and 39 are reserved for `CA_ROTATE` and `CA_ACTIVATE`.
 const OP_VAR_EXPIRE: u8 = 40;
 const OP_VAR_ENABLE: u8 = 41;
+const OP_WEBHOOK_SHOW: u8 = 42;
+const OP_WEBHOOK_SET: u8 = 43;
+const OP_WEBHOOK_ENABLE: u8 = 44;
+const OP_WEBHOOK_ROTATE: u8 = 45;
+const OP_WEBHOOK_TEST: u8 = 46;
+const OP_WEBHOOK_CLEAR: u8 = 47;
+/// The longest webhook URL (the same limit as the store's).
+pub const MAX_WEBHOOK_URL: usize = 2048;
 
 const REQUEST_HEADER: usize = 10;
 const RESPONSE_HEADER: usize = 20;
@@ -259,8 +274,32 @@ impl Selector {
     }
 }
 
+/// What a webhook request asks for (ADR 0024).
+#[derive(Clone, PartialEq, Eq)]
+pub enum WebhookRequest {
+    /// Show the settings and the last delivery (never the secret or the URL's path).
+    Show,
+    /// Set the URL; the first call also creates the secret, which the answer carries once.
+    Set {
+        /// The URL. It can hold a token: zeroized on drop, hidden from `Debug`.
+        url: Zeroizing<String>,
+        /// Allow private addresses as targets (the socket is the container's).
+        allow_internal: bool,
+    },
+    /// Switch deliveries on (`true`) or off (`false`).
+    Enable(bool),
+    /// Replace the secret; the answer carries the new one once.
+    Rotate,
+    /// Send a test message now.
+    Test,
+    /// Remove the webhook.
+    Clear,
+}
+
 /// A request. Secret fields are zeroized on drop and hidden from `Debug`.
 pub enum Request {
+    /// A webhook request (opcodes 42 to 47).
+    Webhook(WebhookRequest),
     /// Ask for the seal state (and the recovery state).
     Status,
     /// Create the keystore with this passphrase and recovery key (written form).
@@ -480,6 +519,8 @@ impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Status => "Request::Status",
+            // The URL can hold a token: nothing of it is shown.
+            Self::Webhook(_) => "Request::Webhook([REDACTED])",
             Self::Init { .. } => "Request::Init([REDACTED])",
             Self::Unseal(_) => "Request::Unseal([REDACTED])",
             Self::Seal => "Request::Seal",
@@ -696,6 +737,7 @@ impl PartialEq for Request {
                     staging: s2,
                 },
             ) => d1 == d2 && s1 == s2,
+            (Self::Webhook(a), Self::Webhook(b)) => a == b,
             (Self::CaPlan(a), Self::CaPlan(b)) => a == b,
             (Self::CaReplace { planned_ids: a }, Self::CaReplace { planned_ids: b }) => a == b,
             (Self::VarList(a), Self::VarList(b)) => a == b,
@@ -1092,6 +1134,7 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
             return write_backup_request(w, dir.as_deref(), *staging);
         }
         Request::CaPlan(_) | Request::CaReplace { .. } => return write_ca_request(w, req),
+        Request::Webhook(webhook) => return write_webhook_request(w, webhook),
         Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }
@@ -1267,6 +1310,67 @@ fn read_ca(r: &mut impl Read, op: u8, len: usize) -> Result<Request, ProtocolErr
         }
         other => Err(ProtocolError::BadOpcode(other)),
     }
+}
+
+fn write_webhook_request(w: &mut impl Write, req: &WebhookRequest) -> Result<(), ProtocolError> {
+    match req {
+        WebhookRequest::Show => write_header(w, OP_WEBHOOK_SHOW, 0)?,
+        WebhookRequest::Rotate => write_header(w, OP_WEBHOOK_ROTATE, 0)?,
+        WebhookRequest::Test => write_header(w, OP_WEBHOOK_TEST, 0)?,
+        WebhookRequest::Clear => write_header(w, OP_WEBHOOK_CLEAR, 0)?,
+        WebhookRequest::Enable(on) => {
+            write_header(w, OP_WEBHOOK_ENABLE, 1)?;
+            w.write_all(&[u8::from(*on)])?;
+        }
+        WebhookRequest::Set {
+            url,
+            allow_internal,
+        } => {
+            if !(1..=MAX_WEBHOOK_URL).contains(&url.len()) {
+                return Err(ProtocolError::BadLength(url.len()));
+            }
+            write_header(w, OP_WEBHOOK_SET, 1 + url.len())?;
+            w.write_all(&[u8::from(*allow_internal)])?;
+            w.write_all(url.as_bytes())?;
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+fn read_webhook(r: &mut impl Read, op: u8, len: usize) -> Result<Request, ProtocolError> {
+    let webhook = match op {
+        OP_WEBHOOK_SET => {
+            let payload = read_payload(r, len, 2..=1 + MAX_WEBHOOK_URL)?;
+            let (flags, url) = payload.split_first().ok_or(ProtocolError::BadFields)?;
+            if *flags > 1 {
+                return Err(ProtocolError::BadFields);
+            }
+            WebhookRequest::Set {
+                url: Zeroizing::new(utf8(url)?.to_owned()),
+                allow_internal: *flags == 1,
+            }
+        }
+        OP_WEBHOOK_ENABLE => {
+            let payload = read_payload(r, len, 1..=1)?;
+            match payload.first() {
+                Some(0) => WebhookRequest::Enable(false),
+                Some(1) => WebhookRequest::Enable(true),
+                _ => return Err(ProtocolError::BadFields),
+            }
+        }
+        OP_WEBHOOK_SHOW | OP_WEBHOOK_ROTATE | OP_WEBHOOK_TEST | OP_WEBHOOK_CLEAR => {
+            read_payload(r, len, 0..=0)?;
+            match op {
+                OP_WEBHOOK_SHOW => WebhookRequest::Show,
+                OP_WEBHOOK_ROTATE => WebhookRequest::Rotate,
+                OP_WEBHOOK_TEST => WebhookRequest::Test,
+                _ => WebhookRequest::Clear,
+            }
+        }
+        other => return Err(ProtocolError::BadOpcode(other)),
+    };
+    Ok(Request::Webhook(webhook))
 }
 
 fn write_header(w: &mut impl Write, op: u8, payload_len: usize) -> Result<(), ProtocolError> {
@@ -2070,6 +2174,7 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
         }
         OP_BACKUP => read_backup(r, len),
         OP_CA_PLAN | OP_CA_REPLACE => read_ca(r, op, len),
+        OP_WEBHOOK_SHOW..=OP_WEBHOOK_CLEAR => read_webhook(r, op, len),
         OP_VAR_LIST => read_var_list(r, len),
         OP_VAR_SET => read_var_set(r, len),
         OP_VAR_DELETE => read_var_delete(r, len),
@@ -2442,6 +2547,20 @@ mod tests {
                 name: VariableName::new("DB_PASSWORD").unwrap(),
                 enable: false,
             },
+            Request::Webhook(WebhookRequest::Show),
+            Request::Webhook(WebhookRequest::Set {
+                url: Zeroizing::new("https://hooks.example.com/stand-in-token".to_owned()),
+                allow_internal: false,
+            }),
+            Request::Webhook(WebhookRequest::Set {
+                url: Zeroizing::new("http://10.0.4.7:8080/x".to_owned()),
+                allow_internal: true,
+            }),
+            Request::Webhook(WebhookRequest::Enable(true)),
+            Request::Webhook(WebhookRequest::Enable(false)),
+            Request::Webhook(WebhookRequest::Rotate),
+            Request::Webhook(WebhookRequest::Test),
+            Request::Webhook(WebhookRequest::Clear),
         ]
     }
 
@@ -2569,7 +2688,7 @@ mod tests {
                 Err(ProtocolError::BadVersion(v)) if v == old
             ));
         }
-        for op in [0, 32, 38, 39, 42, 255] {
+        for op in [0, 32, 38, 39, 48, 255] {
             assert!(matches!(
                 read(&frame(VERSION, op, 0, b"")),
                 Err(ProtocolError::BadOpcode(o)) if o == op
@@ -2913,6 +3032,110 @@ mod tests {
             read(&frame(VERSION, OP_BACKUP, len, b"")),
             Err(ProtocolError::BadLength(_))
         ));
+    }
+
+    #[test]
+    fn the_webhook_requests_have_their_own_opcodes_and_layout() {
+        let wire = |req: &WebhookRequest| {
+            let mut wire = Vec::new();
+            write_request(&mut wire, &Request::Webhook(req.clone())).unwrap();
+            wire
+        };
+        assert_eq!(wire(&WebhookRequest::Show), b"SRFC\x08\x2a\x00\x00\x00\x00");
+        assert_eq!(
+            wire(&WebhookRequest::Set {
+                url: Zeroizing::new("https://a.b/c".to_owned()),
+                allow_internal: true,
+            }),
+            b"SRFC\x08\x2b\x00\x00\x00\x0e\x01https://a.b/c"
+        );
+        assert_eq!(
+            wire(&WebhookRequest::Enable(true)),
+            b"SRFC\x08\x2c\x00\x00\x00\x01\x01"
+        );
+        assert_eq!(
+            wire(&WebhookRequest::Rotate),
+            b"SRFC\x08\x2d\x00\x00\x00\x00"
+        );
+        assert_eq!(wire(&WebhookRequest::Test), b"SRFC\x08\x2e\x00\x00\x00\x00");
+        assert_eq!(
+            wire(&WebhookRequest::Clear),
+            b"SRFC\x08\x2f\x00\x00\x00\x00"
+        );
+        // 38 and 39 stay reserved, 48 is not served.
+        for op in [38, 39, 48] {
+            assert!(matches!(
+                read(&frame(VERSION, op, 0, b"")),
+                Err(ProtocolError::BadOpcode(o)) if o == op
+            ));
+        }
+        // Payload rules: no payload where none is defined, a flag of 0 or 1, 1 to 2048 bytes
+        // of URL, valid UTF-8.
+        for (op, payload) in [
+            (OP_WEBHOOK_SHOW, &b"x"[..]),
+            (OP_WEBHOOK_ROTATE, b"x"),
+            (OP_WEBHOOK_TEST, b"x"),
+            (OP_WEBHOOK_CLEAR, b"x"),
+            (OP_WEBHOOK_ENABLE, b""),
+            (OP_WEBHOOK_ENABLE, b"\x02"),
+            (OP_WEBHOOK_ENABLE, b"\x01\x01"),
+            (OP_WEBHOOK_SET, b""),
+            (OP_WEBHOOK_SET, b"\x00"),
+            (OP_WEBHOOK_SET, b"\x02https://a.b/"),
+            (OP_WEBHOOK_SET, b"\x00\xff\xfe"),
+        ] {
+            assert!(
+                read(&frame(
+                    VERSION,
+                    op,
+                    u32::try_from(payload.len()).unwrap(),
+                    payload
+                ))
+                .is_err(),
+                "{op} {payload:?}"
+            );
+        }
+        let long = Zeroizing::new(format!("https://a.b/{}", "a".repeat(2048)));
+        assert!(matches!(
+            write_request(
+                &mut Vec::new(),
+                &Request::Webhook(WebhookRequest::Set {
+                    url: long,
+                    allow_internal: false
+                })
+            ),
+            Err(ProtocolError::BadLength(_))
+        ));
+        let mut max = vec![0_u8];
+        max.extend(std::iter::repeat_n(b'a', 2048));
+        assert!(
+            read(&frame(
+                VERSION,
+                OP_WEBHOOK_SET,
+                u32::try_from(max.len()).unwrap(),
+                &max
+            ))
+            .is_ok()
+        );
+        max.push(b'a');
+        assert!(
+            read(&frame(
+                VERSION,
+                OP_WEBHOOK_SET,
+                u32::try_from(max.len()).unwrap(),
+                &max
+            ))
+            .is_err()
+        );
+        // The URL is never shown by `Debug`.
+        let text = format!(
+            "{:?}",
+            Request::Webhook(WebhookRequest::Set {
+                url: Zeroizing::new("https://a.b/stand-in-token".to_owned()),
+                allow_internal: false,
+            })
+        );
+        assert_eq!(text, "Request::Webhook([REDACTED])");
     }
 
     #[test]

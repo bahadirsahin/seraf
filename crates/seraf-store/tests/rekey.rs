@@ -1547,7 +1547,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     (
         "webhook",
         "config_blob",
-        "empty until the webhook change; that change must re-seal it here (ADR 0024)",
+        "re-sealed under the new master key by rekey_webhook (ADR 0024)",
     ),
     (
         "webhook_deliveries",
@@ -1734,7 +1734,7 @@ fn every_use_of_the_master_key_is_known_to_rekey() {
             "auth.rs: LABEL_RECOVERY",               // recovery codes: deleted
         ]
     );
-    // Files that encrypt under the master key: values, CA keys, operator credentials.
+    // Files that encrypt under the master key: values, CA keys, operator credentials, the webhook.
     assert_eq!(
         sealers.into_iter().collect::<Vec<_>>(),
         [
@@ -1743,6 +1743,7 @@ fn every_use_of_the_master_key_is_known_to_rekey() {
             "auth.rs",                  // credentials: auth_rekey::rekey_credentials
             "role_merge.rs",            // ADR 0025: same key, new role in the context, at unseal
             "variables.rs",             // values: rekey::reencrypt_values
+            "webhook.rs", // the webhook's URL and secret: webhook::rekey_webhook (ADR 0024)
         ]
     );
     // Functions of `crypto.rs` that take a master key: each is a way to use it.

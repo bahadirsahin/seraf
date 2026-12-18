@@ -174,7 +174,7 @@ impl Notice {
         }
     }
 
-    fn subject(&self) -> String {
+    pub(crate) fn subject(&self) -> String {
         audit::subject(
             self.scope,
             self.repository.as_ref().map_or("", RepositorySlug::as_str),
@@ -240,7 +240,7 @@ fn target_name(
     }
 }
 
-const fn scope_tag(scope: Scope) -> i64 {
+pub(crate) const fn scope_tag(scope: Scope) -> i64 {
     match scope {
         Scope::Global => 1,
         Scope::Repository => 2,
@@ -289,6 +289,60 @@ fn due_days(entry: &LifecycleEntry, expires_at: i64, now: i64) -> Vec<u32> {
     }
     due.sort_unstable();
     due
+}
+
+/// Whether a recorded notice may be sent for this verified lifecycle entry at `now`: the day
+/// is the expiry (`0`) or a configured reminder, it is due, and a notice that is to be sent
+/// belongs to a variable that is switched on. This is the send-time gate: a row that fails it
+/// is not sent, whoever wrote it. The planner never deletes a row for failing it (a variable
+/// disabled, a reminder removed or a clock set back make genuine rows fail it for a while).
+pub(crate) fn row_is_genuine(
+    entry: &LifecycleEntry,
+    expires_at: i64,
+    days: u32,
+    sent: bool,
+    now: i64,
+) -> bool {
+    (days == EXPIRY_NOTICE_DAYS || entry.lifecycle.reminders.contains(days))
+        && expires_at.saturating_sub(i64::from(days) * SECS_PER_DAY) <= now
+        && (!sent || entry.lifecycle.enabled)
+}
+
+/// Keys of planted rows already reported, so that each is warned about once per process.
+/// Fingerprints of the rows already reported: fixed-size, as planted names are unbounded.
+static WARNED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// The planner writes a row only once it is due, so `created_at` is never before the row's
+/// `due_at`. A row for which it is was written by something else: it is reported, once. The
+/// check does not depend on the clock, the switch or the reminders.
+fn warn_if_planted(key: &NoticeKey, days: i64, created_at: i64) {
+    let due_at = key.4.saturating_sub(days.saturating_mul(SECS_PER_DAY));
+    if created_at >= due_at {
+        return;
+    }
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fingerprint = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, days).hash(&mut h);
+        h.finish()
+    };
+    if warned.contains(&fingerprint) {
+        return;
+    }
+    if warned.len() >= 1024 {
+        warned.clear();
+    }
+    warned.push(fingerprint);
+    // The name comes from an unchecked row: only a valid variable name is logged, so a planted
+    // name cannot forge log lines.
+    let variable = VariableName::new(&key.3).map_or("(not a valid name)", |_| key.3.as_str());
+    tracing::warn!(
+        variable,
+        "a notice row was recorded before it fell due, so this daemon did not write it; it is never sent: run `serafd access verify` and check who can write the database file"
+    );
 }
 
 /// The key of a variable's notices: scope tag, repository, environment, name, expiry.
@@ -399,7 +453,7 @@ impl Store {
 
 /// One stored row, or `None` for one that does not parse (the `CHECK`s keep that from
 /// happening; a row that does is ignored, not trusted).
-fn read_notice(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Notice>> {
+pub(crate) fn read_notice(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Notice>> {
     let scope: i64 = row.get(0)?;
     let repository: String = row.get(1)?;
     let environment: String = row.get(2)?;
@@ -436,6 +490,10 @@ fn read_notice(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Notice>> {
 }
 
 /// The planning pass, inside the transaction.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass in three steps: live, recorded, new"
+)]
 fn plan_in(
     conn: &Connection,
     entries: &[LifecycleEntry],
@@ -444,7 +502,6 @@ fn plan_in(
 ) -> Result<NoticePlan, StoreError> {
     // The variables that have an expiry and exist: only their notices stay.
     let mut live: Vec<(&LifecycleEntry, i64)> = Vec::new();
-    let mut active: HashSet<NoticeKey> = HashSet::new();
     for entry in entries {
         let Some(expires_at) = entry.lifecycle.expires_at else {
             continue;
@@ -458,25 +515,32 @@ fn plan_in(
         if !named_variable_exists(conn, &target, &entry.name)? {
             continue;
         }
-        active.insert(key_of(entry, expires_at));
         live.push((entry, expires_at));
     }
 
-    // What is recorded already.
+    // What is recorded already. A row of a key that is no longer live (the expiry changed or
+    // was removed, the variable is gone) is pruned; any other row counts as recorded.
     let mut recorded: HashMap<NoticeKey, HashSet<u32>> = HashMap::new();
     let mut gone: Vec<(NoticeKey, i64)> = Vec::new();
+    let active: HashSet<NoticeKey> = live
+        .iter()
+        .map(|(entry, expires_at)| key_of(entry, *expires_at))
+        .collect();
     {
         let mut stmt = conn.prepare(
-            "SELECT scope, repository, environment, name, expires_at, days FROM variable_notices",
+            "SELECT scope, repository, environment, name, expires_at, days, created_at \
+             FROM variable_notices",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
                 r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })?;
         for row in rows {
-            let (key, days) = row?;
+            let (key, days, created_at) = row?;
+            warn_if_planted(&key, days, created_at);
             if active.contains(&key) {
                 if let Ok(days) = u32::try_from(days) {
                     recorded.entry(key).or_default().insert(days);

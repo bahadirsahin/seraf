@@ -29,6 +29,7 @@ use crate::rekey::{
     space_blocker, stored_recovery_id,
 };
 use crate::role_merge::{ACTION_ROLE_MERGE, RoleMergeReport, merge_roles};
+use crate::webhook::{check_webhook, rekey_webhook};
 
 /// The master key id of a new keystore.
 const INITIAL_MASTER_KEY_ID: u32 = 1;
@@ -756,6 +757,7 @@ impl Store {
         hook(Stage::Access)?;
         let values = reencrypt_values(&tx, old, new, &hook)?;
         let creds = rekey_credentials(&tx, old, new)?;
+        let webhook = rekey_webhook(&tx, old, new)?;
         hook(Stage::Credentials)?;
         record.update(&tx)?;
         recovery_record.upsert(&tx)?;
@@ -786,6 +788,11 @@ impl Store {
             Some(old_id) => format!("recovery key {old_id} replaced by {}", outcome.recovery_key),
             None => format!("recovery key {} created", outcome.recovery_key),
         };
+        let webhook_text = if webhook == 0 {
+            ""
+        } else {
+            "; webhook settings re-sealed"
+        };
         let generation_text = if access.generation == 0 {
             String::new()
         } else {
@@ -796,7 +803,7 @@ impl Store {
             action::KEYSTORE_REKEY,
             AuditOutcome::Success,
             &format!(
-                "master key {} replaced by {}; {recovery_text}; passphrase {}; {} values, {} credentials, {} CA keys; {} unused enrollment tokens deleted; {} users need new recovery codes; {} access rows re-MACed{generation_text}",
+                "master key {} replaced by {}; {recovery_text}; passphrase {}; {} values, {} credentials, {} CA keys; {} unused enrollment tokens deleted; {} users need new recovery codes; {} access rows re-MACed{webhook_text}{generation_text}",
                 old.id(),
                 new.id(),
                 if passphrase_kept { "kept" } else { "replaced" },
@@ -831,6 +838,7 @@ impl Store {
             blockers.extend(found);
             let (credentials, found, users_signed_out) = check_credentials(conn, mk)?;
             blockers.extend(found);
+            blockers.extend(check_webhook(conn, mk)?.1);
             let access = match &*self.access.read().unwrap_or_else(PoisonError::into_inner) {
                 AccessState::Ready(snap) => crate::access::plan_access(snap, mk),
                 AccessState::Failed(..) => {

@@ -112,6 +112,10 @@ impl Clock for SystemClock {
 /// [`Sink::deliver`] after every planning pass that succeeded, also when it recorded nothing,
 /// so a sink that retries (the webhook of ADR 0024) gets its turn on every tick.
 pub trait Sink: Send + 'static {
+    /// Called before each planning pass, so that [`Sink::queues`] reflects the delivery
+    /// channel as it is now (a webhook that was just set or switched off).
+    fn prepare(&mut self, _store: &Store) {}
+
     /// Whether a notice that is to be sent waits for delivery. If so, the store records it as
     /// `pending`, to be tried from the moment it was planned; if not, as `none`.
     fn queues(&self) -> bool;
@@ -246,6 +250,7 @@ impl<C: Clock, S: Sink> Notifier<C, S> {
     }
 
     fn plan(&mut self, store: &Store, now: i64) {
+        self.sink.prepare(store);
         match store.plan_notices(now, self.sink.queues()) {
             Ok(plan) => {
                 self.blocked = false;

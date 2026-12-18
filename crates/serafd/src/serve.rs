@@ -15,6 +15,7 @@ use crate::api::{self, ApiConfig};
 use crate::cli::ServeArgs;
 use crate::control::{ControlServer, ServeError};
 use crate::notify::{self, NotifyHandle};
+use crate::webhook::{Service as WebhookService, WebhookSink};
 
 /// What a build without the `ui` feature says to `serve --ui` (exit code 2).
 pub const UI_NOT_COMPILED_IN: &str = "this serafd was built without the admin UI. Use an image \
@@ -49,8 +50,13 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
     // restore target is a full copy of a database.
     seraf_store::clean_stale_backups(&data_dir);
     seraf_store::clean_stale_restores(&data_dir);
+    let webhook =
+        Arc::new(WebhookService::new().map_err(|e| {
+            ServeError::Io(io::Error::other(format!("webhook TLS setup failed: {e}")))
+        })?);
     let server = ControlServer::bind(&args.socket, Arc::clone(&store), KdfParams::RECOMMENDED)?
-        .with_data_dir(&data_dir);
+        .with_data_dir(&data_dir)
+        .with_webhook(Arc::clone(&webhook));
     let server = if let Some(first) = args.server_name.first() {
         server.with_server_name(first.as_str())
     } else {
@@ -86,7 +92,12 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
     let (server, ui_stop) = ui_start(server, ui)?;
     // The scheduler idles while the store is sealed, so it can run from the start. It is
     // stopped before the seal on every way out.
-    let notifier = Arc::new(notify::start(Arc::clone(&store))?);
+    let notifier = Arc::new(notify::start_with(
+        Arc::clone(&store),
+        notify::SystemClock::new(),
+        WebhookSink::new(webhook),
+        notify::Schedule::default(),
+    )?);
     spawn_signal_thread(
         signals,
         Arc::clone(&store),

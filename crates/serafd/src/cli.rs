@@ -53,7 +53,9 @@ pub fn command() -> clap::Command {
         }
         cmd
     }
-    <Cli as clap::CommandFactory>::command().mut_subcommand("var", long_help_only)
+    <Cli as clap::CommandFactory>::command()
+        .mut_subcommand("var", long_help_only)
+        .mut_subcommand("webhook", long_help_only)
 }
 
 /// Parses the arguments with [`command`].
@@ -154,6 +156,87 @@ pub enum Command {
         #[command(subcommand)]
         command: UserCommand,
     },
+    /// Set, show, switch on or off, test or remove the expiry webhook; needs an unsealed store.
+    Webhook {
+        /// What to do.
+        #[command(subcommand)]
+        command: WebhookCommand,
+    },
+}
+
+/// The `webhook` subcommands (ADR 0024). They talk to the running daemon.
+#[derive(Debug, Subcommand)]
+pub enum WebhookCommand {
+    /// Show the settings and the last delivery; never the secret or the URL's path.
+    Show(SocketArgs),
+    /// Set the URL. The first time it also creates the signing secret, which is shown once on
+    /// standard output. Recommended: `serafd webhook set -` reads the URL from standard input
+    /// (or leave the URL out to type it without echo), so that a token in it does not land in
+    /// your shell history or the process list.
+    Set(WebhookSetArgs),
+    /// Switch deliveries on.
+    Enable(SocketArgs),
+    /// Switch deliveries off; notices that fall due meanwhile are not queued.
+    Disable(SocketArgs),
+    /// Replace the signing secret at once; the new one is shown once on standard output.
+    RotateSecret(WebhookRotateArgs),
+    /// Send a test message now (at most once every 10 seconds).
+    Test(SocketArgs),
+    /// Remove the webhook and its secret.
+    Clear(WebhookClearArgs),
+}
+
+/// Options of `webhook set`.
+#[derive(Args)]
+pub struct WebhookSetArgs {
+    /// Allow private addresses (10/8, 172.16/12, 192.168/16, 100.64/10, `fc00::/7`) and plain
+    /// http://. Loopback, link-local, metadata and other special addresses stay refused.
+    #[arg(long)]
+    pub allow_internal: bool,
+    /// Print the new secret alone on standard output, for a script.
+    #[arg(long)]
+    pub quiet: bool,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The receiver's URL: https://, at most 2048 bytes. A token in its path or query is
+    /// kept encrypted and never shown again. Recommended: give `-` to read the URL from
+    /// standard input, or leave it out to type it without echo; a URL on the command line
+    /// lands in your shell history and in the process list (`ps`).
+    #[arg(value_name = "URL")]
+    pub url: Option<String>,
+}
+
+impl std::fmt::Debug for WebhookSetArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The URL can hold a token.
+        f.debug_struct("WebhookSetArgs")
+            .field("allow_internal", &self.allow_internal)
+            .field("url", &self.url.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Options of `webhook rotate-secret`.
+#[derive(Debug, Args)]
+pub struct WebhookRotateArgs {
+    /// Print the new secret alone on standard output, for a script.
+    #[arg(long)]
+    pub quiet: bool,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+}
+
+/// Options of `webhook clear`.
+#[derive(Debug, Args)]
+pub struct WebhookClearArgs {
+    /// Do not ask for confirmation.
+    #[arg(long)]
+    pub yes: bool,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
 }
 
 /// The `user` subcommands. They talk to the running daemon only: it holds the database

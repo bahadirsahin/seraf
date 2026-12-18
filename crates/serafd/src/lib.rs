@@ -24,13 +24,14 @@ pub mod tty;
 pub mod ui;
 pub mod users;
 pub mod var;
+pub mod webhook;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 pub use cli::{
     AccessCommand, CaCommand, Cli, Command, EnvCommand, IdentityCommand, PassphraseCommand,
-    RecoveryCommand, RuleCommand, TokenCommand, UserCommand, VarCommand,
+    RecoveryCommand, RuleCommand, TokenCommand, UserCommand, VarCommand, WebhookCommand,
 };
 pub use harden::harden_process;
 
@@ -39,6 +40,12 @@ pub use harden::harden_process;
 const VAR_USAGE_ERROR: &str = "serafd: an argument was not recognised (not shown, as it may be \
 a secret); see `serafd var <command> --help`. Values are never taken from the command line; \
 if that was a real secret, it is now in your shell history and the process list: rotate it.";
+
+/// What is printed when the arguments of a `webhook` command do not parse. Clap would quote
+/// the offending argument, and the URL can carry a token.
+const WEBHOOK_USAGE_ERROR: &str = "serafd: an argument was not recognised (not shown, as the URL \
+may carry a token); see `serafd webhook <command> --help`. Usage: `serafd webhook set \
+[--allow-internal]` (then type the URL), `show`, `enable`, `disable`, `rotate-secret`, `test` or `clear [--yes]`.";
 
 /// The specific usage error for a `--repo` or `--env` value that is not a valid repository name
 /// or environment name, and, in a `var` command, for a date or day-count option (`--expires`,
@@ -122,6 +129,7 @@ where
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let is_var = args.get(1).is_some_and(|a| a == "var");
+    let is_webhook = args.get(1).is_some_and(|a| a == "webhook");
     cli::try_parse_from(args).map_err(|e| {
         use clap::error::ErrorKind;
         if let Some(message) = scope_value_message(&e, is_var) {
@@ -130,6 +138,11 @@ where
         } else if is_var && !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion)
         {
             eprintln!("{VAR_USAGE_ERROR}");
+            ExitCode::from(var::EXIT_USAGE)
+        } else if is_webhook
+            && !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion)
+        {
+            eprintln!("{WEBHOOK_USAGE_ERROR}");
             ExitCode::from(var::EXIT_USAGE)
         } else {
             let _ = e.print();
@@ -228,6 +241,7 @@ pub fn run(cli: &Cli) -> ExitCode {
             AccessCommand::Reset(a) => admin::access_reset(a),
         },
         Command::User { command } => users::run(command),
+        Command::Webhook { command } => webhook::commands::dispatch(command),
     };
     ExitCode::from(code)
 }

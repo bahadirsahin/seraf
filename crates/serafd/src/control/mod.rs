@@ -10,6 +10,7 @@ pub mod records;
 pub mod server;
 mod users;
 mod vars;
+pub mod webhook;
 
 /// Token issuance, shared by the control socket and the admin UI: one implementation only.
 #[cfg_attr(
@@ -24,7 +25,7 @@ pub use client::{ClientError, Timeouts, call, call_with};
 pub use peer::{PeerCred, is_authorized, own_euid, peer_cred};
 pub use protocol::{
     ProtocolError, Request, Response, Secret, Selector, Status, VarEntry, VarLifecycle, VarListing,
-    WireRecovery, WireState,
+    WebhookRequest, WireRecovery, WireState,
 };
 pub use server::{ControlServer, ServeError};
 pub use users::{

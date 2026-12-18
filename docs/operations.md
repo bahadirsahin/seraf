@@ -54,6 +54,7 @@ docker exec -it serafd /serafd unseal
 | `docker exec -it serafd /serafd var set (--global \| --repo SLUG [--env NAME]) NAME` | Sets a variable; asks for the value twice (section 11). `docker exec -i ... --stdin` reads it from standard input |
 | `docker exec serafd /serafd var ls [--global \| --repo SLUG [--env NAME]]` | Lists variables (names and metadata, never values); alias `var list` |
 | `docker exec -it serafd /serafd var rm (--global \| --repo SLUG [--env NAME]) NAME` | Deletes a variable with all its versions; asks first unless `--yes`; alias `var delete` |
+| `docker exec -i serafd /serafd webhook set - [--allow-internal]` | Sets the expiry webhook, URL on standard input; `webhook show`, `enable`, `disable`, `rotate-secret`, `test` and `clear` are in section 11 |
 
 `status` also warns on stderr when the store has no recovery key (or its record is damaged); the word it prints on stdout is unchanged.
 
@@ -322,6 +323,24 @@ docker exec -it serafd /serafd var rm --repo myapp --env production DB_PASSWORD
 - **Names are case-sensitive**, and `var set` refuses a repository or environment that does not exist (`myapp` and `MyApp` are different) unless you pass `--create`. There is no command to delete a repository or an environment yet.
 - **Before the prompt,** `var set` and `var rm` ask the daemon about the target, so a stopped daemon, a sealed store or a typo is reported before you type anything, and it prints what it is about to do (new or replacing version N, secured or plain).
 - **Delete temporary files** that held a value (`key.pem` above) when you are done; `shred` is not reliable on modern file systems, so prefer a `tmpfs` or a pipe.
+
+### The expiry webhook (ADR 0024)
+
+`serafd webhook` sends signed JSON messages (names and dates, never values) for expiry reminders and expiry notices to one URL.
+
+```sh
+# Type the URL at the prompt, without echo (note -it):
+docker exec -it serafd /serafd webhook set
+docker exec serafd /serafd webhook show
+docker exec serafd /serafd webhook test
+# From a script: a 0600 file on a tmpfs, read from standard input (note -i, not -it):
+docker exec -i serafd /serafd webhook set - < /dev/shm/url.txt
+```
+
+- **Give the URL on standard input (`-`) or at the prompt, not as an argument.** A literal URL in a command line (an argument, or a `printf` or `echo` in front of a pipe) lands in your shell history and in the process list (`ps`), and it can carry a token. The argument form still works, and prints a reminder.
+- The first `set` creates the signing secret and prints it once, alone, on standard output (the advice goes to standard error). Put it into the receiver then; `rotate-secret` replaces it at once and prints the new one once. `show` never prints the secret or the URL's path.
+- The URL must be `https://`. `--allow-internal` (container only) allows private addresses and plain `http://`, for internal receivers only. Loopback, link-local and cloud metadata addresses are never allowed. Redirects are not followed.
+- `test` sends a `webhook.test` message now, at most once every 10 seconds, and says what the receiver answered.
 
 ## 12. Access: identities, rules, tokens and the integrity check
 

@@ -106,6 +106,7 @@ fn catalogue() -> Vec<String> {
         }),
         StoreError::RekeyRefused(RekeyBlocker::CaKey { ca_id: 1 }),
         StoreError::RekeyRefused(RekeyBlocker::CaSet),
+        StoreError::RekeyRefused(RekeyBlocker::Webhook),
         StoreError::RekeyRefused(RekeyBlocker::NoSpace {
             needed: 2 << 20,
             available: 1 << 20,
@@ -193,6 +194,8 @@ fn catalogue() -> Vec<String> {
     all.push(commands::ca_replace_unknown_outcome(Some("sha256:0123")));
     // The variable lifecycle commands (ADR 0024).
     all.extend(lifecycle_messages());
+    // The webhook (ADR 0024).
+    all.extend(webhook_messages());
     // `backup` and `restore` (ADR 0022).
     let io = std::io::Error::other("x");
     let path = std::path::Path::new("/data/.seraf-backup-0123456789abcdef.tmp");
@@ -252,6 +255,82 @@ fn lifecycle_messages() -> Vec<String> {
     ] {
         out.push(t::rejected(flag, Some("2027-03-18 14:00"), text));
         out.push(t::rejected(flag, None, text));
+    }
+    out
+}
+
+/// Every refusal of `serafd webhook ...` and of a delivery that does not go through.
+#[allow(clippy::unwrap_used)]
+fn webhook_messages() -> Vec<String> {
+    use serafd::control::webhook::texts;
+    use serafd::webhook::address::{self, Policy};
+    use serafd::webhook::client::Reason;
+    use serafd::webhook::commands::texts as cli;
+    use serafd::webhook::failure_text;
+    let mut out = vec![
+        cli::NO_URL_NO_TERMINAL.to_owned(),
+        cli::STDIN_IS_TERMINAL.to_owned(),
+        cli::TOO_LONG.to_owned(),
+        cli::NOT_TEXT.to_owned(),
+        cli::ARGV_NOTE.to_owned(),
+        texts::SEALED.to_owned(),
+        texts::UNINITIALIZED.to_owned(),
+        texts::NO_SERVICE.to_owned(),
+        texts::too_soon(7),
+        seraf_store::WebhookError::NotConfigured.to_string(),
+        seraf_store::WebhookError::UrlLength.to_string(),
+        seraf_store::WebhookError::InternalNeedsContainer.to_string(),
+    ];
+    for (url, internal) in [
+        ("", false),
+        ("ftp://e.org/", false),
+        ("http://e.org/", false),
+        ("https://u:p@e.org/", false),
+        ("https://e.org/#x", false),
+        ("https://2130706433/", false),
+        ("https://e.org:0/", false),
+        ("https://e.org/\\", false),
+    ] {
+        out.push(address::parse(url, internal).unwrap_err().to_string());
+    }
+    // Every kind of blocked address, with a name and with a literal host.
+    for (ip, internal) in [
+        ("10.0.4.7", false),
+        ("fd12::1", false),
+        ("169.254.169.254", true),
+        ("127.0.0.1", true),
+        ("::ffff:10.0.0.1", false),
+    ] {
+        let blocked =
+            address::check_all(&[ip.parse().unwrap()], Policy::new(internal)).unwrap_err();
+        out.push(blocked.message("hooks.example.com"));
+        out.push(blocked.message(ip));
+    }
+    let public = address::check_all_http(&["93.184.216.34".parse().unwrap()], Policy::new(true))
+        .unwrap_err();
+    out.push(public.message("hooks.example.com"));
+    out.push(public.message("93.184.216.34"));
+    let blocked =
+        address::check_all(&["10.0.0.1".parse().unwrap()], Policy::new(false)).unwrap_err();
+    for reason in [
+        Reason::Blocked,
+        Reason::DnsFailed,
+        Reason::ConnectFailed,
+        Reason::Timeout,
+        Reason::TlsFailed,
+        Reason::BadResponse,
+        Reason::HttpStatus,
+        Reason::Redirect,
+        Reason::UrlInvalid,
+        Reason::Internal,
+    ] {
+        out.push(failure_text(
+            reason,
+            Some(503),
+            Some(blocked),
+            "hooks.example.com",
+            "https://hooks.example.com",
+        ));
     }
     out
 }

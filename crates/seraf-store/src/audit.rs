@@ -51,6 +51,13 @@ pub(crate) mod action {
     pub(crate) const VARIABLE_WITHHELD: &str = "variable.withheld";
     pub(crate) const VARIABLE_REMINDER: &str = "variable.reminder";
     pub(crate) const VARIABLE_EXPIRED: &str = "variable.expired";
+    pub(crate) const WEBHOOK_SET: &str = "webhook.set";
+    pub(crate) const WEBHOOK_ENABLE: &str = "webhook.enable";
+    pub(crate) const WEBHOOK_DISABLE: &str = "webhook.disable";
+    pub(crate) const WEBHOOK_CLEAR: &str = "webhook.clear";
+    pub(crate) const WEBHOOK_ROTATE: &str = "webhook.rotate";
+    pub(crate) const WEBHOOK_TEST: &str = "webhook.test";
+    pub(crate) const WEBHOOK_DELIVERY: &str = "webhook.delivery";
     pub(crate) const ACCESS_DENIED: &str = "access.denied";
     pub(crate) const ACCESS_ACCEPT: &str = "access.accept";
     pub(crate) const ACCESS_RESET: &str = "access.reset";
@@ -378,6 +385,12 @@ impl<'a> Acting<'a> {
     /// The actor as written to the audit row.
     pub(crate) fn actor_text(&self) -> String {
         self.actor.to_string()
+    }
+
+    /// Whether the change comes from the container (the control socket), not from a signed-in
+    /// user: only the container may allow internal webhook targets (ADR 0024).
+    pub(crate) fn is_container(&self) -> bool {
+        matches!(self.actor, Actor::Container)
     }
 
     /// The text to append to a detail: empty, or ` key=value` pairs.
