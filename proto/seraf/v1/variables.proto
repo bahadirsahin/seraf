@@ -54,6 +54,10 @@ message VariableInfo {
   uint32 version = 4;
   // Unix time in seconds.
   int64 updated_at = 5;
+  // Unix time in seconds when the server stops serving this variable. Set only
+  // for a served variable that has an expiry (ADR 0024); absent otherwise.
+  // Withheld variables are never listed, so nothing is said about them.
+  optional int64 expires_at = 6;
 }
 
 message GetVariableRequest {
@@ -86,6 +90,10 @@ message ListVariableNamesRequest {
 }
 
 message ListVariableNamesResponse {
-  // Sorted by name; secured variables are included.
+  // Sorted by name; secured variables are included. Variables the server
+  // withholds (disabled or expired) are left out, as missing ones are.
   repeated VariableInfo variables = 1;
+  // True when this server reports expiry in `expires_at`. Older servers leave
+  // it false, so a client can tell "no expiry" from "not reported".
+  bool reports_expiry = 2;
 }

@@ -1,9 +1,14 @@
-//! `seraf ls [--json]`: names, scopes, versions and the secured flag. It never fetches
-//! values.
+//! `seraf ls [--json] [--expiring [--within DAYS]]`: names, scopes, versions, the secured
+//! flag and the expiry. It never fetches values.
 //!
-//! The table has the columns NAME, SECURED, SCOPE, VERSION and UPDATED (UTC). With
-//! `--json` the output is one array of objects with the keys `name`, `secured`, `scope`
-//! (`global`, `repository` or `environment`), `version` and `updated_at` (Unix seconds).
+//! The table has the columns NAME, SECURED, SCOPE, VERSION, UPDATED (UTC) and EXPIRES (UTC)
+//! (`-` for none). With `--json` the output is one array of objects with the keys `name`,
+//! `secured`, `scope` (`global`, `repository` or `environment`), `version`, `updated_at`
+//! and `expires_at` (Unix seconds, or `null`).
+//!
+//! `--expiring` keeps the variables that expire within `--within` days (default 30), soonest
+//! first. The server lists only variables it still serves, so none of them has expired
+//! (ADR 0024).
 
 use std::fmt::Write as _;
 
@@ -12,6 +17,7 @@ use seraf_proto::v1::{Scope, VariableInfo};
 
 use super::{Ctx, prepare};
 use crate::cli::LsArgs;
+use crate::client::NameList;
 use crate::exit::Failure;
 use crate::messages::{self, clean};
 
@@ -24,8 +30,15 @@ pub async fn run(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<(), Failure> {
     let prepared = prepare(ctx)?;
     let context = prepared.context()?;
     let session = prepared.connect(&ctx.options.retry).await?;
-    let mut infos = session.list_names(&context).await?;
-    infos.sort_by(|a, b| a.name.cmp(&b.name));
+    let list = session.list_names(&context).await?;
+    let infos = if args.expiring {
+        let now = i64::try_from(ctx.options.now().as_secs()).unwrap_or(i64::MAX);
+        expiring_of(list, now, args.within.unwrap_or(DEFAULT_WITHIN_DAYS))?
+    } else {
+        let mut infos = list.infos;
+        infos.sort_by(|a, b| a.name.cmp(&b.name));
+        infos
+    };
     let text = if args.json {
         render_json(&infos)
     } else {
@@ -34,6 +47,38 @@ pub async fn run(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<(), Failure> {
     ctx.out
         .write_all(text.as_bytes())
         .map_err(|e| messages::cannot_write_output(&e))
+}
+
+/// The window of `--expiring` when `--within` is not given.
+pub const DEFAULT_WITHIN_DAYS: u32 = 30;
+
+/// `--expiring`: the list narrowed to the window.
+///
+/// # Errors
+///
+/// A server that does not report expiry (exit 5): its rows carry no expiry, which must not be
+/// read as "nothing expires".
+pub fn expiring_of(list: NameList, now: i64, days: u32) -> Result<Vec<VariableInfo>, Failure> {
+    if !list.reports_expiry {
+        return Err(messages::server_reports_no_expiry());
+    }
+    Ok(expiring(list.infos, now, days))
+}
+
+/// The variables that expire at most `days` days after `now`, soonest first (ties by name).
+#[must_use]
+pub fn expiring(infos: Vec<VariableInfo>, now: i64, days: u32) -> Vec<VariableInfo> {
+    let limit = now.saturating_add(i64::from(days) * 86_400);
+    let mut kept: Vec<VariableInfo> = infos
+        .into_iter()
+        .filter(|i| i.expires_at.is_some_and(|at| at <= limit))
+        .collect();
+    kept.sort_by(|a, b| {
+        a.expires_at
+            .cmp(&b.expires_at)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    kept
 }
 
 /// The scope as the word `ls` prints.
@@ -50,7 +95,7 @@ pub fn scope_word(scope: i32) -> &'static str {
 /// The table, with a header line, columns padded to the widest cell, one row a variable.
 #[must_use]
 pub fn render_table(infos: &[VariableInfo]) -> String {
-    let rows: Vec<[String; 5]> = infos
+    let rows: Vec<[String; 6]> = infos
         .iter()
         .map(|i| {
             [
@@ -60,10 +105,18 @@ pub fn render_table(infos: &[VariableInfo]) -> String {
                 scope_word(i.scope).to_owned(),
                 i.version.to_string(),
                 format_utc(i.updated_at),
+                i.expires_at.map_or_else(|| "-".to_owned(), format_utc),
             ]
         })
         .collect();
-    let header = ["NAME", "SECURED", "SCOPE", "VERSION", "UPDATED (UTC)"];
+    let header = [
+        "NAME",
+        "SECURED",
+        "SCOPE",
+        "VERSION",
+        "UPDATED (UTC)",
+        "EXPIRES (UTC)",
+    ];
     let mut widths = header.map(str::len);
     for row in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
@@ -71,7 +124,7 @@ pub fn render_table(infos: &[VariableInfo]) -> String {
         }
     }
     let mut out = String::new();
-    let mut line = |cells: [&str; 5]| {
+    let mut line = |cells: [&str; 6]| {
         let mut text = String::new();
         for (i, (cell, w)) in cells.iter().zip(widths).enumerate() {
             if i + 1 == cells.len() {
@@ -85,7 +138,7 @@ pub fn render_table(infos: &[VariableInfo]) -> String {
     };
     line(header);
     for row in &rows {
-        line([&row[0], &row[1], &row[2], &row[3], &row[4]]);
+        line([&row[0], &row[1], &row[2], &row[3], &row[4], &row[5]]);
     }
     out
 }
@@ -125,12 +178,14 @@ pub fn render_json(infos: &[VariableInfo]) -> String {
         .iter()
         .map(|i| {
             format!(
-                "{{\"name\":{},\"secured\":{},\"scope\":{},\"version\":{},\"updated_at\":{}}}",
+                "{{\"name\":{},\"secured\":{},\"scope\":{},\"version\":{},\"updated_at\":{},\"expires_at\":{}}}",
                 json_string(&i.name),
                 i.secured,
                 json_string(scope_word(i.scope)),
                 i.version,
-                i.updated_at
+                i.updated_at,
+                i.expires_at
+                    .map_or_else(|| "null".to_owned(), |at| at.to_string())
             )
         })
         .collect();
@@ -156,13 +211,22 @@ mod tests {
             scope: scope as i32,
             version,
             updated_at,
+            expires_at: None,
         }
+    }
+
+    fn expires(mut i: VariableInfo, at: i64) -> VariableInfo {
+        i.expires_at = Some(at);
+        i
     }
 
     fn sample() -> Vec<VariableInfo> {
         vec![
             info("API_URL", false, Scope::Global, 1, 1_800_000_000),
-            info("CRED_1", true, Scope::Environment, 12, 1_800_003_600),
+            expires(
+                info("CRED_1", true, Scope::Environment, 12, 1_800_003_600),
+                1_802_592_000,
+            ),
             info("DB", false, Scope::Repository, 3, 0),
         ]
     }
@@ -172,14 +236,16 @@ mod tests {
     fn the_table() {
         let text = render_table(&sample());
         let expected = "\
-NAME     SECURED  SCOPE        VERSION  UPDATED (UTC)
-API_URL  no       global       1        2027-01-15 08:00
-CRED_1   yes      environment  12       2027-01-15 09:00
-DB       no       repository   3        1970-01-01 00:00
+NAME     SECURED  SCOPE        VERSION  UPDATED (UTC)     EXPIRES (UTC)
+API_URL  no       global       1        2027-01-15 08:00  -
+CRED_1   yes      environment  12       2027-01-15 09:00  2027-02-14 08:00
+DB       no       repository   3        1970-01-01 00:00  -
 ";
         assert!(text == expected, "the table does not match its fixture");
         // Empty: the header alone.
-        assert!(render_table(&[]) == "NAME  SECURED  SCOPE  VERSION  UPDATED (UTC)\n");
+        assert!(
+            render_table(&[]) == "NAME  SECURED  SCOPE  VERSION  UPDATED (UTC)  EXPIRES (UTC)\n"
+        );
     }
 
     #[test]
@@ -194,8 +260,47 @@ DB       no       repository   3        1970-01-01 00:00
         assert!(list[1]["version"] == 12);
         assert!(list[1]["updated_at"] == 1_800_003_600_i64);
         assert!(list[0]["secured"] == false);
+        assert!(list[1]["expires_at"] == 1_802_592_000_i64);
+        assert!(list[0]["expires_at"].is_null() && list[2]["expires_at"].is_null());
         assert!(render_json(&[]) == "[]\n");
         assert!(serde_json::from_str::<serde_json::Value>("[]\n").is_ok());
+    }
+
+    #[test]
+    fn expiring_keeps_the_window_soonest_first() {
+        let now = 1_000_000;
+        let day = 86_400;
+        let infos = vec![
+            info("NO_EXPIRY", false, Scope::Global, 1, 0),
+            expires(info("LATER", false, Scope::Global, 1, 0), now + 31 * day),
+            expires(info("B_SAME", false, Scope::Global, 1, 0), now + 5 * day),
+            expires(info("A_SAME", false, Scope::Global, 1, 0), now + 5 * day),
+            expires(info("EDGE", false, Scope::Global, 1, 0), now + 30 * day),
+            expires(info("SOON", true, Scope::Global, 1, 0), now + day),
+        ];
+        let names = |v: &[VariableInfo]| v.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let kept = expiring(infos.clone(), now, 30);
+        assert!(names(&kept) == ["SOON", "A_SAME", "B_SAME", "EDGE"]);
+        assert!(names(&expiring(infos.clone(), now, 1)) == ["SOON"]);
+        assert!(names(&expiring(infos.clone(), now, 365)).len() == 5);
+        assert!(expiring(vec![info("X", false, Scope::Global, 1, 0)], now, 365).is_empty());
+    }
+
+    #[test]
+    fn a_server_that_does_not_report_expiry_fails_with_exit_5_and_the_upgrade() {
+        let list = NameList {
+            infos: vec![info("A", false, Scope::Global, 1, 0)],
+            reports_expiry: false,
+        };
+        let failure = expiring_of(list, 0, 30).unwrap_err();
+        assert!(failure.code == 5);
+        assert!(failure.message.contains("upgrade serafd to 0.3.0 or later"));
+        assert!(failure.message.contains("serafd var ls --expiring"));
+        let list = NameList {
+            infos: vec![],
+            reports_expiry: true,
+        };
+        assert!(expiring_of(list, 0, 30).unwrap().is_empty());
     }
 
     #[test]

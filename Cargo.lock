@@ -1681,6 +1681,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
+ "seraf-auth",
  "seraf-core",
  "seraf-pki",
  "seraf-proto",

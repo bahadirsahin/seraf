@@ -223,7 +223,7 @@ pub async fn fetch(
     if !missing.is_empty() && !include_secured {
         // Secured names are hidden when they are not asked for: tell them from names that
         // do not exist, without fetching any value.
-        let infos = session.list_names(context).await?;
+        let infos = session.list_names(context).await?.infos;
         missing.retain(|n| !infos.iter().any(|i| i.secured && &i.name == n));
     }
     if !missing.is_empty() {

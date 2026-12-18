@@ -446,6 +446,16 @@ pub fn check_server_revision(meta: &MetadataMap) -> Result<(), Failure> {
     }
 }
 
+/// The answer of `ListVariableNames`.
+#[derive(Debug)]
+pub struct NameList {
+    /// The served names with their metadata.
+    pub infos: Vec<VariableInfo>,
+    /// Whether the server fills in `expires_at`. An older server leaves it false, and then
+    /// a missing expiry means "not reported", not "none".
+    pub reports_expiry: bool,
+}
+
 impl Session {
     /// A session over `channel`. `call` holds the facts that messages quote.
     #[must_use]
@@ -605,7 +615,7 @@ impl Session {
     /// # Errors
     ///
     /// The failure to show, with its exit code.
-    pub async fn list_names(&self, context: &Context) -> Result<Vec<VariableInfo>, Failure> {
+    pub async fn list_names(&self, context: &Context) -> Result<NameList, Failure> {
         let call = CallInfo {
             context: Some(context.to_string()),
             ..self.call.clone()
@@ -618,7 +628,11 @@ impl Session {
             .await
             .map_err(|s| self.fail(&s, &call))?;
         check_server_revision(response.metadata())?;
-        Ok(response.into_inner().variables)
+        let answer = response.into_inner();
+        Ok(NameList {
+            infos: answer.variables,
+            reports_expiry: answer.reports_expiry,
+        })
     }
 
     /// `GetStatus`.
