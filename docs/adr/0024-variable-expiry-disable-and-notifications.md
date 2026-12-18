@@ -274,7 +274,7 @@ What remains is reading one small metadata row, which is within the variation be
   - Settings shows "Last delivery failed" with the time, the HTTP status or reason, and the next attempt (screen 18-failed);
   - `serafd webhook show` and `serafd status` show the same;
   - each failed attempt is a `warn` line in the container log, naming only the host.
-- **History.** `webhook_deliveries` keeps the newest 200 attempts: time, event, subject such as "API_BASE_URL, 6 days", outcome, HTTP status and a fixed reason code.
+- **History.** `webhook_deliveries` keeps the newest 200 attempts: time, event, subject such as "API_BASE_URL, 7 days", outcome, HTTP status and a fixed reason code.
 - **Test.** "Send test" or `serafd webhook test` sends `webhook.test` at once, at most once every 10 seconds, and shows the result.
 - **While sealed:** no deliveries and no tests. The secret cannot be opened.
 
@@ -431,14 +431,14 @@ The approved mockups 15 to 19 and m-13 to m-17 conflict with this ADR in the pla
 5. **History on screen 17** is a view of the audit log. Show it to admins only.
 6. **Allow internal targets.** Screen 18 has no control for it, which is correct. Add a read-only line: "Internal targets: not allowed. To deliver to a private address, run `serafd webhook set URL --allow-internal` in the container." When allowed: "allowed (set in the container)". Changing the URL here turns it off.
 7. **The URL field** shows the full URL, which may carry a token. This is acceptable for admins. Recent deliveries, the audit and the logs show the host only. The field has `autocomplete="off"` and `spellcheck="false"`.
-8. **`seraf var list --expiring` does not exist.** The admin hint shows `docker exec serafd /serafd var ls --expiring`. Docs name `seraf ls --expiring` for runners.
+8. **`seraf var list --expiring` does not exist.** The admin hint reads "In the container: `serafd var ls --expiring`". Docs name `seraf ls --expiring` for runners.
 9. **History detail "Enabled: Runners can read it again" (17)** is false while the variable is still expired. Compute it: "Still expired: set a new expiry", or "Runners can read it again".
 10. **The Key field** allows only uppercase and is editable when editing. Keep today's pattern, hint and read-only key.
 11. **First-time secret.** Screen 18-secret-shown says "The old secret stopped working", which is wrong when the secret is first created. Add a variant without that sentence, and show the key id next to the secret ("Key id: 3f9a2c1e").
 12. **Screen 18 additions:**
     - the key id;
     - one hint: "Requests carry webhook-id, webhook-timestamp and webhook-signature (Standard Webhooks, HMAC-SHA256) and seraf-key-id. Verify the signature, and refuse timestamps more than 5 minutes old.";
-    - "Next attempt: 09:05 UTC (attempt 2 of 6)" under Last delivery when a retry is pending.
+    - "Next attempt: 09:01 UTC (attempt 2 of 6)" under Last delivery when a retry is pending.
 13. **"Expires in 24 days" for 23.9 days.** Round to the nearest whole day. Under 24 hours, show hours.
 
 ## Implementation plan
