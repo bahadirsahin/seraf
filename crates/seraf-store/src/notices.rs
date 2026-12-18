@@ -101,7 +101,7 @@ impl Delivery {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "none" => Some(Self::None),
             "pending" => Some(Self::Pending),

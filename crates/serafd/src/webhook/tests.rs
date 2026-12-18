@@ -489,10 +489,114 @@ fn audit_text(store: &Store) -> String {
 // ---- a message over TLS ----
 
 #[test]
+fn a_test_outcome_carries_the_structured_reason_and_status() {
+    // Delivered.
+    let w = World::tls(Behavior::Status(200), limits());
+    let TestOutcome::Done {
+        delivered,
+        reason,
+        http,
+        ..
+    } = w.service.test(&w.store, &Actor::Container)
+    else {
+        panic!()
+    };
+    assert_eq!((delivered, reason, http), (true, None, Some(200)));
+    // A refused address: no status.
+    let receiver = spawn_receiver(Behavior::Status(200), None);
+    let w = World::build(
+        receiver,
+        None,
+        limits(),
+        FakeResolver::new(&[&["10.0.4.7"]]),
+        |port| (format!("https://hooks.test:{port}/x"), false),
+    );
+    let TestOutcome::Done {
+        delivered,
+        reason,
+        http,
+        ..
+    } = w.service.test(&w.store, &Actor::Container)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (delivered, reason, http),
+        (false, Some("blocked_address"), None)
+    );
+    // HTTP 500.
+    let w = World::tls(Behavior::Status(500), limits());
+    let TestOutcome::Done {
+        delivered,
+        reason,
+        http,
+        ..
+    } = w.service.test(&w.store, &Actor::Container)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (delivered, reason, http),
+        (false, Some("http_status"), Some(500))
+    );
+    // A second test at once is rate limited: its own variant, no network fields.
+    assert!(matches!(
+        w.service.test(&w.store, &Actor::Container),
+        TestOutcome::TooSoon { wait_secs } if wait_secs > 0
+    ));
+}
+
+#[test]
+fn the_underscore_codes_match_the_hyphen_codes() {
+    use super::client::Reason::*;
+    for r in [
+        Blocked,
+        DnsFailed,
+        ConnectFailed,
+        Timeout,
+        TlsFailed,
+        BadResponse,
+        HttpStatus,
+        Redirect,
+        UrlInvalid,
+        Internal,
+    ] {
+        assert_eq!(r.audit_code(), r.code().replace('-', "_"));
+    }
+}
+
+#[test]
+fn a_test_from_the_ui_carries_the_uid_and_session_in_its_audit_row() {
+    let w = World::tls(Behavior::Status(200), limits());
+    let detail = seraf_store::AuditDetail::new([("uid", "1000"), ("session", "s1")]).unwrap();
+    let acting = seraf_store::Acting::with_detail(&Actor::Container, detail);
+    let outcome = w.service.test(&w.store, acting);
+    assert!(
+        matches!(
+            outcome,
+            TestOutcome::Done {
+                delivered: true,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(
+        audit_text(&w.store)
+            .contains("container webhook.test delivered; http=200 uid=1000 session=s1"),
+        "{}",
+        audit_text(&w.store)
+    );
+}
+
+#[test]
 fn a_test_message_is_signed_and_arrives_over_tls_with_the_documented_headers() {
     let w = World::tls(Behavior::Status(200), limits());
     let outcome = w.service.test(&w.store, &Actor::Container);
-    let TestOutcome::Done { delivered, message } = outcome else {
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(delivered, "{message}");
@@ -560,7 +664,9 @@ fn a_message_over_plain_http_reaches_an_internal_target_only_with_the_flag() {
         FakeResolver::new(&[LOOPBACK]),
         |port| (format!("http://127.0.0.1:{port}/in"), true),
     );
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -634,7 +740,9 @@ fn a_name_that_resolves_to_a_private_address_is_refused_before_any_connection() 
         FakeResolver::new(&[&["10.0.4.7"]]),
         |port| (format!("https://hooks.test:{port}/x"), false),
     );
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -668,7 +776,9 @@ fn one_blocked_address_among_good_ones_refuses_the_whole_answer() {
             FakeResolver::new(&[answer]),
             |port| (format!("https://hooks.test:{port}/x"), false),
         );
-        let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+        let TestOutcome::Done {
+            delivered, message, ..
+        } = w.service.test(&w.store, &Actor::Container)
         else {
             panic!()
         };
@@ -710,7 +820,9 @@ fn a_name_that_changes_its_answer_after_the_check_cannot_redirect_the_connection
     let w = World::build(receiver, None, limits(), resolver, |port| {
         (format!("http://rebind.test:{port}/x"), true)
     });
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -746,7 +858,9 @@ fn plain_http_with_allow_internal_does_not_reach_a_public_address() {
             FakeResolver::new(&[answer]),
             |port| (format!("http://hooks.test:{port}/x"), true),
         );
-        let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+        let TestOutcome::Done {
+            delivered, message, ..
+        } = w.service.test(&w.store, &Actor::Container)
         else {
             panic!()
         };
@@ -786,7 +900,9 @@ fn a_redirect_is_a_failure_and_is_never_followed_stored_or_logged() {
     let target = spawn_receiver(Behavior::Status(200), None);
     let location = format!("http://127.0.0.1:{}/elsewhere", target.addr.port());
     let w = World::tls(Behavior::Redirect(301, location.clone()), limits());
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -831,6 +947,7 @@ fn only_2xx_is_delivered() {
         let TestOutcome::Done {
             delivered: got,
             message,
+            ..
         } = w.service.test(&w.store, &Actor::Container)
         else {
             panic!()
@@ -852,7 +969,9 @@ fn a_receiver_that_never_answers_times_out() {
         },
     );
     let started = std::time::Instant::now();
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -866,7 +985,9 @@ fn a_receiver_that_never_answers_times_out() {
 fn ten_mebibytes_of_headers_are_refused_and_a_ten_mebibyte_body_is_not_read() {
     let w = World::tls(Behavior::HugeHeaders, limits());
     let started = std::time::Instant::now();
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -877,7 +998,9 @@ fn ten_mebibytes_of_headers_are_refused_and_a_ten_mebibyte_body_is_not_read() {
     // A huge body after a good status: delivered, and only a little of it is read.
     let w = World::tls(Behavior::HugeBody, limits());
     let started = std::time::Instant::now();
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -904,7 +1027,9 @@ fn a_certificate_that_does_not_verify_is_a_tls_failure() {
         FakeResolver::new(&[LOOPBACK]),
         |port| (format!("https://hooks.test:{port}/x"), false),
     );
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -945,7 +1070,9 @@ fn an_unreachable_port_is_a_connect_failure() {
         FakeResolver::new(&[LOOPBACK]),
         |_| (format!("http://127.0.0.1:{port}/x"), true),
     );
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -1372,7 +1499,9 @@ fn a_resolver_that_never_returns_cannot_hold_a_send_past_its_deadline() {
         .unwrap(),
     );
     let started = std::time::Instant::now();
-    let TestOutcome::Done { delivered, message } = w.service.test(&w.store, &Actor::Container)
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = w.service.test(&w.store, &Actor::Container)
     else {
         panic!()
     };
@@ -1419,7 +1548,10 @@ fn the_test_answers_within_its_wait_even_if_the_worker_is_still_going() {
         .with_test_wait(Duration::from_millis(300)),
     );
     let started = std::time::Instant::now();
-    let TestOutcome::Done { delivered, message } = service.test(&w.store, &Actor::Container) else {
+    let TestOutcome::Done {
+        delivered, message, ..
+    } = service.test(&w.store, &Actor::Container)
+    else {
         panic!()
     };
     assert!(!delivered);

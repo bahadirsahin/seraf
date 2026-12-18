@@ -8,9 +8,9 @@ mod common;
 use common::{edit, name, new_db, params, pass, recovery, reopen, unsealed, val};
 use seraf_auth::audit::Actor;
 use seraf_store::{
-    AccessError, Attempt, AttemptOutcome, Delivery, ExpirySpec, LifecycleChange, PendingNotice,
-    Recorded, RekeyBlocker, Reminders, SecuredChoice, Store, StoreError, Target, TargetName,
-    WebhookError,
+    AccessError, Acting, Attempt, AttemptOutcome, AuditDetail, Delivery, ExpirySpec,
+    LifecycleChange, PendingNotice, Recorded, RekeyBlocker, Reminders, SecuredChoice, Store,
+    StoreError, Target, TargetName, WebhookError,
 };
 
 const DAY: i64 = 86_400;
@@ -101,7 +101,10 @@ fn the_first_set_creates_the_secret_and_shows_it_once() {
     assert_eq!(set.view.key_id, secret.key_id());
     assert!(set.view.enabled && !set.view.allow_internal);
     assert_eq!(set.view.origin, "https://hooks.example.com");
-    assert_eq!(set.view.masked_url(), "https://hooks.example.com/***");
+    assert_eq!(
+        set.view.display_url(),
+        "https://hooks.example.com/*** (the path and query are hidden)"
+    );
 
     // The view has no secret and no path; the signing material has both.
     let view = store.webhook_view().unwrap().unwrap();
@@ -473,6 +476,7 @@ fn a_pending_notice_is_offered_when_due_and_retried_until_given_up() {
     let status = store.webhook_status().unwrap();
     assert_eq!((status.pending, status.failed), (0, 1));
     assert_eq!(status.next_attempt_at, None);
+    assert_eq!(status.next_attempts, None);
     assert_eq!(status.last.unwrap().outcome, AttemptOutcome::Failed);
 }
 
@@ -876,4 +880,140 @@ fn a_clock_set_back_and_forward_again_does_not_delete_or_resend() {
     );
     assert_eq!((rows(&store, "KEY_C"), system_entries(&store)), before);
     assert_eq!(pending(&store, due + 60).len(), 1);
+}
+
+#[test]
+fn webhook_url_display_hides_the_path_and_query_like_the_cli() {
+    let store = unsealed();
+    assert!(store.webhook_url_display().unwrap().is_none());
+    store.webhook_set_as(&Actor::Container, URL, false).unwrap();
+    let shown = store.webhook_url_display().unwrap().unwrap();
+    assert_eq!(
+        shown,
+        "https://hooks.example.com/*** (the path and query are hidden)"
+    );
+    assert!(!shown.contains("path-token"));
+    assert_eq!(shown, store.webhook_view().unwrap().unwrap().display_url());
+    store
+        .webhook_set_as(&Actor::Container, "https://hooks.example.com", false)
+        .unwrap();
+    assert_eq!(
+        store.webhook_url_display().unwrap().as_deref(),
+        Some("https://hooks.example.com")
+    );
+    assert_eq!(
+        seraf_store::redact_webhook_url("https://u:p@h.example.org:8443/a?t=1"),
+        "https://h.example.org:8443/*** (the path and query are hidden)"
+    );
+}
+
+#[test]
+fn the_delivery_state_of_a_notice_after_0_1_and_6_attempts_and_for_an_unknown_one() {
+    let store = unsealed();
+    let e = variable(&store, "API_KEY", 40 * DAY, &[7]);
+    let due = e - 7 * DAY;
+    store.plan_notices(due, true).unwrap();
+    let first = pending(&store, due).remove(0);
+
+    let state = store
+        .webhook_delivery_state(&first.notice)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.attempts, 0);
+    assert_eq!(state.max_attempts, 6);
+    assert_eq!(state.delivery, Delivery::Pending);
+    assert_eq!(state.next_attempt_at, Some(due));
+
+    let mut now = due;
+    let mut current = first.clone();
+    store
+        .record_attempt(&current, &failure(Some(now + 60)), now)
+        .unwrap();
+    let state = store
+        .webhook_delivery_state(&first.notice)
+        .unwrap()
+        .unwrap();
+    assert_eq!((state.attempts, state.next_attempt_at), (1, Some(now + 60)));
+    assert_eq!(state.delivery, Delivery::Pending);
+
+    for _ in 2..=6 {
+        now += 60;
+        current = pending(&store, now).remove(0);
+        store
+            .record_attempt(&current, &failure(Some(now + 60)), now)
+            .unwrap();
+    }
+    let state = store
+        .webhook_delivery_state(&first.notice)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.attempts, 6);
+    assert_eq!(state.next_attempt_at, None);
+    assert_eq!(state.delivery, Delivery::Failed);
+
+    let mut unknown = first.notice;
+    unknown.days = 14;
+    assert!(store.webhook_delivery_state(&unknown).unwrap().is_none());
+}
+
+#[test]
+fn a_test_with_ui_detail_writes_it_in_the_audit_row() {
+    let store = unsealed();
+    store.webhook_set_as(&Actor::Container, URL, false).unwrap();
+    let detail = AuditDetail::new([("uid", "1000"), ("session", "abc123")]).unwrap();
+    let acting = Acting::with_detail(&Actor::Container, detail);
+    store
+        .record_test_as(acting.into_owned(), "evt_UI", &delivered())
+        .unwrap();
+    let audit = audit_text(&store);
+    assert!(audit.contains("webhook.test delivered"), "{audit}");
+    assert!(audit.contains("uid=1000 session=abc123"), "{audit}");
+}
+
+#[test]
+fn odd_stored_urls_never_show_a_token_and_valid_forms_are_unchanged() {
+    let store = unsealed();
+    let hidden = " (the path and query are hidden)";
+    for odd in [
+        "https://h\\TOKEN",
+        "https://h;tok=abc",
+        "https://h\u{1}tok/x",
+        "ftp://h.example.com/x",
+        "https://",
+        "https://h tok",
+    ] {
+        store.webhook_set_as(&Actor::Container, odd, false).unwrap();
+        assert_eq!(
+            store.webhook_url_display().unwrap().unwrap(),
+            format!("(invalid URL)/***{hidden}"),
+            "{odd:?}"
+        );
+        let view = store.webhook_view().unwrap().unwrap();
+        assert_eq!(view.origin, "(invalid URL)");
+        let audit = audit_text(&store);
+        assert!(
+            !audit.contains("TOKEN") && !audit.contains("tok"),
+            "{audit}"
+        );
+    }
+    for (url, shown) in [
+        ("https://192.0.2.7/x", "https://192.0.2.7/***"),
+        (
+            "https://[2001:db8::1]:8443/x",
+            "https://[2001:db8::1]:8443/***",
+        ),
+        (
+            "HTTP://Hooks.Example.com:81?t=1",
+            "HTTP://Hooks.Example.com:81/***",
+        ),
+        ("https://hooks.example.com", "https://hooks.example.com"),
+    ] {
+        store.webhook_set_as(&Actor::Container, url, false).unwrap();
+        let want = if shown.ends_with("/***") {
+            format!("{shown}{hidden}")
+        } else {
+            shown.to_owned()
+        };
+        assert_eq!(store.webhook_url_display().unwrap().unwrap(), want, "{url}");
+    }
 }

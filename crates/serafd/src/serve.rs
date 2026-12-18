@@ -80,7 +80,7 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
         .collect::<Result<Vec<_>, ServeError>>()?;
     // The UI's accounts, namespace and directory checks and its socket come before the API
     // starts; a failure here leaves nothing running.
-    let ui = match ui_prepare(args, &store) {
+    let ui = match ui_prepare(args, &store, &webhook) {
         Ok(ui) => ui,
         Err(e) => {
             remove_socket(&args.socket);
@@ -253,7 +253,11 @@ type UiPrepared = Option<UiParts>;
 type UiStop = Option<UiRunning>;
 
 #[cfg(not(feature = "ui"))]
-fn ui_prepare(args: &ServeArgs, _store: &Arc<Store>) -> Result<UiPrepared, ServeError> {
+fn ui_prepare(
+    args: &ServeArgs,
+    _store: &Arc<Store>,
+    _webhook: &Arc<WebhookService>,
+) -> Result<UiPrepared, ServeError> {
     if args.ui {
         return Err(ServeError::UiSocket(UI_NOT_COMPILED_IN.to_owned()));
     }
@@ -282,7 +286,12 @@ const OVERFLOW_UID: u32 = 65534;
 
 /// Builds the accounts and, with `--ui`, checks the namespace and the directory and binds.
 #[cfg(feature = "ui")]
-fn ui_prepare(args: &ServeArgs, store: &Arc<Store>) -> Result<UiPrepared, ServeError> {
+fn ui_prepare(
+    args: &ServeArgs,
+    store: &Arc<Store>,
+    // The UI's settings page takes the service through its config (built in `crate::ui`).
+    _webhook: &Arc<WebhookService>,
+) -> Result<UiPrepared, ServeError> {
     use crate::control::own_euid;
     use crate::ui::{self, UiConfig, socket};
 

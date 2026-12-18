@@ -115,6 +115,26 @@ impl Reason {
     }
 }
 
+impl Reason {
+    /// The same code in underscore form (`blocked_address`, `dns_failed`, ...), for the
+    /// admin UI's structured results. [`Reason::code`] keeps the hyphen form of the history.
+    #[must_use]
+    pub const fn audit_code(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked_address",
+            Self::DnsFailed => "dns_failed",
+            Self::ConnectFailed => "connect_failed",
+            Self::Timeout => "timeout",
+            Self::TlsFailed => "tls_failed",
+            Self::BadResponse => "bad_response",
+            Self::HttpStatus => "http_status",
+            Self::Redirect => "redirect",
+            Self::UrlInvalid => "url_invalid",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 /// A failed send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SendError {

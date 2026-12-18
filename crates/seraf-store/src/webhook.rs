@@ -129,6 +129,26 @@ impl fmt::Debug for NewSecret {
     }
 }
 
+/// The marker after the origin when a path or query is hidden.
+const HIDDEN_MARKER: &str = "/*** (the path and query are hidden)";
+
+fn redacted(origin: &str, path_hidden: bool) -> String {
+    if path_hidden {
+        format!("{origin}{HIDDEN_MARKER}")
+    } else {
+        origin.to_owned()
+    }
+}
+
+/// A webhook URL as it may be shown: `scheme://host[:port]`, then the hidden-path marker if
+/// a path or query follows. User information is dropped. Used by `serafd webhook show` (via
+/// [`WebhookView::display_url`]) and by [`Store::webhook_url_display`], so they cannot differ.
+#[must_use]
+pub fn redact_webhook_url(url: &str) -> String {
+    let (origin, path_hidden) = origin_of(url);
+    redacted(&origin, path_hidden)
+}
+
 /// The key id of a secret: the first 8 hex characters of
 /// `SHA-256("seraf-webhook-key-id\0" | secret)`. It reveals nothing useful about the secret.
 #[must_use]
@@ -167,14 +187,11 @@ pub struct WebhookView {
 }
 
 impl WebhookView {
-    /// The URL as it may be shown: the origin, and `/***` for a hidden path or query.
+    /// The URL as `webhook show` and the admin UI print it: the origin, then
+    /// `/*** (the path and query are hidden)` if a path or query is hidden.
     #[must_use]
-    pub fn masked_url(&self) -> String {
-        if self.path_hidden {
-            format!("{}/***", self.origin)
-        } else {
-            self.origin.clone()
-        }
+    pub fn display_url(&self) -> String {
+        redacted(&self.origin, self.path_hidden)
     }
 }
 
@@ -291,19 +308,36 @@ fn context() -> Vec<u8> {
     ctx
 }
 
+/// What is shown for a URL that is not `http(s)://host[:port]`.
+const INVALID_ORIGIN: &str = "(invalid URL)";
+
 /// The origin of a URL (`scheme://host[:port]`, the text before the first `/`, `?` or `#`
-/// after the scheme) and whether anything beyond a bare `/` follows. It does not validate:
-/// the caller does that before the URL is stored.
+/// after the scheme) and whether anything beyond a bare `/` follows. Strict as defense in
+/// depth: if the scheme is not `http`/`https`, or the authority (after dropping user
+/// information) holds anything outside `[A-Za-z0-9.-:[]]`, nothing of the URL is shown: the
+/// origin is `(invalid URL)` and the path is hidden. A URL stored by a caller that skipped
+/// the URL rules can then never show a token.
 fn origin_of(url: &str) -> (String, bool) {
+    let invalid = || (String::from(INVALID_ORIGIN), true);
     let Some((scheme, rest)) = url.split_once("://") else {
-        return (String::from("(invalid)"), false);
+        return invalid();
     };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return invalid();
+    }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     // User information must not reach a log or an audit entry, whatever was stored.
     let authority = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
+    if authority.is_empty()
+        || !authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        return invalid();
+    }
     (format!("{scheme}://{authority}"), !matches!(tail, "" | "/"))
 }
 
@@ -365,6 +399,21 @@ impl Store {
         self.with_unsealed(|mk, conn| {
             Ok(load(conn, mk)?.map(|s| s.config.view(s.created_at, s.updated_at)))
         })
+    }
+
+    /// The URL as `serafd webhook show` prints it: the origin, and the marker
+    /// ` /*** (the path and query are hidden)` when a path or query is stored. For the
+    /// admin UI. The full URL is decrypted here but kept in zeroizing memory and redacted
+    /// before it leaves; the secret is never copied out. The UI must use this, never
+    /// [`Store::webhook_signing_material`], which is for the notifier only.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::webhook_view`].
+    pub fn webhook_url_display(&self) -> Result<Option<String>, StoreError> {
+        self.with_unsealed(
+            |mk, conn| Ok(load(conn, mk)?.map(|s| redact_webhook_url(&s.config.url))),
+        )
     }
 
     /// The URL and the secret, for the sender. Nothing else calls it.
@@ -743,10 +792,26 @@ pub struct WebhookStatus {
     pub last: Option<DeliveryRecord>,
     /// When the next retry is due, Unix seconds, if a notice is waiting.
     pub next_attempt_at: Option<i64>,
+    /// Attempts already made by the notice that owns `next_attempt_at` (the next one is
+    /// number `next_attempts + 1` of [`MAX_ATTEMPTS`]); set together with it.
+    pub next_attempts: Option<u32>,
     /// Notices that wait for delivery or a retry.
     pub pending: u32,
     /// Notices given up.
     pub failed: u32,
+}
+
+/// Where the delivery of one notice stands. No URL, no secret, no response body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryState {
+    /// Attempts made so far.
+    pub attempts: u32,
+    /// How many attempts a notice gets before it is given up ([`MAX_ATTEMPTS`]).
+    pub max_attempts: u32,
+    /// When the next attempt is due, Unix seconds; `None` unless the notice is pending.
+    pub next_attempt_at: Option<i64>,
+    /// `Pending`, `Delivered`, `Failed` (given up), `Superseded`, or `None` (not queued).
+    pub delivery: crate::notices::Delivery,
 }
 
 /// What [`Store::record_attempt`] did.
@@ -991,6 +1056,57 @@ impl Store {
         })
     }
 
+    /// The delivery state of one notice, or `None` if the store has no such notice.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sealed`], [`StoreError::Integrity`] for a row that does not parse, or a
+    /// database error.
+    pub fn webhook_delivery_state(
+        &self,
+        notice: &Notice,
+    ) -> Result<Option<DeliveryState>, StoreError> {
+        self.with_unsealed(|_, conn| {
+            let row: Option<(String, i64, Option<i64>)> = conn
+                .query_row(
+                    "SELECT delivery, attempts, next_attempt_at FROM variable_notices \
+                     WHERE scope = ?1 AND repository = ?2 AND environment = ?3 AND name = ?4 \
+                       AND expires_at = ?5 AND days = ?6",
+                    params![
+                        scope_tag(notice.scope),
+                        notice
+                            .repository
+                            .as_ref()
+                            .map_or("", RepositorySlug::as_str),
+                        notice.environment.as_ref().map_or("", |e| e.as_str()),
+                        notice.name.as_str(),
+                        notice.expires_at,
+                        notice.days,
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            row.map(
+                |(delivery, attempts, next_attempt_at): (String, i64, Option<i64>)| {
+                    let delivery =
+                        crate::notices::Delivery::parse(&delivery).ok_or(StoreError::Integrity)?;
+                    Ok(DeliveryState {
+                        attempts: u32::try_from(attempts).map_err(|_| StoreError::Integrity)?,
+                        max_attempts: MAX_ATTEMPTS,
+                        // A retry time means something only while the notice is pending.
+                        next_attempt_at: if delivery == crate::notices::Delivery::Pending {
+                            next_attempt_at
+                        } else {
+                            None
+                        },
+                        delivery,
+                    })
+                },
+            )
+            .transpose()
+        })
+    }
+
     /// Records what happened to one attempt: the history, the notice's state, and for a
     /// delivery or a give-up the audit entry `webhook.delivery` (actor `system`; the variable
     /// as subject; the fixed reason and the status, never a response body).
@@ -1189,9 +1305,20 @@ impl Store {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
+            // One statement, so the time and the count describe the same notice.
+            let first: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT next_attempt_at, attempts FROM variable_notices \
+                     WHERE delivery = 'pending' \
+                     ORDER BY next_attempt_at, expires_at, days LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
             Ok(WebhookStatus {
                 last,
-                next_attempt_at: next,
+                next_attempt_at: first.map(|f| f.0).or(next),
+                next_attempts: first.map(|f| u32::try_from(f.1).unwrap_or(u32::MAX)),
                 pending: u32::try_from(pending).unwrap_or(u32::MAX),
                 failed: u32::try_from(failed).unwrap_or(u32::MAX),
             })
@@ -1259,7 +1386,7 @@ mod tests {
             origin_of("https://user:pw@example.com/x"),
             ("https://example.com".to_owned(), true)
         );
-        assert_eq!(origin_of("nonsense").0, "(invalid)");
+        assert_eq!(origin_of("nonsense"), ("(invalid URL)".to_owned(), true));
     }
 
     #[test]

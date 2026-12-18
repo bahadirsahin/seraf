@@ -59,7 +59,7 @@ pub use variables::{
     Target, TargetName, Variable, VariableInfo, variable_audit_subject,
 };
 pub use webhook::{
-    Attempt, AttemptOutcome, DeliveryRecord, HISTORY_LEN, MAX_ATTEMPTS, MAX_URL_LEN, NewSecret,
-    PendingNotice, Recorded, SigningMaterial, WebhookError, WebhookSet, WebhookStatus, WebhookView,
-    key_id as webhook_key_id, random_event_id,
+    Attempt, AttemptOutcome, DeliveryRecord, DeliveryState, HISTORY_LEN, MAX_ATTEMPTS, MAX_URL_LEN,
+    NewSecret, PendingNotice, Recorded, SigningMaterial, WebhookError, WebhookSet, WebhookStatus,
+    WebhookView, key_id as webhook_key_id, random_event_id, redact_webhook_url,
 };

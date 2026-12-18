@@ -233,14 +233,9 @@ fn outcome_text(
 /// The settings, one per line, with no secret and no path.
 fn describe(view: &WebhookView) -> String {
     let mut text = format!(
-        "Webhook: {}\nURL: {}{}\nInternal targets: {}\nSigning key id: {}\nSet: {} UTC, changed {} UTC\n",
+        "Webhook: {}\nURL: {}\nInternal targets: {}\nSigning key id: {}\nSet: {} UTC, changed {} UTC\n",
         if view.enabled { "on" } else { "off" },
-        view.origin,
-        if view.path_hidden {
-            "/*** (the path and query are hidden)"
-        } else {
-            ""
-        },
+        view.display_url(),
         if view.allow_internal {
             "allowed"
         } else {
@@ -356,6 +351,7 @@ fn test(tester: Option<Tester<'_>>, state: WireState) -> Reply {
         TestOutcome::Done {
             delivered: true,
             message,
+            ..
         } => Ok(Response::new(Status::Ok, state, message)),
         TestOutcome::Done { message, .. } => Err(fail(Status::Error, state, message)),
         TestOutcome::TooSoon { wait_secs } => {
@@ -370,5 +366,37 @@ fn test(tester: Option<Tester<'_>>, state: WireState) -> Reply {
             Err(fail(Status::InvalidState, state, texts::SEALED))
         }
         TestOutcome::Unavailable(Unavailable::Store(e)) => Err(store_failure(&e, state)),
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+
+    fn view(origin: &str, path_hidden: bool) -> WebhookView {
+        WebhookView {
+            enabled: true,
+            allow_internal: false,
+            origin: origin.to_owned(),
+            path_hidden,
+            key_id: "abcd1234".to_owned(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn show_prints_the_url_line_byte_for_byte() {
+        let hidden = describe(&view("https://hooks.example.com", true));
+        assert!(
+            hidden
+                .contains("\nURL: https://hooks.example.com/*** (the path and query are hidden)\n"),
+            "{hidden}"
+        );
+        let bare = describe(&view("https://hooks.example.com", false));
+        assert!(
+            bare.contains("\nURL: https://hooks.example.com\n"),
+            "{bare}"
+        );
     }
 }
