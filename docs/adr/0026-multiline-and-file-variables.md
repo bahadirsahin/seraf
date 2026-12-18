@@ -58,6 +58,10 @@ Attackers considered, in addition to those of ADRs 0015, 0019, 0020 and 0024:
 - **File names.**
   - Only the last path component is kept (anything up to the last `/` or `\` is dropped).
   - 1 to 128 bytes of UTF-8, no control characters, not `.` or `..`.
+  - Not only spaces.
+  - No hidden characters (invisible, blank or text-direction), which can make a name display as something else: U+00AD, U+034F, U+061C, U+115F to U+1160, U+17B4 to U+17B5, U+180B to U+180F, U+200B to U+200F, U+2028 to U+202E, U+2060 to U+206F, U+2800, U+3164, U+FE00 to U+FE0D, U+FEFF, U+FFA0, U+FFF0 to U+FFFB, U+1BCA0 to U+1BCA3, U+1D173 to U+1D17A and U+E0000 to U+E0FFF. The error reads "The file name contains a hidden character. Rename the file and try again."
+    - Stored names are checked again when read. After the first release this list may shrink but never grow, because a longer list would make existing files unreadable.
+    - U+FE0F stays allowed, because common emoji contain it. U+200C and U+200D are refused, which also refuses some Persian and Indic names and joined emoji: rename the file, or leave the name out on the command line.
   - Optional on the command line.
   - Shown to people, and gives the extension of the files `seraf run` writes. Never used as a path.
 - **Lines.** A value's line count is the number of LF characters, plus one if the value is not empty and does not end with LF. The server and the form's script count the same way.
@@ -301,9 +305,10 @@ Every change shares a transaction with its entry (ADR 0016). Never content.
 
 | Action | Actor | Detail added by this ADR |
 |---|---|---|
-| `variable.set` with a new value | admin or `container` | `format=text\|multiline\|file`; for File `file_name=…` and `bytes=…`; `normalized=crlf` or `normalized=bom` when it applied; `warnings=<codes>` |
+| `variable.set` with a new value | admin or `container` | `format=text\|multiline\|file`; for File `file_name="…"` (quoted and escaped) and `bytes=…`; `normalized=crlf` or `normalized=bom` when it applied; `warnings=<codes>` |
 | `variable.set`, format switch | admin | `format=multiline from=text value=kept` (or the reverse), the new version, `warnings=<codes>` |
 
+- A file name in an audit detail is in double quotes, with quotes, backslashes and control characters escaped. A name such as `k.p12 uid=0 session=…` therefore cannot pass for another field of the entry.
 - `variable.read` is unchanged. The server cannot see whether a runner wrote a file: `--to-file` and the files of `seraf run` are local and are not audited on the server.
 - The variable page's History shows a switch as a value change with that detail.
 - The container log never shows values or content, as before.
