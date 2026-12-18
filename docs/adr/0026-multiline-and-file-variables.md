@@ -91,7 +91,7 @@ One implementation in `seraf-core`, used by the store, the UI handler and `seraf
 | Code | Format | When | Text |
 |---|---|---|---|
 | `private-key` | Multiline | a block whose label ends in `PRIVATE KEY`, ending with a line break | "Looks like a private key: kept with its final newline." |
-| `no-final-newline` | Multiline | the same, without a final line break. OpenSSH refuses such keys | New text, not in the approved mockups: "Looks like a private key without a final newline. Some tools, such as OpenSSH, refuse it." |
+| `no-final-newline` | Multiline | the same, without a final line break. OpenSSH refuses such keys | "Looks like a private key without a final newline. Some tools, such as OpenSSH, refuse it." |
 | `pem-invalid` | Multiline | a `-----BEGIN X-----` without its `-----END X-----`, a mismatched label, or a body that is not base64 (RFC 7468; `Proc-Type` and `DEK-Info` headers allowed) | "Looks like a PEM block, but it does not parse. It is saved as typed." |
 
 - There is no other parsing: no DER, no X.509, no JSON. Checks also run on secured values, at save time, where the server holds the plaintext anyway.
@@ -239,7 +239,7 @@ Process substitution (`<(seraf get NAME)`) fails with tools that read twice, che
 
 ### Admin UI
 
-The approved v0.4.0 mockups (screens 1 to 8g) are the reference. Texts quoted here are theirs, except two marked as new. The forms keep ADR 0020's mechanics: `hx-post`, the CSRF header, urlencoded bodies, no inline script, secured values never sent to the browser.
+The approved v0.4.0 mockups (screens 1 to 8g) are the reference. Texts quoted here are theirs, except two that were approved separately on 2026-12-18: the `no-final-newline` warning and the "This file is not text" message. The forms keep ADR 0020's mechanics: `hx-post`, the CSRF header, urlencoded bodies, no inline script, secured values never sent to the browser.
 
 **Variables list** (`GET /variables`, screen 5)
 - **Columns:** Key, Value, Format, State, Scope, Expires (UTC), Created (UTC), Updated (UTC), Actions. Created and Updated show the UTC day.
@@ -269,7 +269,7 @@ The approved v0.4.0 mockups (screens 1 to 8g) are the reference. Texts quoted he
   - **An existing secured value** is never in the page. The counter shows its stored size, with **Replace value** only. Hint: "The current value is kept unless you replace it. Secured values are never shown." A secured File shows the same with **Replace file**.
   - A plain value is shown and prefilled. The template writes a line break right after `<textarea>`, because HTML drops a first one.
 - **Counter:** "{lines} lines · {bytes} bytes" ("1 line" when there is one), counted as the server counts, after CRLF → LF. It stays visible while the box is hidden.
-- **Load from file…** reads a text file into the box without showing a secured box. A file that is not UTF-8 gets this new text, not in the approved mockups: "This file is not text. Choose File as the format."
+- **Load from file…** reads a text file into the box without showing a secured box. A file that is not UTF-8 gets this text: "This file is not text. Choose File as the format."
 - **Warnings** appear under the box as the admin types or loads, with the texts of "Checks", and again in the notice after saving.
 - **Secured by default for Multiline and File.** Choosing either for a new variable ticks Secured, unless the admin has already changed the box. It can be unticked. Text keeps today's default (unticked).
 - **Switching on edit** (screens 8c to 8g), with these hints:
@@ -370,7 +370,7 @@ Every change shares a transaction with its entry (ADR 0016). Never content.
 
 ## Implementation plan
 
-The mockups are approved. Two new texts (in "Checks" and "Load from file…") need the user's approval before D1 merges.
+The mockups and all texts are approved.
 
 The work is split into these steps. An Opus security review is required where marked.
 
