@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use seraf_auth::audit::Actor;
 use seraf_core::{IdentityKind, IdentityName};
 use seraf_pki::EnrollmentToken;
 use seraf_store::{
@@ -127,6 +128,7 @@ fn map_refusal(resp: &Response) -> RunnerStoreError {
 /// made here, nothing is shown and [`RunnerStoreError::NewIdentityLeft`] says it stayed.
 fn issue_with(
     store: &Store,
+    actor: &Actor,
     who: &TokenFor,
     ttl_secs: u32,
     token: impl FnOnce(&Store, &IdentityName) -> AccessReply,
@@ -154,7 +156,9 @@ fn issue_with(
                 RunnerKind::Runner => IdentityKind::Runner,
                 RunnerKind::Personal => IdentityKind::Personal,
             };
-            let info = store.create_identity(name, kind).map_err(|e| map_err(&e))?;
+            let info = store
+                .create_identity_as(actor, name, kind)
+                .map_err(|e| map_err(&e))?;
             (name, Some(info.id))
         }
     };
@@ -200,7 +204,7 @@ fn issue_with(
                 Err(RunnerStoreError::NewIdentityLeft)
             }
         }
-        Err(e) => match store.delete_identity_if(name, expected) {
+        Err(e) => match store.delete_identity_if_as(actor, name, expected) {
             Ok(()) => {
                 error!("the UI removed the new identity `{name}` again: the token failed ({e})");
                 Err(RunnerStoreError::NewIdentityRemoved)
@@ -244,15 +248,22 @@ impl RunnerStore for StoreRunners {
     /// comes from [`token_create`], the one implementation the CLI uses too. The CA and the
     /// lifetime are checked before a new identity is made, so the usual refusals leave
     /// nothing behind; if the token still fails, the identity this request made is removed.
-    fn issue_token(&self, who: &TokenFor, ttl_secs: u32) -> Result<IssuedToken, RunnerStoreError> {
+    fn issue_token(
+        &self,
+        actor: &Actor,
+        who: &TokenFor,
+        ttl_secs: u32,
+    ) -> Result<IssuedToken, RunnerStoreError> {
         let server_name = self.server_name.as_deref();
-        issue_with(&self.store, who, ttl_secs, |store, name| {
-            token_create(store, server_name, name, ttl_secs)
+        issue_with(&self.store, actor, who, ttl_secs, |store, name| {
+            token_create(store, actor, server_name, name, ttl_secs)
         })
     }
 
-    fn revoke(&self, name: &IdentityName) -> Result<(), RunnerStoreError> {
-        self.store.revoke_identity(name).map_err(|e| map_err(&e))
+    fn revoke(&self, actor: &Actor, name: &IdentityName) -> Result<(), RunnerStoreError> {
+        self.store
+            .revoke_identity_as(actor, name)
+            .map_err(|e| map_err(&e))
     }
 }
 
@@ -302,14 +313,22 @@ mod tests {
 
         // An existing identity stays, and so does the plain error.
         store.create_identity(&name, IdentityKind::Runner).unwrap();
-        let e = issue_with(&store, &TokenFor::Existing(name.clone()), 900, fail).unwrap_err();
+        let e = issue_with(
+            &store,
+            &Actor::Container,
+            &TokenFor::Existing(name.clone()),
+            900,
+            fail,
+        )
+        .unwrap_err();
         assert_eq!(e, RunnerStoreError::Unavailable);
         assert_eq!(store.list_identities().unwrap().len(), 1);
         store.delete_identity(&name).unwrap();
 
         // A new one is removed again, and the store's log shows both steps.
         let new = TokenFor::New(name.clone(), RunnerKind::Runner);
-        let e = issue_with(&store, &new, 900, fail).unwrap_err();
+        let user = Actor::User(seraf_auth::Username::parse("alice").unwrap());
+        let e = issue_with(&store, &user, &new, 900, fail).unwrap_err();
         assert_eq!(e, RunnerStoreError::NewIdentityRemoved);
         assert_eq!(store.list_identities().unwrap().len(), 0);
         let actions = actions(&store);
@@ -321,6 +340,12 @@ mod tests {
             actions.iter().any(|a| a == "identity.delete"),
             "{actions:?}"
         );
+        // Both steps carry the user, not `container`.
+        let events = store.audit_events(50).unwrap();
+        for action in ["identity.create", "identity.delete"] {
+            let e = events.iter().find(|e| e.action == action).unwrap();
+            assert_eq!(e.actor, "user:alice", "{action}");
+        }
     }
 
     #[test]
@@ -328,7 +353,7 @@ mod tests {
         let store = store_with_ca();
         let name = IdentityName::new("ci-runner-08").unwrap();
         let new = TokenFor::New(name.clone(), RunnerKind::Runner);
-        let e = issue_with(&store, &new, 900, |s, n| {
+        let e = issue_with(&store, &Actor::Container, &new, 900, |s, n| {
             s.add_rule(n, &Rule::Repository(Pattern::Any)).unwrap();
             fail(s, n)
         })
@@ -345,10 +370,10 @@ mod tests {
         let new = TokenFor::New(name.clone(), RunnerKind::Runner);
         // The identity is removed and made again while the token is made: a token for the
         // other one must not be handed out, and nothing is deleted.
-        let e = issue_with(&store, &new, 900, |s, n| {
+        let e = issue_with(&store, &Actor::Container, &new, 900, |s, n| {
             s.delete_identity(n).unwrap();
             s.create_identity(n, IdentityKind::Runner).unwrap();
-            token_create(s, None, n, 900)
+            token_create(s, &Actor::Container, None, n, 900)
         })
         .unwrap_err();
         assert_eq!(e, RunnerStoreError::NewIdentityLeft);
@@ -366,7 +391,14 @@ mod tests {
             )
             .unwrap();
         let name = IdentityName::new("nobody").unwrap();
-        let e = issue_with(&store, &TokenFor::Existing(name), 900, fail).unwrap_err();
+        let e = issue_with(
+            &store,
+            &Actor::Container,
+            &TokenFor::Existing(name),
+            900,
+            fail,
+        )
+        .unwrap_err();
         assert_eq!(e, RunnerStoreError::NoCa);
     }
 }

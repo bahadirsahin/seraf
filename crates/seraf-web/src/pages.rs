@@ -2058,7 +2058,8 @@ async fn token_create_post(
     let (ttl, valid_for) = (*ttl, *valid_for);
     let runners = st.runners.clone();
     let who2 = who.clone();
-    let issued = match blocking(move || runners.issue_token(&who2, ttl)).await? {
+    let actor = AuditActor::User(a.user.username.clone());
+    let issued = match blocking(move || runners.issue_token(&actor, &who2, ttl)).await? {
         Ok(i) => i,
         Err(RunnerStoreError::NotFound) => {
             return Ok(again(
@@ -2116,32 +2117,8 @@ async fn token_create_post(
         }
         Err(e) => return Err(runner_error(e, &cx)),
     };
-    // The store's own entries say `container`; these say who asked. The token is never in them.
-    if issued.created
-        && let TokenFor::New(_, kind) = &who
-    {
-        audit_ui(
-            &st,
-            &info,
-            &a,
-            action::RUNNER_CREATE,
-            Detail::new()
-                .kv("identity", &issued.name)
-                .kv("kind", kind.label()),
-        )
-        .await;
-    }
-    audit_ui(
-        &st,
-        &info,
-        &a,
-        action::RUNNER_TOKEN,
-        Detail::new()
-            .kv("identity", &issued.name)
-            .kv("token", &issued.token_id)
-            .num("ttl", u64::from(ttl)),
-    )
-    .await;
+    // The store wrote the one audit row of each change (identity create, token create), with
+    // this user as the actor. The token is never in them.
     let mut r = fragment(
         StatusCode::OK,
         &RunnerTokenShown {
@@ -2160,10 +2137,6 @@ async fn token_create_post(
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(r)
-}
-
-async fn audit_ui(st: &AppState, info: &ReqInfo, a: &Authed, action: &'static str, detail: Detail) {
-    audit_ui_as(st, info, a, action, AuditOutcome::Success, detail).await;
 }
 
 async fn audit_ui_as(
@@ -2238,19 +2211,12 @@ async fn revoke_post(
     };
     let runners = st.runners.clone();
     let n2 = name.clone();
-    match blocking(move || runners.revoke(&n2)).await? {
+    let actor = AuditActor::User(a.user.username.clone());
+    match blocking(move || runners.revoke(&actor, &n2)).await? {
         Ok(()) => {}
         Err(RunnerStoreError::NotFound) => return Ok(redirect(true, "/runners")),
         Err(e) => return Err(runner_error(e, &cx)),
     }
-    audit_ui(
-        &st,
-        &info,
-        &a,
-        action::RUNNER_REVOKE,
-        Detail::new().kv("identity", name.as_str()),
-    )
-    .await;
     Ok(redirect(
         true,
         &format!("/runners?done=revoked&name={name}"),

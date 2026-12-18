@@ -12,6 +12,7 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use seraf_auth::audit::Actor;
 use seraf_core::{EnvironmentName, IdentityKind, IdentityName, RepositorySlug, format_utc};
 use seraf_pki::{EnrollmentToken, TokenMacKey};
 use seraf_store::{
@@ -82,7 +83,7 @@ pub(crate) fn handle_with(
         Request::RuleDelete { identity, rule } => rule_delete(store, &identity, &rule),
         Request::RuleList(identity) => rule_list(store, identity.as_ref()),
         Request::TokenCreate { identity, ttl_secs } => {
-            token_create(store, server_name, &identity, ttl_secs)
+            token_create(store, &Actor::Container, server_name, &identity, ttl_secs)
         }
         Request::EnvProtect {
             protect,
@@ -417,6 +418,7 @@ fn env_list(store: &Store) -> Reply {
 /// verifier and the id, the audit log the id.
 pub(crate) fn token_create(
     store: &Store,
+    actor: &Actor,
     server_name: Option<&str>,
     name: &IdentityName,
     ttl_secs: u32,
@@ -469,7 +471,8 @@ pub(crate) fn token_create(
     // The store checks inside its transaction that the name still belongs to the identity
     // the token was made for.
     store
-        .put_enrollment_token_for(
+        .put_enrollment_token_for_as(
+            actor,
             name,
             identity.id,
             id.to_bytes(),

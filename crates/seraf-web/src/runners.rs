@@ -1,5 +1,6 @@
 //! The UI's view of runner and personal identities: a list, enrollment tokens and revoking.
 
+use seraf_auth::audit::Actor;
 use seraf_core::IdentityName;
 use zeroize::Zeroizing;
 
@@ -168,9 +169,17 @@ pub trait RunnerStore: Send + Sync {
     fn list(&self) -> Result<Vec<RunnerRow>, RunnerStoreError>;
     /// Makes an enrollment token, and the identity first if it is new, as `serafd identity add`
     /// and `serafd token create` do. A new token replaces the identity's unused one.
-    fn issue_token(&self, who: &TokenFor, ttl_secs: u32) -> Result<IssuedToken, RunnerStoreError>;
+    ///
+    /// The store writes the one audit row of each change, with `actor` as the actor.
+    fn issue_token(
+        &self,
+        actor: &Actor,
+        who: &TokenFor,
+        ttl_secs: u32,
+    ) -> Result<IssuedToken, RunnerStoreError>;
     /// Revokes an identity: its certificates and unused token stop working; its rules stay.
-    fn revoke(&self, name: &IdentityName) -> Result<(), RunnerStoreError>;
+    /// The store writes the audit row, with `actor` as the actor.
+    fn revoke(&self, actor: &Actor, name: &IdentityName) -> Result<(), RunnerStoreError>;
 }
 
 /// The lifetimes the token form offers, in seconds.
@@ -200,6 +209,7 @@ pub use memory::{FAKE_TOKEN, MemoryRunners};
 mod memory {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
+    use seraf_auth::audit::Actor;
     use seraf_core::IdentityName;
     use zeroize::Zeroizing;
 
@@ -275,6 +285,7 @@ mod memory {
 
         fn issue_token(
             &self,
+            actor: &Actor,
             who: &TokenFor,
             ttl_secs: u32,
         ) -> Result<IssuedToken, RunnerStoreError> {
@@ -312,7 +323,7 @@ mod memory {
             };
             drop(rows);
             lock(&self.log).push(format!(
-                "issue:{name}:{}:{ttl_secs}",
+                "issue:{actor}:{name}:{}:{ttl_secs}",
                 if created { "new" } else { "existing" }
             ));
             Ok(IssuedToken {
@@ -326,7 +337,7 @@ mod memory {
             })
         }
 
-        fn revoke(&self, name: &IdentityName) -> Result<(), RunnerStoreError> {
+        fn revoke(&self, actor: &Actor, name: &IdentityName) -> Result<(), RunnerStoreError> {
             self.failing()?;
             let mut rows = lock(&self.rows);
             let row = rows
@@ -335,7 +346,7 @@ mod memory {
                 .ok_or(RunnerStoreError::NotFound)?;
             row.status = RunnerStatus::Revoked;
             drop(rows);
-            lock(&self.log).push(format!("revoke:{name}"));
+            lock(&self.log).push(format!("revoke:{actor}:{name}"));
             Ok(())
         }
     }

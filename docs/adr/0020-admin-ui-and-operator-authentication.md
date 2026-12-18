@@ -346,6 +346,10 @@ Every POST, successful or denied, and every sign-in attempt is audited. Page loa
 
 - **Actor.** Access changes made from the UI carry the signed-in user as the actor, not `container`: the store has `_as(actor, ...)` variants of every access write (`create_identity_as`, `revoke_identity_as`, `delete_identity_as`, `delete_identity_if_as`, `add_rule_as`, `remove_rule_as`, `set_environment_protected_as`, `put_enrollment_token_as`, `put_enrollment_token_for_as`, `accept_access_as`, `reset_access_as`). The actor goes into the store's own audit entry, written in the same transaction, so one change is one row. The old names remain as the container's calls until the M6 API cleanup. The UI switches to the `_as` variants in a follow-up; until then the entries described in the Runners page amendment keep the actor `container`.
 
+### Amendment (2026-12-18, one audit row per UI change)
+
+- **Audit.** The UI now calls the `_as` variants for runner actions (as it already did for variables), so each change is one store entry with the actor `user:<name>`: `identity.create`, `token.create`, `identity.revoke`, and `identity.delete` for a rollback. The UI's own success entries `ui.runner.create`, `ui.runner.token` and `ui.runner.revoke` are no longer written; this replaces the Audit bullet of the Runners page amendment. The UI still writes entries the store cannot: `ui.runner.create.rollback` and `ui.runner.create` with an error outcome when a create fails, `ui.request.denied`, and the sign-in and session entries. The commands keep the actor `container`.
+
 ### Amendment (2026-12-18, ADR 0025)
 
 - **Roles.** `viewer` and `editor` are merged into the read-only `user`. `user add` and `user set-role` take `admin|user`.

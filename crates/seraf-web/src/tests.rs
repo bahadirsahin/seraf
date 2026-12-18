@@ -103,16 +103,21 @@ impl crate::runners::RunnerStore for CountingRunners {
 
     fn issue_token(
         &self,
+        actor: &seraf_auth::audit::Actor,
         who: &crate::runners::TokenFor,
         ttl_secs: u32,
     ) -> Result<crate::runners::IssuedToken, RunnerStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.issue_token(who, ttl_secs)
+        self.inner.issue_token(actor, who, ttl_secs)
     }
 
-    fn revoke(&self, name: &seraf_core::IdentityName) -> Result<(), RunnerStoreError> {
+    fn revoke(
+        &self,
+        actor: &seraf_auth::audit::Actor,
+        name: &seraf_core::IdentityName,
+    ) -> Result<(), RunnerStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.revoke(name)
+        self.inner.revoke(actor, name)
     }
 }
 
@@ -2103,19 +2108,16 @@ async fn a_token_for_an_existing_identity_is_shown_once_and_audited() {
     ));
     assert!(r.body.contains("href=\"/runners\""));
     assert_eq!(r.header("cache-control"), Some("no-store"));
-    assert_eq!(env.runners.log(), ["issue:ci-runner-01:existing:1800"]);
-    assert!(audit_has(
-        &env,
-        "ui.runner.token",
-        "adm",
-        "identity=ci-runner-01"
-    ));
-    assert!(audit_has(&env, "ui.runner.token", "adm", "ttl=1800"));
+    assert_eq!(
+        env.runners.log(),
+        ["issue:user:adm:ci-runner-01:existing:1800"]
+    );
+    // The store writes the one audit row, with the user as actor: the UI adds none.
     assert!(
         !env.audit
             .records()
             .iter()
-            .any(|x| x.action == "ui.runner.create")
+            .any(|x| x.action.starts_with("ui.runner"))
     );
     // The token is in no audit record and not in the list page.
     for rec in env.audit.records() {
@@ -2144,20 +2146,13 @@ async fn a_token_for_a_new_identity_makes_it_first() {
         .await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.contains("Enrollment token for alice-laptop"));
-    assert_eq!(env.runners.log(), ["issue:alice-laptop:new:900"]);
-    assert!(audit_has(
-        &env,
-        "ui.runner.create",
-        "adm",
-        "identity=alice-laptop"
-    ));
-    assert!(audit_has(&env, "ui.runner.create", "adm", "kind=personal"));
-    assert!(audit_has(
-        &env,
-        "ui.runner.token",
-        "adm",
-        "token=00000000000000000042"
-    ));
+    assert_eq!(env.runners.log(), ["issue:user:adm:alice-laptop:new:900"]);
+    assert!(
+        !env.audit
+            .records()
+            .iter()
+            .any(|x| x.action.starts_with("ui.runner"))
+    );
     let list = c.get(&env, "/runners").await;
     assert!(list.body.contains("alice-laptop") && list.body.contains("personal"));
 }
@@ -2353,13 +2348,13 @@ async fn revoke_confirms_then_revokes_and_shows_a_notice() {
         .post(&env, "/runners/revoke", &[("name", "ci-runner-01")])
         .await;
     assert_eq!(r.target(), Some("/runners?done=revoked&name=ci-runner-01"));
-    assert_eq!(env.runners.log(), ["revoke:ci-runner-01"]);
-    assert!(audit_has(
-        &env,
-        "ui.runner.revoke",
-        "adm",
-        "identity=ci-runner-01"
-    ));
+    assert_eq!(env.runners.log(), ["revoke:user:adm:ci-runner-01"]);
+    assert!(
+        !env.audit
+            .records()
+            .iter()
+            .any(|x| x.action.starts_with("ui.runner"))
+    );
     let r = c.get(&env, r.target().unwrap()).await;
     assert!(r.body.contains(REVOKED_TITLE));
     assert!(r.body.contains("its rules are kept"));
