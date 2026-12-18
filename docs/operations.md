@@ -49,6 +49,7 @@ docker exec -it serafd /serafd unseal
 | `docker exec serafd /serafd ca init` | Creates the internal CA of a store made before M2 (`serafd init` creates it for new stores); does nothing if there is one. Needs an unsealed store |
 | `docker exec serafd /serafd identity`, `rule`, `token`, `env`, `access` | Identities, access rules, enrollment tokens, protected environments and the integrity check of the access data: section 12 |
 | `docker exec serafd /serafd user add\|reset\|disable\|enable\|remove\|set-role\|list` | Operator accounts of the admin UI: section 13. Needs an unsealed store and a build with the `ui` feature |
+| `docker exec -it serafd /serafd ca rotate [--yes]`, `ca activate [--yes]` | The planned CA rollover without a leak: runners move to the new CA at their next renewal, and the enrollment pin changes at activation. Each shows a plan first. Section 7, "Plan a CA rollover" |
 | `docker exec -it serafd /serafd ca replace` | After a leak: replaces the CA with a new one and distrusts the old one at once; every runner must enroll again. Shows a plan first; run `rekey` before it. Section 7 |
 | `docker exec serafd /serafd ca show` | Prints the CA's pin (`sha256:` and 64 hex digits, the SHA-256 of its public key as `openssl` computes it) and its expiry |
 | `docker exec -it serafd /serafd var set (--global \| --repo SLUG [--env NAME]) NAME` | Sets a variable; asks for the value twice (section 11). `docker exec -i ... --stdin` reads it from standard input |
@@ -121,7 +122,7 @@ Exit codes: 0 done; 1 refused or failed (the message says what to do); 3 wrong p
 ### Limits of a rekey
 
 - A rekey stops the old master key from opening any copy taken **later**. It changes nothing in a copy taken before it: that copy's values, CA key, password hashes and TOTP keys stay compromised. Rotate the values at their source and run `serafd user reset NAME` for each UI user.
-- It does not replace the CA private key. Certificate serials are stored in every copy of the database, so someone who has the leaked CA key and a copy can mint runner certificates that the server accepts, and a rekey alone does not stop that. **`serafd ca replace` is available now** and closes this gap: after a leak of a credential together with a database copy, run it right after `serafd rekey`. The planned CA rollover without a leak (`ca rotate`, `ca activate`) is not available yet. See [Replace the CA after a leak](#replace-the-ca-after-a-leak).
+- It does not replace the CA private key. Certificate serials are stored in every copy of the database, so someone who has the leaked CA key and a copy can mint runner certificates that the server accepts, and a rekey alone does not stop that. **`serafd ca replace` is available now** and closes this gap: after a leak of a credential together with a database copy, run it right after `serafd rekey`. The planned CA rollover without a leak (`ca rotate`, `ca activate`) is also available. See [Replace the CA after a leak](#replace-the-ca-after-a-leak) and [Plan a CA rollover](#plan-a-ca-rollover).
 - Backups taken before a rekey still open with the old credentials. After a leak, delete them.
 
 ### Replace the CA after a leak
@@ -129,7 +130,7 @@ Exit codes: 0 done; 1 refused or failed (the message says what to do); 3 wrong p
 Use `serafd ca replace` when the CA private key may be in someone's hands: a credential (the passphrase or the recovery key) leaked together with a copy of the database. Certificate serials are stored in every copy, so a copy plus the CA key is enough to mint runner certificates that the server accepts, and a rekey alone does not stop that. The design is in [ADR 0023](adr/0023-ca-rotation-and-replace.md).
 
 - **Replace is for a leak.** It distrusts the old CA at once, so every runner must enroll again.
-- **A planned CA change without a leak** (`ca rotate` and `ca activate`, which let runners move to a new CA without enrolling again) is described in the ADR but is not available yet.
+- **A planned CA change without a leak** (`ca rotate` and `ca activate`, which let runners move to a new CA without enrolling again) is described in [Plan a CA rollover](#plan-a-ca-rollover). After a leak do not use it: someone who holds the old CA key can interfere with a rollover.
 - A leak of a credential **without** a database copy needs only `passphrase change` or `recovery rotate` (see the table above), not a replace.
 
 **Order.** Run `serafd rekey` first, then `serafd ca replace`. In that order the new CA key never exists under the leaked master key. If you ran `ca replace` first, run `rekey` and then `ca replace` again.
@@ -156,6 +157,55 @@ Type `yes` to go on. The command needs a terminal and has no `--yes` option, as 
 
 `serafd status` and `serafd ca show` show the pin and expiry of the active CA (`status` adds a line only when a next or retired CA exists). Exit codes of `ca replace`: 0 done; 1 refused, declined or no terminal (nothing was changed); 4 the daemon is not running. If the connection breaks after the request was sent, compare the active CA pin that `serafd ca show` prints with the old pin from the plan: if it is different, the replace finished, and the new pin is the one to give to runners; if it is the same, nothing was changed, so run `serafd ca replace` again.
 
+
+### Plan a CA rollover
+
+Use `serafd ca rotate` and `serafd ca activate` to move to a new CA before the active one expires, when nothing has leaked. Runners move on their own at their normal renewal and do not enroll again. Only the enrollment pin changes. The design is in [ADR 0023](adr/0023-ca-rotation-and-replace.md).
+
+**When to start.** `serafd status` and `serafd ca show` add a warning to the active CA line when less than a year is left: `warning: less than a year left: run serafd ca rotate, at least 60 days before it expires`. Start at least 60 days before the expiry, because runner certificates end no later than the CA.
+
+**1. Rotate.** Run:
+
+```sh
+docker exec -it serafd /serafd ca rotate
+```
+
+It shows a plan and asks `Continue? [y/N]`. `--yes` skips the question, so the command also works without a terminal. The plan says that a next CA is created with a new key, that the active CA keeps signing, and that the runner API restarts, so open connections end. It also names a retired CA that the rotate deletes, if there is one. The result prints the next CA pin and expiry, and the latest date for activation.
+
+The rotate is refused while a next CA exists (run `serafd ca activate` when it is ready), and while a retired CA is still trusted for its certificates (run `serafd ca rotate` again after the date in the message).
+
+**2. Wait until it is ready.** Runners get the next CA in the answer to their next renewal. A runner renews when less than a third of its 30 days is left. Run `serafd status` or `serafd ca show`. The next CA line says one of:
+
+- `ca: next ca N sha256:... ready by DATE at the latest (K identities use older certificates)`: wait. Those identities still hold a certificate that was issued before the next CA was trusted.
+- `ca: next ca N sha256:... ready to activate (run serafd ca activate)`: go on.
+
+Ready means that every certificate the server would still accept was issued at least one hour after the rotate. The worst case is one certificate lifetime plus one hour, and normal renewals make it ready about 20 days after the rotate. A machine that is offline until its certificate ends needs to enroll again, as before. Running `seraf renew --force` on a machine makes the server ready sooner.
+
+**3. Activate.** Run:
+
+```sh
+docker exec -it serafd /serafd ca activate
+```
+
+It shows a plan and asks `Continue? [y/N]`; `--yes` skips the question (a daily timer can run `serafd ca activate --yes`). The plan shows the pin change from the old pin to the new one, the unused enrollment tokens that are kept, and whether the server is ready. On confirmation the next CA becomes active, the old one is retired and its key is destroyed, and the runner API restarts.
+
+If it says `not ready to activate`, either wait until the date in the message, or revoke the identities that the plan lists with `serafd identity revoke NAME`, and enroll them again after the activation. There is no `--force`.
+
+**4. Update provisioning.** The enrollment pin changes at activation. The result prints the new pin (`serafd ca show` and `serafd token create` print it too).
+
+- Update every script, template or secret store that hard-codes the pin for `seraf enroll --ca-pin`.
+- Unused enrollment tokens are kept. Give their holders the new pin with the token. A runner that is given the old pin refuses the server before it sends anything.
+- Do not manage `ca.pem` on the runners by hand or with configuration management. Runners replace it at renewal.
+
+**5. The retired CA.** Runners drop it at their first renewal after the activation. The server keeps trusting it only for certificates it issued, and only for records it would still accept. `serafd status` shows the line `ca: retired ca N sha256:... no longer signs; trusted for its certificates until DATE; deleted after DATE`. It leaves the trusted CAs once no such certificate is accepted, and its row is deleted at the first access change after the last record that names it is pruned (about 37 days after activation). A new `ca rotate` is possible after that.
+
+**Audit.** `ca.rotate`, `ca.activate` and `ca.delete` entries are written, in the same transaction as the change. They hold no key.
+
+**Exit codes.** 0 done; 1 refused, declined or no terminal (nothing was changed); 4 the daemon is not running. Every refusal ends with the next step.
+
+**After a lost connection.** If the connection breaks after the request was sent, run `serafd ca show` and compare pins. After `ca rotate`: it finished if a next CA is listed whose pin is not one that you knew before; if not, nothing was changed, so run `ca rotate` again. After `ca activate`: it finished if the active CA now has the pin from the plan (the next CA's pin); if not, nothing was changed, so run `ca activate` again.
+
+**After a leak.** Do not use rotate. Run `serafd rekey`, then `serafd ca replace`, as above.
 
 ## 8. Memory and swap
 
@@ -294,7 +344,7 @@ A lower generation in `status` than the highest logged one means the database is
 
 `init`, `unseal --recovery`, `passphrase reset`, `passphrase change` and `recovery rotate` (and failed attempts at them) are recorded in the `audit_log` table of the database and in the container log. Entries hold times, actions, outcomes and key IDs, never passphrases or keys.
 
-Variable changes are recorded too, in the same transaction as the change: `variable.set` and `variable.delete` (the detail names the scope, repository, environment and variable name, plus the version and whether it is secured), and `repository.create` and `environment.create` (written only when something was created). Values are never recorded, and neither are failed attempts, which only reach the container log. Changes to the access data are recorded as well (section 12). `ca replace` writes one `ca.replace` entry (section 7). There is no reader before the admin UI; if you need one, copy the database and use `sqlite3`.
+Variable changes are recorded too, in the same transaction as the change: `variable.set` and `variable.delete` (the detail names the scope, repository, environment and variable name, plus the version and whether it is secured), and `repository.create` and `environment.create` (written only when something was created). Values are never recorded, and neither are failed attempts, which only reach the container log. Changes to the access data are recorded as well (section 12). `ca replace` writes one `ca.replace` entry, and a planned rollover writes `ca.rotate`, `ca.activate` and `ca.delete` entries (section 7). There is no reader before the admin UI; if you need one, copy the database and use `sqlite3`.
 
 **Network addresses and names in the log.** The runner API records the address and port a runner connected from (`peer 192.0.2.10:51234`) and the certificate serial, in `identity.enroll`, `identity.unenroll`, `certificate.renew`, `certificate.first_use`, `certificate.reuse`, `variable.read` and `access.denied`. They show which machine used an identity, which is what you need when a certificate may have been copied. The UI records the operator's name (`user:<name>`) and the local user id of the tunnel process, never a browser address. These addresses are usually build machines, not people; if a personal identity runs on a laptop, its entries hold that laptop's address, which may count as personal data where you are. seraf keeps every entry until the database is deleted: there is no retention period and no command that removes entries yet. Backups hold the log too (section 9), so keep them under the same rules.
 
