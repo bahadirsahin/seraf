@@ -4,6 +4,39 @@ use seraf_auth::audit::Actor;
 use seraf_core::IdentityName;
 use zeroize::Zeroizing;
 
+/// Who makes a UI write, for the store's audit row: the actor, and which tunnel peer and
+/// session it came through.
+///
+/// The session is the public short id that the UI's own audit rows record, never the cookie
+/// or any token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiActor {
+    /// The actor written to the audit row.
+    pub actor: Actor,
+    /// The uid of the tunnel peer, if known.
+    pub peer_uid: Option<u32>,
+    /// The short public session id. `None` writes the row without a session detail.
+    pub session: Option<String>,
+}
+
+impl UiActor {
+    /// An actor with no peer or session.
+    #[must_use]
+    pub const fn bare(actor: Actor) -> Self {
+        Self {
+            actor,
+            peer_uid: None,
+            session: None,
+        }
+    }
+}
+
+impl std::fmt::Display for UiActor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.actor.fmt(f)
+    }
+}
+
 /// Whether an identity is a machine or a person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunnerKind {
@@ -173,13 +206,13 @@ pub trait RunnerStore: Send + Sync {
     /// The store writes the one audit row of each change, with `actor` as the actor.
     fn issue_token(
         &self,
-        actor: &Actor,
+        actor: &UiActor,
         who: &TokenFor,
         ttl_secs: u32,
     ) -> Result<IssuedToken, RunnerStoreError>;
     /// Revokes an identity: its certificates and unused token stop working; its rules stay.
     /// The store writes the audit row, with `actor` as the actor.
-    fn revoke(&self, actor: &Actor, name: &IdentityName) -> Result<(), RunnerStoreError>;
+    fn revoke(&self, actor: &UiActor, name: &IdentityName) -> Result<(), RunnerStoreError>;
 }
 
 /// The lifetimes the token form offers, in seconds.
@@ -209,7 +242,7 @@ pub use memory::{FAKE_TOKEN, MemoryRunners};
 mod memory {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    use seraf_auth::audit::Actor;
+    use super::UiActor;
     use seraf_core::IdentityName;
     use zeroize::Zeroizing;
 
@@ -285,7 +318,7 @@ mod memory {
 
         fn issue_token(
             &self,
-            actor: &Actor,
+            actor: &UiActor,
             who: &TokenFor,
             ttl_secs: u32,
         ) -> Result<IssuedToken, RunnerStoreError> {
@@ -337,7 +370,7 @@ mod memory {
             })
         }
 
-        fn revoke(&self, actor: &Actor, name: &IdentityName) -> Result<(), RunnerStoreError> {
+        fn revoke(&self, actor: &UiActor, name: &IdentityName) -> Result<(), RunnerStoreError> {
             self.failing()?;
             let mut rows = lock(&self.rows);
             let row = rows

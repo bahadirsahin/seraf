@@ -348,7 +348,7 @@ Every POST, successful or denied, and every sign-in attempt is audited. Page loa
 
 ### Amendment (2026-12-18, one audit row per UI change)
 
-- **Audit.** The UI now calls the `_as` variants for runner actions (as it already did for variables), so each change is one store entry with the actor `user:<name>`: `identity.create`, `token.create`, `identity.revoke`, and `identity.delete` for a rollback. The UI's own success entries `ui.runner.create`, `ui.runner.token` and `ui.runner.revoke` are no longer written; this replaces the Audit bullet of the Runners page amendment. The UI still writes entries the store cannot: `ui.runner.create.rollback` and `ui.runner.create` with an error outcome when a create fails, `ui.request.denied`, and the sign-in and session entries. The commands keep the actor `container`.
+- **Audit.** The UI now calls the `_as` variants for runner actions (as it already did for variables), so each change is one store entry with the actor `user:<name>`: `identity.create`, `token.create`, `identity.revoke`, and `identity.delete` for a rollback. The UI's own success entries `ui.runner.create`, `ui.runner.token` and `ui.runner.revoke` are no longer written; this replaces the Audit bullet of the Runners page amendment. The UI still writes entries the store cannot: `ui.runner.create.rollback` and `ui.runner.create` with an error outcome when a create fails, `ui.request.denied`, and the sign-in and session entries. The commands keep the actor `container`. The UI's store rows (these and the variable `variable.set` and `variable.delete`) end with `uid=<n> session=<id>`, the tunnel's peer uid and the short public session id, through the store's audit detail; the commands add neither.
 
 ### Amendment (2026-12-18, ADR 0025)
 

@@ -24,7 +24,7 @@ use std::time::Duration;
 use seraf_auth::clock::{Clock, SystemClock};
 use seraf_auth::session::MemorySessionStore;
 use seraf_auth::{AuthConfig, Authenticator};
-use seraf_store::{AuthStore, Store};
+use seraf_store::{Acting, AuditDetail, AuditDetailError, AuthStore, Store};
 use seraf_web::{AppState, ServeLimits};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
@@ -34,6 +34,25 @@ use crate::control::server::SealHook;
 use crate::control::{ServeError, UserAdmin};
 
 pub use runners::StoreRunners;
+
+/// The store's [`Acting`] for a UI write: the actor, plus `uid=` and `session=` in the audit
+/// row's detail when the request has a session. Both are public ids (the tunnel peer's uid
+/// and the short session id), never the cookie or a token. Without a session (a caller
+/// outside the UI) the row carries the actor only.
+///
+/// # Errors
+///
+/// [`AuditDetailError`] if the detail is not well formed; it is for well-formed ids never.
+pub(crate) fn acting(who: &seraf_web::UiActor) -> Result<Acting<'_>, AuditDetailError> {
+    let Some(session) = who.session.as_deref() else {
+        return Ok(Acting::from(&who.actor));
+    };
+    let uid = who
+        .peer_uid
+        .map_or_else(|| "none".to_owned(), |u| u.to_string());
+    let detail = AuditDetail::new([("uid", uid.as_str()), ("session", session)])?;
+    Ok(Acting::with_detail(&who.actor, detail))
+}
 pub use vars::StoreVariables;
 
 /// How long open requests get to finish when the UI is stopped.

@@ -42,7 +42,7 @@ pub use runners::{FAKE_TOKEN, MemoryRunners};
 #[cfg(feature = "ui")]
 pub use runners::{
     IssuedToken, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStore, RunnerStoreError,
-    TTL_CHOICES, TokenFor,
+    TTL_CHOICES, TokenFor, UiActor,
 };
 #[cfg(feature = "ui")]
 pub use server::{ServeLimits, router, serve, serve_with};

@@ -36,6 +36,7 @@ Two roles: `admin` and `user`. This table replaces the one in ADR 0020.
 | Read secured values | no | no |
 | Audit log | no | yes |
 | Runners (with the runner API) | no | yes |
+| Settings (webhooks, amendment 2026-12-18) | no | yes |
 | Manage users | no | no (container only) |
 | Own password, TOTP key, recovery codes, sessions | yes | yes |
 

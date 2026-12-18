@@ -31,6 +31,7 @@ use seraf_auth::password::PasswordParams;
 use seraf_auth::session::MemorySessionStore;
 use seraf_auth::{AuthConfig, Authenticator, Role, Username};
 use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
+use seraf_web::UiActor;
 use seraf_web::{
     AppState, MemoryRunners, MemoryVariables, PeerInfo, RepositoryEntry, RunnerKind, RunnerRow,
     RunnerScope, RunnerStatus, SecuredChoice, StoreStatus, TargetRef, VariableStore, router,
@@ -88,7 +89,7 @@ fn seed(vars: &MemoryVariables) {
     ];
     for (target, name, value, secured) in rows {
         vars.set(
-            &Actor::Container,
+            &UiActor::bare(Actor::Container),
             &target,
             &VariableName::new(name).unwrap(),
             Some(&SecretValue::new(value.to_owned()).unwrap()),

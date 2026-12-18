@@ -1426,7 +1426,7 @@ async fn variable_set(
     } else {
         SecuredChoice::Plain
     };
-    let actor = seraf_auth::audit::Actor::User(a.user.username.clone());
+    let actor = ui_actor(&a, &info);
     let vars = st.vars.clone();
     let t2 = target.clone();
     let saved = name.as_str().to_owned();
@@ -1539,7 +1539,7 @@ async fn delete_post(
             ),
         ));
     }
-    let actor = seraf_auth::audit::Actor::User(a.user.username.clone());
+    let actor = ui_actor(&a, &info);
     let vars = st.vars.clone();
     let t2 = target.clone();
     let deleted = name.as_str().to_owned();
@@ -2058,7 +2058,7 @@ async fn token_create_post(
     let (ttl, valid_for) = (*ttl, *valid_for);
     let runners = st.runners.clone();
     let who2 = who.clone();
-    let actor = AuditActor::User(a.user.username.clone());
+    let actor = ui_actor(&a, &info);
     let issued = match blocking(move || runners.issue_token(&actor, &who2, ttl)).await? {
         Ok(i) => i,
         Err(RunnerStoreError::NotFound) => {
@@ -2139,6 +2139,16 @@ async fn token_create_post(
     Ok(r)
 }
 
+/// The signed-in user with the tunnel peer's uid and the public short session id, for the
+/// audit row of a store write. Never the cookie or the CSRF token.
+fn ui_actor(a: &Authed, info: &ReqInfo) -> crate::runners::UiActor {
+    crate::runners::UiActor {
+        actor: AuditActor::User(a.user.username.clone()),
+        peer_uid: info.ctx.peer_uid,
+        session: Some(a.session.id.short()),
+    }
+}
+
 async fn audit_ui_as(
     st: &AppState,
     info: &ReqInfo,
@@ -2211,7 +2221,7 @@ async fn revoke_post(
     };
     let runners = st.runners.clone();
     let n2 = name.clone();
-    let actor = AuditActor::User(a.user.username.clone());
+    let actor = ui_actor(&a, &info);
     match blocking(move || runners.revoke(&actor, &n2)).await? {
         Ok(()) => {}
         Err(RunnerStoreError::NotFound) => return Ok(redirect(true, "/runners")),

@@ -16,8 +16,8 @@ use seraf_auth::audit::Actor;
 use seraf_core::{EnvironmentName, IdentityKind, IdentityName, RepositorySlug, format_utc};
 use seraf_pki::{EnrollmentToken, TokenMacKey};
 use seraf_store::{
-    AccessError, AccessStatus, IdentityInfo, IntegrityReport, Pattern, Rule, RuleChange, SealState,
-    Store, StoreError, Table,
+    AccessError, AccessStatus, Acting, IdentityInfo, IntegrityReport, Pattern, Rule, RuleChange,
+    SealState, Store, StoreError, Table,
 };
 use tracing::error;
 use zeroize::Zeroizing;
@@ -416,9 +416,9 @@ fn env_list(store: &Store) -> Reply {
 /// The token exists in memory only here: in the generator's zeroizing secret, in its
 /// written form and in the reply body, all zeroized on drop. The store keeps the
 /// verifier and the id, the audit log the id.
-pub(crate) fn token_create(
+pub(crate) fn token_create<'a>(
     store: &Store,
-    actor: &Actor,
+    actor: impl Into<Acting<'a>>,
     server_name: Option<&str>,
     name: &IdentityName,
     ttl_secs: u32,
