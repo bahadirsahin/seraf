@@ -848,7 +848,7 @@ fn the_settings_adapter_sends_a_test_through_the_service_and_shows_what_it_said(
     else {
         panic!("the test must fail");
     };
-    assert_eq!(reason.as_deref(), Some("blocked-address"));
+    assert_eq!(reason.as_deref(), Some("blocked_address"));
     assert_eq!(http_status, None);
     // The next one, at once, is held back.
     assert!(matches!(
@@ -862,11 +862,9 @@ fn the_settings_adapter_sends_a_test_through_the_service_and_shows_what_it_said(
     assert!(!last.delivered);
     assert_eq!(view.recent.len(), 1);
     let events = store.audit_events(50).unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| e.action == "webhook.test" && e.actor == "user:alice")
-    );
+    assert!(events.iter().any(|e| e.action == "webhook.test"
+        && e.actor == "user:alice"
+        && e.detail.ends_with(" uid=501 session=ab12cd34")));
 }
 
 #[test]
