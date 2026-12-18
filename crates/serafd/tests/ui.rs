@@ -499,7 +499,11 @@ fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
 
     let store = unsealed_store();
     let vars = ui::StoreVariables::new(Arc::clone(&store));
-    let actor = Actor::User(Username::parse("alice").unwrap());
+    let actor = seraf_web::UiActor {
+        actor: Actor::User(Username::parse("alice").unwrap()),
+        peer_uid: Some(501),
+        session: Some("ab12cd34".to_owned()),
+    };
     let repo = RepositorySlug::new("web").unwrap();
     let key = VariableName::new("TOKEN").unwrap();
     vars.set(
@@ -516,11 +520,9 @@ fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
     assert!(rows[0].secured && rows[0].plain_value.is_none());
     assert_eq!(vars.targets().unwrap()[0].slug.as_str(), "web");
     let events = store.audit_events(10).unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| e.action == "variable.set" && e.actor == "user:alice")
-    );
+    assert!(events.iter().any(|e| e.action == "variable.set"
+        && e.actor == "user:alice"
+        && e.detail.ends_with(" uid=501 session=ab12cd34")));
     assert!(
         events
             .iter()
@@ -638,7 +640,11 @@ fn the_runner_adapter_makes_tokens_and_revokes_like_the_cli() {
     let runners =
         ui::StoreRunners::new(Arc::clone(&store)).with_server_name(Some("seraf.test".to_owned()));
     let name = IdentityName::new("ci-runner-09").unwrap();
-    let actor = seraf_auth::audit::Actor::User(seraf_auth::Username::parse("alice").unwrap());
+    let actor = seraf_web::UiActor {
+        actor: seraf_auth::audit::Actor::User(seraf_auth::Username::parse("alice").unwrap()),
+        peer_uid: Some(501),
+        session: Some("ab12cd34".to_owned()),
+    };
 
     // A bad lifetime and an unknown identity make nothing.
     let new = TokenFor::New(name.clone(), RunnerKind::Runner);
@@ -686,6 +692,12 @@ fn the_runner_adapter_makes_tokens_and_revokes_like_the_cli() {
         .filter(|e| e.id > last_id)
         .collect();
     fresh.sort_by_key(|e| e.id);
+    assert!(
+        fresh
+            .iter()
+            .all(|e| e.detail.ends_with(" uid=501 session=ab12cd34")),
+        "{fresh:?}"
+    );
     let fresh: Vec<(&str, &str)> = fresh
         .iter()
         .map(|e| (e.actor.as_str(), e.action.as_str()))

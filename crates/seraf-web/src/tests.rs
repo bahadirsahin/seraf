@@ -68,7 +68,7 @@ impl VariableStore for CountingVars {
 
     fn set(
         &self,
-        actor: &seraf_auth::audit::Actor,
+        actor: &crate::UiActor,
         t: &TargetRef,
         name: &VariableName,
         value: Option<&SecretValue>,
@@ -80,7 +80,7 @@ impl VariableStore for CountingVars {
 
     fn delete(
         &self,
-        actor: &seraf_auth::audit::Actor,
+        actor: &crate::UiActor,
         t: &TargetRef,
         name: &VariableName,
     ) -> Result<bool, crate::vars::VarStoreError> {
@@ -103,7 +103,7 @@ impl crate::runners::RunnerStore for CountingRunners {
 
     fn issue_token(
         &self,
-        actor: &seraf_auth::audit::Actor,
+        actor: &crate::UiActor,
         who: &crate::runners::TokenFor,
         ttl_secs: u32,
     ) -> Result<crate::runners::IssuedToken, RunnerStoreError> {
@@ -113,7 +113,7 @@ impl crate::runners::RunnerStore for CountingRunners {
 
     fn revoke(
         &self,
-        actor: &seraf_auth::audit::Actor,
+        actor: &crate::UiActor,
         name: &seraf_core::IdentityName,
     ) -> Result<(), RunnerStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -459,7 +459,7 @@ fn name(v: &str) -> VariableName {
 fn put(env: &Env, key: &str, value: &str, secured: bool) {
     env.vars
         .set(
-            &seraf_auth::audit::Actor::Container,
+            &crate::UiActor::bare(seraf_auth::audit::Actor::Container),
             &TargetRef::Global,
             &name(key),
             Some(&plain(value)),

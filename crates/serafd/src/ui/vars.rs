@@ -6,12 +6,11 @@
 
 use std::sync::Arc;
 
-use seraf_auth::audit::Actor;
 use seraf_core::{SecretValue, VariableName};
 use seraf_store::{SealState, Store, StoreError, Target, TargetName};
 use seraf_web::{
-    RepositoryEntry, SecuredChoice, SetResult, StoreStatus, TargetRef, VarStoreError, VariableRow,
-    VariableStore,
+    RepositoryEntry, SecuredChoice, SetResult, StoreStatus, TargetRef, UiActor, VarStoreError,
+    VariableRow, VariableStore,
 };
 use tracing::error;
 
@@ -66,6 +65,15 @@ fn map_err(e: &StoreError) -> VarStoreError {
             VarStoreError::Unavailable
         }
     }
+}
+
+/// The store's actor with the session detail; a detail that cannot be built fails the
+/// request, so no change is written without its attribution.
+fn acting_of(who: &UiActor) -> Result<seraf_store::Acting<'_>, VarStoreError> {
+    super::acting(who).map_err(|e| {
+        error!("the UI cannot build the audit detail: {e}");
+        VarStoreError::Unavailable
+    })
 }
 
 impl VariableStore for StoreVariables {
@@ -133,7 +141,7 @@ impl VariableStore for StoreVariables {
 
     fn set(
         &self,
-        actor: &Actor,
+        actor: &UiActor,
         t: &TargetRef,
         name: &VariableName,
         value: Option<&SecretValue>,
@@ -145,7 +153,7 @@ impl VariableStore for StoreVariables {
         };
         let out = self
             .store
-            .put_variable_as(actor, &name_of(t), name, value, choice)
+            .put_variable_as(acting_of(actor)?, &name_of(t), name, value, choice)
             .map_err(|e| map_err(&e))?;
         Ok(SetResult {
             version: out.version,
@@ -156,12 +164,76 @@ impl VariableStore for StoreVariables {
 
     fn delete(
         &self,
-        actor: &Actor,
+        actor: &UiActor,
         t: &TargetRef,
         name: &VariableName,
     ) -> Result<bool, VarStoreError> {
         self.store
-            .delete_variable_as(actor, &name_of(t), name)
+            .delete_variable_as(acting_of(actor)?, &name_of(t), name)
             .map_err(|e| map_err(&e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seraf_auth::audit::Actor;
+    use seraf_store::{KdfParams, Passphrase, RecoveryKey};
+
+    fn ui_user() -> UiActor {
+        UiActor {
+            actor: Actor::User(seraf_auth::Username::parse("alice").unwrap()),
+            peer_uid: Some(501),
+            session: Some("ab12cd34".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_ui_variable_change_carries_the_uid_and_session_but_a_cli_one_does_not() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .initialize(
+                &Passphrase::from_bytes(b"correct horse battery staple 42").unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        let vars = StoreVariables::new(store.clone());
+        let name = VariableName::new("API_URL").unwrap();
+        let value = SecretValue::new("https://example.test".to_owned()).unwrap();
+        vars.set(
+            &ui_user(),
+            &TargetRef::Global,
+            &name,
+            Some(&value),
+            SecuredChoice::Plain,
+        )
+        .unwrap();
+        vars.delete(&ui_user(), &TargetRef::Global, &name).unwrap();
+        vars.set(
+            &UiActor::bare(Actor::Container),
+            &TargetRef::Global,
+            &name,
+            Some(&value),
+            SecuredChoice::Plain,
+        )
+        .unwrap();
+        let events = store.audit_events(50).unwrap();
+        let ui: Vec<_> = events.iter().filter(|e| e.actor == "user:alice").collect();
+        assert_eq!(ui.len(), 2, "{events:?}");
+        for e in ui {
+            assert!(
+                e.detail.ends_with(" uid=501 session=ab12cd34"),
+                "{}: {}",
+                e.action,
+                e.detail
+            );
+        }
+        let cli: Vec<_> = events
+            .iter()
+            .filter(|e| e.actor == "container" && e.action.starts_with("variable"))
+            .collect();
+        assert_eq!(cli.len(), 1);
+        assert!(!cli[0].detail.contains("uid=") && !cli[0].detail.contains("session="));
     }
 }

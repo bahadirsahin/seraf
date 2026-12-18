@@ -1,6 +1,6 @@
 //! The UI's view of the variable store. No method returns a secured value.
 
-use seraf_auth::audit::Actor;
+use crate::runners::UiActor;
 use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
 
 /// Whether the store can be used.
@@ -100,10 +100,10 @@ pub trait VariableStore: Send + Sync {
     /// The variables of one target, sorted by name. Secured values are never included.
     fn list(&self, t: &TargetRef) -> Result<Vec<VariableRow>, VarStoreError>;
     /// Sets a variable. `value` of `None` keeps the current value (the variable must exist).
-    /// The change and its audit entry are written in one transaction, with `actor`.
+    /// The change and its audit entry are written in one transaction, with `actor`, which adds the peer uid and session id to the row.
     fn set(
         &self,
-        actor: &Actor,
+        actor: &UiActor,
         t: &TargetRef,
         name: &VariableName,
         value: Option<&SecretValue>,
@@ -112,7 +112,7 @@ pub trait VariableStore: Send + Sync {
     /// Deletes a variable. False if there was none.
     fn delete(
         &self,
-        actor: &Actor,
+        actor: &UiActor,
         t: &TargetRef,
         name: &VariableName,
     ) -> Result<bool, VarStoreError>;
@@ -128,7 +128,7 @@ mod memory {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::{
-        Actor, RepositoryEntry, SecretValue, SecuredChoice, SetResult, StoreStatus, TargetRef,
+        RepositoryEntry, SecretValue, SecuredChoice, SetResult, StoreStatus, TargetRef, UiActor,
         VarStoreError, VariableName, VariableRow, VariableStore,
     };
 
@@ -249,7 +249,7 @@ mod memory {
 
         fn set(
             &self,
-            actor: &Actor,
+            actor: &UiActor,
             t: &TargetRef,
             name: &VariableName,
             value: Option<&SecretValue>,
@@ -298,7 +298,7 @@ mod memory {
 
         fn delete(
             &self,
-            actor: &Actor,
+            actor: &UiActor,
             t: &TargetRef,
             name: &VariableName,
         ) -> Result<bool, VarStoreError> {

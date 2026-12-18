@@ -6,15 +6,14 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use seraf_auth::audit::Actor;
 use seraf_core::{IdentityKind, IdentityName};
 use seraf_pki::EnrollmentToken;
 use seraf_store::{
-    AccessError, IdentityInfo, IdentityStatus, Pattern, Rule, SealState, Store, StoreError,
+    AccessError, Acting, IdentityInfo, IdentityStatus, Pattern, Rule, SealState, Store, StoreError,
 };
 use seraf_web::{
     IssuedToken, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, RunnerStore, RunnerStoreError,
-    TokenFor,
+    TokenFor, UiActor,
 };
 use tracing::error;
 
@@ -57,6 +56,15 @@ fn map_err(e: &AccessError) -> RunnerStoreError {
             RunnerStoreError::Unavailable
         }
     }
+}
+
+/// The store's actor with the session detail; a detail that cannot be built fails the
+/// request, so no change is written without its attribution.
+fn acting_of(who: &UiActor) -> Result<seraf_store::Acting<'_>, RunnerStoreError> {
+    super::acting(who).map_err(|e| {
+        error!("the UI cannot build the audit detail: {e}");
+        RunnerStoreError::Unavailable
+    })
 }
 
 fn pattern<T: AsRef<str>>(p: &Pattern<T>) -> String {
@@ -128,14 +136,17 @@ fn map_refusal(resp: &Response) -> RunnerStoreError {
 /// made here, nothing is shown and [`RunnerStoreError::NewIdentityLeft`] says it stayed.
 fn issue_with(
     store: &Store,
-    actor: &Actor,
+    actor: &UiActor,
     who: &TokenFor,
     ttl_secs: u32,
-    token: impl FnOnce(&Store, &IdentityName) -> AccessReply,
+    token: impl FnOnce(&Store, &IdentityName, Acting<'_>) -> AccessReply,
 ) -> Result<IssuedToken, RunnerStoreError> {
     if store.state() != SealState::Unsealed {
         return Err(RunnerStoreError::Sealed);
     }
+    // Built once, before anything is written: a bad detail fails the request, and the
+    // rollback below cannot be skipped by it.
+    let acting = acting_of(actor)?;
     let ttl = Duration::from_secs(u64::from(ttl_secs));
     if !(EnrollmentToken::MIN_TTL..=EnrollmentToken::MAX_TTL).contains(&ttl) {
         return Err(RunnerStoreError::BadTtl);
@@ -157,12 +168,12 @@ fn issue_with(
                 RunnerKind::Personal => IdentityKind::Personal,
             };
             let info = store
-                .create_identity_as(actor, name, kind)
+                .create_identity_as(acting.clone(), name, kind)
                 .map_err(|e| map_err(&e))?;
             (name, Some(info.id))
         }
     };
-    let issued = token(store, name)
+    let issued = token(store, name, acting.clone())
         .map_err(|resp| map_refusal(&resp))
         .and_then(|resp| {
             let reply = TokenReply::decode(&resp.body).map_err(|_| {
@@ -204,7 +215,7 @@ fn issue_with(
                 Err(RunnerStoreError::NewIdentityLeft)
             }
         }
-        Err(e) => match store.delete_identity_if_as(actor, name, expected) {
+        Err(e) => match store.delete_identity_if_as(acting, name, expected) {
             Ok(()) => {
                 error!("the UI removed the new identity `{name}` again: the token failed ({e})");
                 Err(RunnerStoreError::NewIdentityRemoved)
@@ -250,19 +261,19 @@ impl RunnerStore for StoreRunners {
     /// nothing behind; if the token still fails, the identity this request made is removed.
     fn issue_token(
         &self,
-        actor: &Actor,
+        actor: &UiActor,
         who: &TokenFor,
         ttl_secs: u32,
     ) -> Result<IssuedToken, RunnerStoreError> {
         let server_name = self.server_name.as_deref();
-        issue_with(&self.store, actor, who, ttl_secs, |store, name| {
-            token_create(store, actor, server_name, name, ttl_secs)
+        issue_with(&self.store, actor, who, ttl_secs, |store, name, acting| {
+            token_create(store, acting, server_name, name, ttl_secs)
         })
     }
 
-    fn revoke(&self, actor: &Actor, name: &IdentityName) -> Result<(), RunnerStoreError> {
+    fn revoke(&self, actor: &UiActor, name: &IdentityName) -> Result<(), RunnerStoreError> {
         self.store
-            .revoke_identity_as(actor, name)
+            .revoke_identity_as(acting_of(actor)?, name)
             .map_err(|e| map_err(&e))
     }
 }
@@ -273,6 +284,15 @@ mod tests {
     use seraf_store::{KdfParams, Passphrase, Pattern, RecoveryKey, Rule};
 
     use crate::control::{Response, Status, WireState};
+    use seraf_auth::audit::Actor;
+
+    fn ui_user(name: &str, uid: Option<u32>) -> UiActor {
+        UiActor {
+            actor: Actor::User(seraf_auth::Username::parse(name).unwrap()),
+            peer_uid: uid,
+            session: Some("ab12cd34".to_owned()),
+        }
+    }
 
     fn store_with_ca() -> Store {
         let store = Store::open_in_memory().unwrap();
@@ -289,7 +309,7 @@ mod tests {
         store
     }
 
-    fn fail(_: &Store, _: &IdentityName) -> AccessReply {
+    fn fail(_: &Store, _: &IdentityName, _: Acting<'_>) -> AccessReply {
         Err(Response::new(
             Status::Error,
             WireState::Unsealed,
@@ -315,7 +335,7 @@ mod tests {
         store.create_identity(&name, IdentityKind::Runner).unwrap();
         let e = issue_with(
             &store,
-            &Actor::Container,
+            &UiActor::bare(Actor::Container),
             &TokenFor::Existing(name.clone()),
             900,
             fail,
@@ -327,7 +347,7 @@ mod tests {
 
         // A new one is removed again, and the store's log shows both steps.
         let new = TokenFor::New(name.clone(), RunnerKind::Runner);
-        let user = Actor::User(seraf_auth::Username::parse("alice").unwrap());
+        let user = ui_user("alice", Some(501));
         let e = issue_with(&store, &user, &new, 900, fail).unwrap_err();
         assert_eq!(e, RunnerStoreError::NewIdentityRemoved);
         assert_eq!(store.list_identities().unwrap().len(), 0);
@@ -345,6 +365,11 @@ mod tests {
         for action in ["identity.create", "identity.delete"] {
             let e = events.iter().find(|e| e.action == action).unwrap();
             assert_eq!(e.actor, "user:alice", "{action}");
+            assert!(
+                e.detail.ends_with(" uid=501 session=ab12cd34"),
+                "{action}: {}",
+                e.detail
+            );
         }
     }
 
@@ -353,10 +378,16 @@ mod tests {
         let store = store_with_ca();
         let name = IdentityName::new("ci-runner-08").unwrap();
         let new = TokenFor::New(name.clone(), RunnerKind::Runner);
-        let e = issue_with(&store, &Actor::Container, &new, 900, |s, n| {
-            s.add_rule(n, &Rule::Repository(Pattern::Any)).unwrap();
-            fail(s, n)
-        })
+        let e = issue_with(
+            &store,
+            &UiActor::bare(Actor::Container),
+            &new,
+            900,
+            |s, n, a| {
+                s.add_rule(n, &Rule::Repository(Pattern::Any)).unwrap();
+                fail(s, n, a)
+            },
+        )
         .unwrap_err();
         assert_eq!(e, RunnerStoreError::NewIdentityLeft);
         assert_eq!(store.list_identities().unwrap().len(), 1);
@@ -370,11 +401,17 @@ mod tests {
         let new = TokenFor::New(name.clone(), RunnerKind::Runner);
         // The identity is removed and made again while the token is made: a token for the
         // other one must not be handed out, and nothing is deleted.
-        let e = issue_with(&store, &Actor::Container, &new, 900, |s, n| {
-            s.delete_identity(n).unwrap();
-            s.create_identity(n, IdentityKind::Runner).unwrap();
-            token_create(s, &Actor::Container, None, n, 900)
-        })
+        let e = issue_with(
+            &store,
+            &UiActor::bare(Actor::Container),
+            &new,
+            900,
+            |s, n, _| {
+                s.delete_identity(n).unwrap();
+                s.create_identity(n, IdentityKind::Runner).unwrap();
+                token_create(s, &Actor::Container, None, n, 900)
+            },
+        )
         .unwrap_err();
         assert_eq!(e, RunnerStoreError::NewIdentityLeft);
         assert_eq!(store.list_identities().unwrap().len(), 1);
@@ -393,12 +430,83 @@ mod tests {
         let name = IdentityName::new("nobody").unwrap();
         let e = issue_with(
             &store,
-            &Actor::Container,
+            &UiActor::bare(Actor::Container),
             &TokenFor::Existing(name),
             900,
             fail,
         )
         .unwrap_err();
         assert_eq!(e, RunnerStoreError::NoCa);
+    }
+
+    #[test]
+    fn a_ui_token_and_a_revoke_carry_the_uid_and_session_but_cli_rows_do_not() {
+        let store = Arc::new(store_with_ca());
+        let runners = StoreRunners::new(store.clone());
+        let user = ui_user("alice", Some(501));
+        let new = TokenFor::New(
+            IdentityName::new("ci-runner-10").unwrap(),
+            RunnerKind::Runner,
+        );
+        runners.issue_token(&user, &new, 900).unwrap();
+        runners
+            .revoke(&user, &IdentityName::new("ci-runner-10").unwrap())
+            .unwrap();
+        // A CLI-style write on another identity: container, no detail.
+        let cli = IdentityName::new("cli-runner").unwrap();
+        store.create_identity(&cli, IdentityKind::Runner).unwrap();
+        token_create(&store, &Actor::Container, None, &cli, 900).unwrap();
+
+        let events = store.audit_events(50).unwrap();
+        let mut ui_rows = 0;
+        for e in &events {
+            if e.actor == "user:alice" {
+                ui_rows += 1;
+                assert!(
+                    e.detail.ends_with(" uid=501 session=ab12cd34"),
+                    "{}: {}",
+                    e.action,
+                    e.detail
+                );
+            } else {
+                assert!(
+                    !e.detail.contains("uid=") && !e.detail.contains("session="),
+                    "{}: {}",
+                    e.action,
+                    e.detail
+                );
+            }
+        }
+        // identity create, token create, revoke.
+        assert_eq!(ui_rows, 3, "{events:?}");
+        assert!(events.iter().any(|e| e.actor == "container"));
+    }
+
+    #[test]
+    fn a_missing_peer_uid_is_written_as_none_and_a_bad_detail_fails_the_request() {
+        let store = Arc::new(store_with_ca());
+        let runners = StoreRunners::new(store.clone());
+        let name = IdentityName::new("ci-runner-11").unwrap();
+        let new = TokenFor::New(name.clone(), RunnerKind::Runner);
+        let bad = UiActor {
+            session: Some("has space".to_owned()),
+            ..ui_user("alice", None)
+        };
+        assert_eq!(
+            runners.issue_token(&bad, &new, 900).err(),
+            Some(RunnerStoreError::Unavailable)
+        );
+        // Nothing was written without attribution.
+        assert_eq!(store.list_identities().unwrap().len(), 0);
+        runners
+            .issue_token(&ui_user("alice", None), &new, 900)
+            .unwrap();
+        let events = store.audit_events(50).unwrap();
+        let ui: Vec<_> = events.iter().filter(|e| e.actor == "user:alice").collect();
+        assert_eq!(ui.len(), 2, "{events:?}");
+        assert!(
+            ui.iter()
+                .all(|e| e.detail.ends_with(" uid=none session=ab12cd34"))
+        );
     }
 }
