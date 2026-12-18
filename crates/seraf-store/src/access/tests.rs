@@ -133,17 +133,29 @@ fn audit_actions(store: &Store, action: &str) -> Vec<crate::AuditEvent> {
 }
 
 fn add_ca(store: &Store, ca_id: u32, state: CaState) {
-    store
-        .put_ca(
-            &CaRecord {
-                ca_id,
-                state,
-                cert_der: vec![0x30, 0x03, ca_id.to_le_bytes()[0]],
-                created_at: T0,
-            },
-            &CaKey::new(vec![0xa0 + ca_id.to_le_bytes()[0]; 64]),
-        )
-        .unwrap();
+    let record = CaRecord {
+        ca_id,
+        state,
+        cert_der: vec![0x30, 0x03, ca_id.to_le_bytes()[0]],
+        created_at: T0,
+    };
+    let key = CaKey::new(vec![0xa0 + ca_id.to_le_bytes()[0]; 64]);
+    if state == CaState::Next {
+        // Only a rotate makes a next CA.
+        let ids: Vec<u32> = store
+            .ca_records()
+            .unwrap()
+            .iter()
+            .map(|c| c.ca_id)
+            .collect();
+        let pins = crate::CaReplacePins {
+            old: ids.iter().map(|i| (*i, format!("sha256:{i}"))).collect(),
+            new: format!("sha256:{ca_id}"),
+        };
+        store.ca_rotate(&record, &key, &ids, &pins).unwrap();
+    } else {
+        store.put_ca(&record, &key).unwrap();
+    }
 }
 
 fn cert(serial: u8, now: i64) -> NewCertificate {
@@ -2488,7 +2500,8 @@ fn cas_round_trip_and_are_bound_to_their_number() {
             .put_ca(&rec(4, CaState::Next), &CaKey::new(vec![]))
             .is_err()
     );
-    assert_eq!(audit_actions(&store, "ca.create").len(), 2);
+    assert_eq!(audit_actions(&store, "ca.create").len(), 1);
+    assert_eq!(audit_actions(&store, "ca.rotate").len(), 1);
 }
 
 #[test]

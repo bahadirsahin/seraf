@@ -203,7 +203,7 @@ fn populate(store: &Store) -> Expected {
         )
         .unwrap();
     store
-        .put_ca(
+        .ca_rotate(
             &CaRecord {
                 ca_id: 2,
                 state: CaState::Next,
@@ -211,6 +211,11 @@ fn populate(store: &Store) -> Expected {
                 created_at: T0,
             },
             &CaKey::new(vec![0xc2; 64]),
+            &[1],
+            &seraf_store::CaReplacePins {
+                old: vec![(1, "sha256:1".to_owned())],
+                new: "sha256:2".to_owned(),
+            },
         )
         .unwrap();
     // Enrolled: one runner and one personal identity (their tokens are used).
@@ -1738,11 +1743,12 @@ fn every_use_of_the_master_key_is_known_to_rekey() {
     assert_eq!(
         sealers.into_iter().collect::<Vec<_>>(),
         [
-            "access/ops.rs",            // CA keys: access::rekey::rekey_access
-            "access/ops/ca_replace.rs", // the new CA key of a replace: the same
-            "auth.rs",                  // credentials: auth_rekey::rekey_credentials
-            "role_merge.rs",            // ADR 0025: same key, new role in the context, at unseal
-            "variables.rs",             // values: rekey::reencrypt_values
+            "access/ops.rs",             // CA keys: access::rekey::rekey_access
+            "access/ops/ca_replace.rs",  // the new CA key of a replace: the same
+            "access/ops/ca_rollover.rs", // the next CA key of a rotate: the same
+            "auth.rs",                   // credentials: auth_rekey::rekey_credentials
+            "role_merge.rs",             // ADR 0025: same key, new role in the context, at unseal
+            "variables.rs",              // values: rekey::reencrypt_values
             "webhook.rs", // the webhook's URL and secret: webhook::rekey_webhook (ADR 0024)
         ]
     );

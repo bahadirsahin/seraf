@@ -104,6 +104,27 @@ fn presented(info: &seraf_store::IdentityInfo, serial: u8) -> PresentedCertifica
     }
 }
 
+/// Makes `rec` the next CA the only way there is: a rotate over the CAs that exist.
+fn rotate_in(store: &Store, rec: &CaRecord, key: &CaKey) {
+    let ids: Vec<u32> = store
+        .ca_records()
+        .unwrap()
+        .iter()
+        .map(|c| c.ca_id)
+        .collect();
+    store
+        .ca_rotate(
+            rec,
+            key,
+            &ids,
+            &CaReplacePins {
+                old: ids.iter().map(|i| (*i, format!("sha256:old{i}"))).collect(),
+                new: format!("sha256:new{}", rec.ca_id),
+            },
+        )
+        .unwrap();
+}
+
 fn open_new(path: &Path) -> Store {
     let store = Store::open(path).unwrap();
     store
@@ -119,7 +140,7 @@ fn world(path: &Path) -> Store {
     store
         .put_ca(&record(1, CaState::Active), &ca_key(1))
         .unwrap();
-    store.put_ca(&record(2, CaState::Next), &ca_key(2)).unwrap();
+    rotate_in(&store, &record(2, CaState::Next), &ca_key(2));
     enroll(&store, "r1", 1);
     store.add_rule(&iname("r1"), &Rule::Global).unwrap();
     enroll(&store, "r2", 2);
@@ -509,9 +530,7 @@ fn a_certificate_of_another_ca_cannot_ride_on_a_record() {
     store
         .put_ca(&cert_record(&a, 1, CaState::Active), &ca_key(1))
         .unwrap();
-    store
-        .put_ca(&cert_record(&b, 2, CaState::Next), &ca_key(2))
-        .unwrap();
+    rotate_in(&store, &cert_record(&b, 2, CaState::Next), &ca_key(2));
     store
         .create_identity(&iname("r1"), IdentityKind::Runner)
         .unwrap();
@@ -601,11 +620,24 @@ fn a_certificate_of_another_ca_cannot_ride_on_a_record() {
 fn changes_that_break_the_ca_rules_are_refused() {
     let (_dir, path) = new_db();
     let store = open_new(&path);
-    // Next or retired CAs before any active one.
+    // A next CA is made by a rotate only, and a rotate needs a CA.
     assert!(matches!(
         store.put_ca(&record(1, CaState::Next), &ca_key(1)),
-        Err(AccessError::CaInvariant(CaInvariant::NoActive))
+        Err(AccessError::CaUseRotate)
     ));
+    assert!(matches!(
+        store.ca_rotate(
+            &record(1, CaState::Next),
+            &ca_key(1),
+            &[],
+            &CaReplacePins {
+                old: Vec::new(),
+                new: "sha256:new1".to_owned(),
+            }
+        ),
+        Err(AccessError::NoCa)
+    ));
+    assert_eq!(store.ca_records().unwrap().len(), 0);
     store
         .put_ca(&record(1, CaState::Active), &ca_key(1))
         .unwrap();
@@ -614,11 +646,28 @@ fn changes_that_break_the_ca_rules_are_refused() {
         store.put_ca(&record(2, CaState::Retired), &ca_key(2)),
         Err(AccessError::CaInvariant(CaInvariant::KeyState))
     ));
-    store.put_ca(&record(2, CaState::Next), &ca_key(2)).unwrap();
+    // `put_ca` never makes a next CA, so nothing is written and nothing is audited.
+    let before = generation(&store);
+    assert!(matches!(
+        store.put_ca(&record(2, CaState::Next), &ca_key(2)),
+        Err(AccessError::CaUseRotate)
+    ));
+    assert_eq!(generation(&store), before);
+    assert_eq!(store.ca_records().unwrap().len(), 1);
+    rotate_in(&store, &record(2, CaState::Next), &ca_key(2));
     // A second next, or a second active.
     assert!(matches!(
         store.put_ca(&record(3, CaState::Next), &ca_key(3)),
-        Err(AccessError::CaInvariant(CaInvariant::SecondNext))
+        Err(AccessError::CaUseRotate)
+    ));
+    assert!(matches!(
+        store.ca_rotate(
+            &record(3, CaState::Next),
+            &ca_key(3),
+            &[1, 2],
+            &pins(&[1, 2], 3)
+        ),
+        Err(AccessError::CaRolloverInProgress)
     ));
     assert!(matches!(
         store.put_ca(&record(3, CaState::Active), &ca_key(3)),

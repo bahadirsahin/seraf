@@ -29,8 +29,9 @@ mod variables;
 mod webhook;
 
 pub use access::{
-    AccessError, AccessStatus, AuthFailure, CaInvariant, CaKey, CaRecord, CaReplaceOutcome,
-    CaReplacePins, CaReplacePlan, CaState, CertificateState, DenyReason, IdentityInfo,
+    AccessError, AccessStatus, AuthFailure, CaActivateOutcome, CaActivatePins, CaActivatePlan,
+    CaBlocker, CaInvariant, CaKey, CaRecord, CaReplaceOutcome, CaReplacePins, CaReplacePlan,
+    CaRotateOutcome, CaRotatePlan, CaState, CertificateState, DenyReason, IdentityInfo,
     IdentityStatus, IntegrityReport, NewCertificate, PERSONAL_LIFETIME_SECS, Pattern,
     PresentedCertificate, Principal, PrincipalStatus, ProtectedEnvironmentInfo, ResetOutcome, Rule,
     RuleChange, RuleInfo, StoredTokenRecord, Table, TokenKey, TokenRefusal, TokenVerifier,

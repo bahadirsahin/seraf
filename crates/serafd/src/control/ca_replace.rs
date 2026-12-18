@@ -326,7 +326,17 @@ mod tests {
         let store = ready();
         let (mut record, key, _) = ca::generate(2, ca::now()).unwrap();
         record.state = CaState::Next;
-        store.put_ca(&record, &key).unwrap();
+        store
+            .ca_rotate(
+                &record,
+                &key,
+                &[1],
+                &seraf_store::CaReplacePins {
+                    old: vec![(1, "sha256:test1".to_owned())],
+                    new: "sha256:test2".to_owned(),
+                },
+            )
+            .unwrap();
         let plan = plan_of(&store);
         assert_eq!(plan.ca_ids(), vec![1, 2]);
         assert_eq!(plan.next_ca_id, 3);
@@ -404,7 +414,17 @@ mod tests {
         let store = ready();
         let (mut record, key, summary) = ca::generate(2, ca::now()).unwrap();
         record.state = CaState::Next;
-        store.put_ca(&record, &key).unwrap();
+        store
+            .ca_rotate(
+                &record,
+                &key,
+                &[1],
+                &seraf_store::CaReplacePins {
+                    old: vec![(1, "sha256:test1".to_owned())],
+                    new: "sha256:test2".to_owned(),
+                },
+            )
+            .unwrap();
         let status = dispatch(&store, kdf(), Request::Status);
         let info = StatusInfo::decode(&status.body).unwrap();
         assert_eq!(info.cas.len(), 2);

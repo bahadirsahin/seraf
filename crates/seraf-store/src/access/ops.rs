@@ -39,6 +39,7 @@ use crate::variables::{
 };
 
 mod ca_replace;
+mod ca_rollover;
 pub(crate) mod lifecycle_ops;
 
 /// A throttled audit entry is written at most this often per identity and reason.
@@ -139,6 +140,29 @@ pub(super) fn prune(data: &mut AccessData, now: i64) {
         .retain(|_, c| c.not_after.saturating_add(RETENTION_SECS) >= now);
     data.tokens
         .retain(|_, t| t.expires_at.saturating_add(RETENTION_SECS) >= now);
+}
+
+/// Deletes the retired CA once no certificate record names it (ADR 0023). Returns its number
+/// if it was deleted. It runs at every change of the access data, so the row goes at the
+/// first change after the last record that names it is pruned. Only a CA that was already
+/// retired before the change is deleted: the change that retires it never deletes it. A set
+/// that breaks a rule of the CA set is left as it is, so that a damaged set is never tidied
+/// away unseen.
+fn prune_retired_ca(data: &mut AccessData, before: &AccessData) -> Option<u32> {
+    if check_ca_set(&before.cas).is_err() {
+        return None;
+    }
+    let id = before
+        .cas
+        .values()
+        .find(|c| c.state == CaState::Retired)
+        .map(|c| c.ca_id)
+        .filter(|id| data.cas.contains_key(id))?;
+    if data.certs.values().any(|c| c.ca_id == id) {
+        return None;
+    }
+    data.cas.remove(&id);
+    Some(id)
 }
 
 /// What a reset leaves of the lifecycle rows.
@@ -523,11 +547,23 @@ impl Store {
             Step::Nothing(value) => return Ok(value),
         };
         prune(&mut data, now);
+        let deleted_ca = prune_retired_ca(&mut data, &snap.data);
         let generation = snap.generation + 1;
         let set = set_mac(&key, generation, &data.macs(&key)?)?;
         write_diff(&tx, &snap.data, &data, &key)?;
         write_integrity(&tx, generation, &set, now)?;
         let detail = format!("{}; generation {generation}{}", done.detail, done.suffix);
+        if let Some(ca_id) = deleted_ca {
+            audit::record_as(
+                &tx,
+                CONTAINER,
+                action::CA_DELETE,
+                AuditOutcome::Success,
+                &format!(
+                    "ca {ca_id} deleted: it is retired and no certificate record names it; generation {generation}"
+                ),
+            )?;
+        }
         match &done.subject {
             Some(subject) => audit::record_subject_as(
                 &tx,
@@ -614,12 +650,14 @@ impl Store {
 
     // ---- CA and keys ----
 
-    /// Stores a CA: the certificate in plain text, the key as an encrypted value bound
-    /// to the CA's number.
+    /// Stores the first CA: the certificate in plain text, the key as an encrypted value
+    /// bound to the CA's number. Only an active CA is stored this way: a next CA is made by
+    /// [`Store::ca_rotate`], and a retired one by [`Store::ca_activate`].
     ///
     /// # Errors
     ///
-    /// [`AccessError::CaExists`] if the number is taken or another CA is active, and the
+    /// [`AccessError::CaExists`] if the number is taken or another CA is active,
+    /// [`AccessError::CaUseRotate`] for a next CA, and the
     /// usual refusals while sealed or after a failed integrity check.
     pub fn put_ca(&self, record: &CaRecord, key: &CaKey) -> Result<(), AccessError> {
         if record.ca_id == 0
@@ -639,22 +677,14 @@ impl Store {
                 {
                     return Err(AccessError::CaExists);
                 }
-                // A retired CA holds no key, and only the rollover makes one. The first
-                // CA of a set is active, and there is at most one next CA.
+                // Only a rotate makes a next CA (it sets the readiness anchor and checks the
+                // plan), and only an activation makes a retired one.
                 match record.state {
                     CaState::Retired => {
                         return Err(AccessError::CaInvariant(CaInvariant::KeyState));
                     }
-                    CaState::Next if data.cas.values().any(|c| c.state == CaState::Retired) => {
-                        return Err(AccessError::CaInvariant(CaInvariant::RetiredExists));
-                    }
-                    CaState::Next if data.cas.values().any(|c| c.state == CaState::Next) => {
-                        return Err(AccessError::CaInvariant(CaInvariant::SecondNext));
-                    }
-                    CaState::Next if !data.cas.values().any(|c| c.state == CaState::Active) => {
-                        return Err(AccessError::CaInvariant(CaInvariant::NoActive));
-                    }
-                    _ => {}
+                    CaState::Next => return Err(AccessError::CaUseRotate),
+                    CaState::Active => {}
                 }
                 data.cas.insert(
                     record.ca_id,

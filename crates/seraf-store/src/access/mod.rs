@@ -25,7 +25,8 @@ pub(crate) use ops::write_initial_ca;
 pub(crate) use rekey::{AccessPlan, plan_access, rekey_access};
 
 pub use ca::{
-    CaInvariant, CaReplaceOutcome, CaReplacePins, CaReplacePlan, ca_certificate_fingerprint,
+    CaActivateOutcome, CaActivatePins, CaActivatePlan, CaBlocker, CaInvariant, CaReplaceOutcome,
+    CaReplacePins, CaReplacePlan, CaRotateOutcome, CaRotatePlan, ca_certificate_fingerprint,
 };
 pub use integrity::Table;
 pub use policy::{DenyReason, Pattern, Rule};
@@ -593,6 +594,40 @@ pub enum AccessError {
     /// A request to replace the CA was malformed: a bug in the caller.
     #[error("the request to replace the CA was invalid and nothing was changed: report a bug")]
     CaReplaceRequestInvalid,
+    /// A rotate was asked for while a next CA exists.
+    #[error(
+        "a rollover is already in progress (a next CA exists): run `serafd ca activate` when `serafd status` says it is ready"
+    )]
+    CaRolloverInProgress,
+    /// A rotate was asked for while a retired CA still exists.
+    #[error(
+        "the retired CA is still trusted for its certificates ({}): run `serafd ca rotate` again after that",
+        .delete_after.map_or_else(|| "see `serafd ca show`".to_owned(), |t| format!("it is deleted after {}", format_utc(t)))
+    )]
+    CaRetiredPresent {
+        /// When the retired CA is deleted at the latest, if known.
+        delete_after: Option<i64>,
+    },
+    /// An activation was asked for without a next CA.
+    #[error("there is no next CA: start one with `serafd ca rotate`")]
+    CaNoNext,
+    /// An activation was asked for before the store is ready.
+    #[error(
+        "not ready to activate: {blocking} identities still hold certificates issued before the next CA was trusted: wait until {}, or revoke the listed identities with `serafd identity revoke NAME` and enroll them again after activation",
+        .ready_by.map_or_else(|| "they renew".to_owned(), format_utc)
+    )]
+    CaNotReady {
+        /// How many identities block.
+        blocking: u32,
+        /// The latest time they all stop blocking.
+        ready_by: Option<i64>,
+    },
+    /// `put_ca` was asked for a next CA.
+    #[error("a next CA is made by a rotate only: run `serafd ca rotate`")]
+    CaUseRotate,
+    /// A request to rotate or activate was malformed: a bug in the caller.
+    #[error("the request to change the CAs was invalid and nothing was changed: report a bug")]
+    CaRequestInvalid,
     /// The reviewed generation is not the current one.
     #[error(
         "the reviewed generation is not the current one (it is {current}): run `serafd access verify` again and review it"
@@ -651,6 +686,19 @@ impl fmt::Debug for AccessError {
             Self::CaRowsFailed => f.write_str("CaRowsFailed"),
             Self::CaRowsChanged => f.write_str("CaRowsChanged"),
             Self::CaReplaceRequestInvalid => f.write_str("CaReplaceRequestInvalid"),
+            Self::CaRolloverInProgress => f.write_str("CaRolloverInProgress"),
+            Self::CaRetiredPresent { delete_after } => f
+                .debug_struct("CaRetiredPresent")
+                .field("delete_after", delete_after)
+                .finish(),
+            Self::CaNoNext => f.write_str("CaNoNext"),
+            Self::CaUseRotate => f.write_str("CaUseRotate"),
+            Self::CaNotReady { blocking, ready_by } => f
+                .debug_struct("CaNotReady")
+                .field("blocking", blocking)
+                .field("ready_by", ready_by)
+                .finish(),
+            Self::CaRequestInvalid => f.write_str("CaRequestInvalid"),
             Self::GenerationMismatch { current } => f
                 .debug_struct("GenerationMismatch")
                 .field("current", current)

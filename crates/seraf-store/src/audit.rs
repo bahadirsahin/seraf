@@ -31,6 +31,9 @@ pub(crate) mod action {
     pub(crate) const ENVIRONMENT_CREATE: &str = "environment.create";
     pub(crate) const CA_CREATE: &str = "ca.create";
     pub(crate) const CA_REPLACE: &str = "ca.replace";
+    pub(crate) const CA_ROTATE: &str = "ca.rotate";
+    pub(crate) const CA_ACTIVATE: &str = "ca.activate";
+    pub(crate) const CA_DELETE: &str = "ca.delete";
     pub(crate) const IDENTITY_CREATE: &str = "identity.create";
     pub(crate) const IDENTITY_DELETE: &str = "identity.delete";
     pub(crate) const IDENTITY_REVOKE: &str = "identity.revoke";
