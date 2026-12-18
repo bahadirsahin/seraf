@@ -196,3 +196,7 @@ Converted accounts are signed out. This needs no new code: the upgrade restarts 
 - What would change this:
   - SQLite refusing to keep the sequence through the rebuild: then store `viewer` (see Alternatives considered);
   - a need for operators who write variables without seeing runners or the audit log: then a scoped write right, in a new ADR.
+
+## Amendments
+
+- 2026-12-18 ([ADR 0024](0024-variable-expiry-disable-and-notifications.md)): `Permission` gains a value, `Settings` (the webhook settings), granted to Admin only. Expiry, enable and disable are variable changes, so they stay Admin only too.

@@ -411,3 +411,5 @@ JSON and shell output are written by hand into zeroizing buffers.
   - **Status.** `serafd status` and the unseal log line show the time of the last access change next to the generation. This helps the rollback check under "Limits".
   - **Backups** contain the access data with its MACs. A backup from before a rekey fails the check under the new key.
 - 2026-12-17: the TLS handshake timeout is 5 seconds, not the 10 seconds under "Limits". The code has always used 5 (`handshake_timeout` in `crates/serafd/src/api/mod.rs`), and a shorter time leaves less for a client that opens connections and does nothing. The 30 second request timeout is unchanged.
+
+- 2026-12-18 ([ADR 0024](0024-variable-expiry-disable-and-notifications.md)): variable lifecycle. `variable_lifecycle` is table 7 of the row and set MACs. A disabled or expired definition hides its name at its own and every broader scope, and answers "not found" like a missing name. `access reset` keeps lifecycle rows that pass and disables the ones that fail. `VariableInfo.expires_at` and `reports_expiry` are added, and `seraf ls --expiring` uses them.

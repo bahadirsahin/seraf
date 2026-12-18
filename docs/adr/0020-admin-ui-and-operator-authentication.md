@@ -356,3 +356,7 @@ Every POST, successful or denied, and every sign-in attempt is audited. Page loa
 - **Errors.** The missing-permission text changes to the texts of ADR 0025.
 - **Upgrade.** Migration 0005 and the first unseal convert every editor and viewer, raise their epochs and write one `user.role.merge` entry each.
 - **Consequences.** A stolen `user` cookie can no longer change variables.
+
+### Amendment 2026-12-18: variable lifecycle and webhook settings
+
+[ADR 0024](0024-variable-expiry-disable-and-notifications.md) adds routes for enabling, disabling, the variable page and Settings. `Permission` gains `Settings`, for Admin only. History on the variable page is shown to admins only.

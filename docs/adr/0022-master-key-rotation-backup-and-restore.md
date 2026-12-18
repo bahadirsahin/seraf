@@ -273,3 +273,7 @@ New actions: `keystore.rekey`, `store.backup` and `store.restore`. Their details
 - The same restore command works for a downgrade, because it never migrates.
 - No migration is needed for anything in this ADR.
 - Follow-ups: an opt-in backup before an upgrade (`run.sh deploy` with `SERAF_BACKUP_DIR`), after backup ships; `serafd ca replace` with the CA rotation; a keyed hash chain for the audit log, which rekey will then have to carry over.
+
+## Amendments
+
+- 2026-12-18 ([ADR 0024](0024-variable-expiry-disable-and-notifications.md)): rekey also re-seals `webhook.config_blob` and recomputes table 7's MACs. The restore answer adds a note on lifecycle and webhook settings. The BLOB and label allow-list gains `variable_lifecycle.mac` and `webhook.config_blob`.

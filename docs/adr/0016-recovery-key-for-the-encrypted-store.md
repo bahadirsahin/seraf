@@ -151,3 +151,7 @@ The recovery key, its written form, its KEK and the buffers that carry them are 
 
   A failed rekey (a wrong current passphrase, a refusal) is recorded as `denied` or `error` on a best-effort basis. Details name key IDs, counts and the generation, never a passphrase, a key or a value.
 - **Backups.** A backup holds both wrapped copies of the master key, as before. Rotating the recovery key or rekeying does not protect backups taken earlier.
+
+### Amendment (2026-12-18, ADR 0024)
+
+[ADR 0024](0024-variable-expiry-disable-and-notifications.md) adds the audit actor `system` and the column `audit_log.subject`.

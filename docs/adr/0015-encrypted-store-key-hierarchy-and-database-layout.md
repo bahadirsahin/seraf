@@ -142,3 +142,7 @@ The minimum supported Rust version rises to 1.89, because `rusqlite` 0.41 and la
 - **The Consequences change.** "M1 has no master-key rotation" no longer holds. After a leak of the passphrase or the recovery key together with a copy of the database, run `serafd rekey`. It protects later copies only. The CA key is not replaced; see ADR 0022, "Limits of a rekey".
 - **Online backups.** "Until a backup command exists, take backups with the container stopped" is replaced by `serafd backup`, which works while the server runs. Backups taken before a rekey still open with the old credentials.
 - **Restore never migrates.** `serafd restore` writes only into an empty volume and leaves the schema version as it is. `serve` migrates later. This also makes a restore a way back from an upgrade.
+
+### Amendment (2026-12-18, ADR 0024)
+
+[ADR 0024](0024-variable-expiry-disable-and-notifications.md) adds one encrypted item, `webhook.config_blob`, with the context `lp8("webhook-config")`.
