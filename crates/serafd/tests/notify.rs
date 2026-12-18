@@ -54,7 +54,9 @@ fn variables_that_expire_soon(db: &Path, names: &[&str]) {
             )
             .unwrap(),
     }
-    let expires_at = now_secs() + 1;
+    // A margin of a few seconds: on a slow runner, writing the rows can cross a second
+    // boundary, and an expiry that is already due is refused (ExpiryInPast).
+    let expires_at = now_secs() + 3;
     for n in names {
         let name = VariableName::new(*n).unwrap();
         store
