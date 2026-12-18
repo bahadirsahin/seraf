@@ -17,8 +17,16 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates crates
 COPY proto proto
 # The only step with network: exactly the crates in Cargo.lock (checksums verified).
-RUN cargo fetch --locked
-RUN --network=none CARGO_NET_OFFLINE=true \
+# The registry and git checkouts live in BuildKit cache mounts (empty on CI), so a local rebuild
+# after a code change downloads only crates it doesn't have yet instead of all of them. The
+# build step mounts the same caches; nothing from them ends up in the image.
+RUN --mount=type=cache,id=seraf-ui-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=seraf-ui-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    cargo fetch --locked
+RUN --network=none \
+    --mount=type=cache,id=seraf-ui-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=seraf-ui-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    CARGO_NET_OFFLINE=true \
     cargo build --frozen --package seraf-web --features test-util --example ui_fixture
 
 # ---- runner: Playwright with its browsers, from Microsoft's registry, pinned by index digest.
