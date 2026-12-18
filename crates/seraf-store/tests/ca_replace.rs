@@ -809,3 +809,36 @@ fn a_ca_row_spliced_from_a_copy_before_a_replace_is_detected() {
     // shows this. While the daemon runs and holds the last verified copy, `accept` refuses
     // such a row, whatever the order of the changes: the unit tests cover that case.
 }
+
+#[test]
+fn the_audit_detail_says_identity_for_one_and_identities_for_none() {
+    for (enrolled, word) in [
+        (1, "1 identity set to pending"),
+        (0, "0 identities set to pending"),
+    ] {
+        let (_dir, path) = new_db();
+        let store = open_new(&path);
+        store
+            .put_ca(&record(1, CaState::Active), &ca_key(1))
+            .unwrap();
+        if enrolled == 1 {
+            enroll(&store, "r1", 1);
+        }
+        store
+            .ca_replace(
+                &record(2, CaState::Active),
+                &CaKey::new(vec![0xb3; 64]),
+                &[1],
+                &pins(&[1], 2),
+            )
+            .unwrap();
+        let detail = store
+            .audit_events(1000)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.action == "ca.replace")
+            .unwrap()
+            .detail;
+        assert!(detail.contains(word), "{word} not in {detail}");
+    }
+}

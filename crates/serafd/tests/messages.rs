@@ -183,7 +183,7 @@ fn catalogue() -> Vec<String> {
         .map(str::to_owned),
     );
     all.push(texts::too_many_rows(40));
-    all.push(commands::ca_replace_unknown_outcome(&[1, 2]));
+    all.push(commands::ca_replace_unknown_outcome(Some("sha256:0123")));
     // `backup` and `restore` (ADR 0022).
     let io = std::io::Error::other("x");
     let path = std::path::Path::new("/data/.seraf-backup-0123456789abcdef.tmp");
