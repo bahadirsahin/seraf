@@ -176,6 +176,49 @@ pub struct HistoryEntry {
     pub detail: String,
 }
 
+/// What became of a due reminder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeOutcome {
+    /// Sent: the log line, and the webhook when there is one.
+    Sent,
+    /// Not sent: already past when the expiry was set.
+    Past,
+    /// Not sent: a newer one covered it.
+    Missed,
+    /// Not sent: the variable was disabled.
+    Disabled,
+}
+
+/// Where the webhook delivery of a notice stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeDelivery {
+    /// Nothing to deliver: no webhook, or the notice was not sent.
+    None,
+    /// Waiting for the webhook, or for a retry.
+    Pending,
+    /// The receiver accepted it.
+    Delivered,
+    /// Given up after the last attempt.
+    Failed,
+    /// A newer notice ended the retries.
+    Superseded,
+}
+
+/// One recorded notice of a variable, as the scheduler keeps it: no value, no URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeView {
+    /// The expiry the notice is about, Unix seconds.
+    pub expires_at: i64,
+    /// Days before the expiry; `0` for the expiry notice itself.
+    pub days: u32,
+    /// What became of it.
+    pub outcome: NoticeOutcome,
+    /// Where its webhook delivery stands.
+    pub delivery: NoticeDelivery,
+    /// Delivery attempts so far.
+    pub attempts: u32,
+}
+
 /// One variable as the UI sees it.
 pub struct VariableRow {
     /// Name.
@@ -295,6 +338,11 @@ pub trait VariableStore: Send + Sync {
         name: &VariableName,
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, VarStoreError>;
+    /// The notices the scheduler recorded for one variable (reminders and the expiry notice,
+    /// for every expiry it has rows for). No value and no URL. The caller checks
+    /// [`VariableStore::access_verified`] first and shows nothing when it fails.
+    fn notices(&self, t: &TargetRef, name: &VariableName)
+    -> Result<Vec<NoticeView>, VarStoreError>;
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -307,9 +355,9 @@ mod memory {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::{
-        ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, OverviewItem,
-        REMINDER_DAYS, RepositoryEntry, SecretValue, SecuredChoice, SetResult, StoreStatus,
-        TargetRef, UiActor, VarStoreError, VariableName, VariableRow, VariableStore,
+        ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeView,
+        OverviewItem, REMINDER_DAYS, RepositoryEntry, SecretValue, SecuredChoice, SetResult,
+        StoreStatus, TargetRef, UiActor, VarStoreError, VariableName, VariableRow, VariableStore,
     };
 
     struct Stored {
@@ -333,6 +381,7 @@ mod memory {
         log: Mutex<Vec<(String, String)>>,
         details: Mutex<Vec<String>>,
         events: Mutex<Vec<Event>>,
+        notices: Mutex<Vec<((String, String), NoticeView)>>,
         status: AtomicU8,
         now: Mutex<i64>,
         access_failed: std::sync::atomic::AtomicBool,
@@ -453,6 +502,7 @@ mod memory {
                 log: Mutex::new(Vec::new()),
                 details: Mutex::new(Vec::new()),
                 events: Mutex::new(Vec::new()),
+                notices: Mutex::new(Vec::new()),
                 status: AtomicU8::new(2),
                 now: Mutex::new(1_700_000_000),
                 access_failed: std::sync::atomic::AtomicBool::new(false),
@@ -516,6 +566,11 @@ mod memory {
                     detail: detail.to_owned(),
                 },
             });
+        }
+
+        /// Records a notice as the scheduler would, for tests of the variable page.
+        pub fn add_notice(&self, t: &TargetRef, name: &str, notice: NoticeView) {
+            lock(&self.notices).push(((target_key(t), name.to_owned()), notice));
         }
 
         /// The lifecycle as the UI may see it.
@@ -790,6 +845,19 @@ mod memory {
             out.sort_by_key(|e| std::cmp::Reverse(e.at));
             out.truncate(limit);
             Ok(out)
+        }
+
+        fn notices(
+            &self,
+            t: &TargetRef,
+            name: &VariableName,
+        ) -> Result<Vec<NoticeView>, VarStoreError> {
+            let key = (target_key(t), name.as_str().to_owned());
+            Ok(lock(&self.notices)
+                .iter()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, n)| n.clone())
+                .collect())
         }
     }
 }

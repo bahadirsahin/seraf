@@ -10,13 +10,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use seraf_core::{Scope, SecretValue, VariableName};
 use seraf_store::{
-    AccessError, ExpirySpec, Lifecycle, LifecycleChange, Reminders, SealState, Store, StoreError,
-    Target, TargetName, variable_audit_subject,
+    AccessError, Delivery, ExpirySpec, Lifecycle, LifecycleChange, NoticeState, Reminders,
+    SealState, SkipReason, Store, StoreError, Target, TargetName, variable_audit_subject,
 };
 use seraf_web::{
-    ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, OverviewItem,
-    RepositoryEntry, SecuredChoice, SetResult, StoreStatus, TargetRef, UiActor, VarStoreError,
-    VariableRow, VariableStore, WithheldNow,
+    ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeDelivery,
+    NoticeOutcome, NoticeView, OverviewItem, RepositoryEntry, SecuredChoice, SetResult,
+    StoreStatus, TargetRef, UiActor, VarStoreError, VariableRow, VariableStore, WithheldNow,
 };
 use tracing::{error, warn};
 
@@ -413,6 +413,39 @@ impl VariableStore for StoreVariables {
                 actor: e.actor,
                 action: e.action,
                 detail: e.detail,
+            })
+            .collect())
+    }
+
+    fn notices(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Vec<NoticeView>, VarStoreError> {
+        // The caller shows nothing when the access data fails its check.
+        let rows = self
+            .store
+            .notices_for(&name_of(t), name)
+            .map_err(access_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|n| NoticeView {
+                expires_at: n.expires_at,
+                days: n.days,
+                outcome: match n.state {
+                    NoticeState::Sent => NoticeOutcome::Sent,
+                    NoticeState::Skipped(SkipReason::Past) => NoticeOutcome::Past,
+                    NoticeState::Skipped(SkipReason::Missed) => NoticeOutcome::Missed,
+                    NoticeState::Skipped(SkipReason::Disabled) => NoticeOutcome::Disabled,
+                },
+                delivery: match n.delivery {
+                    Delivery::None => NoticeDelivery::None,
+                    Delivery::Pending => NoticeDelivery::Pending,
+                    Delivery::Delivered => NoticeDelivery::Delivered,
+                    Delivery::Failed => NoticeDelivery::Failed,
+                    Delivery::Superseded => NoticeDelivery::Superseded,
+                },
+                attempts: n.attempts,
             })
             .collect())
     }

@@ -163,6 +163,7 @@ export const screens: Screen[] = [
   { id: 'variables-enabled-expired-note', prepare: as('admin', '/variables?scope=environment&repo=payments&env=prod&done=enabled&name=API_KEY') },
   { id: 'variables-disabled-done', prepare: as('admin', '/variables?scope=repository&repo=payments&done=disabled&name=DB_HOST') },
   { id: 'variable-detail', prepare: as('admin', '/variables/view?scope=repository&repo=payments&name=DB_PASSWORD') },
+  { id: 'variable-detail-expired', prepare: as('admin', '/variables/view?scope=environment&repo=payments&env=prod&name=API_KEY') },
   { id: 'variable-detail-disabled', prepare: as('admin', '/variables/view?scope=repository&repo=payments&name=DB_HOST') },
   { id: 'variable-detail-user', prepare: as('user', '/variables/view?scope=repository&repo=payments&name=DB_PASSWORD') },
   { id: 'variable-edit-lifetime', prepare: as('admin', '/variables/edit?scope=repository&repo=payments&name=DB_PASSWORD') },

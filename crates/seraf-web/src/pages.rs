@@ -19,6 +19,7 @@ use seraf_auth::{
 };
 use seraf_core::{EnvironmentName, IdentityName, RepositorySlug, SecretValue, VariableName};
 use serde::{Deserialize, Deserializer};
+use std::fmt::Write as _;
 use zeroize::Zeroizing;
 
 use crate::assets;
@@ -32,8 +33,8 @@ use crate::settings::{DeliveryRow, SettingsError, SettingsView, TestResult, UrlP
 use crate::state::AppState;
 use crate::time::{expires_in, fmt_minute, fmt_ts, parse_date, parse_time};
 use crate::vars::{
-    ExpiryChoice, LifecycleEdit, LifecycleView, REMINDER_DAYS, SecuredChoice, StoreStatus,
-    TargetRef, VarStoreError, VariableRow, WithheldNow,
+    ExpiryChoice, LifecycleEdit, LifecycleView, NoticeDelivery, NoticeOutcome, NoticeView,
+    REMINDER_DAYS, SecuredChoice, StoreStatus, TargetRef, VarStoreError, VariableRow, WithheldNow,
 };
 use crate::views::{
     Account, AccountCodes, Audit, AuditRow, Badge, Base, Chrome, Confirmation, DeleteConfirm,
@@ -2120,20 +2121,66 @@ fn day_word(d: u32) -> String {
     format!("{d} day{} before", if d == 1 { "" } else { "s" })
 }
 
-/// The reminders that are set, each with when it falls due. Whether one was sent or skipped
-/// is not shown here: that comes from the notices the scheduler keeps.
-fn reminder_lines(l: &LifecycleView) -> Vec<ReminderLine> {
+/// The approved reason a reminder was not sent, shared by the History and the status.
+const fn skip_phrase(o: NoticeOutcome) -> Option<&'static str> {
+    match o {
+        NoticeOutcome::Sent => None,
+        NoticeOutcome::Past => Some("Already past when the expiry was set"),
+        NoticeOutcome::Missed => Some("Missed"),
+        NoticeOutcome::Disabled => Some("The variable was disabled"),
+    }
+}
+
+/// The reminders that are set, each with when it falls due and, from the notices the
+/// scheduler recorded, what became of it. A reminder still in the future is `pending` (the
+/// mockup's word); one that is due but has no notice yet shows no status. `notices` is empty
+/// when the access data failed its check (the lifecycle is then unknown and no line is shown).
+///
+/// The notices carry no HTTP status or failure reason, so the webhook line says only what
+/// they know: pending, delivered, or failed after N attempts.
+fn reminder_lines(l: &LifecycleView, notices: &[NoticeView], now: i64) -> Vec<ReminderLine> {
     let Some(at) = l.expires_at else {
         return Vec::new();
     };
     l.reminders
         .iter()
-        .map(|&d| ReminderLine {
-            text: format!(
-                "{} ({} UTC)",
-                day_word(d),
-                fmt_minute(at - i64::from(d) * 86_400)
-            ),
+        .map(|&d| {
+            let due = at - i64::from(d) * 86_400;
+            let when = fmt_minute(due);
+            let notice = notices
+                .iter()
+                .find(|n| n.expires_at == at && n.days == d && d != 0);
+            let text = match notice {
+                None if due > now => {
+                    format!("{} ({when} UTC, pending)", day_word(d))
+                }
+                None => format!("{} ({when} UTC)", day_word(d)),
+                Some(n) => {
+                    let mut t = format!("{} ({when} UTC). ", day_word(d));
+                    if let Some(why) = skip_phrase(n.outcome) {
+                        t.push_str("Reminder not sent. ");
+                        t.push_str(why);
+                    } else {
+                        t.push_str("Reminder sent");
+                        match n.delivery {
+                            NoticeDelivery::Pending => t.push_str(". Webhook: pending"),
+                            NoticeDelivery::Delivered => t.push_str(". Webhook: delivered"),
+                            NoticeDelivery::Failed => {
+                                let _ = write!(
+                                    t,
+                                    ". Webhook: failed after {} attempt{}",
+                                    n.attempts,
+                                    if n.attempts == 1 { "" } else { "s" }
+                                );
+                            }
+                            // No webhook, or one that a newer notice ended: no approved text.
+                            NoticeDelivery::None | NoticeDelivery::Superseded => {}
+                        }
+                    }
+                    t
+                }
+            };
+            ReminderLine { text }
         })
         .collect()
 }
@@ -2245,16 +2292,15 @@ fn reminder_text(detail: &str) -> (String, String) {
     let before = day_word(days);
     let (event, mut out) = match kv.get("outcome").copied() {
         Some("sent") => ("Reminder sent", before),
-        // No approved wording for these three: the facts, in words.
-        Some("past") => (
-            "Reminder not sent",
-            format!("{before}. Already past when the expiry was set"),
-        ),
-        Some("missed") => ("Reminder not sent", format!("{before}. Missed")),
-        Some("disabled") => (
-            "Reminder not sent",
-            format!("{before}. The variable was disabled"),
-        ),
+        Some(o @ ("past" | "missed" | "disabled")) => {
+            let why = skip_phrase(match o {
+                "past" => NoticeOutcome::Past,
+                "missed" => NoticeOutcome::Missed,
+                _ => NoticeOutcome::Disabled,
+            })
+            .unwrap_or_default();
+            ("Reminder not sent", format!("{before}. {why}"))
+        }
         _ => return ("Reminder sent".to_owned(), detail.to_owned()),
     };
     if let Some(w) = webhook_key(&kv) {
@@ -2437,6 +2483,21 @@ fn history_detail(detail: &str) -> String {
         .join(" ")
 }
 
+/// The recorded notices (no value, no URL) show to anyone who may open the page, but only
+/// while the access data passes its check: otherwise the rows cannot be trusted.
+async fn notices_of(
+    st: &AppState,
+    target: &TargetRef,
+    name: &VariableName,
+    cx: &ErrCtx,
+) -> Result<Vec<NoticeView>, Response> {
+    let vars = st.vars.clone();
+    let (t2, n2) = (target.clone(), name.clone());
+    blocking(move || vars.notices(&t2, &n2))
+        .await?
+        .map_err(|e| store_error(e, cx))
+}
+
 async fn variable_view_get(
     State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
@@ -2490,6 +2551,11 @@ async fn variable_view_get(
     } else {
         None
     };
+    let notices = if access_failed || !row.lifecycle.known {
+        Vec::new()
+    } else {
+        notices_of(&st, &target, &name, &cx).await?
+    };
     let l = &row.lifecycle;
     let state = vstate(l, now);
     let (repo, env) = target_parts(&target);
@@ -2519,7 +2585,7 @@ async fn variable_view_get(
         enabled: l.enabled,
         badge: badge_of(l, now),
         expires: l.expires_at.map(fmt_minute),
-        reminders: reminder_lines(l),
+        reminders: reminder_lines(l, &notices, now),
         runners_see: if !l.known {
             "Nothing: runners are refused until the access data is checked."
         } else if l.expires_at.is_some() {
