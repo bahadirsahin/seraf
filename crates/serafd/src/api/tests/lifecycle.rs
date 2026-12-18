@@ -92,7 +92,8 @@ fn setup() -> (Fixture, Client) {
 }
 
 /// Everything a caller can see of a refusal, with the requested name replaced so that the
-/// answers for different names can be compared byte for byte.
+/// answers for different names can be compared byte for byte. Only the `date` header is left
+/// out: it is the time of the answer, so it changes every second whatever the name.
 fn fingerprint(status: &Status, name: &str) -> (Code, String, Vec<(String, Vec<u8>)>) {
     let mut metadata: Vec<(String, Vec<u8>)> = status
         .metadata()
@@ -106,6 +107,7 @@ fn fingerprint(status: &Status, name: &str) -> (Code, String, Vec<(String, Vec<u
             }
         })
         .collect();
+    metadata.retain(|(key, _)| key != "date");
     metadata.sort();
     (
         status.code(),
