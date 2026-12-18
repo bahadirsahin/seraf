@@ -8,6 +8,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/bahadirsahin/seraf/releases/tag/v0.2.0) - 2026-12-18
+
+### Upgrade notes
+
+- **Back up first.** Take `docker exec serafd /serafd backup > seraf-before-upgrade.db` before you switch images (see `docs/release.md`, "Upgrading and rolling back"). This release adds database migration 0005, and migrations only go forward.
+- **Editor and viewer are merged into one read-only role, `user`.** At the first unseal after the upgrade, every editor and viewer account becomes `user`, its sessions end, and a `user.role.merge` audit entry is written. The unseal answer names the former editors. Former editors can no longer change anything: promote anyone who still needs to edit with `docker exec serafd /serafd user set-role NAME admin`. An account that could not be converted cannot sign in until `serafd user reset NAME`. `serafd user add` and `set-role` now take `admin` or `user` only (`docs/operations.md`, section 13).
+- **Runner certificates must come from the CA their record names.** A certificate issued by another CA is refused like an unknown one. Runners enrolled with this server's CA are not affected. After a CA leak, follow the new `serafd ca replace` procedure in `docs/operations.md`.
+- **Admin UI socket.** `run.sh deploy --ui [--ui-user USER]` now sets up the UI socket directory, its group and the boot-time `tmpfiles.d` entry. Deploys without `--ui` run the same container as before.
+
+### Added
+
+- *(serafd)* replace the CA after a leak with serafd ca replace ([#86](https://github.com/bahadirsahin/seraf/pull/86))
+- *(store)* let actor-aware writes add a session detail to their audit row ([#84](https://github.com/bahadirsahin/seraf/pull/84))
+- *(auth)* merge the editor and viewer roles into one read-only user role ([#81](https://github.com/bahadirsahin/seraf/pull/81))
+- *(release)* run.sh deploy --ui sets up the admin UI socket ([#80](https://github.com/bahadirsahin/seraf/pull/80))
+- *(store)* record the acting user on access changes ([#79](https://github.com/bahadirsahin/seraf/pull/79))
+- *(store)* run migrations with foreign keys off and check them ([#77](https://github.com/bahadirsahin/seraf/pull/77))
+- *(ui)* mobile layout for the admin UI ([#74](https://github.com/bahadirsahin/seraf/pull/74))
+- *(store)* replace the CA after a leak and bind certificates to their issuer ([#69](https://github.com/bahadirsahin/seraf/pull/69))
+
+### Fixed
+
+- *(cli)* keep seraf ui's tunnel its own and its probes quiet ([#94](https://github.com/bahadirsahin/seraf/pull/94))
+- *(serafd)* say how to check a ca replace by pin, and fix two plurals ([#96](https://github.com/bahadirsahin/seraf/pull/96))
+- *(serafd)* never echo the value of --repo in usage errors ([#93](https://github.com/bahadirsahin/seraf/pull/93))
+- *(store)* compare foreign-key violations by row and count only usable admins ([#87](https://github.com/bahadirsahin/seraf/pull/87))
+- *(image)* stop local builds reusing crates from another checkout ([#85](https://github.com/bahadirsahin/seraf/pull/85))
+- *(ui)* say a script is needed when a form arrives without HX-Request ([#78](https://github.com/bahadirsahin/seraf/pull/78))
+
+### Other
+
+- *(docs)* fix the ca replace recovery check ([#95](https://github.com/bahadirsahin/seraf/pull/95))
+- *(docs)* add the Replace the CA after a leak section ([#91](https://github.com/bahadirsahin/seraf/pull/91))
+- *(adr)* record variable expiry, enable/disable and expiry notifications (ADR 0024) ([#83](https://github.com/bahadirsahin/seraf/pull/83))
+- *(ui)* record each runner action once, as the signed-in user ([#82](https://github.com/bahadirsahin/seraf/pull/82))
+
 ## [0.2.0-rc.1](https://github.com/bahadirsahin/seraf/releases/tag/v0.2.0-rc.1) - 2026-12-18
 
 ### Upgrade notes
