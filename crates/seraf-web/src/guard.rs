@@ -99,7 +99,27 @@ pub const ACCESS: &[(&str, &str, Access)] = &[
         Access::Perm(Permission::VariablesWrite),
     ),
     (
+        "/variables/view",
+        "GET",
+        Access::Perm(Permission::VariablesRead),
+    ),
+    (
         "/variables/set",
+        "POST",
+        Access::Perm(Permission::VariablesWrite),
+    ),
+    (
+        "/variables/enable",
+        "POST",
+        Access::Perm(Permission::VariablesWrite),
+    ),
+    (
+        "/variables/disable",
+        "GET",
+        Access::Perm(Permission::VariablesWrite),
+    ),
+    (
+        "/variables/disable",
         "POST",
         Access::Perm(Permission::VariablesWrite),
     ),

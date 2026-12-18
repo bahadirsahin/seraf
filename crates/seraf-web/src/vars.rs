@@ -34,6 +34,148 @@ pub enum SecuredChoice {
     Plain,
 }
 
+/// The reminder presets, in days before the expiry, longest first (ADR 0024).
+pub const REMINDER_DAYS: [u32; 5] = [30, 14, 7, 3, 1];
+
+/// Why a variable is not served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithheldNow {
+    /// Switched off. Wins over expired.
+    Disabled,
+    /// `now >= expires_at`; the time is the expiry, Unix seconds.
+    Expired(i64),
+    /// The access data failed its integrity check: the state cannot be told, and runners are
+    /// refused until it is checked.
+    Unknown,
+}
+
+/// The lifecycle of one variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleView {
+    /// Switched on.
+    pub enabled: bool,
+    /// When it expires, Unix seconds (UTC).
+    pub expires_at: Option<i64>,
+    /// The reminders, in days before the expiry, longest first.
+    pub reminders: Vec<u32>,
+    /// When the lifecycle was last written, Unix seconds; `None` for the default state.
+    pub set_at: Option<i64>,
+    /// False while the access data fails its integrity check: the other fields then mean
+    /// nothing and must not be shown or acted on.
+    pub known: bool,
+}
+
+impl LifecycleView {
+    /// Enabled, no expiry, no reminders.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            enabled: true,
+            expires_at: None,
+            reminders: Vec::new(),
+            set_at: None,
+            known: true,
+        }
+    }
+
+    /// The state of a variable whose lifecycle cannot be read.
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self {
+            enabled: false,
+            expires_at: None,
+            reminders: Vec::new(),
+            set_at: None,
+            known: false,
+        }
+    }
+
+    /// Why the variable is withheld at `now`, or `None` if it is served.
+    #[must_use]
+    pub fn withheld(&self, now: i64) -> Option<WithheldNow> {
+        if !self.known {
+            return Some(WithheldNow::Unknown);
+        }
+        if !self.enabled {
+            return Some(WithheldNow::Disabled);
+        }
+        self.expires_at
+            .filter(|at| now >= *at)
+            .map(WithheldNow::Expired)
+    }
+}
+
+impl Default for LifecycleView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What to do with the expiry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExpiryChoice {
+    /// Leave it as it is.
+    #[default]
+    Keep,
+    /// No expiry.
+    Never,
+    /// 30, 90 or 365 days from now.
+    Days(u32),
+    /// This time, Unix seconds.
+    At(i64),
+}
+
+/// A change to the lifecycle. The default changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LifecycleEdit {
+    /// Switch on or off.
+    pub enabled: Option<bool>,
+    /// The expiry.
+    pub expiry: ExpiryChoice,
+    /// The reminders; `None` keeps them (or picks the default for a first expiry).
+    pub reminders: Option<Vec<u32>>,
+}
+
+impl LifecycleEdit {
+    /// Whether it asks for nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none() && self.expiry == ExpiryChoice::Keep && self.reminders.is_none()
+    }
+}
+
+/// What a lifecycle change did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifecycleResult {
+    /// Why runners get "not found" now; `Expired` after enabling an expired variable is the
+    /// cue to say that a new expiry is needed.
+    pub withheld: Option<WithheldNow>,
+}
+
+/// One existing variable with its lifecycle, for the counts and the state filters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewItem {
+    /// Where it lives.
+    pub target: TargetRef,
+    /// Its name.
+    pub name: VariableName,
+    /// Its lifecycle.
+    pub lifecycle: LifecycleView,
+}
+
+/// One audit entry about a variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// Unix seconds.
+    pub at: i64,
+    /// The actor as written (`user:ada`, `container`, `system`, `identity:ci`).
+    pub actor: String,
+    /// The action, such as `variable.disable`.
+    pub action: String,
+    /// The audit detail: never a value.
+    pub detail: String,
+}
+
 /// One variable as the UI sees it.
 pub struct VariableRow {
     /// Name.
@@ -46,6 +188,8 @@ pub struct VariableRow {
     pub updated_at: i64,
     /// The value of a plain variable. Always `None` when `secured` is true.
     pub plain_value: Option<SecretValue>,
+    /// Enabled, expiry and reminders.
+    pub lifecycle: LifecycleView,
 }
 
 /// A repository and its environments.
@@ -66,10 +210,12 @@ pub struct SetResult {
     pub created: bool,
     /// Stored secured.
     pub secured: bool,
+    /// Why runners get "not found" for it now, if they do.
+    pub withheld: Option<WithheldNow>,
 }
 
 /// Why the store refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum VarStoreError {
     /// The store is sealed.
@@ -84,6 +230,12 @@ pub enum VarStoreError {
     /// The request is not valid.
     #[error("invalid: {0}")]
     Invalid(&'static str),
+    /// A lifecycle change was refused. The message says what to choose instead.
+    #[error("{0}")]
+    Refused(String),
+    /// The access data failed its integrity check: lifecycle changes are refused.
+    #[error("the access data failed its integrity check")]
+    AccessCheck,
     /// Any other failure.
     #[error("the store is unavailable")]
     Unavailable,
@@ -95,27 +247,54 @@ pub enum VarStoreError {
 pub trait VariableStore: Send + Sync {
     /// Whether the store is usable.
     fn status(&self) -> StoreStatus;
+    /// Whether the access data passes its integrity check, so that lifecycles can be trusted.
+    /// While it does not, lists and overviews carry [`LifecycleView::unknown`]. A request asks
+    /// once; an implementation logs the failure here and nowhere else.
+    fn access_verified(&self) -> bool {
+        true
+    }
     /// Repositories and their environments.
     fn targets(&self) -> Result<Vec<RepositoryEntry>, VarStoreError>;
     /// The variables of one target, sorted by name. Secured values are never included.
     fn list(&self, t: &TargetRef) -> Result<Vec<VariableRow>, VarStoreError>;
+    /// Every existing variable with its lifecycle (no values), for the state counts and
+    /// filters. Sorted by target and name.
+    fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError>;
     /// Sets a variable. `value` of `None` keeps the current value (the variable must exist).
-    /// The change and its audit entry are written in one transaction, with `actor`, which adds the peer uid and session id to the row.
+    /// `edit` changes the lifecycle in the same transaction. The change and its audit entries
+    /// are written together, with `who`.
     fn set(
         &self,
-        actor: &UiActor,
+        who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
         value: Option<&SecretValue>,
         choice: SecuredChoice,
+        edit: &LifecycleEdit,
     ) -> Result<SetResult, VarStoreError>;
+    /// Changes the lifecycle of an existing variable: no new value version.
+    fn set_lifecycle(
+        &self,
+        who: &UiActor,
+        t: &TargetRef,
+        name: &VariableName,
+        edit: &LifecycleEdit,
+    ) -> Result<LifecycleResult, VarStoreError>;
     /// Deletes a variable. False if there was none.
     fn delete(
         &self,
-        actor: &UiActor,
+        who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
     ) -> Result<bool, VarStoreError>;
+    /// The audit entries about one variable, newest first, at most `limit`. Never values.
+    /// The caller decides who may see them.
+    fn history(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, VarStoreError>;
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -128,15 +307,23 @@ mod memory {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::{
-        RepositoryEntry, SecretValue, SecuredChoice, SetResult, StoreStatus, TargetRef, UiActor,
-        VarStoreError, VariableName, VariableRow, VariableStore,
+        ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, OverviewItem,
+        REMINDER_DAYS, RepositoryEntry, SecretValue, SecuredChoice, SetResult, StoreStatus,
+        TargetRef, UiActor, VarStoreError, VariableName, VariableRow, VariableStore,
     };
 
     struct Stored {
+        target: TargetRef,
         value: String,
         secured: bool,
         version: u32,
         updated_at: i64,
+        lifecycle: LifecycleView,
+    }
+
+    struct Event {
+        key: (String, String),
+        entry: HistoryEntry,
     }
 
     /// Variables in memory, for tests. Records `(actor, action)` pairs.
@@ -144,8 +331,11 @@ mod memory {
         data: Mutex<BTreeMap<(String, String), Stored>>,
         repos: Mutex<Vec<RepositoryEntry>>,
         log: Mutex<Vec<(String, String)>>,
+        details: Mutex<Vec<String>>,
+        events: Mutex<Vec<Event>>,
         status: AtomicU8,
         now: Mutex<i64>,
+        access_failed: std::sync::atomic::AtomicBool,
     }
 
     impl Default for MemoryVariables {
@@ -166,6 +356,93 @@ mod memory {
         }
     }
 
+    /// `2026-12-18 10:30`, like the store's `format_utc`.
+    fn utc(secs: i64) -> String {
+        crate::time::fmt_minute(secs)
+    }
+
+    /// The old and new state in words, as the store writes it into an audit entry.
+    fn describe(l: &LifecycleView) -> String {
+        let reminders = if l.reminders.is_empty() {
+            "none".to_owned()
+        } else {
+            let days: Vec<String> = l.reminders.iter().map(ToString::to_string).collect();
+            format!("{} days before", days.join(", "))
+        };
+        format!(
+            "{}, expires {}, reminders {reminders}",
+            if l.enabled { "enabled" } else { "disabled" },
+            l.expires_at
+                .map_or_else(|| "never".to_owned(), |t| format!("{} UTC", utc(t)))
+        )
+    }
+
+    /// The rules of ADR 0024 for a change, as the store applies them.
+    fn apply(
+        edit: &LifecycleEdit,
+        old: &LifecycleView,
+        now: i64,
+    ) -> Result<LifecycleView, VarStoreError> {
+        let expires_at = match edit.expiry {
+            ExpiryChoice::Keep => old.expires_at,
+            ExpiryChoice::Never => None,
+            ExpiryChoice::Days(d) => {
+                if ![30, 90, 365].contains(&d) {
+                    return Err(VarStoreError::Refused(format!(
+                        "{d} days is not an expiry preset: choose 30, 90 or 365 days, or a date and time, or No expiry."
+                    )));
+                }
+                Some(now.div_euclid(60) * 60 + i64::from(d) * 86_400)
+            }
+            ExpiryChoice::At(at) => {
+                if old.expires_at != Some(at) {
+                    if at <= now {
+                        return Err(VarStoreError::Refused(format!(
+                            "The expiry must be in the future. {} UTC has already passed (now: {} UTC). Choose a later date, or No expiry.",
+                            utc(at),
+                            utc(now)
+                        )));
+                    }
+                    if at > now + 3650 * 86_400 {
+                        return Err(VarStoreError::Refused(
+                            "The expiry must be within 10 years. Choose an earlier date, or No expiry."
+                                .to_owned(),
+                        ));
+                    }
+                }
+                Some(at)
+            }
+        };
+        let reminders = match (&edit.reminders, expires_at) {
+            (Some(r), None) if !r.is_empty() => {
+                return Err(VarStoreError::Refused(
+                    "Reminders need an expiry. Choose one above first.".to_owned(),
+                ));
+            }
+            (_, None) => Vec::new(),
+            (Some(r), Some(_)) => {
+                let mut r = r.clone();
+                r.sort_unstable_by(|a, b| b.cmp(a));
+                r.dedup();
+                if let Some(bad) = r.iter().find(|d| !REMINDER_DAYS.contains(d)) {
+                    return Err(VarStoreError::Refused(format!(
+                        "{bad} days is not a reminder: choose from 30, 14, 7, 3 and 1 days before the expiry."
+                    )));
+                }
+                r
+            }
+            (None, Some(_)) if old.expires_at.is_none() => vec![30, 7, 1],
+            (None, Some(_)) => old.reminders.clone(),
+        };
+        Ok(LifecycleView {
+            enabled: edit.enabled.unwrap_or(old.enabled),
+            expires_at,
+            reminders,
+            set_at: Some(now),
+            known: true,
+        })
+    }
+
     impl MemoryVariables {
         /// An empty, unsealed store.
         #[must_use]
@@ -174,8 +451,11 @@ mod memory {
                 data: Mutex::new(BTreeMap::new()),
                 repos: Mutex::new(Vec::new()),
                 log: Mutex::new(Vec::new()),
+                details: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
                 status: AtomicU8::new(2),
                 now: Mutex::new(1_700_000_000),
+                access_failed: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -187,6 +467,12 @@ mod memory {
                 StoreStatus::Unsealed => 2,
             };
             self.status.store(v, Ordering::SeqCst);
+        }
+
+        /// Makes creating, deleting and lifecycle changes fail as if the access data had
+        /// failed its integrity check, and hides every lifecycle.
+        pub fn set_access_failed(&self, failed: bool) {
+            self.access_failed.store(failed, Ordering::SeqCst);
         }
 
         /// Registers a repository with environments.
@@ -204,6 +490,108 @@ mod memory {
         pub fn log(&self) -> Vec<(String, String)> {
             lock(&self.log).clone()
         }
+
+        /// The request details (`peer=.. session=..`) given with each recorded change.
+        #[must_use]
+        pub fn details(&self) -> Vec<String> {
+            lock(&self.details).clone()
+        }
+
+        /// Writes a history entry as the scheduler would, for tests of the variable page.
+        pub fn add_event(
+            &self,
+            t: &TargetRef,
+            name: &str,
+            at: i64,
+            actor: &str,
+            action: &str,
+            detail: &str,
+        ) {
+            lock(&self.events).push(Event {
+                key: (target_key(t), name.to_owned()),
+                entry: HistoryEntry {
+                    at,
+                    actor: actor.to_owned(),
+                    action: action.to_owned(),
+                    detail: detail.to_owned(),
+                },
+            });
+        }
+
+        /// The lifecycle as the UI may see it.
+        fn shown(&self, l: &LifecycleView) -> LifecycleView {
+            if self.access_failed.load(Ordering::SeqCst) {
+                LifecycleView::unknown()
+            } else {
+                l.clone()
+            }
+        }
+
+        /// Forgets every history entry, as for a variable changed before the audit rows had a
+        /// subject.
+        pub fn clear_events(&self) {
+            lock(&self.events).clear();
+        }
+
+        fn record(&self, who: &UiActor, key: &(String, String), action: &str, detail: &str) {
+            let now = *lock(&self.now);
+            lock(&self.log).push((who.actor.to_string(), action.to_owned()));
+            lock(&self.details).push(format!(
+                "uid={} session={}",
+                who.peer_uid
+                    .map_or_else(|| "none".to_owned(), |p| p.to_string()),
+                who.session.as_deref().unwrap_or("none")
+            ));
+            self.add_event_key(key, now, &who.actor.to_string(), action, detail);
+        }
+
+        fn add_event_key(
+            &self,
+            key: &(String, String),
+            at: i64,
+            actor: &str,
+            action: &str,
+            detail: &str,
+        ) {
+            lock(&self.events).push(Event {
+                key: key.clone(),
+                entry: HistoryEntry {
+                    at,
+                    actor: actor.to_owned(),
+                    action: action.to_owned(),
+                    detail: detail.to_owned(),
+                },
+            });
+        }
+
+        fn record_lifecycle(
+            &self,
+            who: &UiActor,
+            key: &(String, String),
+            old: &LifecycleView,
+            new: &LifecycleView,
+        ) {
+            if old.enabled != new.enabled {
+                self.record(
+                    who,
+                    key,
+                    if new.enabled {
+                        "variable.enable"
+                    } else {
+                        "variable.disable"
+                    },
+                    if new.enabled { "enabled" } else { "disabled" },
+                );
+            }
+            if old.expires_at != new.expires_at || old.reminders != new.reminders {
+                self.record(
+                    who,
+                    key,
+                    "variable.expiry",
+                    &format!("{} -> {}", describe(old), describe(new)),
+                );
+            }
+        }
     }
 
     impl VariableStore for MemoryVariables {
@@ -213,6 +601,10 @@ mod memory {
                 1 => StoreStatus::Sealed,
                 _ => StoreStatus::Unsealed,
             }
+        }
+
+        fn access_verified(&self) -> bool {
+            !self.access_failed.load(Ordering::SeqCst)
         }
 
         fn targets(&self) -> Result<Vec<RepositoryEntry>, VarStoreError> {
@@ -242,6 +634,20 @@ mod memory {
                     version: s.version,
                     updated_at: s.updated_at,
                     plain_value,
+                    lifecycle: self.shown(&s.lifecycle),
+                });
+            }
+            Ok(out)
+        }
+
+        fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError> {
+            let mut out = Vec::new();
+            for ((_, name), s) in lock(&self.data).iter() {
+                out.push(OverviewItem {
+                    target: s.target.clone(),
+                    name: VariableName::new(name.clone())
+                        .map_err(|_| VarStoreError::Unavailable)?,
+                    lifecycle: self.shown(&s.lifecycle),
                 });
             }
             Ok(out)
@@ -249,65 +655,136 @@ mod memory {
 
         fn set(
             &self,
-            actor: &UiActor,
+            who: &UiActor,
             t: &TargetRef,
             name: &VariableName,
             value: Option<&SecretValue>,
             choice: SecuredChoice,
+            edit: &LifecycleEdit,
         ) -> Result<SetResult, VarStoreError> {
             let key = (target_key(t), name.as_str().to_owned());
             let now = *lock(&self.now);
             let mut data = lock(&self.data);
             let want_secured = choice == SecuredChoice::Secured;
-            let result = if let Some(s) = data.get_mut(&key) {
+            let failed = self.access_failed.load(Ordering::SeqCst);
+            let (result, old, new, created) = if let Some(s) = data.get_mut(&key) {
                 if s.secured && !want_secured {
                     return Err(VarStoreError::CannotUnsecure);
                 }
+                if failed && !edit.is_empty() {
+                    return Err(VarStoreError::AccessCheck);
+                }
+                let new = apply(edit, &s.lifecycle, now)?;
                 if let Some(v) = value {
                     v.expose_secret().clone_into(&mut s.value);
                 }
                 s.secured = want_secured;
                 s.version += 1;
                 s.updated_at = now;
-                SetResult {
-                    version: s.version,
-                    created: false,
-                    secured: s.secured,
-                }
+                let old = std::mem::replace(&mut s.lifecycle, new.clone());
+                (
+                    SetResult {
+                        version: s.version,
+                        created: false,
+                        secured: s.secured,
+                        withheld: new.withheld(now),
+                    },
+                    old,
+                    new,
+                    false,
+                )
             } else {
                 let v = value.ok_or(VarStoreError::NotFound)?;
+                if failed {
+                    return Err(VarStoreError::AccessCheck);
+                }
+                let new = apply(edit, &LifecycleView::new(), now)?;
                 data.insert(
-                    key,
+                    key.clone(),
                     Stored {
+                        target: t.clone(),
                         value: v.expose_secret().to_owned(),
                         secured: want_secured,
                         version: 1,
                         updated_at: now,
+                        lifecycle: new.clone(),
                     },
                 );
-                SetResult {
-                    version: 1,
-                    created: true,
-                    secured: want_secured,
-                }
+                (
+                    SetResult {
+                        version: 1,
+                        created: true,
+                        secured: want_secured,
+                        withheld: new.withheld(now),
+                    },
+                    LifecycleView::new(),
+                    new,
+                    true,
+                )
             };
             drop(data);
-            lock(&self.log).push((actor.to_string(), "variable.set".to_owned()));
+            let _ = created;
+            self.record(who, &key, "variable.set", "value");
+            self.record_lifecycle(who, &key, &old, &new);
             Ok(result)
+        }
+
+        fn set_lifecycle(
+            &self,
+            who: &UiActor,
+            t: &TargetRef,
+            name: &VariableName,
+            edit: &LifecycleEdit,
+        ) -> Result<LifecycleResult, VarStoreError> {
+            let key = (target_key(t), name.as_str().to_owned());
+            let now = *lock(&self.now);
+            if self.access_failed.load(Ordering::SeqCst) {
+                return Err(VarStoreError::AccessCheck);
+            }
+            let mut data = lock(&self.data);
+            let s = data.get_mut(&key).ok_or(VarStoreError::NotFound)?;
+            let new = apply(edit, &s.lifecycle, now)?;
+            let old = std::mem::replace(&mut s.lifecycle, new.clone());
+            drop(data);
+            self.record_lifecycle(who, &key, &old, &new);
+            Ok(LifecycleResult {
+                withheld: new.withheld(now),
+            })
         }
 
         fn delete(
             &self,
-            actor: &UiActor,
+            who: &UiActor,
             t: &TargetRef,
             name: &VariableName,
         ) -> Result<bool, VarStoreError> {
             let key = (target_key(t), name.as_str().to_owned());
+            if self.access_failed.load(Ordering::SeqCst) {
+                return Err(VarStoreError::AccessCheck);
+            }
             let existed = lock(&self.data).remove(&key).is_some();
             if existed {
-                lock(&self.log).push((actor.to_string(), "variable.delete".to_owned()));
+                self.record(who, &key, "variable.delete", "deleted");
             }
             Ok(existed)
+        }
+
+        fn history(
+            &self,
+            t: &TargetRef,
+            name: &VariableName,
+            limit: usize,
+        ) -> Result<Vec<HistoryEntry>, VarStoreError> {
+            let key = (target_key(t), name.as_str().to_owned());
+            let mut out: Vec<HistoryEntry> = lock(&self.events)
+                .iter()
+                .filter(|e| e.key == key)
+                .map(|e| e.entry.clone())
+                .collect();
+            out.reverse();
+            out.sort_by_key(|e| std::cmp::Reverse(e.at));
+            out.truncate(limit);
+            Ok(out)
         }
     }
 }

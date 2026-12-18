@@ -52,6 +52,7 @@ pub use state::AppState;
 pub use vars::MemoryVariables;
 #[cfg(feature = "ui")]
 pub use vars::{
-    RepositoryEntry, SecuredChoice, SetResult, StoreStatus, TargetRef, VarStoreError, VariableRow,
-    VariableStore,
+    ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, OverviewItem,
+    REMINDER_DAYS, RepositoryEntry, SecuredChoice, SetResult, StoreStatus, TargetRef,
+    VarStoreError, VariableRow, VariableStore, WithheldNow,
 };

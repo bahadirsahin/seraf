@@ -29,6 +29,7 @@ interface Stop {
   vw: number;
   vh: number;
   tabindex: number | null;
+  type: string;
 }
 
 async function stop(page: Page): Promise<Stop> {
@@ -51,8 +52,24 @@ async function stop(page: Page): Promise<Stop> {
       vw: document.documentElement.clientWidth,
       vh: window.innerHeight,
       tabindex: e.hasAttribute('tabindex') ? Number(e.getAttribute('tabindex')) : null,
+      type: (e as HTMLInputElement).type ?? '',
     };
   });
+}
+
+/**
+ * One step of the keyboard walk. A date or time input is one element but several Tab stops (its
+ * fields, then the browser's own picker button), so the walk keeps going while the focus stays
+ * inside the input it left. Everything else is one stop, so a trap still shows.
+ */
+async function step(page: Page, key: 'Tab' | 'Shift+Tab', from: string | null): Promise<Stop> {
+  for (let n = 0; n < 8; n++) {
+    await page.keyboard.press(key);
+    const next = await stop(page);
+    const inside = (next.type === 'date' || next.type === 'time') && next.who === from;
+    if (!inside) return next;
+  }
+  throw new Error(`${from}: stuck inside a date or time input`);
 }
 
 /**
@@ -75,8 +92,7 @@ export async function checkKeyboard(page: Page): Promise<void> {
   });
   const seen: string[] = [];
   for (let i = 0; i < order.length; i++) {
-    await page.keyboard.press('Tab');
-    const s = await stop(page);
+    const s = await step(page, 'Tab', seen[seen.length - 1] ?? null);
     seen.push(s.who);
     expect(s.tabindex === null || s.tabindex <= 0, `${s.who}: no positive tabindex`).toBe(true);
     expect(s.outlineStyle, `${s.who}: focus ring`).not.toBe('none');
@@ -90,8 +106,7 @@ export async function checkKeyboard(page: Page): Promise<void> {
   // Backwards from the last stop.
   const back: string[] = [seen[seen.length - 1]];
   for (let i = 1; i < order.length; i++) {
-    await page.keyboard.press('Shift+Tab');
-    back.push((await stop(page)).who);
+    back.push((await step(page, 'Shift+Tab', back[back.length - 1])).who);
   }
   expect(back.reverse(), 'Shift+Tab reverses the order').toEqual(order);
 }

@@ -37,6 +37,10 @@
   --tap-min:44px; --label-width:104px; --text-16:16px; --text-18:18px; --text-24:24px;
   --space-9:9px; --z-menu:5;
 
+  /* variable lifecycle (ADR 0024): switch, detail list */
+  --switch-width:44px; --switch-height:24px; --switch-knob:18px; --switch-on-left:22px; --radius-pill:12px;
+  --detail-label:160px; --detail-label-narrow:104px; --badge-height:20px;
+
   /* states */
   --hover-brightness:1.06; --disabled-opacity:.5;
 

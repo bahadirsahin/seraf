@@ -112,7 +112,7 @@ impl Errors {
 /// A confirmation panel after an action: what happened, and the next step.
 pub struct Confirmation {
     pub title: String,
-    pub body: &'static str,
+    pub body: String,
     pub link: Option<Link>,
 }
 
@@ -184,20 +184,59 @@ pub struct Opt {
     pub selected: bool,
 }
 
+/// A state badge: Disabled, Expired, "Expires in N" or nothing.
+pub struct Badge {
+    pub label: String,
+    /// `soon`, `off`, `expired` or empty.
+    pub class: &'static str,
+}
+
 pub struct VarRow {
     pub name: String,
     pub value: Option<String>,
     pub secured: bool,
     pub scope_label: String,
-    pub updated: String,
+    pub scope: &'static str,
+    pub repo: String,
+    pub env: String,
+    pub badge: Option<Badge>,
+    pub expires: Option<String>,
+    pub view_href: String,
     pub edit_href: String,
     pub delete_href: String,
+    pub disable_href: String,
+    /// The Disable link: an enabled, unexpired variable.
+    pub can_disable: bool,
+    /// The Enable button: a disabled variable.
+    pub can_enable: bool,
+}
+
+/// One link of the state filter.
+pub struct StateLink {
+    pub label: &'static str,
+    /// `None` while the states cannot be told (the access data failed its check).
+    pub count: Option<usize>,
+    pub href: String,
+    pub current: bool,
+}
+
+/// The notice above the list about expiring variables.
+pub struct ExpiryNotice {
+    pub lead: String,
+    pub link_href: String,
+    pub link_label: &'static str,
+    /// `warn` for the banner, empty for "Showing ...".
+    pub class: &'static str,
 }
 
 #[derive(Template)]
 #[template(path = "variables.html")]
+#[allow(clippy::struct_excessive_bools)] // what the template shows or hides
 pub struct Variables {
     pub notice: Option<Notice>,
+    /// The access data failed its integrity check: no states, no counts, no Enable or Disable.
+    pub access_failed: bool,
+    pub expiry_notice: Option<ExpiryNotice>,
     pub done: Option<Confirmation>,
     pub can_write: bool,
     pub add_href: String,
@@ -208,6 +247,9 @@ pub struct Variables {
     pub repos: Vec<Opt>,
     pub envs: Vec<Opt>,
     pub q: String,
+    pub state: &'static str,
+    pub states: Vec<StateLink>,
+    pub caption: &'static str,
     pub rows: Vec<VarRow>,
 }
 
@@ -219,17 +261,101 @@ pub struct ScopeOpt {
 
 #[derive(Template)]
 #[template(path = "variable_edit.html")]
+#[allow(clippy::struct_excessive_bools)] // what the template shows or hides
 pub struct VariableEdit {
     pub errors: Errors,
+    /// The lifetime cannot be changed now (the access data failed its integrity check): its
+    /// controls are disabled and the form carries no lifetime.
+    pub locked: bool,
+    /// What the form was loaded with, so that a save sends only what the user changed.
+    pub was: Option<WasFields>,
     pub existing: bool,
     pub key: String,
     pub value: String,
     pub secured: bool,
+    pub enabled: bool,
+    /// `none`, `30`, `90`, `365` or `custom`.
+    pub expiry: &'static str,
+    pub expiry_date: String,
+    pub expiry_time: String,
+    pub reminders: Vec<ReminderOpt>,
+    /// The line under Expiry, for the state the form was rendered in.
+    pub result: String,
     pub scopes: Vec<ScopeOpt>,
     pub repo: String,
     pub env: String,
     pub back_href: String,
     pub delete_href: Option<String>,
+}
+
+/// The lifetime as the form was loaded, in the hidden fields `enabled_was`, `expiry_was` and
+/// `reminders_was`.
+pub struct WasFields {
+    /// `on` or `off`.
+    pub enabled: &'static str,
+    /// The expiry in Unix seconds, or empty for none.
+    pub expiry: String,
+    /// The reminder days, longest first, separated by commas.
+    pub reminders: String,
+}
+
+/// One reminder checkbox.
+pub struct ReminderOpt {
+    pub days: u32,
+    pub label: &'static str,
+    pub checked: bool,
+}
+
+/// One reminder line on the variable page.
+pub struct ReminderLine {
+    pub text: String,
+}
+
+pub struct HistoryRow {
+    pub time: String,
+    pub actor: String,
+    pub event: String,
+    pub detail: String,
+}
+
+#[derive(Template)]
+#[template(path = "variable_detail.html")]
+#[allow(clippy::struct_excessive_bools)] // what the template shows or hides
+pub struct VariableDetail {
+    pub notice: Option<Notice>,
+    /// The state cannot be told: the access data failed its integrity check.
+    pub unknown: bool,
+    pub name: String,
+    pub scope_label: String,
+    pub back_href: String,
+    pub can_write: bool,
+    pub edit_href: String,
+    pub disable_href: String,
+    pub can_disable: bool,
+    pub can_enable: bool,
+    pub scope: &'static str,
+    pub repo: String,
+    pub env: String,
+    pub value: Option<String>,
+    pub secured: bool,
+    pub enabled: bool,
+    pub badge: Option<Badge>,
+    pub expires: Option<String>,
+    pub reminders: Vec<ReminderLine>,
+    pub runners_see: &'static str,
+    /// `None` for a role without access to the audit log.
+    pub history: Option<Vec<HistoryRow>>,
+}
+
+#[derive(Template)]
+#[template(path = "disable_confirm.html")]
+pub struct DisableConfirm {
+    pub errors: Errors,
+    pub scope: &'static str,
+    pub repo: String,
+    pub env: String,
+    pub key: String,
+    pub back_href: String,
 }
 
 #[derive(Template)]
