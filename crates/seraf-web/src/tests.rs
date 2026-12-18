@@ -36,8 +36,8 @@ use crate::settings::{
     SettingsView, TestResult, UrlProblem,
 };
 use crate::vars::{
-    LifecycleEdit, MemoryVariables, RepositoryEntry, SecuredChoice, StoreStatus, TargetRef,
-    VariableStore,
+    LifecycleEdit, MemoryVariables, NoticeDelivery, NoticeOutcome, NoticeView, RepositoryEntry,
+    SecuredChoice, StoreStatus, TargetRef, VariableStore,
 };
 use crate::{AppState, PeerInfo, router};
 
@@ -122,6 +122,15 @@ impl VariableStore for CountingVars {
     ) -> Result<Vec<crate::vars::HistoryEntry>, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.history(t, name, limit)
+    }
+
+    fn notices(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Vec<crate::vars::NoticeView>, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.notices(t, name)
     }
 }
 
@@ -4192,6 +4201,17 @@ async fn the_variable_page_shows_the_lifetime_and_the_history_to_admins_only() {
         "variable.reminder",
         "7 days before webhook=none",
     );
+    env.vars.add_notice(
+        &TargetRef::Global,
+        "DB_PASSWORD",
+        notice(
+            now + 12 * DAY,
+            30,
+            NoticeOutcome::Past,
+            NoticeDelivery::None,
+            0,
+        ),
+    );
     let page = admin
         .get(&env, "/variables/view?scope=global&name=DB_PASSWORD")
         .await;
@@ -4205,23 +4225,20 @@ async fn the_variable_page_shows_the_lifetime_and_the_history_to_admins_only() {
     );
     assert!(b.contains("Enabled <span class=\"badge soon\">Expires in 12 days</span>"));
     assert!(b.contains(&format!("{} UTC", crate::time::fmt_minute(now + 12 * DAY))));
-    // Reminders: the presets that are set, with when each falls due, and no status: whether
-    // one was sent or skipped is for the scheduler's notices to say.
+    // Reminders: the presets that are set, with when each falls due. Future ones are pending;
+    // the 30-day one was already past when the expiry was set.
     assert!(b.contains(&format!(
-        "7 days before ({} UTC)",
+        "7 days before ({} UTC, pending)",
         crate::time::fmt_minute(now + 5 * DAY)
     )));
     assert!(b.contains(&format!(
-        "1 day before ({} UTC)",
+        "1 day before ({} UTC, pending)",
         crate::time::fmt_minute(now + 11 * DAY)
     )));
     assert!(b.contains(&format!(
-        "30 days before ({} UTC)",
+        "30 days before ({} UTC). Reminder not sent. Already past when the expiry was set",
         crate::time::fmt_minute(now - 18 * DAY)
     )));
-    for word in ["pending", "skipped", "due)"] {
-        assert!(!b.contains(word), "{word}");
-    }
     assert!(b.contains("The value, until the expiry. After that, or while disabled: \u{201c}not found\u{201d}, and broader-scope variables of the same name stay hidden too."));
     // Admins get the actions and the history, newest first.
     assert!(b.contains("href=\"/variables/edit?scope=global&#38;name=DB_PASSWORD\">Edit</a>"));
@@ -4260,9 +4277,161 @@ async fn the_variable_page_shows_the_lifetime_and_the_history_to_admins_only() {
         .await;
     assert_eq!(
         env.store_calls.load(Ordering::SeqCst) - calls,
-        1,
-        "one list call, no history"
+        2,
+        "one list call and the notices, no history"
     );
+}
+
+fn notice(
+    expires_at: i64,
+    days: u32,
+    outcome: NoticeOutcome,
+    delivery: NoticeDelivery,
+    attempts: u32,
+) -> NoticeView {
+    NoticeView {
+        expires_at,
+        days,
+        outcome,
+        delivery,
+        attempts,
+    }
+}
+
+#[tokio::test]
+async fn reminder_status_comes_from_the_recorded_notices_for_every_reader() {
+    let (env, mut admin, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "DB_PASSWORD", "hush", true);
+    let at = now + DAY / 2;
+    set_life(&env, "DB_PASSWORD", &expiring_at(at));
+    set_life(
+        &env,
+        "DB_PASSWORD",
+        &LifecycleEdit {
+            reminders: Some(vec![30, 14, 7, 3, 1]),
+            ..LifecycleEdit::default()
+        },
+    );
+    let g = TargetRef::Global;
+    let add = |days, o, d, n| {
+        env.vars
+            .add_notice(&g, "DB_PASSWORD", notice(at, days, o, d, n));
+    };
+    add(30, NoticeOutcome::Past, NoticeDelivery::None, 0);
+    add(14, NoticeOutcome::Missed, NoticeDelivery::None, 0);
+    add(7, NoticeOutcome::Disabled, NoticeDelivery::None, 0);
+    add(3, NoticeOutcome::Sent, NoticeDelivery::Delivered, 1);
+    // A notice for an older expiry says nothing about this one.
+    env.vars.add_notice(
+        &g,
+        "DB_PASSWORD",
+        notice(at - DAY, 1, NoticeOutcome::Sent, NoticeDelivery::Pending, 0),
+    );
+    let when = |d: i64| crate::time::fmt_minute(at - d * DAY);
+    let check = |b: &str| {
+        for (d, text) in [
+            (
+                30,
+                "Reminder not sent. Already past when the expiry was set",
+            ),
+            (14, "Reminder not sent. Missed"),
+            (7, "Reminder not sent. The variable was disabled"),
+        ] {
+            let days = if d == 1 {
+                "1 day"
+            } else {
+                &format!("{d} days")
+            };
+            assert!(
+                b.contains(&format!("{days} before ({} UTC). {text}", when(d))),
+                "{d}"
+            );
+        }
+        assert!(
+            b.contains(&format!(
+                "3 days before ({} UTC). Reminder sent. Webhook: delivered<",
+                when(3)
+            )),
+            "{b}"
+        );
+        // Due, with no notice yet: no status. The old expiry's notice is not used.
+        assert!(b.contains(&format!("1 day before ({} UTC)<", when(1))));
+        assert!(!b.contains("pending"));
+    };
+    let page = admin
+        .get(&env, "/variables/view?scope=global&name=DB_PASSWORD")
+        .await;
+    check(&page.body);
+    // A user sees the same status: it carries no value and no URL.
+    let mut user = onboard(&env, "uma", Role::User).await;
+    let page = user
+        .get(&env, "/variables/view?scope=global&name=DB_PASSWORD")
+        .await;
+    check(&page.body);
+    assert!(!page.body.contains("hush"));
+}
+
+#[tokio::test]
+async fn webhook_states_use_the_approved_phrases_and_never_a_url() {
+    let (env, mut admin, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "TOKEN", "x", false);
+    let at = now + 40 * DAY;
+    set_life(&env, "TOKEN", &expiring_at(at));
+    set_life(
+        &env,
+        "TOKEN",
+        &LifecycleEdit {
+            reminders: Some(vec![30, 14, 7, 3, 1]),
+            ..LifecycleEdit::default()
+        },
+    );
+    let g = TargetRef::Global;
+    for (days, d, n) in [
+        (30, NoticeDelivery::Pending, 1),
+        (14, NoticeDelivery::Failed, 6),
+        (7, NoticeDelivery::Failed, 1),
+        (3, NoticeDelivery::Superseded, 2),
+        (1, NoticeDelivery::None, 0),
+    ] {
+        env.vars
+            .add_notice(&g, "TOKEN", notice(at, days, NoticeOutcome::Sent, d, n));
+    }
+    let b = admin
+        .get(&env, "/variables/view?scope=global&name=TOKEN")
+        .await
+        .body;
+    assert!(b.contains("Reminder sent. Webhook: pending<"));
+    assert!(b.contains("Reminder sent. Webhook: failed after 6 attempts<"));
+    assert!(b.contains("Reminder sent. Webhook: failed after 1 attempt<"));
+    assert!(!b.contains("superseded") && !b.contains("HTTP"));
+    assert_eq!(
+        b.matches("Reminder sent<").count(),
+        2,
+        "superseded and none"
+    );
+}
+
+#[tokio::test]
+async fn reminder_status_is_not_shown_while_the_access_data_fails_its_check() {
+    let (env, mut admin, now) = lifecycle_env(Role::Admin).await;
+    put(&env, "DB_PASSWORD", "x", false);
+    let at = now + 12 * DAY;
+    set_life(&env, "DB_PASSWORD", &expiring_at(at));
+    env.vars.add_notice(
+        &TargetRef::Global,
+        "DB_PASSWORD",
+        notice(at, 30, NoticeOutcome::Sent, NoticeDelivery::Pending, 0),
+    );
+    env.vars.set_access_failed(true);
+    let calls = env.store_calls.load(Ordering::SeqCst);
+    let b = admin
+        .get(&env, "/variables/view?scope=global&name=DB_PASSWORD")
+        .await
+        .body;
+    assert!(!b.contains("Reminder sent") && !b.contains("Webhook:") && !b.contains("pending"));
+    assert!(b.contains("Unknown"));
+    // The notices were not even asked for: the list and the history only.
+    assert_eq!(env.store_calls.load(Ordering::SeqCst) - calls, 2);
 }
 
 #[tokio::test]

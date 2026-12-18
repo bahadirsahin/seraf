@@ -36,8 +36,9 @@ use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
 use seraf_web::UiActor;
 use seraf_web::{
     AppState, DeliveryRow, ExpiryChoice, LifecycleEdit, MemoryRunners, MemorySettings,
-    MemoryVariables, NextAttempt, PeerInfo, RepositoryEntry, RunnerKind, RunnerRow, RunnerScope,
-    RunnerStatus, SecuredChoice, StoreStatus, TargetRef, VariableStore, router,
+    MemoryVariables, NextAttempt, NoticeDelivery, NoticeOutcome, NoticeView, PeerInfo,
+    RepositoryEntry, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, SecuredChoice, StoreStatus,
+    TargetRef, VariableStore, router,
 };
 
 /// Fixed start, so that every date on a screen is the same in every run.
@@ -165,6 +166,39 @@ fn seed_lifecycle(vars: &MemoryVariables) {
         "variable.reminder",
         "days=30 expires=1797000000 outcome=past webhook=none",
     );
+    // What the scheduler recorded: the 30-day reminder was past when the expiry was set; of
+    // the expired key's, one went out and reached the webhook, one was missed, one is still
+    // being delivered.
+    let notice = |expires_at: i64, days: u32, outcome, delivery, attempts| NoticeView {
+        expires_at,
+        days,
+        outcome,
+        delivery,
+        attempts,
+    };
+    vars.add_notice(
+        &payments,
+        "DB_PASSWORD",
+        notice(
+            T0 + 12 * DAY,
+            30,
+            NoticeOutcome::Past,
+            NoticeDelivery::None,
+            0,
+        ),
+    );
+    let gone = (T0 - 40 * DAY).div_euclid(60) * 60 + 30 * DAY;
+    for (days, outcome, delivery, attempts) in [
+        (30, NoticeOutcome::Sent, NoticeDelivery::Delivered, 1),
+        (7, NoticeOutcome::Missed, NoticeDelivery::None, 0),
+        (1, NoticeOutcome::Sent, NoticeDelivery::Pending, 2),
+    ] {
+        vars.add_notice(
+            &prod,
+            "API_KEY",
+            notice(gone, days, outcome, delivery, attempts),
+        );
+    }
     vars.set_now(T0);
 }
 
