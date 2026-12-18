@@ -16,9 +16,8 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use seraf_auth::audit::Actor;
 use seraf_store::{
-    AccessError, Attempt, AttemptOutcome, PendingNotice, SealState, Store, StoreError,
+    AccessError, Acting, Attempt, AttemptOutcome, PendingNotice, SealState, Store, StoreError,
     random_event_id,
 };
 use tracing::{debug, info, warn};
@@ -221,6 +220,11 @@ pub enum TestOutcome {
         delivered: bool,
         /// The sentence to show.
         message: String,
+        /// Why it failed, as an underscore code ([`client::Reason::audit_code`]); `None` after
+        /// a delivery.
+        reason: Option<&'static str>,
+        /// The HTTP status of the answer, if the receiver answered.
+        http: Option<u16>,
     },
     /// The last test was less than ten seconds ago.
     TooSoon {
@@ -371,12 +375,17 @@ impl Service {
     }
 
     /// Sends a `webhook.test` message at once, at most once every ten seconds, records it in
-    /// the history and the audit log for `actor`, and says what happened and what to do next.
+    /// the history and the audit log for the actor (with the UI's audit detail, if `acting`
+    /// carries one), and says what happened and what to do next.
     /// A switched-off webhook can be tested too.
     ///
     /// The message is sent by a worker thread; this waits at most [`TEST_WAIT`] for it, so a
     /// receiver or a name server that does not answer cannot hold the control socket.
-    pub fn test(self: &Arc<Self>, store: &Arc<Store>, actor: &Actor) -> TestOutcome {
+    pub fn test<'a>(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        acting: impl Into<Acting<'a>>,
+    ) -> TestOutcome {
         {
             let mut last = self
                 .last_test
@@ -393,20 +402,25 @@ impl Service {
             *last = Some(Instant::now());
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let (service, store, actor) = (Arc::clone(self), Arc::clone(store), actor.clone());
+        let acting: Acting<'static> = acting.into().into_owned();
+        let (service, store) = (Arc::clone(self), Arc::clone(store));
         let spawned = std::thread::Builder::new()
             .name("webhook-test".into())
             .spawn(move || {
-                let _ = tx.send(service.run_test(&store, &actor));
+                let _ = tx.send(service.run_test(&store, acting));
             });
         if spawned.is_err() {
             return TestOutcome::Done {
                 delivered: false,
+                reason: Some(Reason::Internal.audit_code()),
+                http: None,
                 message: "Webhook not sent: serafd could not start a worker for the test. See the serafd log, then run `serafd webhook test` again.".to_owned(),
             };
         }
         rx.recv_timeout(self.test_wait).unwrap_or_else(|_| TestOutcome::Done {
             delivered: false,
+            reason: Some(Reason::Timeout.audit_code()),
+            http: None,
             message: format!(
                 "Webhook test timed out after {} seconds: the receiver or the name server did not answer. The attempt may still finish and then shows in `serafd webhook show`; check the receiver and the container's DNS and network, then run `serafd webhook test` again.",
                 self.test_wait.as_secs()
@@ -415,7 +429,7 @@ impl Service {
     }
 
     /// The test message itself, on the worker thread.
-    fn run_test(&self, store: &Store, actor: &Actor) -> TestOutcome {
+    fn run_test(&self, store: &Store, acting: Acting<'_>) -> TestOutcome {
         let Ok(event_id) = random_event_id() else {
             return TestOutcome::Unavailable(Unavailable::Store(StoreError::Random));
         };
@@ -433,11 +447,13 @@ impl Service {
             }
         };
         let attempt = sent.attempt(|_| None);
-        if let Err(e) = store.record_test_as(actor, &event_id, &attempt) {
+        if let Err(e) = store.record_test_as(acting, &event_id, &attempt) {
             warn!("cannot record the webhook test: {e}: check free space on the database volume");
         }
         TestOutcome::Done {
             delivered: sent.failure().is_none(),
+            reason: sent.failure().map(Reason::audit_code),
+            http: sent.status(),
             message: sent.describe(),
         }
     }

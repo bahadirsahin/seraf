@@ -368,7 +368,7 @@ impl AuditDetail {
 /// [`AuditDetail`]. A bare `&Actor` converts into it with no detail.
 #[derive(Clone, Debug)]
 pub struct Acting<'a> {
-    actor: &'a Actor,
+    actor: std::borrow::Cow<'a, Actor>,
     detail: Option<AuditDetail>,
 }
 
@@ -377,8 +377,17 @@ impl<'a> Acting<'a> {
     #[must_use]
     pub const fn with_detail(actor: &'a Actor, detail: AuditDetail) -> Self {
         Self {
-            actor,
+            actor: std::borrow::Cow::Borrowed(actor),
             detail: Some(detail),
+        }
+    }
+
+    /// The same actor and detail, owned, so that it can move to another thread.
+    #[must_use]
+    pub fn into_owned(self) -> Acting<'static> {
+        Acting {
+            actor: std::borrow::Cow::Owned(self.actor.into_owned()),
+            detail: self.detail,
         }
     }
 
@@ -390,7 +399,7 @@ impl<'a> Acting<'a> {
     /// Whether the change comes from the container (the control socket), not from a signed-in
     /// user: only the container may allow internal webhook targets (ADR 0024).
     pub(crate) fn is_container(&self) -> bool {
-        matches!(self.actor, Actor::Container)
+        matches!(*self.actor, Actor::Container)
     }
 
     /// The text to append to a detail: empty, or ` key=value` pairs.
@@ -404,7 +413,7 @@ impl<'a> Acting<'a> {
 impl<'a> From<&'a Actor> for Acting<'a> {
     fn from(actor: &'a Actor) -> Self {
         Self {
-            actor,
+            actor: std::borrow::Cow::Borrowed(actor),
             detail: None,
         }
     }
