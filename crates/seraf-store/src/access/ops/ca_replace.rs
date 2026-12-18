@@ -13,12 +13,12 @@ use crate::store::checkpoint;
 use super::super::ca::{CaInvariant, CaReplaceOutcome, CaReplacePins, CaReplacePlan};
 
 /// The most bytes of a CA certificate (as for `put_ca`).
-const MAX_CERT_BYTES: usize = 16_384;
+pub(super) const MAX_CERT_BYTES: usize = 16_384;
 /// The longest pin text accepted for the audit entry.
 const MAX_PIN_CHARS: usize = 100;
 
 /// The new highest number: the highest stored number plus one.
-fn next_ca_id(data: &AccessData) -> Result<u32, AccessError> {
+pub(super) fn next_ca_id(data: &AccessData) -> Result<u32, AccessError> {
     data.cas
         .keys()
         .max()
@@ -26,7 +26,7 @@ fn next_ca_id(data: &AccessData) -> Result<u32, AccessError> {
         .ok_or(AccessError::CaSetDamaged(CaInvariant::IdExhausted))
 }
 
-fn pin_ok(pin: &str) -> bool {
+pub(super) fn pin_ok(pin: &str) -> bool {
     !pin.is_empty() && pin.len() <= MAX_PIN_CHARS && pin.bytes().all(|b| b.is_ascii_graphic())
 }
 
@@ -280,17 +280,29 @@ mod tests {
     }
 
     fn add_ca(store: &Store, id: u32, state: CaState) {
-        store
-            .put_ca(
-                &CaRecord {
-                    ca_id: id,
-                    state,
-                    cert_der: der(id),
-                    created_at: T0,
-                },
-                &CaKey::new(vec![0xa0 + id.to_le_bytes()[0]; 64]),
-            )
-            .unwrap();
+        let record = CaRecord {
+            ca_id: id,
+            state,
+            cert_der: der(id),
+            created_at: T0,
+        };
+        let key = CaKey::new(vec![0xa0 + id.to_le_bytes()[0]; 64]);
+        if state == CaState::Next {
+            // Only a rotate makes a next CA.
+            let ids: Vec<u32> = store
+                .ca_records()
+                .unwrap()
+                .iter()
+                .map(|c| c.ca_id)
+                .collect();
+            let pins = crate::CaReplacePins {
+                old: ids.iter().map(|i| (*i, format!("sha256:{i}"))).collect(),
+                new: format!("sha256:{id}"),
+            };
+            store.ca_rotate(&record, &key, &ids, &pins).unwrap();
+        } else {
+            store.put_ca(&record, &key).unwrap();
+        }
     }
 
     /// Edits the stored CA rows as the change path would, bypassing its refusals.
@@ -903,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn a_next_ca_is_refused_while_a_retired_one_exists() {
+    fn put_ca_refuses_a_next_ca_and_writes_nothing() {
         let store = Store::open_in_memory().unwrap();
         store
             .initialize(
@@ -913,18 +925,26 @@ mod tests {
             )
             .unwrap();
         add_ca(&store, 1, CaState::Active);
-        add_ca(&store, 2, CaState::Next);
-        retire_first(&store);
+        let before = store.ready().unwrap().generation;
+        // A next CA is made by a rotate only, with whatever else is stored.
         let rec = CaRecord {
-            ca_id: 3,
+            ca_id: 2,
             state: CaState::Next,
-            cert_der: der(3),
+            cert_der: der(2),
             created_at: T0,
         };
-        assert!(matches!(
-            store.put_ca(&rec, &CaKey::new(vec![3; 64])),
-            Err(AccessError::CaInvariant(CaInvariant::RetiredExists))
-        ));
+        let err = store.put_ca(&rec, &CaKey::new(vec![3; 64])).unwrap_err();
+        assert!(matches!(err, AccessError::CaUseRotate));
+        assert!(err.to_string().contains("run `serafd ca rotate`"));
+        assert_eq!(store.ready().unwrap().generation, before);
+        assert_eq!(store.ca_records().unwrap().len(), 1);
+        assert!(
+            store
+                .audit_events(100)
+                .unwrap()
+                .iter()
+                .all(|e| e.action != "ca.rotate")
+        );
     }
 
     #[test]

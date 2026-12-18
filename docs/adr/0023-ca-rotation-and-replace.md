@@ -98,7 +98,7 @@ This closes ADR 0022's gap. After rekey and replace, a leaked copy gives an old 
   - if any CA row exists, one of them is active;
   - retired if and only if the `key_blob` is empty; active and next hold an ADR 0015 v1 value with context `lp8("ca-key") | ca_id`;
   - new certificate records name the active CA;
-  - rotate is refused while a next or a retired CA exists;
+  - rotate is refused while a next or a retired CA exists (amended 2026-12-18: a retired CA that no record names is deleted by the rotate);
   - a reused id is caught by the set MAC. `ca replace` still uses max(all ids) + 1. `access reset` followed by `ca init` may restart at 1. This is harmless, because the row MAC covers the key blob.
 - Sealing is unchanged. Rekey re-seals the active and next CA and skips empty retired blobs. The rekey plan counts those as "no key".
 - Loading the CAs decrypts only the active and next keys. The retired roots come from the certificates alone, so loading works with an empty retired blob.
@@ -203,3 +203,8 @@ These land with the implementation PRs (the last one for 0018 and 0019).
 - **ADR 0018:** rotation is decided in this ADR. "Retired" means the CA no longer signs, its key is destroyed, it is trusted for the certificates it issued, and it is deleted after their records. Correct the stolen-key line: a copy reveals the serials, so a CA-key holder can pose as recorded identities until `ca replace`.
 - **ADR 0019:** the server trusts client certificates from active + retired CAs (not next). The bundle is active + next. `pending` also covers identities that must enroll again after a replace. Control protocol v7 adds the CA commands and the four audit actions.
 - **ADR 0022:** the CA key gap is closed by `serafd ca replace`, run right after `serafd rekey` after any leak with a database copy. Rekey alone leaves runner certificates minted with the leaked CA key working. Backups from before a replace bring back the old CA: delete them. The next steps of the rekey outcome name `ca replace`. This ADR adds only a pointer to ADR 0022 now.
+
+### 2026-12-18
+
+- **Rotate and a retired CA.** Rotate is refused while a next CA exists, or while a retired CA that a certificate record still names exists. A retired CA that no record names any more is deleted by the rotate itself, in the same transaction (`ca.delete`, then `ca.rotate`, with the same generation), so a rotate is never blocked waiting for an unrelated access change. The rotate plan says which CA it deletes.
+- **Only a rotate makes a next CA.** The store takes the next CA's creation time, the start of the readiness count, itself; no other call can create a next CA.

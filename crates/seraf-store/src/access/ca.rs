@@ -29,6 +29,8 @@ pub enum CaInvariant {
     RetiredExists,
     /// The CA numbers are used up.
     IdExhausted,
+    /// A CA key does not decrypt under the master key.
+    KeyUnreadable,
 }
 
 impl fmt::Display for CaInvariant {
@@ -44,6 +46,7 @@ impl fmt::Display for CaInvariant {
             Self::NotActive => "only the active CA signs certificates",
             Self::RetiredExists => "a retired CA still exists",
             Self::IdExhausted => "the CA numbers are used up",
+            Self::KeyUnreadable => "a CA key does not decrypt under the master key",
         })
     }
 }
@@ -108,6 +111,14 @@ pub struct CaReplacePins {
     pub new: String,
 }
 
+/// The pins that a `ca activate` writes to its audit entry: one for every CA the plan showed.
+/// The store holds certificates as opaque bytes, so the caller computes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaActivatePins {
+    /// The pin of each CA the plan showed, by number.
+    pub pins: Vec<(u32, String)>,
+}
+
 /// What a `ca replace` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaReplaceOutcome {
@@ -123,4 +134,77 @@ pub struct CaReplaceOutcome {
     pub certificates_deleted: u32,
     /// Unused enrollment tokens that were deleted.
     pub tokens_deleted: u32,
+}
+
+/// What `ca rotate` would do, found without writing. It holds no secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaRotatePlan {
+    /// Every CA row, by number. A rotate keeps them all.
+    pub cas: Vec<CaRecord>,
+    /// The number the next CA must have: the highest number above plus one.
+    pub next_ca_id: u32,
+    /// A retired CA that no record names any more: the rotate deletes it in the same
+    /// change, with its own audit entry.
+    pub retired_to_delete: Option<u32>,
+    /// The generation of the access data now.
+    pub generation: u64,
+}
+
+/// What a `ca rotate` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaRotateOutcome {
+    /// The new generation.
+    pub generation: u64,
+    /// The number of the new next CA.
+    pub ca_id: u32,
+    /// When the store committed the rotate, Unix seconds. The readiness of an activation
+    /// counts from here, and it is stored as the CA's `created_at`.
+    pub rotated_at: i64,
+}
+
+/// An identity whose certificate the server would still accept and that was issued before
+/// the next CA was trusted, so it blocks an activation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaBlocker {
+    /// The identity.
+    pub identity: IdentityName,
+    /// When its latest blocking certificate ends: the identity stops blocking then at the
+    /// latest, Unix seconds.
+    pub not_after: i64,
+}
+
+/// What `ca activate` would do now, found without writing. It holds no secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaActivatePlan {
+    /// Every CA row, by number.
+    pub cas: Vec<CaRecord>,
+    /// The next CA, which becomes active.
+    pub activate_ca_id: u32,
+    /// The active CA, which becomes retired: its key is destroyed.
+    pub retire_ca_id: u32,
+    /// When the rotate committed, Unix seconds.
+    pub rotated_at: i64,
+    /// Whether an activation would be accepted now.
+    pub ready: bool,
+    /// The identities that block it, by name.
+    pub blocking: Vec<CaBlocker>,
+    /// The latest time they all stop blocking, if any block. A revoked identity stops at
+    /// once.
+    pub ready_by: Option<i64>,
+    /// The unused enrollment tokens, which are kept: identity name and token id. Their
+    /// holders need the new pin.
+    pub unused_tokens: Vec<(IdentityName, String)>,
+    /// The generation of the access data now.
+    pub generation: u64,
+}
+
+/// What a `ca activate` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaActivateOutcome {
+    /// The new generation.
+    pub generation: u64,
+    /// The CA that is active now.
+    pub activated_ca_id: u32,
+    /// The CA that was retired, and whose key was destroyed.
+    pub retired_ca_id: u32,
 }

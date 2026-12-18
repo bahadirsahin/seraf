@@ -2557,7 +2557,17 @@ fn the_ca_set_has_roots_for_client_certificates_and_a_bundle_for_runners() {
     // handshake does not.
     let (mut record, key, _) = ca::generate(2, ca::now()).unwrap();
     record.state = seraf_store::CaState::Next;
-    fx.store.put_ca(&record, &key).unwrap();
+    fx.store
+        .ca_rotate(
+            &record,
+            &key,
+            &[1],
+            &seraf_store::CaReplacePins {
+                old: vec![(1, "sha256:test1".to_owned())],
+                new: "sha256:test2".to_owned(),
+            },
+        )
+        .unwrap();
     let set = pki::load(&fx.store).unwrap();
     assert!(set.issuer_id == 1, "only the active CA signs");
     assert!(set.roots.len() == 1, "next is not a root");
@@ -2573,7 +2583,17 @@ async fn a_certificate_from_the_next_ca_is_refused_by_the_handshake() {
     let before = server_certificate(fx.addr()).await;
     let (mut record, key, _) = ca::generate(2, ca::now()).unwrap();
     record.state = seraf_store::CaState::Next;
-    fx.store.put_ca(&record, &key).unwrap();
+    fx.store
+        .ca_rotate(
+            &record,
+            &key,
+            &[1],
+            &seraf_store::CaReplacePins {
+                old: vec![(1, "sha256:test1".to_owned())],
+                new: "sha256:test2".to_owned(),
+            },
+        )
+        .unwrap();
     // Any control request pokes the supervisor; the new CA ends the cycle.
     fx.poke(false);
     wait_for_a_new_cycle(&fx, &before).await;
