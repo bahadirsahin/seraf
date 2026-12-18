@@ -153,7 +153,7 @@ Type `yes` to go on. The command needs a terminal and has no `--yes` option, as 
 3. For each identity that must enroll again (see `serafd identity ls`), run `serafd token create NAME`. Give the token and the new CA pin (also shown by `serafd ca show`) to the person who runs that runner, over a trusted channel, not through the old server. On the runner, run `seraf enroll --ca-pin NEW_PIN`; no unenroll is needed.
 4. On a machine that cannot enroll again soon, delete the `seraf` config directory. Its jobs then fail, instead of trusting a server that may be fake.
 
-`serafd status` and `serafd ca show` list every CA with its state (active, next or retired). Exit codes of `ca replace`: 0 done; 1 refused, declined or no terminal (nothing was changed); 4 the daemon is not running. If the connection breaks after the request was sent, run `serafd ca show`: the replace finished if it shows a single active CA with a number above the old ones; if not, nothing was changed, so run `serafd ca replace` again.
+`serafd status` and `serafd ca show` show the pin and expiry of the active CA (`status` adds a line only when a next or retired CA exists). Exit codes of `ca replace`: 0 done; 1 refused, declined or no terminal (nothing was changed); 4 the daemon is not running. If the connection breaks after the request was sent, compare the active CA pin that `serafd ca show` prints with the old pin from the plan: if it is different, the replace finished, and the new pin is the one to give to runners; if it is the same, nothing was changed, so run `serafd ca replace` again.
 
 
 ## 8. Memory and swap
