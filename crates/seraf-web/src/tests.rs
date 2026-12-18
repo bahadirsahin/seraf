@@ -3970,8 +3970,8 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
     assert!(!row.lifecycle.enabled);
     assert_eq!(row.lifecycle.expires_at, None);
     assert!(row.lifecycle.reminders.is_empty());
-    // One version per value save: the lifetime alone never adds one beyond the save itself.
-    assert_eq!(row.version, 4);
+    // One version for the one value: the lifetime alone never adds one.
+    assert_eq!(row.version, 1);
 }
 
 #[tokio::test]
