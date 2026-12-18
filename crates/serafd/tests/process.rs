@@ -1235,8 +1235,12 @@ fn the_var_lifecycle_commands_against_a_running_daemon() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
+    // The only other writer is the notification scheduler, by actor `system`, and it writes
+    // nothing but reminders and expiry notices.
     assert!(
-        audit.iter().all(|(actor, _)| actor == "container"),
+        audit.iter().all(|(actor, action)| actor == "container"
+            || (actor == "system"
+                && (action == "variable.reminder" || action == "variable.expired"))),
         "{audit:?}"
     );
     for action in ["variable.expiry", "variable.disable", "variable.enable"] {

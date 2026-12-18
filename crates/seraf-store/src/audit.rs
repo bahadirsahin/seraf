@@ -15,7 +15,6 @@ use crate::keystore::now;
 pub(crate) const ACTOR_CONTAINER: &str = "container";
 
 /// The expiry scheduler (ADR 0024): reminders and the like that nobody asked for just now.
-#[allow(dead_code)] // The scheduler that writes these entries is a later change.
 pub(crate) const ACTOR_SYSTEM: &str = "system";
 
 /// Action names.
@@ -50,6 +49,8 @@ pub(crate) mod action {
     pub(crate) const VARIABLE_DISABLE: &str = "variable.disable";
     pub(crate) const VARIABLE_EXPIRY: &str = "variable.expiry";
     pub(crate) const VARIABLE_WITHHELD: &str = "variable.withheld";
+    pub(crate) const VARIABLE_REMINDER: &str = "variable.reminder";
+    pub(crate) const VARIABLE_EXPIRED: &str = "variable.expired";
     pub(crate) const ACCESS_DENIED: &str = "access.denied";
     pub(crate) const ACCESS_ACCEPT: &str = "access.accept";
     pub(crate) const ACCESS_RESET: &str = "access.reset";

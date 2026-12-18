@@ -713,7 +713,17 @@ fn with_role_merge_note(base: &str, store: &Store) -> String {
     message
 }
 
+/// Adds the clock warning to an unseal answer if the wall clock is behind the audit log.
+fn with_clock_note(mut message: String, store: &Store) -> String {
+    if let Some(warning) = store.check_clock_at_unseal(ca::now_secs()) {
+        message.push_str("\nwarning: ");
+        message.push_str(&warning);
+    }
+    message
+}
+
 /// Passphrases are validated before recovery keys.
+#[allow(clippy::too_many_lines)] // one arm per request
 fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure> {
     match req {
         Request::Init {
@@ -739,7 +749,10 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         Request::Unseal(raw) => {
             store.unseal(&Passphrase::from_bytes(&raw)?)?;
             ca::check_after_unseal(store);
-            Ok(with_role_merge_note("unsealed", store))
+            Ok(with_clock_note(
+                with_role_merge_note("unsealed", store),
+                store,
+            ))
         }
         Request::Seal => {
             store.seal();
@@ -754,8 +767,11 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
             Ok(match store.recover(&recovery, &new_passphrase, kdf)? {
                 RecoveryOutcome::Unsealed => {
                     ca::check_after_unseal(store);
-                    with_role_merge_note(
-                        "unsealed with the recovery key; the passphrase was replaced",
+                    with_clock_note(
+                        with_role_merge_note(
+                            "unsealed with the recovery key; the passphrase was replaced",
+                            store,
+                        ),
                         store,
                     )
                 }
