@@ -11,8 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use seraf_store::{
-    AccessError, KdfParams, Passphrase, PassphraseError, RecoveryKey, RecoveryKeyError,
-    RecoveryOutcome, RecoveryStatus, RoleMergeReport, SealState, Store, StoreError,
+    AccessError, CaState as StoredState, KdfParams, Passphrase, PassphraseError, RecoveryKey,
+    RecoveryKeyError, RecoveryOutcome, RecoveryStatus, RoleMergeReport, SealState, Store,
+    StoreError,
 };
 use tracing::{debug, error, info, warn};
 
@@ -22,7 +23,7 @@ use super::protocol::{
 };
 use super::records::{BackupSummaryRecord, RekeyOutcomeRecord, RekeyPlanRecord};
 use super::users::{self, UserAdmin};
-use super::{access, vars};
+use super::{access, ca_replace, vars};
 use crate::api::{ApiControl, ListenerStatus};
 use crate::ca::{self, CaError, CaSummary};
 
@@ -283,6 +284,9 @@ impl ControlServer {
                         | Request::Seal
                         | Request::Recover { .. }
                 );
+                // A replace changes the CAs: the cycle restarts with the new one, and
+                // every connection under the old one ends (ADR 0023).
+                let replaces_cas = matches!(req, Request::CaReplace { .. });
                 let was_open = self.store.state() == SealState::Unsealed;
                 let response = dispatch_with(
                     &self.store,
@@ -301,7 +305,8 @@ impl ControlServer {
                     hook();
                 }
                 if let Some(api) = &self.api {
-                    api.notifier.poke(key_change);
+                    api.notifier
+                        .poke(key_change || (replaces_cas && response.status == Status::Ok));
                 }
                 log_outcome(&response, peer);
                 response
@@ -399,6 +404,8 @@ pub(crate) fn dispatch_with(
             new_recovery_key,
         } => rekey_reply(store, kdf, &passphrase, &new_passphrase, &new_recovery_key),
         Request::Backup { dir, staging } => backup_reply(store, data_dir, dir.as_deref(), staging),
+        Request::CaPlan(action) => ca_replace::plan(store, action),
+        Request::CaReplace { planned_ids } => ca_replace::replace(store, &planned_ids),
         Request::CaInit => ca_reply(store, ca_init(store)),
         Request::CaShow => ca_reply(store, ca_show(store)),
         req => match apply(store, kdf, req) {
@@ -496,7 +503,18 @@ fn ca_show(store: &Store) -> Result<CaOutcome, Failure> {
     ca::remember(store, &found);
     let loaded = found?.ok_or(CaError::Missing)?;
     let summary = ca::summarize(&loaded.ca);
-    Ok((summary.describe(), Some(summary)))
+    // Any other CA (prepared for a rollover, retired) is listed with its state.
+    let mut message = summary.describe();
+    let now = ca::now_secs();
+    for other in ca::list(store)
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| c.state != StoredState::Active)
+    {
+        message.push('\n');
+        message.push_str(&other.line(now));
+    }
+    Ok((message, Some(summary)))
 }
 
 fn ca_reply(store: &Store, outcome: Result<CaOutcome, Failure>) -> Response {
@@ -765,6 +783,8 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         Request::RekeyPlan
         | Request::Rekey { .. }
         | Request::Backup { .. }
+        | Request::CaPlan(_)
+        | Request::CaReplace { .. }
         | Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }

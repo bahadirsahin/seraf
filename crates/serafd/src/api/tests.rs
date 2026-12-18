@@ -75,6 +75,7 @@ use tower::service_fn;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::errors::ApiError;
+use super::pki;
 use super::{ApiConfig, ApiControl, RunnerApi, start};
 use crate::ca;
 use crate::control::records::{Listener, ListenerReason};
@@ -294,7 +295,7 @@ impl Fixture {
                 [token; 10],
                 &NewCertificate {
                     serial,
-                    ca_id: ca::FIRST_CA_ID,
+                    ca_id: ca::load_active(&self.store).unwrap().unwrap().ca_id,
                     issued_at: now,
                     not_after,
                 },
@@ -2460,3 +2461,198 @@ fn the_logging_verifier_wraps_the_real_one_and_accepts_no_certificate() {
 
 // Tests 54 to 59: enrollment, renewal and unenrolling.
 mod enroll;
+
+// ---------------------------------------------------------------------------
+// ADR 0023: the CA set, and the cycle after a CA change
+// ---------------------------------------------------------------------------
+
+/// A client configuration that trusts exactly `ca_der`, with `client` as its identity.
+fn tls_trusting(ca_der: &[u8], client: Option<&Client>) -> ClientConfig {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+    let builder = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_root_certificates(roots);
+    let mut config = match client {
+        Some(c) => builder
+            .with_client_auth_cert(c.chain.clone(), c.key.clone_key())
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    config
+}
+
+/// What `ca replace` does to the store, as the control server does it.
+fn replace_all_cas(fx: &Fixture) -> Vec<u8> {
+    let plan = fx.store.ca_replace_plan().unwrap();
+    let (record, key, summary) = ca::generate(plan.next_ca_id, ca::now()).unwrap();
+    let old = plan
+        .cas
+        .iter()
+        .map(|c| (c.ca_id, "sha256:old".to_owned()))
+        .collect();
+    let ids: Vec<u32> = plan.cas.iter().map(|c| c.ca_id).collect();
+    fx.store
+        .ca_replace(
+            &record,
+            &key,
+            &ids,
+            &seraf_store::CaReplacePins {
+                old,
+                new: summary.pin.to_string(),
+            },
+        )
+        .unwrap();
+    ca::refresh(&fx.store);
+    record.cert_der
+}
+
+/// The server certificate, if the port answers a handshake right now.
+async fn try_server_certificate(addr: SocketAddr) -> Option<CertificateDer<'static>> {
+    let tcp = TcpStream::connect(addr).await.ok()?;
+    let tls = TlsConnector::from(Arc::new(capture_config()))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .ok()?;
+    Some(
+        tls.get_ref()
+            .1
+            .peer_certificates()?
+            .first()?
+            .clone()
+            .into_owned(),
+    )
+}
+
+/// Waits until the listener serves a server certificate other than `before`: every cycle
+/// makes a new server key, so that is a new cycle.
+async fn wait_for_a_new_cycle(
+    fx: &Fixture,
+    before: &CertificateDer<'_>,
+) -> CertificateDer<'static> {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        if fx.control.status.get() == Listener::Listening
+            && let Some(now) = try_server_certificate(fx.addr()).await
+            && spki(&now) != spki(before)
+        {
+            return now;
+        }
+        assert!(Instant::now() < end, "the listener did not restart");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[test]
+fn the_ca_set_has_roots_for_client_certificates_and_a_bundle_for_runners() {
+    let fx = fixture();
+    let active = pki::load(&fx.store).unwrap();
+    assert!(active.issuer_id == ca::FIRST_CA_ID);
+    assert!(active.roots.len() == 1 && active.bundle.len() == 1);
+    assert!(active.epoch == vec![(1, seraf_store::CaState::Active)]);
+
+    // A CA that is prepared signs nothing yet: runners are told to trust it, and the
+    // handshake does not.
+    let (mut record, key, _) = ca::generate(2, ca::now()).unwrap();
+    record.state = seraf_store::CaState::Next;
+    fx.store.put_ca(&record, &key).unwrap();
+    let set = pki::load(&fx.store).unwrap();
+    assert!(set.issuer_id == 1, "only the active CA signs");
+    assert!(set.roots.len() == 1, "next is not a root");
+    assert!(set.bundle.len() == 2, "the bundle is active + next");
+    assert!(set.roots[0].der() == active.roots[0].der());
+    assert!(set.bundle[1].der().as_ref() == record.cert_der.as_slice());
+    assert!(set.epoch.len() == 2);
+}
+
+#[tokio::test]
+async fn a_certificate_from_the_next_ca_is_refused_by_the_handshake() {
+    let fx = fixture();
+    let before = server_certificate(fx.addr()).await;
+    let (mut record, key, _) = ca::generate(2, ca::now()).unwrap();
+    record.state = seraf_store::CaState::Next;
+    fx.store.put_ca(&record, &key).unwrap();
+    // Any control request pokes the supervisor; the new CA ends the cycle.
+    fx.poke(false);
+    wait_for_a_new_cycle(&fx, &before).await;
+
+    let next = ca::rebuild(&record, &key).unwrap();
+    let subject = keypair_p384();
+    let csr = CertificateParams::default()
+        .serialize_request(&subject)
+        .unwrap();
+    let csr = VerifiedCsr::from_der(csr.der().as_ref()).unwrap();
+    let issued = next
+        .issue_client(
+            &ClientCertRequest {
+                csr: &csr,
+                identity: IdentityId::generate().unwrap(),
+                kind: IdentityKind::Runner,
+                name: &IdentityName::new("early").unwrap(),
+                not_after_cap: None,
+            },
+            ca::now(),
+        )
+        .unwrap();
+    let config = client_with(&fx, &subject, vec![issued.der]);
+    assert!(
+        refused_by_tls(&probe(&fx, config).await),
+        "a certificate of the next CA was served"
+    );
+    // The active CA's runners are still served.
+    let runner = fx.runner("ci-1", &web_rules());
+    let channel = fx.channel(Some(&runner)).await;
+    assert!(answer(fx.identities(channel).get_status(GetStatusRequest {}).await) == Answer::Ok);
+}
+
+#[tokio::test]
+async fn a_ca_replace_restarts_the_cycle_and_old_runner_certificates_are_refused() {
+    let fx = fixture();
+    let old_runner = fx.runner("ci-1", &web_rules());
+    let channel = fx.channel(Some(&old_runner)).await;
+    let mut identities = fx.identities(channel);
+    assert!(answer(identities.get_status(GetStatusRequest {}).await) == Answer::Ok);
+    let before = server_certificate(fx.addr()).await;
+
+    // Nothing but the replace changes: the cycle sees the new CA set by itself, even
+    // without a key-changing request.
+    let new_der = replace_all_cas(&fx);
+    fx.poke(false);
+    // The server certificate comes from the new CA only.
+    let after = wait_for_a_new_cycle(&fx, &before).await;
+    let new_ca = CaCertificate::from_der(&new_der).unwrap();
+    let old_ca = CaCertificate::from_der(&fx.ca_der).unwrap();
+    assert!(new_ca.issued(&after) && !old_ca.issued(&after));
+    assert!(new_ca.issued(&after) && spki(&before) != spki(&after));
+
+    // The connection of the old cycle ends after the grace period.
+    let end = Instant::now() + Duration::from_secs(20);
+    while answer(identities.get_status(GetStatusRequest {}).await) == Answer::Ok {
+        assert!(
+            Instant::now() < end,
+            "a connection of the old cycle stayed open"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A client that trusts the new CA and shows the old certificate is refused in the
+    // handshake, and a client that still trusts the old CA does not trust the server.
+    let config = tls_trusting(&new_der, Some(&old_runner));
+    assert!(
+        refused_by_tls(&probe(&fx, config).await),
+        "an old runner certificate was served after the replace"
+    );
+    let config = tls_trusting(&fx.ca_der, Some(&old_runner));
+    assert!(
+        refused_by_tls(&probe(&fx, config).await),
+        "a client that trusts the old CA connected"
+    );
+
+    // A runner that enrolls again under the new CA is served.
+    let new_runner = fx.runner("ci-2", &web_rules());
+    let config = tls_trusting(&new_der, Some(&new_runner));
+    let channel = fx.channel_with(config).await.unwrap();
+    assert!(answer(fx.identities(channel).get_status(GetStatusRequest {}).await) == Answer::Ok);
+}

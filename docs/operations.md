@@ -103,7 +103,7 @@ The recovery key stays valid afterwards. If anyone else may have seen it, rotate
 
 ## 7. If the passphrase or the recovery key leaks
 
-Changing the passphrase (`passphrase change`) re-wraps the same master key, and so does rotating the recovery key. Anyone who has both a leaked credential (the old passphrase, or the recovery key) and any copy of the database (a backup, a disk snapshot) already holds that master key, and it opens every later copy too. A leaked recovery key is therefore as serious as a leaked passphrase, and rotating it only helps against someone who has no copy of the database. After a leak, the master key itself has to be replaced and the secrets rotated. `serafd rekey` (below) replaces the master key, so that the leaked credentials stop opening any later copy of the database. It does not help for a copy taken before it, and it does not replace the CA key: after a confirmed leak together with a database copy the only complete recovery is still a new store with `init` on an empty `/data` volume, with the secrets entered again and rotated at their source (ADR 0022).
+Changing the passphrase (`passphrase change`) re-wraps the same master key, and so does rotating the recovery key. Anyone who has both a leaked credential (the old passphrase, or the recovery key) and any copy of the database (a backup, a disk snapshot) already holds that master key, and it opens every later copy too. A leaked recovery key is therefore as serious as a leaked passphrase, and rotating it only helps against someone who has no copy of the database. After a leak, the master key itself has to be replaced and the secrets rotated. `serafd rekey` (below) replaces the master key, so that the leaked credentials stop opening any later copy of the database. It does not help for a copy taken before it, and it does not replace the CA key. After a confirmed leak together with a database copy, run `serafd ca replace` right after `serafd rekey` (below), rotate the secrets at their source, and have every runner enroll again (ADR 0022 and ADR 0023).
 
 ### Replacing the master key
 
@@ -119,17 +119,20 @@ Exit codes: 0 done; 1 refused or failed (the message says what to do); 3 wrong p
 ### Limits of a rekey
 
 - A rekey stops the old master key from opening any copy taken **later**. It changes nothing in a copy taken before it: that copy's values, CA key, password hashes and TOTP keys stay compromised. Rotate the values at their source and run `serafd user reset NAME` for each UI user.
-- It does not replace the CA private key. Certificate serials are stored in every copy of the database, so someone who has the leaked CA key and a copy can mint runner certificates that the server accepts, and a rekey alone does not stop that. **`serafd ca replace` is not available yet.** Until it ships, the only complete recovery after a leak of a credential together with a database copy is a new store (`init` on an empty `/data` volume), with the runners enrolled again and the secrets entered again and rotated at their source.
+- It does not replace the CA private key. Certificate serials are stored in every copy of the database, so someone who has the leaked CA key and a copy can mint runner certificates that the server accepts, and a rekey alone does not stop that. **`serafd ca replace` is available now** and closes this gap: after a leak of a credential together with a database copy, run it right after `serafd rekey`. The planned CA rollover without a leak (`ca rotate`, `ca activate`) is not available yet.
 
-### After a leak, once `ca replace` ships
+### After a leak: `serafd rekey`, then `serafd ca replace`
 
-This is the planned procedure from [ADR 0023](adr/0023-ca-rotation-and-replace.md). Do not look for these commands before the release notes say they exist. The order matters, so that the new CA key never exists under the leaked master key:
+This is the procedure from [ADR 0023](adr/0023-ca-rotation-and-replace.md). The order matters, so that the new CA key never exists under the leaked master key.
 
-1. Run `serafd rekey`, then `serafd ca replace`.
-2. Take a new backup and delete the older ones. A backup from before the replace brings back the leaked CA.
-3. Rotate the secrets at their source, and run `serafd user reset NAME` for each UI user.
-4. For each runner, run `serafd token create NAME`. Give the token and the new CA pin (from `serafd ca show`) to the person who runs that runner, over a trusted channel, not through the old server. On the runner, run `seraf enroll --ca-pin NEW_PIN`.
-5. On a machine that cannot enroll again soon, delete the `seraf` config directory. Its jobs then fail, instead of trusting a server that may be fake.
+1. Run `serafd rekey`, then `docker exec -it serafd /serafd ca replace`. The plan lists what is deleted: every CA, every certificate record (so every runner certificate stops working), the unused enrollment tokens, and which identities become pending and must enroll again. Type `yes` to go on. The command needs a terminal and has no `--yes` option, like `rekey`. If the CAs changed since the plan was shown, nothing is changed: run the command again. While sealed it refuses and names `serafd unseal`.
+2. The result prints the **new CA pin**. The runner API restarts at once, and open connections end. Old runner certificates are refused in the TLS handshake.
+3. Take a new backup and delete the older ones. A backup from before the replace brings back the leaked CA.
+4. Rotate the secrets at their source, and run `serafd user reset NAME` for each UI user.
+5. For each runner, run `serafd token create NAME`. Give the token and the new CA pin (also shown by `serafd ca show`) to the person who runs that runner, over a trusted channel, not through the old server. On the runner, run `seraf enroll --ca-pin NEW_PIN`; no unenroll is needed.
+6. On a machine that cannot enroll again soon, delete the `seraf` config directory. Its jobs then fail, instead of trusting a server that may be fake.
+
+`serafd status` and `serafd ca show` list every CA with its state (active, next or retired). Exit codes of `ca replace`: 0 done; 1 refused, declined or no terminal (nothing was changed); 4 the daemon is not running. If the connection breaks after the request was sent, run `serafd ca show`: the replace finished if it shows a single active CA with a number above the old ones.
 
 - Backups taken before a rekey still open with the old credentials. After a leak, delete them.
 

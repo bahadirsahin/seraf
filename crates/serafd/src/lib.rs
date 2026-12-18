@@ -161,6 +161,7 @@ pub fn run(cli: &Cli) -> ExitCode {
         Command::Ca { command } => match command {
             CaCommand::Init(a) => commands::run_client(commands::Kind::CaInit, &a.socket),
             CaCommand::Show(a) => commands::run_client(commands::Kind::CaShow, &a.socket),
+            CaCommand::Replace(a) => commands::run_client(commands::Kind::CaReplace, &a.socket),
         },
         Command::Var { command } => match command {
             VarCommand::Set(a) => var::run_set(a),

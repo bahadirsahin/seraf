@@ -376,6 +376,7 @@ fn clients_report_a_missing_daemon() {
             4,
         ),
         (&["access", "reset", "--yes"], 4),
+        (&["ca", "replace"], 4),
         (&["health"], 1),
     ];
     for &(cmd, code) in commands {
@@ -1090,6 +1091,72 @@ fn the_runner_api_opens_after_unseal_and_the_server_name_reaches_token_create() 
     let (code, stdout, _) = cmd(&["status"]);
     assert_eq!(code, Some(4));
     assert!(stdout.starts_with("sealed"), "{stdout}");
+
+    kill(
+        Pid::from_raw(i32::try_from(daemon.id()).unwrap()),
+        Signal::SIGTERM,
+    )
+    .unwrap();
+    assert_eq!(wait_exit(&mut daemon).code(), Some(0));
+}
+
+/// ADR 0023: `ca replace` is refused while sealed, before it asks anything, and says what to
+/// run; the CA list shows the one CA with its pin.
+#[test]
+fn ca_replace_is_refused_while_sealed_and_before_any_question() {
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let db = dir.path().join("seraf.db");
+    let socket = dir.path().join("c.sock");
+    let (db_s, socket_s) = (db.to_str().unwrap(), socket.to_str().unwrap());
+    initialized_db(&db);
+    let mut daemon = Command::new(BIN)
+        .args([
+            "serve", "--db", db_s, "--socket", socket_s, "--listen", LISTEN,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&socket);
+    let cmd = |args: &[&str]| -> (Option<i32>, String, String) {
+        let mut full = args.to_vec();
+        full.extend(["--socket", socket_s]);
+        // No terminal input: a command that asked anything would fail, not hang.
+        let out = Command::new(BIN)
+            .args(&full)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    let (code, stdout, stderr) = cmd(&["ca", "replace"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("`serafd unseal`"), "{stderr}");
+    assert!(stderr.contains("`serafd ca replace`"), "{stderr}");
+
+    let unseal = call(&socket, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
+    assert_eq!(unseal.status, Status::Ok);
+    let (code, _, stderr) = cmd(&["ca", "init"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stdout, _) = cmd(&["ca", "show"]);
+    assert_eq!(code, Some(0));
+    let pin = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("pin: "))
+        .unwrap()
+        .to_owned();
+    let (_, status, _) = cmd(&["status"]);
+    assert!(status.contains(&format!("ca: {pin}, expires")), "{status}");
+    // One CA: the list adds nothing to the status.
+    assert_eq!(status.lines().filter(|l| l.starts_with("ca: ")).count(), 1);
+    assert!(!stdout.contains("PRIVATE KEY"));
 
     kill(
         Pid::from_raw(i32::try_from(daemon.id()).unwrap()),

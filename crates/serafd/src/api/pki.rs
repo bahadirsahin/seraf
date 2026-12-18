@@ -16,21 +16,35 @@ use seraf_store::{AccessError, CaState, NewCertificate, Store};
 use super::errors::{ApiError, CsrProblem};
 use crate::ca::{self, CaError};
 
-/// The CAs the runner API uses while it is open.
+/// The numbers and states of the stored CAs. A cycle compares it with the store's to learn
+/// that the CAs changed (ADR 0023, "the listener restarts on every CA change").
+pub type CaEpoch = Vec<(u32, CaState)>;
+
+/// The CAs the runner API uses while it is open (ADR 0023, section 1).
+///
+/// Two lists with different jobs: `roots` decides which client certificates the handshake
+/// accepts, `bundle` is what `Enroll` and `Renew` hand to a runner as its new trust.
 pub struct CaSet {
-    /// The active CA: it signs the server certificate (and, later, client certificates).
+    /// The active CA: it signs the server certificate and the client certificates.
     pub issuer: Ca,
     /// The number of the active CA.
     pub issuer_id: u32,
-    /// The certificates clients may present: those of the active and the next CA.
-    pub trust: Vec<CaCertificate>,
+    /// The roots for client certificates: the active CA and a retired one. A CA that is
+    /// only prepared (`next`) has signed nothing and is not a root.
+    pub roots: Vec<CaCertificate>,
+    /// What a runner is told to trust: the active and the next CA. A retired CA is never
+    /// in it.
+    pub bundle: Vec<CaCertificate>,
+    /// The CAs this set was built from.
+    pub epoch: CaEpoch,
 }
 
 impl fmt::Debug for CaSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CaSet")
             .field("issuer_id", &self.issuer_id)
-            .field("trust", &self.trust.len())
+            .field("roots", &self.roots.len())
+            .field("bundle", &self.bundle.len())
             .finish_non_exhaustive()
     }
 }
@@ -46,7 +60,21 @@ pub enum LoadError {
     Store(AccessError),
 }
 
-/// Loads the active and the next CA, checking every certificate against its key.
+/// The numbers and states of the stored CAs, without reading any key.
+///
+/// # Errors
+///
+/// Whatever the store refuses: sealed, or a failed integrity check.
+pub fn epoch(store: &Store) -> Result<CaEpoch, AccessError> {
+    Ok(store
+        .ca_records()?
+        .iter()
+        .map(|r| (r.ca_id, r.state))
+        .collect())
+}
+
+/// Loads the CAs, checking every certificate that has a key against it. The roots of a
+/// retired CA come from its certificate alone: its key no longer exists.
 ///
 /// # Errors
 ///
@@ -54,31 +82,51 @@ pub enum LoadError {
 /// rebuilt, and [`LoadError::Store`] while sealed or after a failed integrity check.
 pub fn load(store: &Store) -> Result<CaSet, LoadError> {
     let cas = store.cas().map_err(LoadError::Store)?;
+    let records = store.ca_records().map_err(LoadError::Store)?;
     let mut issuer = None;
-    let mut trust = Vec::new();
+    let mut roots = Vec::new();
+    let mut bundle = Vec::new();
     for (record, key) in &cas {
-        match record.state {
-            CaState::Active | CaState::Next => {
-                let rebuilt = ca::rebuild(record, key).map_err(|e| match e {
-                    CaError::Access(a) => LoadError::Store(a),
-                    other => {
-                        ca::log_damage(&other);
-                        LoadError::Damaged
-                    }
-                })?;
-                trust.push(rebuilt.certificate().clone());
-                if record.state == CaState::Active {
-                    issuer = Some((record.ca_id, rebuilt));
-                }
+        let rebuilt = ca::rebuild(record, key).map_err(|e| match e {
+            CaError::Access(a) => LoadError::Store(a),
+            other => {
+                ca::log_damage(&other);
+                LoadError::Damaged
             }
-            CaState::Retired => {}
+        })?;
+        bundle.push(rebuilt.certificate().clone());
+        if record.state == CaState::Active {
+            roots.push(rebuilt.certificate().clone());
+            issuer = Some((record.ca_id, rebuilt));
         }
     }
+    for record in records.iter().filter(|r| r.state == CaState::Retired) {
+        let cert = CaCertificate::from_der(&record.cert_der).map_err(|e| {
+            ca::log_damage(&CaError::Damaged(e));
+            LoadError::Damaged
+        })?;
+        roots.push(cert);
+    }
     let (issuer_id, issuer) = issuer.ok_or(LoadError::Missing)?;
+    // The epoch is made of what was loaded: if the store changed in the meantime, the
+    // cycle sees the difference at its next look and ends.
+    let mut epoch: CaEpoch = cas
+        .iter()
+        .map(|(r, _)| (r.ca_id, r.state))
+        .chain(
+            records
+                .iter()
+                .filter(|r| r.state == CaState::Retired)
+                .map(|r| (r.ca_id, r.state)),
+        )
+        .collect();
+    epoch.sort_by_key(|(id, _)| *id);
     Ok(CaSet {
         issuer,
         issuer_id,
-        trust,
+        roots,
+        bundle,
+        epoch,
     })
 }
 
@@ -176,7 +224,11 @@ pub fn issue_client(
 pub fn wire_certificate(ca: &CaSet, issued: &Issued) -> v1::IssuedCertificate {
     v1::IssuedCertificate {
         certificate: issued.certificate.der.as_ref().to_vec(),
-        ca_certificates: ca.trust.iter().map(|c| c.der().as_ref().to_vec()).collect(),
+        ca_certificates: ca
+            .bundle
+            .iter()
+            .map(|c| c.der().as_ref().to_vec())
+            .collect(),
         not_after: issued.record.not_after,
     }
 }

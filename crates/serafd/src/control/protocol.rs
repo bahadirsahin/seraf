@@ -1,4 +1,4 @@
-//! The control socket framing (version 6).
+//! The control socket framing (version 7).
 //!
 //! Request: `"SRFC"`, version, opcode, payload length (u32 big-endian), payload.
 //! The payload limit is per opcode and checked before anything is allocated.
@@ -39,7 +39,14 @@
 //!   2 admin; 1 was the editor and is refused as malformed, never reused (ADR 0025). The answers of `USER_ADD` and `USER_RESET` carry the temporary
 //!   password in the body, and `USER_LIST` the accounts; see [`crate::control::users`].
 //!
-//! Version 5 and older are no longer accepted: client and daemon are always the same binary.
+//! - Opcodes 36 and 37 (ADR 0023): `CA_PLAN` (one byte, the action: 3 replace; 1 rotate and 2
+//!   activate are reserved for the rollover; the answer's body is a
+//!   [`crate::control::cas::CaPlanRecord`]) and `CA_REPLACE` (a count `n` as u8, 1 to 16, then
+//!   `n` CA numbers as u32 big-endian, the ones the plan showed; the answer's body is a
+//!   [`crate::control::cas::CaReplaceRecord`]). The next opcodes, 38 and 39, are for
+//!   `CA_ROTATE` and `CA_ACTIVATE`.
+//!
+//! Version 6 and older are no longer accepted: client and daemon are always the same binary.
 //! The answers of opcodes 12, 16, 18, 20 and the status request carry structured
 //! bodies, defined in [`crate::control::records`]. A body is held in zeroizing memory,
 //! because the answer to `TOKEN_CREATE` carries the token.
@@ -59,7 +66,7 @@ use seraf_store::{Pattern, Rule, SealState, SecuredChoice};
 use zeroize::Zeroizing;
 
 const MAGIC: [u8; 4] = *b"SRFC";
-const VERSION: u8 = 6;
+const VERSION: u8 = 7;
 /// Longest payload on the wire (the store enforces its own, lower limits).
 pub const MAX_PAYLOAD: usize = 4096;
 /// Longest single field of a payload.
@@ -102,6 +109,8 @@ const OP_USER_REMOVE: u8 = 31;
 const OP_REKEY_PLAN: u8 = 33;
 const OP_REKEY: u8 = 34;
 const OP_BACKUP: u8 = 35;
+const OP_CA_PLAN: u8 = 36;
+const OP_CA_REPLACE: u8 = 37;
 
 const REQUEST_HEADER: usize = 10;
 const RESPONSE_HEADER: usize = 20;
@@ -289,6 +298,16 @@ pub enum Request {
         /// Write a staging file for the client to stream.
         staging: bool,
     },
+    /// What a CA change would do, without any secret (ADR 0023). The answer's body is a
+    /// [`CaPlanRecord`](crate::control::cas::CaPlanRecord).
+    CaPlan(CaAction),
+    /// Replace every CA after a leak (ADR 0023, section 2). `planned_ids` are the CA numbers
+    /// the plan showed; the daemon refuses if the stored ones differ. The answer's body is a
+    /// [`CaReplaceRecord`](crate::control::cas::CaReplaceRecord).
+    CaReplace {
+        /// The CA numbers the plan showed.
+        planned_ids: Vec<u32>,
+    },
     /// List variables (names and metadata, never values).
     VarList(Selector),
     /// Write a new version of a variable.
@@ -428,6 +447,8 @@ impl fmt::Debug for Request {
             Self::RekeyPlan => "Request::RekeyPlan",
             Self::Rekey { .. } => "Request::Rekey([REDACTED])",
             Self::Backup { .. } => "Request::Backup",
+            Self::CaPlan(_) => "Request::CaPlan",
+            Self::CaReplace { .. } => "Request::CaReplace",
             Self::VarList(_) => "Request::VarList",
             Self::VarSet { .. } => "Request::VarSet([REDACTED])",
             Self::VarDelete { .. } => "Request::VarDelete",
@@ -631,6 +652,8 @@ impl PartialEq for Request {
                     staging: s2,
                 },
             ) => d1 == d2 && s1 == s2,
+            (Self::CaPlan(a), Self::CaPlan(b)) => a == b,
+            (Self::CaReplace { planned_ids: a }, Self::CaReplace { planned_ids: b }) => a == b,
             (Self::VarList(a), Self::VarList(b)) => a == b,
             (
                 Self::VarSet {
@@ -998,6 +1021,7 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
         Request::Backup { dir, staging } => {
             return write_backup_request(w, dir.as_deref(), *staging);
         }
+        Request::CaPlan(_) | Request::CaReplace { .. } => return write_ca_request(w, req),
         Request::VarList(_) | Request::VarSet { .. } | Request::VarDelete { .. } => {
             return write_var_request(w, req);
         }
@@ -1091,6 +1115,83 @@ fn read_backup(r: &mut impl Read, len: usize) -> Result<Request, ProtocolError> 
             }
         }
         _ => Err(ProtocolError::BadFields),
+    }
+}
+
+/// What a `CA_PLAN` asks about. Only the replace exists in this version; the codes 1
+/// (rotate) and 2 (activate) are reserved for the rollover and are refused until then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaAction {
+    /// `ca replace`.
+    Replace,
+}
+
+impl CaAction {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Replace => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            3 => Some(Self::Replace),
+            _ => None,
+        }
+    }
+}
+
+/// The most CA numbers a `CA_REPLACE` carries. A healthy store has at most 3 CAs; a
+/// damaged one may hold more, and replacing it is how it gets fixed.
+pub const MAX_CA_IDS: usize = 16;
+const MIN_CA_REPLACE: usize = 1 + 4;
+const MAX_CA_REPLACE: usize = 1 + 4 * MAX_CA_IDS;
+
+fn write_ca_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolError> {
+    match req {
+        Request::CaPlan(action) => {
+            write_header(w, OP_CA_PLAN, 1)?;
+            w.write_all(&[action.code()])?;
+        }
+        Request::CaReplace { planned_ids } => {
+            if !(1..=MAX_CA_IDS).contains(&planned_ids.len()) {
+                return Err(ProtocolError::BadFields);
+            }
+            let count = u8::try_from(planned_ids.len()).map_err(|_| ProtocolError::BadFields)?;
+            write_header(w, OP_CA_REPLACE, 1 + 4 * planned_ids.len())?;
+            w.write_all(&[count])?;
+            for id in planned_ids {
+                w.write_all(&id.to_be_bytes())?;
+            }
+        }
+        _ => return Err(ProtocolError::BadFields),
+    }
+    w.flush()?;
+    Ok(())
+}
+
+fn read_ca(r: &mut impl Read, op: u8, len: usize) -> Result<Request, ProtocolError> {
+    match op {
+        OP_CA_PLAN => {
+            let payload = read_payload(r, len, 1..=1)?;
+            let action = payload
+                .first()
+                .and_then(|c| CaAction::from_code(*c))
+                .ok_or(ProtocolError::BadFields)?;
+            Ok(Request::CaPlan(action))
+        }
+        OP_CA_REPLACE => {
+            let payload = read_payload(r, len, MIN_CA_REPLACE..=MAX_CA_REPLACE)?;
+            let (count, ids) = payload.split_first().ok_or(ProtocolError::BadFields)?;
+            let count = usize::from(*count);
+            if count == 0 || ids.len() != count * 4 {
+                return Err(ProtocolError::BadFields);
+            }
+            let (chunks, _) = ids.as_chunks::<4>();
+            let planned_ids = chunks.iter().map(|c| u32::from_be_bytes(*c)).collect();
+            Ok(Request::CaReplace { planned_ids })
+        }
+        other => Err(ProtocolError::BadOpcode(other)),
     }
 }
 
@@ -1769,6 +1870,7 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
             })
         }
         OP_BACKUP => read_backup(r, len),
+        OP_CA_PLAN | OP_CA_REPLACE => read_ca(r, op, len),
         OP_VAR_LIST => read_var_list(r, len),
         OP_VAR_SET => read_var_set(r, len),
         OP_VAR_DELETE => read_var_delete(r, len),
@@ -2017,6 +2119,13 @@ mod tests {
                 new_recovery_key: secret(b"key stand-in"),
             },
             Request::RekeyPlan,
+            Request::CaPlan(CaAction::Replace),
+            Request::CaReplace {
+                planned_ids: vec![1],
+            },
+            Request::CaReplace {
+                planned_ids: vec![1, 2, 3],
+            },
             Request::Rekey {
                 passphrase: secret(b"pass stand-in"),
                 new_passphrase: secret(b"new pass stand-in"),
@@ -2089,7 +2198,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x06\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
+        assert_eq!(wire, b"SRFC\x07\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
     }
 
     #[test]
@@ -2166,8 +2275,8 @@ mod tests {
             read(&frame(2, 1, 0, b"")),
             Err(ProtocolError::BadVersion(2))
         ));
-        // Versions 3 to 5 are no longer spoken, nor is one that does not exist yet.
-        for old in [3, 4, 5, 7] {
+        // Versions 3 to 6 are no longer spoken, nor is one that does not exist yet.
+        for old in [3, 4, 5, 6, 8] {
             assert!(matches!(
                 read(&frame(old, 1, 0, b"")),
                 Err(ProtocolError::BadVersion(v)) if v == old
@@ -2254,7 +2363,7 @@ mod tests {
     #[test]
     fn rejects_truncated_frames() {
         assert!(matches!(read(b""), Err(ProtocolError::Truncated)));
-        assert!(matches!(read(b"SRFC\x06"), Err(ProtocolError::Truncated)));
+        assert!(matches!(read(b"SRFC\x07"), Err(ProtocolError::Truncated)));
         assert!(matches!(
             read(&frame(VERSION, 3, 10, b"short")),
             Err(ProtocolError::Truncated)
@@ -2266,7 +2375,7 @@ mod tests {
     #[test]
     fn rejects_malformed_responses() {
         let build = |status: u8, state: u8, rec: u8, id: [u8; 4], len: u32, msg: &[u8]| {
-            let mut f = b"SRFC\x06".to_vec();
+            let mut f = b"SRFC\x07".to_vec();
             f.extend_from_slice(&[status, state, rec]);
             f.extend_from_slice(&id);
             f.extend_from_slice(&len.to_be_bytes());
@@ -2341,14 +2450,14 @@ mod tests {
         assert!(sink.is_empty());
 
         // A header that claims too much is refused before anything is allocated or read.
-        let mut f = b"SRFC\x06\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
+        let mut f = b"SRFC\x07\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
         f.extend_from_slice(&u32::try_from(MAX_BODY + 1).unwrap().to_be_bytes());
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::BadLength(n)) if n == MAX_BODY + 1
         ));
         // A body shorter than it claims is a truncated frame.
-        let f = b"SRFC\x06\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
+        let f = b"SRFC\x07\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::Truncated)
@@ -2369,7 +2478,7 @@ mod tests {
     fn the_rekey_requests_have_their_own_opcodes_and_layout() {
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::RekeyPlan).unwrap();
-        assert_eq!(wire, b"SRFC\x06\x21\x00\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x07\x21\x00\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -2382,7 +2491,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             wire,
-            b"SRFC\x06\x22\x00\x00\x00\x0b\x00\x02ab\x00\x01c\x00\x02de"
+            b"SRFC\x07\x22\x00\x00\x00\x0b\x00\x02ab\x00\x01c\x00\x02de"
         );
         // 32 is reserved for another request: it is not a rekey and not served here.
         assert!(matches!(
@@ -2433,7 +2542,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x06\x23\x00\x00\x00\x01\x01");
+        assert_eq!(wire, b"SRFC\x07\x23\x00\x00\x00\x01\x01");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -2443,7 +2552,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x06\x23\x00\x00\x00\x08\x00/backup");
+        assert_eq!(wire, b"SRFC\x07\x23\x00\x00\x00\x08\x00/backup");
         let longest = PathBuf::from(format!("/{}", "d".repeat(MAX_FIELD - 1)));
         let req = Request::Backup {
             dir: Some(longest),
@@ -2520,6 +2629,106 @@ mod tests {
     }
 
     #[test]
+    fn the_ca_requests_have_their_own_opcodes_and_layout() {
+        // Opcodes 36 and 37 (ADR 0023); 32 stays reserved and 38 is not served yet.
+        let mut wire = Vec::new();
+        write_request(&mut wire, &Request::CaPlan(CaAction::Replace)).unwrap();
+        assert_eq!(wire, b"SRFC\x07\x24\x00\x00\x00\x01\x03");
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &Request::CaReplace {
+                planned_ids: vec![1, 258],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            wire,
+            b"SRFC\x07\x25\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x01\x02"
+        );
+        for op in [32, 38] {
+            assert!(matches!(
+                read(&frame(VERSION, op, 0, b"")),
+                Err(ProtocolError::BadOpcode(o)) if o == op
+            ));
+        }
+        // A version 6 client (the control protocol before the CA commands) is refused with
+        // the version, so its command prints the "use the same version" advice.
+        assert!(matches!(
+            read(&frame(6, OP_CA_PLAN, 1, b"\x03")),
+            Err(ProtocolError::BadVersion(6))
+        ));
+        assert!(matches!(
+            read(&frame(6, OP_CA_REPLACE, 5, b"\x01\0\0\0\x01")),
+            Err(ProtocolError::BadVersion(6))
+        ));
+    }
+
+    #[test]
+    fn malformed_ca_requests_are_refused() {
+        // CA_PLAN: the rollover actions are reserved, and so is every other byte; no
+        // payload and a long payload are length errors.
+        for payload in [&b"\x00"[..], b"\x01", b"\x02", b"\x04", b"\xff"] {
+            assert!(matches!(
+                read(&frame(VERSION, OP_CA_PLAN, 1, payload)),
+                Err(ProtocolError::BadFields)
+            ));
+        }
+        for (len, payload) in [(0_u32, &b""[..]), (2, b"\x03\x03")] {
+            assert!(matches!(
+                read(&frame(VERSION, OP_CA_PLAN, len, payload)),
+                Err(ProtocolError::BadLength(_))
+            ));
+        }
+        // CA_REPLACE: a count of zero, a count that does not match the bytes, trailing
+        // bytes, a short id, and too many ids.
+        let mut seventeen = vec![17_u8];
+        seventeen.extend_from_slice(&[0, 0, 0, 1].repeat(17));
+        for payload in [
+            &b"\x00\0\0\0\x01"[..],
+            b"\x02\0\0\0\x01",
+            b"\x01\0\0\0\x01\0",
+            b"\x01\0\0\x01",
+            &seventeen,
+        ] {
+            let len = u32::try_from(payload.len()).unwrap();
+            assert!(
+                read(&frame(VERSION, OP_CA_REPLACE, len, payload)).is_err(),
+                "{payload:?}"
+            );
+        }
+        for len in [0_u32, 4, u32::try_from(MAX_CA_REPLACE + 1).unwrap()] {
+            assert!(matches!(
+                read(&frame(VERSION, OP_CA_REPLACE, len, b"")),
+                Err(ProtocolError::BadLength(_))
+            ));
+        }
+        // The writer refuses what the reader would.
+        for ids in [vec![], (1..=17).collect::<Vec<u32>>()] {
+            let mut wire = Vec::new();
+            assert!(matches!(
+                write_request(&mut wire, &Request::CaReplace { planned_ids: ids }),
+                Err(ProtocolError::BadFields)
+            ));
+            assert!(wire.is_empty());
+        }
+        // 16 ids are the most.
+        let max: Vec<u32> = (1..=16).collect();
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &Request::CaReplace {
+                planned_ids: max.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read(&wire).unwrap(),
+            Request::CaReplace { planned_ids: max }
+        );
+    }
+
+    #[test]
     fn request_debug_is_redacted() {
         for req in all_requests() {
             let text = format!("{req:?}");
@@ -2533,6 +2742,8 @@ mod tests {
                     | Request::CaInit
                     | Request::CaShow
                     | Request::RekeyPlan
+                    | Request::CaPlan(_)
+                    | Request::CaReplace { .. }
                     | Request::Backup { .. }
                     | Request::VarList(_)
                     | Request::VarDelete { .. }
@@ -2666,7 +2877,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut want = b"SRFC\x06\x09".to_vec();
+        let mut want = b"SRFC\x07\x09".to_vec();
         // kind 3, repo "app", env "prod", name "KEY", flags secured|create, value.
         let payload = b"\x03\x03app\x04prod\x03KEY\x05abc";
         want.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
@@ -2675,7 +2886,7 @@ mod tests {
 
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::VarList(Selector::All)).unwrap();
-        assert_eq!(wire, b"SRFC\x06\x08\x00\x00\x00\x03\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x07\x08\x00\x00\x00\x03\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -2685,7 +2896,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x06\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
+        assert_eq!(wire, b"SRFC\x07\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
     }
 
     #[test]
@@ -3257,11 +3468,11 @@ mod tests {
                 name: identity("ci"),
                 kind: IdentityKind::Personal
             }),
-            b"SRFC\x06\x0b\x00\x00\x00\x04\x02ci\x02"
+            b"SRFC\x07\x0b\x00\x00\x00\x04\x02ci\x02"
         );
         assert_eq!(
             wire(&Request::IdentityList),
-            b"SRFC\x06\x0c\x00\x00\x00\x00"
+            b"SRFC\x07\x0c\x00\x00\x00\x00"
         );
         // The rule: kind 3, flags any env | allow protected, repository "web", no environment.
         assert_eq!(
@@ -3273,18 +3484,18 @@ mod tests {
                     allow_protected: true,
                 }
             }),
-            b"SRFC\x06\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
+            b"SRFC\x07\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
         );
         assert_eq!(
             wire(&Request::RuleList(None)),
-            b"SRFC\x06\x10\x00\x00\x00\x01\x00"
+            b"SRFC\x07\x10\x00\x00\x00\x01\x00"
         );
         assert_eq!(
             wire(&Request::TokenCreate {
                 identity: identity("ci"),
                 ttl_secs: 900
             }),
-            b"SRFC\x06\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
+            b"SRFC\x07\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
         );
         assert_eq!(
             wire(&Request::EnvProtect {
@@ -3292,18 +3503,18 @@ mod tests {
                 repository: slug("w"),
                 environment: env("p")
             }),
-            b"SRFC\x06\x13\x00\x00\x00\x05\x01\x01w\x01p"
+            b"SRFC\x07\x13\x00\x00\x00\x05\x01\x01w\x01p"
         );
         assert_eq!(
             wire(&Request::AccessAccept {
                 generation: 3,
                 fingerprint: "ab".into()
             }),
-            b"SRFC\x06\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
+            b"SRFC\x07\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
         );
         assert_eq!(
             wire(&Request::AccessReset { generation: 5 }),
-            b"SRFC\x06\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
+            b"SRFC\x07\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
         );
     }
 

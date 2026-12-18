@@ -691,10 +691,17 @@ pub(crate) fn status_with(store: &Store, api: Option<&ListenerStatus>) -> Respon
     let access = access_wire(store, &store.access_status());
     let ca = ca_wire(store);
     let listener = listener(store, api, access, &ca);
+    // The list of CAs is read from the stored certificates; no key is decrypted.
+    let cas = if store.state() == SealState::Unsealed {
+        ca::list(store).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let info = StatusInfo {
         access,
         ca,
         listener,
+        cas,
     };
     ok(store, "ok").with_body(info.encode())
 }

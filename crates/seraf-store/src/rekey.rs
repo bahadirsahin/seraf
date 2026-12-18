@@ -103,7 +103,7 @@ impl fmt::Display for RekeyBlocker {
                 available / MIB
             ),
             Self::CaSet => f.write_str(
-                "the stored CAs break a rule of the CA set (a retired CA holds no key, an active or next CA holds one), so nothing was changed: run `serafd ca show` to see the CAs, then restore the database from a backup and run `serafd rekey` again",
+                "the stored CAs break a rule of the CA set (a retired CA holds no key, an active or next CA holds one), so nothing was changed: run `serafd ca show` to see the CAs, then either run `serafd ca replace` (it makes a new CA, and every runner must enroll again) or restore the database from a backup, and run `serafd rekey` again; after a leak, run `serafd ca replace` once more after that rekey, so the CA key is not left sealed under the leaked master key",
             ),
             Self::RecoveryKeyReused => f.write_str(
                 "the new recovery key is the current one: generate a new recovery key, then run `serafd rekey` again",
