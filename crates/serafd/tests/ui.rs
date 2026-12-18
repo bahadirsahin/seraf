@@ -1281,3 +1281,284 @@ fn the_settings_adapter_displays_the_origin_and_hides_the_rest() {
         assert!(!shown_now.contains("sekret") && !shown_now.contains("pw"));
     }
 }
+
+// ---- the edit form, over the socket and the real store ----
+
+/// A signed-in admin's browser on the UI socket.
+struct Browser {
+    socket: PathBuf,
+    cookie: String,
+}
+
+impl Browser {
+    /// The whole first sign-in of a new admin, then requests over `socket`.
+    fn sign_in(auth: &seraf_auth::Authenticator, now: i64, socket: &Path) -> Self {
+        let ctx = RequestContext {
+            peer_uid: Some(nix::unistd::geteuid().as_raw()),
+            ..ctx()
+        };
+        let name = Username::parse("alice").unwrap();
+        let (_, temp) = auth.add_user(&name, Role::Admin, TEMP_DEFAULT).unwrap();
+        let authed = |token: &str| {
+            auth.authenticate(&ctx, &[token], Freshness::Refresh)
+                .unwrap()
+        };
+        let form = LoginForm {
+            username: "alice".to_owned(),
+            password: Zeroizing::new(temp.to_string()),
+            code: String::new(),
+        };
+        let issued = auth.login(&ctx, &form).unwrap();
+        let password = "correct horse battery staple";
+        let issued = auth
+            .setup_password(&ctx, &authed(issued.token.as_str()), password, password)
+            .unwrap();
+        let a = authed(issued.token.as_str());
+        let code = seraf_auth::totp::current_code(a.session.pending_totp.as_deref().unwrap(), now);
+        let (issued, _) = auth.confirm_totp(&ctx, &a, &code).unwrap();
+        let issued = auth
+            .confirm_codes_saved(&ctx, &authed(issued.token.as_str()))
+            .unwrap();
+        Self {
+            socket: socket.to_owned(),
+            cookie: issued.token.as_str().to_owned(),
+        }
+    }
+
+    fn send(&self, request: &str, headers: &str, body: &str) -> String {
+        let mut s = UnixStream::connect(&self.socket).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let req = format!(
+            "{request} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Cookie: seraf_session={}\r\n{headers}\r\n{body}",
+            self.cookie
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn get(&self, path: &str) -> String {
+        let r = self.send(&format!("GET {path}"), "", "");
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+        r
+    }
+
+    /// Opens the edit form of the global variable `key`: what saving it as shown would send.
+    fn edit_form(&self, key: &str) -> EditForm {
+        let page = self.get(&format!("/variables/edit?scope=global&name={key}"));
+        let marker = "\"X-CSRF-Token\":\"";
+        let csrf = &page[page.find(marker).unwrap() + marker.len()..];
+        let csrf = csrf[..csrf.find('"').unwrap()].to_owned();
+        let attr = |tag: &str, name: &str| {
+            let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+            let raw = &tag[at..at + tag[at..].find('"')?];
+            // As a browser does: entities decoded, and no line breaks in an `<input>`.
+            Some(raw.replace("&#38;", "&").replace(['\r', '\n'], ""))
+        };
+        let form = &page[page.find("action=\"/variables/set\"").unwrap()..];
+        let form = &form[..form.find("</form>").unwrap()];
+        let mut fields = vec![("scope".to_owned(), "global".to_owned())];
+        for tag in form.split("<input").skip(1) {
+            let tag = &tag[..tag.find('>').unwrap()];
+            let kind = attr(tag, "type").unwrap();
+            let sent = !matches!(kind.as_str(), "checkbox" | "radio") || tag.contains(" checked");
+            if sent && !tag.contains(" disabled") {
+                fields.push((attr(tag, "name").unwrap(), attr(tag, "value").unwrap()));
+            }
+        }
+        EditForm { csrf, fields }
+    }
+
+    /// Saves the form and requires the "saved" redirect.
+    fn save(&self, form: &EditForm) {
+        let body = form
+            .fields
+            .iter()
+            .map(|(k, v)| {
+                v.bytes().fold(format!("{k}="), |mut out, b| {
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+                    out
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        let headers = format!(
+            "Origin: http://localhost\r\nHX-Request: true\r\nX-CSRF-Token: {}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
+            form.csrf,
+            body.len()
+        );
+        let r = self.send("POST /variables/set", &headers, &body);
+        assert!(r.contains("done=saved"), "{r}");
+    }
+}
+
+struct EditForm {
+    csrf: String,
+    fields: Vec<(String, String)>,
+}
+
+impl EditForm {
+    /// Types into a field, or picks another radio button.
+    fn put(mut self, name: &str, value: &str) -> Self {
+        self.fields.retain(|(k, _)| k != name);
+        self.fields.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Unticks a box.
+    fn untick(mut self, name: &str) -> Self {
+        self.fields.retain(|(k, _)| k != name);
+        self
+    }
+}
+
+/// A save that leaves the value alone is a change of the lifetime only: no new version, no
+/// `variable.set` row, no "Value changed" in the History (docs/operations.md, section 11).
+/// The form of a plain variable carries its value, so "left alone" is also "sent as shown".
+#[test]
+#[allow(clippy::too_many_lines)]
+fn saving_the_edit_form_adds_a_version_only_for_a_new_value_or_flag() {
+    use seraf_core::{SecretValue, VariableName};
+    use seraf_store::{SecuredChoice, Target, TargetName};
+
+    let dir = short_dir();
+    let store = unsealed_store();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let now = i64::try_from(now.as_secs()).unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let cfg = weak_config(&clock, &[]);
+    let accounts = ui::build_accounts(&store, &cfg).unwrap();
+    let sock = dir.path().join("e.sock");
+    let listener = socket::bind(&sock).unwrap();
+    let browser = Browser::sign_in(&accounts.auth, now, &sock);
+    let handle = ui::start(listener, accounts.state, cfg.limits).unwrap();
+
+    let version = |key: &str| {
+        let key = VariableName::new(key).unwrap();
+        let v = store.get_variable(&Target::Global, &key, None).unwrap();
+        let v = v.unwrap();
+        (v.version, v.secured, v.value.expose_secret().to_owned())
+    };
+    // The actions recorded by one save, oldest first; each carries who and from where.
+    let saved = |form: &EditForm| {
+        let count = || store.audit_events(1000).unwrap().len();
+        let before = count();
+        browser.save(form);
+        let new = count() - before;
+        let mut rows = store.audit_events(1000).unwrap();
+        rows.sort_by_key(|e| std::cmp::Reverse(e.id));
+        rows.truncate(new);
+        rows.reverse();
+        // A new expiry also records the reminders already past, as the system.
+        rows.retain(|e| (e.actor.as_str(), e.action.as_str()) != ("system", "variable.reminder"));
+        for e in &rows {
+            assert_eq!(e.actor, "user:alice", "{e:?}");
+            assert!(e.detail.contains(" uid=") && e.detail.contains(" session="));
+        }
+        rows.into_iter().map(|e| e.action).collect::<Vec<_>>()
+    };
+    let changes = |key: &str| {
+        browser
+            .get(&format!("/variables/view?scope=global&name={key}"))
+            .matches("Value changed")
+            .count()
+    };
+
+    for (key, secured) in [("PLAIN", false), ("SEALED", true)] {
+        store
+            .put_variable_as(
+                &Actor::Container,
+                &TargetName::Global,
+                &VariableName::new(key).unwrap(),
+                Some(&SecretValue::new("first & only".to_owned()).unwrap()),
+                if secured {
+                    SecuredChoice::Secured
+                } else {
+                    SecuredChoice::Plain
+                },
+            )
+            .unwrap();
+        let first = (1, secured, "first & only".to_owned());
+
+        // Nothing changed: nothing written.
+        assert!(saved(&browser.edit_form(key)).is_empty(), "{key}");
+        // The expiry only, the reminders only, the switch only (off and on).
+        let form = browser.edit_form(key).put("expiry", "30");
+        assert_eq!(saved(&form), ["variable.expiry"], "{key}");
+        let form = browser.edit_form(key).put("remind_14", "on");
+        assert_eq!(saved(&form), ["variable.expiry"], "{key}");
+        let form = browser.edit_form(key).untick("enabled");
+        assert_eq!(saved(&form), ["variable.disable"], "{key}");
+        let form = browser.edit_form(key).put("enabled", "on");
+        assert_eq!(saved(&form), ["variable.enable"], "{key}");
+        // The value field emptied by hand means the same as left alone.
+        let form = browser.edit_form(key).put("value", "").put("expiry", "90");
+        assert_eq!(saved(&form), ["variable.expiry"], "{key}");
+        assert_eq!(version(key), first);
+        assert_eq!(changes(key), 1, "{key}: the first value only");
+
+        // A form that went stale does not undo what changed since it was loaded.
+        let stale = browser.edit_form(key).put("remind_3", "on");
+        assert_eq!(
+            saved(&browser.edit_form(key).untick("enabled")),
+            ["variable.disable"]
+        );
+        assert_eq!(saved(&stale), ["variable.expiry"], "{key}");
+        let lifecycle = store
+            .variable_lifecycle(&TargetName::Global, &VariableName::new(key).unwrap())
+            .unwrap();
+        assert!(!lifecycle.enabled, "{key}: still disabled");
+        assert_eq!(version(key), first);
+
+        // A new value is a new version, alone and with an expiry.
+        let form = browser.edit_form(key).put("value", "second");
+        assert_eq!(saved(&form), ["variable.set"], "{key}");
+        let form = browser
+            .edit_form(key)
+            .put("value", "third")
+            .put("expiry", "365");
+        let mut actions = saved(&form);
+        actions.sort();
+        assert_eq!(actions, ["variable.expiry", "variable.set"], "{key}");
+        assert_eq!(version(key), (3, secured, "third".to_owned()));
+        assert_eq!(changes(key), 3, "{key}");
+    }
+
+    // Plain to secured is a new version too, with the value as shown or the field empty.
+    let form = browser.edit_form("PLAIN").put("secured", "on");
+    assert_eq!(saved(&form), ["variable.set"]);
+    assert_eq!(version("PLAIN"), (4, true, "third".to_owned()));
+    store
+        .put_variable_as(
+            &Actor::Container,
+            &TargetName::Global,
+            &VariableName::new("OTHER").unwrap(),
+            Some(&SecretValue::new("kept\nas is\n".to_owned()).unwrap()),
+            SecuredChoice::Plain,
+        )
+        .unwrap();
+    // A value with line breaks, which the field cannot show, is left as it is.
+    let form = browser.edit_form("OTHER").put("expiry", "30");
+    assert_eq!(saved(&form), ["variable.expiry"]);
+    assert_eq!(version("OTHER"), (1, false, "kept\nas is\n".to_owned()));
+    let form = browser
+        .edit_form("OTHER")
+        .put("value", "")
+        .put("secured", "on");
+    assert_eq!(saved(&form), ["variable.set"]);
+    assert_eq!(version("OTHER"), (2, true, "kept\nas is\n".to_owned()));
+    // Any value typed for a secured variable is a new version, also the one it has already:
+    // otherwise a missing version would confirm a guess of the secret.
+    for (key, value, next) in [("SEALED", "third", 4), ("PLAIN", "third", 5)] {
+        let form = browser.edit_form(key);
+        assert!(!form.fields.iter().any(|(_, v)| v == value), "{key}");
+        assert_eq!(saved(&form.put("value", value)), ["variable.set"], "{key}");
+        assert_eq!(version(key), (next, true, value.to_owned()));
+    }
+    assert!(handle.stop(ui::STOP_WAIT));
+}

@@ -1986,6 +1986,20 @@ fn lifecycle_edit(
     })
 }
 
+/// Whether `sent` is the stored plain value as the edit form shows it. The field is a one-line
+/// input, so a browser drops the line breaks of a stored value. Never true for a secured
+/// variable: its value is not shown.
+fn is_as_shown(sent: &SecretValue, stored: &VariableRow) -> bool {
+    stored.plain_value.as_ref().is_some_and(|v| {
+        let kept = |c: &char| !matches!(c, '\r' | '\n');
+        sent.expose_secret() == v.expose_secret()
+            || sent
+                .expose_secret()
+                .chars()
+                .eq(v.expose_secret().chars().filter(kept))
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 async fn variable_set(
     State(st): State<AppState>,
@@ -2050,30 +2064,43 @@ async fn variable_set(
     } else {
         SecuredChoice::Plain
     };
+    let vars = st.vars.clone();
+    let (t2, n2) = (target.clone(), name.clone());
+    let stored = blocking(move || vars.list(&t2))
+        .await?
+        .map_err(|e| store_error(e, &cx))?
+        .into_iter()
+        .find(|r| r.name == n2);
     let edit = if f.lifecycle == "1" {
-        let vars = st.vars.clone();
-        let (t2, n2) = (target.clone(), name.clone());
-        let stored = blocking(move || vars.list(&t2))
-            .await?
-            .map_err(|e| store_error(e, &cx))?
-            .into_iter()
-            .find(|r| r.name == n2)
-            .map(|r| r.lifecycle);
-        match lifecycle_edit(&f, stored.as_ref()) {
+        match lifecycle_edit(&f, stored.as_ref().map(|r| &r.lifecycle)) {
             Ok(e) => e,
             Err((field, m)) => return again(field, &m).await,
         }
     } else {
         LifecycleEdit::default()
     };
+    // A plain variable's form carries its value: sent back as shown, it is not a new one.
+    let value = value.filter(|v| !stored.as_ref().is_some_and(|r| is_as_shown(v, r)));
+    // Without a new value or flag only the lifetime can change, and that adds no version.
+    let lifetime_only = value.is_none() && stored.is_some_and(|r| r.secured == secured);
     let actor = ui_actor(&a, &info);
     let vars = st.vars.clone();
     let t2 = target.clone();
     let saved = name.as_str().to_owned();
     let n2 = name.clone();
-    let r = blocking(move || vars.set(&actor, &t2, &n2, value.as_ref(), choice, &edit)).await?;
+    let r = blocking(move || {
+        if !lifetime_only {
+            vars.set(&actor, &t2, &n2, value.as_ref(), choice, &edit)
+                .map(|_| ())
+        } else if edit.is_empty() {
+            Ok(())
+        } else {
+            vars.set_lifecycle(&actor, &t2, &n2, &edit).map(|_| ())
+        }
+    })
+    .await?;
     match r {
-        Ok(_) => Ok(redirect(
+        Ok(()) => Ok(redirect(
             true,
             &format!("/variables?{}&done=saved&name={saved}", target_qs(&target)),
         )),
