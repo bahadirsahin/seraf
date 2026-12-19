@@ -495,6 +495,17 @@ pub struct Blocked {
     pub public_http: bool,
 }
 
+/// `a` or `an` for the kind text, by sound: `an unspecified`, but `a unique local`, `a private`
+/// and `a 6to4` (said "six").
+fn article(kind: &str) -> &'static str {
+    let vowel = kind.starts_with(['a', 'e', 'i', 'o', 'u']);
+    if vowel && !kind.starts_with("uni") {
+        "an"
+    } else {
+        "a"
+    }
+}
+
 impl Blocked {
     /// The refusal for a log, a test answer or the history: what was refused and what to do.
     /// `host` is the URL's host as written.
@@ -502,10 +513,11 @@ impl Blocked {
     pub fn message(&self, host: &str) -> String {
         let literal = host == self.addr.to_string() || host == format!("[{}]", self.addr);
         let kind = self.kind;
+        let a = article(kind);
         let what = if literal {
-            format!("{} is a {kind}", self.addr)
+            format!("{} is {a} {kind}", self.addr)
         } else {
-            format!("{host} resolves to {}, a {kind}", self.addr)
+            format!("{host} resolves to {}, {a} {kind}", self.addr)
         };
         if self.public_http {
             format!(
@@ -908,5 +920,78 @@ mod tests {
             b.message("[fd12::1]")
                 .contains("fd12::1 is a unique local address")
         );
+    }
+
+    #[test]
+    fn every_kind_gets_the_article_that_fits_its_sound() {
+        let expected = [
+            ("unspecified (this network)", "an"),
+            ("unspecified", "an"),
+            ("loopback", "a"),
+            ("link-local", "a"),
+            ("reserved (IETF protocol assignments)", "a"),
+            ("reserved (IPv4-compatible)", "a"),
+            ("reserved (6to4 relay)", "a"),
+            ("reserved", "a"),
+            ("documentation", "a"),
+            ("benchmarking", "a"),
+            ("multicast", "a"),
+            ("cloud metadata", "a"),
+            ("discard-only", "a"),
+            ("site-local (deprecated)", "a"),
+            ("6to4", "a"),
+            ("private", "a"),
+            ("shared (carrier-grade NAT)", "a"),
+            ("local NAT64", "a"),
+            ("unique local", "a"),
+            ("public", "a"),
+        ];
+        // Every kind the classifier can name is in the table.
+        let named = NEVER
+            .iter()
+            .map(|n| n.2)
+            .chain(INTERNAL.iter().map(|n| n.2))
+            .chain(
+                [
+                    "::",
+                    "::1",
+                    "::2",
+                    "fe80::1",
+                    "fec0::1",
+                    "ff02::1",
+                    "2001:db8::1",
+                    "100::1",
+                    "2001::1",
+                    "2002::1",
+                    "64:ff9b:1::1",
+                    "fd12::1",
+                ]
+                .iter()
+                .filter_map(|a| match classify(ip(a)) {
+                    Class::Internal(k) | Class::Never(k) => Some(k),
+                    Class::Public => None,
+                }),
+            );
+        for kind in named {
+            assert!(expected.iter().any(|(k, _)| *k == kind), "{kind}");
+        }
+        for (kind, a) in expected {
+            let b = Blocked {
+                addr: ip("10.0.4.7"),
+                kind,
+                never: false,
+                public_http: false,
+            };
+            assert!(
+                b.message("10.0.4.7")
+                    .starts_with(&format!("Webhook not sent: 10.0.4.7 is {a} {kind} address")),
+                "{kind}"
+            );
+            assert!(
+                b.message("hooks.example.com")
+                    .contains(&format!("resolves to 10.0.4.7, {a} {kind} address")),
+                "{kind}"
+            );
+        }
     }
 }

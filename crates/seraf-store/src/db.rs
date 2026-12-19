@@ -220,6 +220,14 @@ fn migrate_unchecked(conn: &mut Connection, migrations: &[&str]) -> Result<(), S
         return Err(StoreError::MigrationBrokeForeignKeys { from: version, to });
     }
     tx.commit()?;
+    // An existing database was upgraded (a new one starts at version 0, a current one has
+    // nothing to apply): an older build cannot open it now.
+    if version > 0 && applied < migrations.len() {
+        tracing::info!(
+            "database upgraded from schema version {version} to {}: an older serafd cannot open it any more, so keep the backup from before the upgrade until you are sure you will not go back",
+            migrations.len()
+        );
+    }
     Ok(())
 }
 
@@ -527,5 +535,76 @@ mod tests {
     fn foreign_keys_are_on_after_a_normal_open() {
         let conn = open_in_memory().unwrap();
         assert!(foreign_keys_on(&conn));
+    }
+
+    /// A writer that keeps what the log lines say.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// Runs `f` and returns the log text it wrote.
+    fn logged(f: impl FnOnce()) -> String {
+        let out = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(out.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = out.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn an_upgrade_of_an_existing_database_is_logged_once_with_both_versions() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let two = ["CREATE TABLE a (x INTEGER);", "CREATE TABLE b (x INTEGER);"];
+        // A new database: nothing is said.
+        assert_eq!(logged(|| migrate_with(&mut conn, &two[..1]).unwrap()), "");
+        // An existing one that gets a migration: said once, with both versions.
+        let text = logged(|| migrate_with(&mut conn, &two).unwrap());
+        assert_eq!(text.matches("database upgraded").count(), 1, "{text}");
+        assert!(
+            text.contains(
+                "database upgraded from schema version 1 to 2: an older serafd cannot open it any more, so keep the backup from before the upgrade until you are sure you will not go back"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("INFO"), "{text}");
+        // One that is current: nothing.
+        assert_eq!(logged(|| migrate_with(&mut conn, &two).unwrap()), "");
+    }
+
+    #[test]
+    fn a_failed_upgrade_logs_nothing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, &["CREATE TABLE a (x INTEGER);"]).unwrap();
+        let text = logged(|| {
+            assert!(migrate_with(&mut conn, &["CREATE TABLE a (x INTEGER);", "NOT SQL;"]).is_err());
+        });
+        assert_eq!(text, "");
+    }
+
+    #[test]
+    fn opening_a_new_or_current_database_file_says_nothing_about_an_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        assert_eq!(logged(|| drop(open(&path).unwrap())), "");
+        assert_eq!(logged(|| drop(open(&path).unwrap())), "");
     }
 }

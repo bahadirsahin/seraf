@@ -373,7 +373,7 @@ fn the_webhook_commands_end_to_end_and_the_secret_is_shown_once() {
     assert!(text(&out.stderr).contains("wait "), "{}", text(&out.stderr));
     let shown = text(&d.webhook(&["show"]).stdout);
     assert!(shown.contains("webhook.test"), "{shown}");
-    assert!(shown.contains("not sent: blocked-address"), "{shown}");
+    assert!(shown.contains("not sent: blocked_address"), "{shown}");
 
     // `clear` asks, and with `--yes` removes; a second one says there was nothing.
     let out = d.webhook(&["clear"]);

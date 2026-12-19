@@ -725,7 +725,7 @@ fn switch(
     Ok(Response::new(
         Status::Ok,
         state,
-        enable_message(name, &target, enable, &outcome),
+        enable_message(name, &target, enable, &outcome, crate::ca::now_secs()),
     ))
 }
 
@@ -734,13 +734,18 @@ fn enable_message(
     target: &TargetName,
     enable: bool,
     outcome: &LifecycleOutcome,
+    now: i64,
 ) -> String {
     let place = describe_target(target);
     if outcome.before.enabled == enable {
+        // Already enabled, but past its expiry (same boundary as for runners: `now >= at`).
+        if enable && let Some(Withheld::Expired { at }) = outcome.after.withheld(now) {
+            return texts::already_enabled_but_expired(name.as_str(), &place, at);
+        }
         let word = if enable { "enabled" } else { "disabled" };
         return texts::nothing_to_change(name.as_str(), &place, word);
     }
-    match (enable, outcome.withheld) {
+    match (enable, outcome.after.withheld(now)) {
         (true, Some(Withheld::Expired { at })) => texts::enabled_but_expired(name.as_str(), at),
         (true, _) => format!("{name} enabled in {place}: runners get it again"),
         (false, _) => format!(
@@ -1859,7 +1864,7 @@ mod tests {
         );
         assert_eq!(r.status, Status::Ok, "{}", r.message);
         assert!(
-            r.message.contains("(reminders 1 days before)"),
+            r.message.contains("(reminders 1 day before)"),
             "{}",
             r.message
         );
@@ -1936,6 +1941,42 @@ mod tests {
         );
         let listed = decode_list(&call(&store, Request::VarList(Selector::All)).body).unwrap();
         assert_eq!(listed.entries[0].version, 1);
+    }
+
+    #[test]
+    fn enabling_an_already_enabled_variable_notes_an_expiry_that_has_passed() {
+        let at = 1_800_000_000;
+        let lifecycle = Lifecycle {
+            enabled: true,
+            expires_at: Some(at),
+            reminders: seraf_store::Reminders::NONE,
+        };
+        let outcome = LifecycleOutcome {
+            before: lifecycle,
+            after: lifecycle,
+            withheld: None,
+        };
+        let target = TargetName::Environment(slug("web"), env("production"));
+        let name = VariableName::new("KEY").unwrap();
+        let place = "environment web/production";
+        // One second before the expiry: still served, so the plain text.
+        assert_eq!(
+            enable_message(&name, &target, true, &outcome, at - 1),
+            format!("KEY in {place} is already enabled: nothing changed, see `serafd var ls`")
+        );
+        // At the expiry second and after: expired, the same boundary as for runners.
+        for now in [at, at + 1] {
+            assert_eq!(
+                enable_message(&name, &target, true, &outcome, now),
+                format!(
+                    "KEY in {place} is already enabled, but it expired on {} UTC, so runners still get \"not found\": set a new expiry with `serafd var expire`",
+                    format_utc(at)
+                ),
+                "now {now}"
+            );
+        }
+        // Switching off an expired, enabled variable is a change, not a note.
+        assert!(enable_message(&name, &target, false, &outcome, at + 1).contains("disabled in"));
     }
 
     #[test]
