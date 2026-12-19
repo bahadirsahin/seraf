@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 use crate::client::Session;
 use crate::exit::Failure;
 use crate::messages;
+use crate::value::ValueKind;
 
 /// Names that change how the loader, shells and common language runtimes start, or that
 /// name a program that tools run for the user. Exact names. The list cannot be complete.
@@ -157,6 +158,18 @@ impl Selection {
         Ok(())
     }
 
+    /// Whether `--only` named the variables, as opposed to every variable of the context.
+    #[must_use]
+    pub fn names_given(&self) -> bool {
+        !self.only.is_empty()
+    }
+
+    /// The names `--only` gave, sorted, without the prefix.
+    #[must_use]
+    pub fn names(&self) -> &[String] {
+        &self.only
+    }
+
     fn wants(&self, name: &str) -> bool {
         self.only.is_empty() || self.only.iter().any(|n| n == name)
     }
@@ -172,6 +185,10 @@ pub struct Fetched {
     pub value: Zeroizing<String>,
     /// Whether the variable is secured.
     pub secured: bool,
+    /// The format the server reported. For a File, `value` is the stored base64 text.
+    pub format: ValueKind,
+    /// The name as the server knows it, without the prefix.
+    pub source: String,
 }
 
 /// Fetches the selected variables, sorted by name.
@@ -209,7 +226,8 @@ pub async fn fetch(
                 "the answer holds a name that is not valid",
             ));
         }
-        found.push((name, value, variable.secured));
+        let format = ValueKind::from_wire(variable.format);
+        found.push((name, value, variable.secured, format));
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     found.dedup_by(|a, b| a.0 == b.0);
@@ -217,7 +235,7 @@ pub async fn fetch(
     let mut missing: Vec<String> = selection
         .only
         .iter()
-        .filter(|n| !found.iter().any(|(name, _, _)| name == *n))
+        .filter(|n| !found.iter().any(|(name, ..)| name == *n))
         .cloned()
         .collect();
     if !missing.is_empty() && !include_secured {
@@ -231,10 +249,12 @@ pub async fn fetch(
     }
     Ok(found
         .into_iter()
-        .map(|(name, value, secured)| Fetched {
+        .map(|(name, value, secured, format)| Fetched {
             name: selection.env_name(&name),
             value,
             secured,
+            format,
+            source: name,
         })
         .collect())
 }

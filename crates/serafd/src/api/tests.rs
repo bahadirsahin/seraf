@@ -2682,3 +2682,6 @@ async fn a_ca_replace_restarts_the_cycle_and_old_runner_certificates_are_refused
 
 // Variable lifecycle: a withheld variable is answered as a missing one (ADR 0024).
 mod lifecycle;
+
+// Value formats on the runner API (ADR 0026).
+mod formats;

@@ -12,6 +12,7 @@ publish.workspace = true
 seraf-core.workspace = true
 seraf-pki.workspace = true
 seraf-proto.workspace = true
+base64ct.workspace = true
 clap.workspace = true
 hyper-util.workspace = true
 nix.workspace = true

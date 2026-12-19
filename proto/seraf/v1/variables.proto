@@ -33,6 +33,15 @@ message Context {
   string environment = 2;
 }
 
+// How a value is stored and delivered (ADR 0026). Servers that predate formats
+// leave the field unset, which a client reads as TEXT.
+enum ValueFormat {
+  VALUE_FORMAT_UNSPECIFIED = 0;
+  VALUE_FORMAT_TEXT = 1;
+  VALUE_FORMAT_MULTILINE = 2;
+  VALUE_FORMAT_FILE = 3;
+}
+
 message Variable {
   // Name such as "CRED_1". Letters, digits and '_', not starting with a digit.
   string name = 1;
@@ -45,6 +54,12 @@ message Variable {
   Scope scope = 4;
   // Version of the value (each update creates a new version).
   uint32 version = 5;
+  // The format of this version. For FILE, `value` is the stored base64 text and
+  // the client decodes it.
+  ValueFormat format = 6;
+  // The original name of a FILE, for display only; never a path. Absent for
+  // other formats and for files stored without one.
+  optional string file_name = 7;
 }
 
 message VariableInfo {
@@ -58,6 +73,8 @@ message VariableInfo {
   // for a served variable that has an expiry (ADR 0024); absent otherwise.
   // Withheld variables are never listed, so nothing is said about them.
   optional int64 expires_at = 6;
+  // The format of the newest version.
+  ValueFormat format = 7;
 }
 
 message GetVariableRequest {

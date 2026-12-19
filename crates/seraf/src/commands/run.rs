@@ -137,6 +137,8 @@ mod tests {
             name: name.to_owned(),
             value: Zeroizing::new(value.to_owned()),
             secured: false,
+            format: crate::value::ValueKind::Text,
+            source: name.to_owned(),
         }
     }
 

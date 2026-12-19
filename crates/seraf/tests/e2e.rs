@@ -15,7 +15,9 @@
     clippy::expect_used,
     clippy::too_many_lines,
     clippy::similar_names,
-    clippy::manual_assert_eq
+    clippy::manual_assert_eq,
+    clippy::assert_is_empty,
+    clippy::many_single_char_names
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +40,8 @@ use seraf::config::ServerAddr;
 use seraf::{Env, Memory, Options, RetryPolicy, run};
 use seraf_auth::audit::Actor;
 use seraf_core::{
-    EnvironmentName, IdentityKind, IdentityName, RepositorySlug, SecretValue, VariableName,
+    EnvironmentName, FileName, IdentityKind, IdentityName, RepositorySlug, SecretValue,
+    ValueFormat, VariableName,
 };
 use seraf_pki::{
     Ca, ClientCertRequest, ClientKey, EnrollmentToken, TokenMacKey, VerifiedCsr,
@@ -47,8 +50,8 @@ use seraf_pki::{
 use seraf_proto::v1::EnrollRequest;
 use seraf_proto::v1::enrollment_service_client::EnrollmentServiceClient;
 use seraf_store::{
-    ExpirySpec, KdfParams, LifecycleChange, Passphrase, Pattern, RecoveryKey, Rule, Store,
-    Target as VarTarget, TargetName,
+    ExpirySpec, KdfParams, LifecycleChange, Passphrase, Pattern, RecoveryKey, Rule, SecuredChoice,
+    Store, Target as VarTarget, TargetName, ValueChange,
 };
 use serafd::api::{ApiConfig, RunnerApi, start};
 use serafd::ca;
@@ -507,9 +510,9 @@ fn enroll_get_ls_and_status_end_to_end() {
     let rows: Vec<Vec<&str>> = lines.map(|l| l.split_whitespace().collect()).collect();
     let row = |name: &str| rows.iter().find(|r| r[0] == name).unwrap().clone();
     assert!(rows.len() == 3, "three names are visible");
-    assert!(row("GLOBAL_VAR")[1..4] == ["no", "global", "1"]);
-    assert!(row("PLAIN_VAR")[1..4] == ["no", "environment", "1"]);
-    assert!(row("SECRET_VAR")[1..4] == ["yes", "repository", "1"]);
+    assert!(row("GLOBAL_VAR")[1..5] == ["no", "text", "global", "1"]);
+    assert!(row("PLAIN_VAR")[1..5] == ["no", "text", "environment", "1"]);
+    assert!(row("SECRET_VAR")[1..5] == ["yes", "text", "repository", "1"]);
     assert!(!table.contains("fixture-secured-value") && !table.contains("production value"));
 
     let r = seraf_in(&dir, &env, false, &["--repo", "web", "ls", "--json"]);
@@ -1454,4 +1457,556 @@ fn export_writes_shell_and_json_and_keeps_secured_values_off_terminals() {
         ],
     );
     assert!(r.code == 0 && r.out == b"export PLAIN_VAR='production value'\n");
+}
+
+// ---------------------------------------------------------------------------
+// ADR 0026: multiline and file values on `get`, `ls` and `export`
+// ---------------------------------------------------------------------------
+
+/// The bytes of a file that is not text: NUL, high bytes, CR and LF.
+const BINARY: [u8; 12] = [
+    0x00, 0xff, 0x80, 0xfe, 0x0d, 0x0a, b'k', b'e', b'y', 0x00, 0x01, 0xc3,
+];
+/// A second, text file.
+const TEXT_FILE: &str = "[section]\nkey = value\r\nlast line without a newline";
+
+/// A private-key looking block, built at run time so that no scanner sees a key header in
+/// the source.
+fn pem_like() -> String {
+    let label = ["OPENSSH", "PRIVATE", "KEY"].join(" ");
+    format!("-----BEGIN {label}-----\nZmFrZSBmaXh0dXJl\n-----END {label}-----\n")
+}
+
+/// Stores a value in the repository `web` in a format.
+fn put_format(
+    server: &Server,
+    name: &str,
+    content: &[u8],
+    format: ValueFormat,
+    file_name: Option<&str>,
+    secured: bool,
+) {
+    use base64ct::{Base64, Encoding};
+    let repo = server
+        .store
+        .ensure_repository(&RepositorySlug::new("web").unwrap())
+        .unwrap();
+    let text = if format == ValueFormat::File {
+        Base64::encode_string(content)
+    } else {
+        String::from_utf8(content.to_vec()).unwrap()
+    };
+    let value = SecretValue::new(text).unwrap();
+    let file_name = file_name.map(|n| FileName::new(n).unwrap());
+    server
+        .store
+        .put_variable_change(
+            &VarTarget::Repository(repo),
+            &VariableName::new(name).unwrap(),
+            ValueChange::New {
+                value: &value,
+                format,
+                file_name: file_name.as_ref(),
+            },
+            if secured {
+                SecuredChoice::Secured
+            } else {
+                SecuredChoice::Plain
+            },
+        )
+        .unwrap();
+}
+
+/// A server with one variable of each kind, and the runner's configuration directory.
+fn formats_server() -> (Server, tempfile::TempDir) {
+    let server = start_server();
+    put_format(
+        &server,
+        "F_TEXT",
+        b"just text",
+        ValueFormat::Text,
+        None,
+        false,
+    );
+    put_format(
+        &server,
+        "F_MULTI",
+        b"line one\nline two\n\tindented\n",
+        ValueFormat::Multiline,
+        None,
+        false,
+    );
+    put_format(
+        &server,
+        "F_MULTI_SECRET",
+        pem_like().as_bytes(),
+        ValueFormat::Multiline,
+        None,
+        true,
+    );
+    put_format(
+        &server,
+        "F_FILE",
+        &BINARY,
+        ValueFormat::File,
+        Some("release.jks"),
+        false,
+    );
+    put_format(
+        &server,
+        "F_FILE_SECRET",
+        TEXT_FILE.as_bytes(),
+        ValueFormat::File,
+        Some("conf.ini"),
+        true,
+    );
+    let guard = server.enroll("runner-1", &server.addr());
+    (server, guard)
+}
+
+fn get_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let mut all = vec!["--repo", "web", "--no-env", "get"];
+    all.extend_from_slice(extra);
+    all
+}
+
+/// The entries of `dir`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut all: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn get_delivers_each_format_to_a_pipe_byte_for_byte() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let env = no_env();
+    let get = |terminal: bool, extra: &[&str]| seraf_in(dir, &env, terminal, &get_args(extra));
+
+    let r = get(false, &["F_TEXT"]);
+    assert!(r.code == 0 && r.err.is_empty() && r.out == b"just text");
+    let r = get(false, &["F_MULTI"]);
+    assert!(r.code == 0 && r.out == b"line one\nline two\n\tindented\n");
+    let r = get(false, &["F_MULTI_SECRET"]);
+    assert!(r.code == 0 && r.out == pem_like().as_bytes());
+    // A file comes out as the decoded bytes, secured or not.
+    let r = get(false, &["F_FILE"]);
+    assert!(r.code == 0 && r.err.is_empty());
+    assert!(r.out == BINARY, "the binary file differs");
+    let r = get(false, &["F_FILE_SECRET"]);
+    assert!(r.code == 0 && r.out == TEXT_FILE.as_bytes());
+    // --base64: the stored text.
+    let r = get(false, &["F_FILE", "--base64"]);
+    assert!(r.code == 0);
+    let stored = {
+        use base64ct::{Base64, Encoding};
+        Base64::encode_string(&BINARY)
+    };
+    assert!(r.out == stored.as_bytes());
+    // --base64 is for files.
+    let r = get(false, &["F_TEXT", "--base64"]);
+    assert!(r.code == 64 && r.out.is_empty());
+    assert!(
+        r.err
+            .contains("--base64 is for file values and `F_TEXT` is text")
+    );
+    assert!(r.err.contains("leave out --base64"));
+    let r = get(false, &["F_MULTI", "--base64"]);
+    assert!(r.code == 64 && r.err.contains("`F_MULTI` is multiline"));
+    // Flags that do not fit, before anything is fetched.
+    let r = get(false, &["F_FILE", "--force"]);
+    assert!(r.code == 64 && r.err.contains("add --to-file PATH, or leave out --force"));
+    let r = get(false, &["F_FILE", "--base64", "--to-file", "/tmp/never"]);
+    assert!(r.code == 64 && r.err.contains("use one of them"));
+}
+
+#[test]
+fn a_file_is_refused_on_a_terminal_even_with_reveal_and_text_keeps_its_rules() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let env = no_env();
+    let get = |extra: &[&str]| seraf_in(dir, &env, true, &get_args(extra));
+    for extra in [
+        vec!["F_FILE"],
+        vec!["F_FILE", "--reveal"],
+        vec!["F_FILE_SECRET"],
+        vec!["F_FILE_SECRET", "--reveal"],
+    ] {
+        let r = get(&extra);
+        assert!(r.code == 1 && r.out.is_empty(), "a file reached a terminal");
+        assert!(
+            r.err
+                .contains("is a file, and files are never written to a terminal")
+        );
+        assert!(r.err.contains("`seraf get "));
+        assert!(r.err.contains("--to-file PATH") && r.err.contains("pipe it to a command"));
+        assert!(!r.err.contains("release.jks") && !r.err.contains("conf.ini"));
+    }
+    // Text and Multiline: today's rules.
+    let r = get(&["F_MULTI"]);
+    assert!(r.code == 0 && r.out == b"line one\nline two\n\tindented\n\n");
+    let r = get(&["F_MULTI_SECRET"]);
+    assert!(r.code == 1 && r.out.is_empty() && r.err.contains("is secured"));
+    let r = get(&["F_MULTI_SECRET", "--reveal"]);
+    assert!(r.code == 0 && r.out == pem_like().as_bytes());
+    // --base64 prints text, so it follows the rules of text.
+    let r = get(&["F_FILE", "--base64"]);
+    assert!(r.code == 0 && r.out.ends_with(b"\n"));
+    let r = get(&["F_FILE_SECRET", "--base64"]);
+    assert!(r.code == 1 && r.err.contains("is secured"));
+}
+
+#[test]
+fn to_file_writes_every_format_with_mode_0600_and_one_notice() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let env = no_env();
+    let out = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cases: [(&str, Vec<u8>, &str); 5] = [
+        ("F_TEXT", b"just text".to_vec(), "format text, 9 bytes"),
+        (
+            "F_MULTI",
+            b"line one\nline two\n\tindented\n".to_vec(),
+            "format multiline, 28 bytes",
+        ),
+        (
+            "F_MULTI_SECRET",
+            pem_like().into_bytes(),
+            "format multiline, ",
+        ),
+        (
+            "F_FILE",
+            BINARY.to_vec(),
+            "format file, 12 bytes, file name \"release.jks\"",
+        ),
+        (
+            "F_FILE_SECRET",
+            TEXT_FILE.as_bytes().to_vec(),
+            "format file, 50 bytes, file name \"conf.ini\"",
+        ),
+    ];
+    for (name, bytes, notice) in cases {
+        let path = out.path().join(format!("{name}.out"));
+        let shown = path.to_str().unwrap();
+        // A terminal does not matter: a file is not a terminal.
+        let r = seraf_in(dir, &env, true, &get_args(&[name, "--to-file", shown]));
+        assert!(r.code == 0, "{name}: {}", r.err);
+        assert!(r.out.is_empty(), "nothing goes to standard output");
+        assert!(std::fs::read(&path).unwrap() == bytes, "{name} differs");
+        assert!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777 == 0o600,
+            "{name} has the wrong mode"
+        );
+        assert!(
+            r.err
+                .starts_with(&format!("seraf: wrote `{name}` to {shown} ("))
+        );
+        assert!(r.err.contains(notice), "{}", r.err);
+        assert!(r.err.trim_end().ends_with("mode 0600)"));
+        assert!(r.err.lines().count() == 1, "one line on standard error");
+        assert!(!r.err.contains("fixture") && !r.err.contains("FAKE"));
+    }
+    assert!(entries(out.path()).len() == 5, "no temporary file is left");
+}
+
+#[test]
+fn to_file_never_overwrites_without_force_and_never_follows_a_symlink() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let env = no_env();
+    let out = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let put = |extra: &[&str]| seraf_in(dir, &env, false, &get_args(extra));
+
+    // An existing file.
+    let target = out.path().join("key");
+    std::fs::write(&target, b"old").unwrap();
+    let t = target.to_str().unwrap();
+    let r = put(&["F_FILE", "--to-file", t]);
+    assert!(r.code == 1 && r.out.is_empty());
+    assert!(r.err.contains("already exists and was not changed"));
+    assert!(r.err.contains("add --force to replace it"));
+    assert!(std::fs::read(&target).unwrap() == b"old");
+    let r = put(&["F_FILE", "--to-file", t, "--force"]);
+    assert!(r.code == 0, "{}", r.err);
+    assert!(std::fs::read(&target).unwrap() == BINARY);
+
+    // A symlink to a file, and a dangling one: not followed, with or without --force.
+    let victim = out.path().join("victim");
+    std::fs::write(&victim, b"precious").unwrap();
+    let link = out.path().join("link");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+    let l = link.to_str().unwrap();
+    let r = put(&["F_FILE", "--to-file", l]);
+    assert!(r.code == 1 && std::fs::read(&victim).unwrap() == b"precious");
+    let r = put(&["F_FILE", "--to-file", l, "--force"]);
+    assert!(r.code == 0);
+    assert!(std::fs::read(&victim).unwrap() == b"precious");
+    assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    let dangling = out.path().join("dangling");
+    let behind = out.path().join("behind");
+    std::os::unix::fs::symlink(&behind, &dangling).unwrap();
+    let d = dangling.to_str().unwrap();
+    assert!(put(&["F_FILE", "--to-file", d]).code == 1);
+    assert!(put(&["F_FILE", "--to-file", d, "--force"]).code == 0);
+    assert!(!behind.exists(), "a dangling symlink was followed");
+
+    // A directory as PATH, with and without --force, and with a trailing slash.
+    let sub = out.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let s = sub.to_str().unwrap();
+    for extra in [vec!["--to-file", s], vec!["--to-file", s, "--force"]] {
+        let mut args = vec!["F_FILE"];
+        args.extend(extra);
+        let r = put(&args);
+        assert!(r.code == 1 && r.err.contains("it is a directory"));
+        assert!(r.err.contains("give --to-file the path of a file"));
+    }
+    let slash = format!("{s}/");
+    let r = put(&["F_FILE", "--to-file", &slash]);
+    assert!(r.code == 64 && r.err.contains("does not end in a file name"));
+    assert!(entries(&sub).is_empty());
+
+    // A missing directory.
+    let missing = out.path().join("nope/key");
+    let r = put(&["F_FILE", "--to-file", missing.to_str().unwrap()]);
+    assert!(r.code == 1 && r.err.contains("cannot open the directory"));
+
+    // Only what the test made is there: no temporary file.
+    let mut left = entries(out.path());
+    left.retain(|n| n.starts_with('.'));
+    assert!(left.is_empty(), "a temporary file was left behind");
+}
+
+#[test]
+fn to_file_refuses_a_directory_that_other_users_can_swap_files_in() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let env = no_env();
+    let out = tempfile::tempdir().unwrap();
+    let shared = out.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let target = shared.join("key");
+    let t = target.to_str().unwrap();
+    for mode in [0o775, 0o777] {
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(mode)).unwrap();
+        let r = seraf_in(dir, &env, false, &get_args(&["F_FILE", "--to-file", t]));
+        assert!(r.code == 1 && r.out.is_empty());
+        assert!(
+            r.err
+                .contains("can be written by other users and is not sticky")
+        );
+        assert!(
+            r.err
+                .contains("use a private directory, such as one from `mktemp -d`")
+        );
+        assert!(entries(&shared).is_empty());
+    }
+    // Sticky, like /tmp, is fine.
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let r = seraf_in(dir, &env, false, &get_args(&["F_FILE", "--to-file", t]));
+    assert!(r.code == 0, "{}", r.err);
+    assert!(std::fs::read(&target).unwrap() == BINARY);
+}
+
+#[test]
+fn the_real_binary_writes_the_file_with_mode_0600_whatever_the_callers_umask() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let out = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (n, mask) in ["0", "022", "077", "0277"].into_iter().enumerate() {
+        let name = format!("key{n}");
+        // A relative path, in the working directory.
+        let script = format!(
+            "umask {mask}; exec \"$0\" --config-dir \"$1\" --repo web --no-env get F_FILE --to-file {name}"
+        );
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script, env!("CARGO_BIN_EXE_seraf")])
+            .arg(dir)
+            .current_dir(out.path())
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        let path = out.path().join(&name);
+        assert!(std::fs::read(&path).unwrap() == BINARY);
+        assert!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777 == 0o600,
+            "umask {mask} changed the mode"
+        );
+    }
+}
+
+#[test]
+fn ls_shows_the_format_in_the_table_and_in_json() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let env = no_env();
+    let r = seraf_in(dir, &env, false, &["--repo", "web", "--no-env", "ls"]);
+    assert!(r.code == 0);
+    let table = String::from_utf8(r.out).unwrap();
+    let header: Vec<&str> = table.lines().next().unwrap().split_whitespace().collect();
+    assert!(header[..4] == ["NAME", "SECURED", "FORMAT", "SCOPE"]);
+    let rows: Vec<Vec<&str>> = table
+        .lines()
+        .skip(1)
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let row = |name: &str| rows.iter().find(|r| r[0] == name).unwrap().clone();
+    assert!(row("F_TEXT")[1..3] == ["no", "text"]);
+    assert!(row("F_MULTI")[1..3] == ["no", "multiline"]);
+    assert!(row("F_MULTI_SECRET")[1..3] == ["yes", "multiline"]);
+    assert!(row("F_FILE")[1..3] == ["no", "file"]);
+    assert!(row("F_FILE_SECRET")[1..3] == ["yes", "file"]);
+    // Variables that were stored before formats are text.
+    assert!(row("PLAIN_VAR")[1..3] == ["no", "text"]);
+    assert!(!table.contains("release.jks") && !table.contains("conf.ini"));
+
+    let r = seraf_in(
+        dir,
+        &env,
+        false,
+        &["--repo", "web", "--no-env", "ls", "--json"],
+    );
+    assert!(r.code == 0);
+    let json: serde_json::Value = serde_json::from_slice(&r.out).unwrap();
+    let find = |name: &str| {
+        json.as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert!(find("F_TEXT")["format"] == "text");
+    assert!(find("F_MULTI")["format"] == "multiline");
+    assert!(find("F_FILE")["format"] == "file");
+    assert!(find("F_FILE_SECRET")["format"] == "file" && find("F_FILE_SECRET")["secured"] == true);
+    assert!(find("PLAIN_VAR")["format"] == "text");
+    // The other keys are still there.
+    assert!(find("F_FILE")["scope"] == "repository" && find("F_FILE")["version"] == 1);
+}
+
+#[test]
+fn export_leaves_files_out_in_both_formats_with_one_notice() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let env = no_env();
+    let export = |terminal: bool, extra: &[&str]| {
+        let mut all = vec!["--repo", "web", "--no-env", "export"];
+        all.extend_from_slice(extra);
+        seraf_in(dir, &env, terminal, &all)
+    };
+
+    // Shell, with secured values: Multiline is there, files are not.
+    let r = export(false, &["--include-secured"]);
+    assert!(r.code == 0);
+    let text = String::from_utf8(r.out.clone()).unwrap();
+    assert!(text.contains("export F_MULTI='line one\nline two\n\tindented\n'\n"));
+    assert!(text.contains("export F_TEXT='just text'\n"));
+    assert!(text.contains(&format!("export F_MULTI_SECRET='{}'\n", pem_like())));
+    assert!(
+        !text.contains("F_FILE") && !text.contains("AP+A"),
+        "a file was exported"
+    );
+    assert!(r.err.lines().count() == 1);
+    assert!(
+        r.err
+            .starts_with("seraf: left out the file variables `F_FILE`, `F_FILE_SECRET`: ")
+    );
+    assert!(r.err.contains("export writes no files"));
+    assert!(r.err.contains("`seraf get NAME --to-file PATH`") && r.err.contains("`seraf run`"));
+
+    // What `eval` gives back for Multiline is what is stored.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "eval \"$(cat)\"; printf '%s' \"$F_MULTI\""])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), &r.out).unwrap();
+    let evaluated = child.wait_with_output().unwrap();
+    assert!(evaluated.stdout == b"line one\nline two\n\tindented\n");
+
+    // Without --include-secured the secured file is not even fetched: only the plain one is
+    // named.
+    let r = export(false, &[]);
+    assert!(r.code == 0);
+    assert!(r.err.contains("`F_FILE`") && !r.err.contains("F_FILE_SECRET"));
+    assert!(!String::from_utf8(r.out).unwrap().contains("F_FILE"));
+
+    // JSON.
+    let r = export(false, &["--format", "json", "--include-secured"]);
+    assert!(r.code == 0);
+    let parsed: BTreeMap<String, String> = serde_json::from_slice(&r.out).unwrap();
+    assert!(parsed["F_MULTI"] == "line one\nline two\n\tindented\n");
+    assert!(parsed["F_MULTI_SECRET"] == pem_like());
+    assert!(!parsed.keys().any(|k| k.starts_with("F_FILE")));
+    assert!(r.err.contains("left out the file variables"));
+
+    // With a prefix the notice names the variables, not the environment names.
+    let r = export(false, &["--prefix", "P_", "--include-secured"]);
+    assert!(r.err.contains("`F_FILE`") && !r.err.contains("P_F_FILE"));
+
+    // A terminal: plain values only; a secured file does not cause the refusal of C51.
+    let r = export(true, &[]);
+    assert!(r.code == 0 && !String::from_utf8_lossy(&r.out).contains("F_FILE"));
+    let r = export(true, &["--include-secured"]);
+    assert!(r.code == 1 && r.err.contains("would write secured values to a terminal"));
+
+    // Naming a file with --only: exit 64, with the same advice, and nothing written.
+    for extra in [
+        vec!["--only", "F_FILE"],
+        vec!["--only", "F_TEXT,F_FILE", "--format", "json"],
+        vec!["--only", "F_FILE_SECRET", "--include-secured"],
+        // A secured file is not fetched without --include-secured, and is refused all the same.
+        vec!["--only", "F_FILE_SECRET"],
+        vec!["--only", "F_TEXT,F_FILE_SECRET", "--format", "json"],
+    ] {
+        let r = export(false, &extra);
+        assert!(r.code == 64 && r.out.is_empty(), "{extra:?}");
+        assert!(r.err.contains("--only names the file variable"));
+        assert!(r.err.contains("export writes no files"));
+        assert!(r.err.contains("`seraf get NAME --to-file PATH`") && r.err.contains("`seraf run`"));
+    }
+    // Text and Multiline can be named.
+    let r = export(false, &["--only", "F_TEXT,F_MULTI", "--format", "json"]);
+    assert!(r.code == 0 && r.err.is_empty());
+    let parsed: BTreeMap<String, String> = serde_json::from_slice(&r.out).unwrap();
+    assert!(parsed.len() == 2);
+}
+
+#[test]
+fn run_still_delivers_every_value_as_before() {
+    // B3 changes `run`. Until then it behaves as it did: a file value is its stored text.
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &["run", "--only", "F_MULTI,F_FILE", "--"]
+            .into_iter()
+            .chain(["/bin/sh", "-c", "printf '%s|%s' \"$F_MULTI\" \"$F_FILE\""])
+            .collect::<Vec<_>>(),
+    );
+    assert!(r.code() == Some(0), "{}", r.err);
+    let stored = {
+        use base64ct::{Base64, Encoding};
+        Base64::encode_string(&BINARY)
+    };
+    assert!(r.out == format!("line one\nline two\n\tindented\n|{stored}").as_bytes());
 }

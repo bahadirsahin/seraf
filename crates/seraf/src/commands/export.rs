@@ -8,6 +8,11 @@
 //!   characters are written as `\n`, `\r`, `\t`, `\b`, `\f` or `\u00XX`, everything else
 //!   is written as it is, in UTF-8.
 //!
+//! File variables (ADR 0026) are left out of both formats, with one line on standard error
+//! that names them and the next step; naming one with `--only` is a usage error (exit 64).
+//! A value of a format this build does not know is an error (exit 5): it cannot be told how to
+//! be written.
+//!
 //! The output goes to standard output only: there is no option to write a file, and there
 //! is no dotenv format, because a dotenv file is a file. Secured variables are left out
 //! unless `--include-secured` is given, and are never written to a terminal (C51). Values
@@ -22,12 +27,14 @@ use crate::cli::{ExportArgs, ExportFormat};
 use crate::exit::Failure;
 use crate::messages;
 use crate::output::Output;
+use crate::value::ValueKind;
 
 /// Fetches the variables and writes them.
 ///
 /// # Errors
 ///
-/// Usage errors, every error of connecting and asking, C19, C20, C50, C51 and C36.
+/// Usage errors, every error of connecting and asking, C19, C20, C50, C51, C36, C59 for a
+/// format this build does not know and C69 for file variables named with `--only`.
 pub async fn run(ctx: &mut Ctx<'_>, args: &ExportArgs) -> Result<(), Failure> {
     let selection = Selection::parse(&args.only, args.prefix.as_deref())?;
     // Before anything is fetched: a secured value is not even read for a terminal.
@@ -38,7 +45,71 @@ pub async fn run(ctx: &mut Ctx<'_>, args: &ExportArgs) -> Result<(), Failure> {
     let context = prepared.context()?;
     let session = prepared.connect(&ctx.options.retry).await?;
     let fetched = fetch(&session, &context, &selection, args.include_secured).await?;
-    emit(&fetched, args.format, ctx.out)
+    // A secured file named with `--only` is not fetched without `--include-secured`, but it is
+    // still a file that was named: it gets the same refusal. The names come from the listing,
+    // which holds no values and never lists a withheld name.
+    let hidden = if selection.names_given() && !args.include_secured {
+        let unseen: Vec<&String> = selection
+            .names()
+            .iter()
+            .filter(|n| !fetched.iter().any(|f| &f.source == *n))
+            .collect();
+        if unseen.is_empty() {
+            Vec::new()
+        } else {
+            let list = session.list_names(&context).await?;
+            list.infos
+                .iter()
+                .filter(|i| i.secured && unseen.contains(&&i.name))
+                .filter(|i| ValueKind::from_wire(i.format) == ValueKind::File)
+                .map(|i| i.name.clone())
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+    let (kept, files) = split_files(fetched, selection.names_given(), &hidden)?;
+    if !files.is_empty() {
+        // A notice that cannot be printed is not worth failing for.
+        let _ = writeln!(
+            ctx.err,
+            "seraf: {}",
+            messages::export_left_out_files(&files)
+        );
+    }
+    emit(&kept, args.format, ctx.out)
+}
+
+/// Takes the File values out of `fetched`. Returns the rest and the names (without prefix) of
+/// the files that were left out; their values are wiped when dropped.
+///
+/// # Errors
+///
+/// C59 for a format this build does not know, and, if `named` (the names came from `--only`),
+/// C69 for a file, which includes the secured files in `hidden` that were named but not fetched.
+pub fn split_files(
+    fetched: Vec<Fetched>,
+    named: bool,
+    hidden: &[String],
+) -> Result<(Vec<Fetched>, Vec<String>), Failure> {
+    let unknown = fetched.iter().find_map(|v| match v.format {
+        ValueKind::Unknown(number) => Some((v.source.as_str(), number)),
+        _ => None,
+    });
+    if let Some((name, number)) = unknown {
+        return Err(messages::unknown_format(name, number));
+    }
+    let (files, kept): (Vec<Fetched>, Vec<Fetched>) = fetched
+        .into_iter()
+        .partition(|v| v.format == ValueKind::File);
+    let left_out: Vec<String> = files.iter().map(|f| f.source.clone()).collect();
+    if named && (!left_out.is_empty() || !hidden.is_empty()) {
+        let mut all: Vec<String> = left_out.iter().chain(hidden).cloned().collect();
+        all.sort();
+        all.dedup();
+        return Err(messages::export_only_names_files(&all));
+    }
+    Ok((kept, left_out))
 }
 
 /// Writes `variables` in `format` to `out`.
@@ -163,6 +234,8 @@ mod tests {
             name: name.to_owned(),
             value: Zeroizing::new(value.to_owned()),
             secured,
+            format: ValueKind::Text,
+            source: name.to_owned(),
         }
     }
 
@@ -283,6 +356,100 @@ mod tests {
         let mut out = Memory::new(true);
         emit(&[fetched("A", "x", false)], ExportFormat::Shell, &mut out).unwrap();
         assert!(out.bytes == b"export A='x'\n");
+    }
+
+    fn of_kind(name: &str, value: &str, secured: bool, format: ValueKind) -> Fetched {
+        Fetched {
+            format,
+            ..fetched(name, value, secured)
+        }
+    }
+
+    fn mixed() -> Vec<Fetched> {
+        vec![
+            of_kind("A_TEXT", "t", false, ValueKind::Text),
+            of_kind("B_KEYSTORE", "AAECA/8=", true, ValueKind::File),
+            of_kind("C_MULTI", "l1\nl2\n", false, ValueKind::Multiline),
+            of_kind("D_CERT", "AAECA/8=", false, ValueKind::File),
+        ]
+    }
+
+    #[test]
+    fn file_values_are_left_out_of_both_formats_and_named_in_one_notice() {
+        let (kept, files) = split_files(mixed(), false, &[]).unwrap();
+        assert!(files == ["B_KEYSTORE", "D_CERT"]);
+        assert!(
+            kept.iter()
+                .map(|v| v.name.as_str())
+                .eq(["A_TEXT", "C_MULTI"])
+        );
+        let shell = render_shell(&kept).unwrap();
+        let json = render_json(&kept);
+        for text in [shell.as_str(), json.as_str()] {
+            assert!(!text.contains("KEYSTORE") && !text.contains("D_CERT"));
+            assert!(!text.contains("AAECA"), "a file's content was exported");
+        }
+        assert!(*shell == "export A_TEXT='t'\nexport C_MULTI='l1\nl2\n'\n");
+        assert!(*json == "{\"A_TEXT\":\"t\",\"C_MULTI\":\"l1\\nl2\\n\"}\n");
+        let notice = messages::export_left_out_files(&files);
+        assert!(notice.contains("`B_KEYSTORE`, `D_CERT`"));
+        assert!(notice.contains("export writes no files"));
+        assert!(notice.contains("`seraf get NAME --to-file PATH`"));
+        assert!(notice.contains("`seraf run`"));
+        assert!(!notice.contains("AAECA"));
+    }
+
+    #[test]
+    fn a_secured_file_does_not_make_the_rest_a_terminal_refusal() {
+        // The file is gone before the terminal check: only plain values are left.
+        let (kept, _) = split_files(mixed(), false, &[]).unwrap();
+        let mut out = Memory::new(true);
+        emit(&kept, ExportFormat::Shell, &mut out).unwrap();
+        assert!(!out.bytes.is_empty());
+    }
+
+    #[test]
+    fn naming_a_file_with_only_is_a_usage_error_with_the_same_advice() {
+        let Err(err) = split_files(mixed(), true, &[]) else {
+            panic!("a named file must stop the export");
+        };
+        assert!(err.code == exit::USAGE);
+        assert!(err.message.contains("`B_KEYSTORE`, `D_CERT`"));
+        assert!(err.message.contains("`seraf get NAME --to-file PATH`"));
+        assert!(err.message.contains("`seraf run`"));
+        assert!(!err.message.contains("AAECA"));
+        // A secured file that was named but not fetched counts too.
+        let Err(err) = split_files(Vec::new(), true, &["Z_HIDDEN".to_owned()]) else {
+            panic!("a named hidden file must stop the export");
+        };
+        assert!(err.code == exit::USAGE && err.message.contains("`Z_HIDDEN`"));
+        // Not named: nothing to refuse.
+        assert!(split_files(Vec::new(), false, &["Z_HIDDEN".to_owned()]).is_ok());
+        // Without a file, naming is fine.
+        let only_text = vec![of_kind("A", "t", false, ValueKind::Text)];
+        assert!(split_files(only_text, true, &[]).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn an_unspecified_format_from_an_old_server_is_text_and_is_exported() {
+        // `fetch` maps the wire number: unspecified is Text, so nothing is left out.
+        let kind = ValueKind::from_wire(0);
+        let (kept, files) =
+            split_files(vec![of_kind("A", "AAECA/8=", false, kind)], false, &[]).unwrap();
+        assert!(files.is_empty() && kept.len() == 1);
+    }
+
+    #[test]
+    fn an_unknown_format_stops_the_export_with_exit_5() {
+        let unknown = vec![
+            of_kind("A", "t", false, ValueKind::Text),
+            of_kind("B", "x", false, ValueKind::from_wire(9)),
+        ];
+        let Err(err) = split_files(unknown, false, &[]) else {
+            panic!("an unknown format must stop the export");
+        };
+        assert!(err.code == exit::INCOMPATIBLE);
+        assert!(err.message.contains("`B`") && err.message.contains("upgrade seraf"));
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use seraf_core::{Context, EnvironmentName, RepositorySlug, Scope, VariableName};
+use seraf_core::{Context, EnvironmentName, RepositorySlug, Scope, ValueFormat, VariableName};
 use seraf_proto::v1::variable_service_server::VariableService;
 use seraf_proto::v1::{
     GetVariableRequest, GetVariableResponse, ListVariableNamesRequest, ListVariableNamesResponse,
@@ -41,17 +41,19 @@ impl Variables {
 
 /// What one variable adds to a `ListVariables` answer at most beyond its name and value:
 /// the field tags and length prefixes of the message and of the list, the flags, the scope,
-/// the version and the time stamp. Names and this count toward the size limit too, so that
-/// an answer of many small variables is refused with the catalogue's error and is not a
-/// message that is too large to send.
-const PER_VARIABLE_OVERHEAD: usize = 40;
+/// the version, the format (a tag and a varint) and the time stamp, plus the tag and length of
+/// a file name. Names and this count toward the size limit too, so that an answer of many
+/// small variables is refused with the catalogue's error and is not a message that is too
+/// large to send. A file name itself counts as part of the value.
+const PER_VARIABLE_OVERHEAD: usize = 44;
 
 /// The same for one entry of `ListVariableNames`: also the update time and the optional
-/// expiry (ADR 0024), each a tag and a varint of up to ten bytes.
-const PER_INFO_OVERHEAD: usize = 52;
+/// expiry (ADR 0024), each a tag and a varint of up to ten bytes, and the format (ADR 0026),
+/// a tag and a varint.
+const PER_INFO_OVERHEAD: usize = 54;
 
 /// The size that a variable counts for in the answer limit of `ListVariables`.
-fn answer_bytes(name_len: usize, value_len: usize) -> usize {
+pub(super) fn answer_bytes(name_len: usize, value_len: usize) -> usize {
     name_len
         .saturating_add(value_len)
         .saturating_add(PER_VARIABLE_OVERHEAD)
@@ -101,14 +103,36 @@ fn wire_scope(scope: Scope) -> i32 {
     }) as i32
 }
 
+fn wire_format(format: ValueFormat) -> i32 {
+    (match format {
+        ValueFormat::Text => v1::ValueFormat::Text,
+        ValueFormat::Multiline => v1::ValueFormat::Multiline,
+        ValueFormat::File => v1::ValueFormat::File,
+    }) as i32
+}
+
+/// What a variable counts for in the answer limit of `ListVariables`: its value (for a File
+/// the stored base64) and its file name.
+pub(super) fn value_bytes(found: &seraf_store::Variable) -> usize {
+    found
+        .value
+        .len()
+        .saturating_add(found.file_name.as_ref().map_or(0, |n| n.as_str().len()))
+}
+
 /// Copies a decrypted variable into the answer. The copy zeroizes itself on drop.
-fn wire_variable(found: &seraf_store::Variable) -> Variable {
+///
+/// The format and file name are those the store returned for this version, which it read
+/// only for a variable it serves (ADR 0026): a withheld or missing name never gets here.
+pub(super) fn wire_variable(found: &seraf_store::Variable) -> Variable {
     Variable {
         name: found.name.as_str().to_owned(),
         value: found.value.expose_secret().to_owned(),
         secured: found.secured,
         scope: wire_scope(found.scope),
         version: found.version,
+        format: wire_format(found.format),
+        file_name: found.file_name.as_ref().map(|n| n.as_str().to_owned()),
     }
 }
 
@@ -212,7 +236,7 @@ impl Variables {
             .map_err(|e| ApiError::from_access(&e, "ListVariables", &who, Some(&shown)))?;
         let total: usize = found
             .iter()
-            .map(|v| answer_bytes(v.name.as_str().len(), v.value.len()))
+            .map(|v| answer_bytes(v.name.as_str().len(), value_bytes(v)))
             .sum();
         if total > MAX_VALUE_BYTES_PER_LIST {
             return Err(ApiError::TooLarge);
@@ -253,6 +277,7 @@ impl Variables {
                 version: v.current_version,
                 updated_at: v.updated_at,
                 expires_at: *expires_at,
+                format: wire_format(v.format),
             })
             .collect();
         variables.sort_by(|a, b| a.name.cmp(&b.name));
@@ -278,12 +303,14 @@ mod tests {
             secured: true,
             scope: i32::MAX,
             version: u32::MAX,
+            format: i32::MAX,
+            file_name: Some("f".repeat(128)),
         };
         // Each entry of the list adds its own tag and length.
         let list = ListVariablesResponse {
             variables: vec![full.clone(), full],
         };
-        assert!(list.encoded_len() <= 2 * answer_bytes(name.len(), value.len()));
+        assert!(list.encoded_len() <= 2 * answer_bytes(name.len(), value.len() + 128));
         let info = VariableInfo {
             name: name.clone(),
             secured: true,
@@ -291,6 +318,7 @@ mod tests {
             version: u32::MAX,
             updated_at: i64::MAX,
             expires_at: Some(i64::MIN),
+            format: i32::MIN,
         };
         let names = ListVariableNamesResponse {
             variables: vec![info.clone(), info],

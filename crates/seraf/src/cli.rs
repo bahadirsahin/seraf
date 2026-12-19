@@ -70,7 +70,9 @@ pub enum Command {
     Renew(RenewArgs),
     /// Revoke this machine's certificates on the server and delete the local files.
     Unenroll,
-    /// Write one value to standard output, exactly as stored.
+    /// Write one value to standard output, exactly as stored, or to a file with --to-file.
+    ///
+    /// A file value is written decoded to a pipe or a file, and is refused on a terminal.
     Get(GetArgs),
     /// Run a command with variables in its environment.
     ///
@@ -83,8 +85,10 @@ pub enum Command {
     ///
     /// Only to standard output: there is no option to write a file. Secured variables are
     /// left out unless --include-secured is given, and are never written to a terminal.
+    /// File variables are left out too, with a note on standard error; use `seraf get NAME
+    /// --to-file PATH` for them.
     Export(ExportArgs),
-    /// List the names, scopes and versions of the variables this machine can read.
+    /// List the names, formats, scopes and versions of the variables this machine can read.
     Ls(LsArgs),
     /// Show the server, this machine's identity and certificate, and the context.
     Status,
@@ -159,8 +163,38 @@ pub struct GetArgs {
     pub version: Option<u32>,
 
     /// Write a secured value even though standard output is a terminal.
+    ///
+    /// The decoded bytes of a file are never written to a terminal, not even with --reveal.
+    /// With --base64 a file's stored text may go to a terminal, and a secured one needs
+    /// --reveal. --to-file needs no --reveal.
     #[arg(long)]
     pub reveal: bool,
+
+    /// For a file value: write its stored base64 text instead of the decoded bytes.
+    ///
+    /// The text is decoded first, and if it is not valid base64 nothing is written. The text
+    /// may go to a terminal; a secured value then needs --reveal. Not with --to-file, which
+    /// writes the decoded bytes.
+    #[arg(long)]
+    pub base64: bool,
+
+    /// Write the value to PATH, and nothing to standard output.
+    ///
+    /// The file gets mode 0600 whatever the umask, is written under a temporary name and
+    /// then moved into place, so a failure leaves the old file or none. A file value is
+    /// decoded. PATH must not exist unless --force is given. Every directory on the way to
+    /// it, and every symlink, must belong to you or root, and a directory that others can
+    /// write must be sticky (like /tmp); a private directory from `mktemp -d` works.
+    /// A line on standard error names the variable, format, size, path and the file's real
+    /// mode, never the content. On a Mac shared with other users, these checks cannot prove
+    /// that the directory is private: access control lists and who mounted a disk image are
+    /// not checked.
+    #[arg(long, value_name = "PATH")]
+    pub to_file: Option<PathBuf>,
+
+    /// With --to-file: replace PATH if it exists (a symlink is replaced, not followed).
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Arguments of `seraf run`.
