@@ -11,7 +11,7 @@ setup:
     prek install --install-hooks
 
 # Run everything CI runs
-check: fmt-check clippy test msrv deny machete typos workflows secrets image-lint image-check
+check: fmt-check clippy test msrv deny machete typos workflows secrets image-lint image-check docs-check
 
 # Format all code
 fmt:
@@ -106,3 +106,7 @@ release-prep version="":
 # Create and push the signed release tag (ADR 0013): prints the commands, runs them after you type the version
 release-tag *args:
     scripts/release-tag.sh {{quote(args)}}
+
+# Build the docs site (mdBook) and check its links; `scripts/docs-check.sh --fetch` gets the pinned tools
+docs-check:
+    scripts/docs-check.sh

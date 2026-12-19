@@ -6,3 +6,5 @@ extend-exclude = ["LICENSE", "Cargo.lock", "crates/seraf-web/assets/htmx.min.js"
 # Project name (short Turkish-style form of "seraph"), not a typo.
 seraf = "seraf"
 serafd = "serafd"
+# mdBook spells one of its own CSS variables "non-existant" (book-theme/seraf-docs.css).
+existant = "existant"

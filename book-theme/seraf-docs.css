@@ -1,0 +1,62 @@
+/* The look of the docs site: the colours of the admin UI (crates/seraf-web/assets/tokens.css),
+   set on mdBook's own variables. Nothing is loaded from another origin. */
+
+/* Light: also the "Rust" theme */
+.light, .rust, html:not(.js) {
+  --bg: #FAF7F0; --fg: #22201A;
+  --sidebar-bg: #F3EEE1; --sidebar-fg: #22201A; --sidebar-non-existant: #6B6556;
+  --sidebar-active: #7A4E0E; --sidebar-spacer: #DDD6C4;
+  --scrollbar: #8A826E;
+  --icons: #5E594C; --icons-hover: #22201A;
+  --links: #7A4E0E;
+  --inline-code-color: #22201A;
+  --theme-popup-bg: #FFFFFF; --theme-popup-border: #DDD6C4; --theme-hover: #F3EEE1;
+  --quote-bg: #F3EEE1; --quote-border: #DDD6C4;
+  --warning-border: #B7791F;
+  --table-border-color: #DDD6C4; --table-header-bg: #F3EEE1; --table-alternate-bg: #F7F3E9;
+  --searchbar-border-color: #8A826E; --searchbar-bg: #FFFFFF; --searchbar-fg: #22201A;
+  --searchbar-shadow-color: #DDD6C4; --searchresults-header-fg: #5E594C;
+  --searchresults-border-color: #DDD6C4; --searchresults-li-bg: #F3EEE1; --search-mark-bg: #F2C14E;
+  --footnote-highlight: #B7791F;
+  --sidebar-header-border-color: #B7791F;
+  --color-scheme: light;
+}
+
+/* Dark: also the "Coal" and "Ayu" themes */
+.navy, .coal, .ayu {
+  --bg: #14120E; --fg: #F5F1E6;
+  --sidebar-bg: #1A1812; --sidebar-fg: #F5F1E6; --sidebar-non-existant: #8F8878;
+  --sidebar-active: #F2C14E; --sidebar-spacer: #3A3528;
+  --scrollbar: #8F8878;
+  --icons: #B9B2A0; --icons-hover: #F5F1E6;
+  --links: #F2C14E;
+  --inline-code-color: #F5F1E6;
+  --theme-popup-bg: #1A1812; --theme-popup-border: #3A3528; --theme-hover: #26231A;
+  --quote-bg: #1A1812; --quote-border: #3A3528;
+  --warning-border: #F2C14E;
+  --table-border-color: #3A3528; --table-header-bg: #26231A; --table-alternate-bg: #19170F;
+  --searchbar-border-color: #8F8878; --searchbar-bg: #1A1812; --searchbar-fg: #F5F1E6;
+  --searchbar-shadow-color: #3A3528; --searchresults-header-fg: #B9B2A0;
+  --searchresults-border-color: #3A3528; --searchresults-li-bg: #1A1812; --search-mark-bg: #7A5A12;
+  --footnote-highlight: #F2C14E;
+  --sidebar-header-border-color: #F2C14E;
+  --color-scheme: dark;
+}
+
+/* The logo above the side menu. The dark logo is for the dark themes. */
+.sidebar .sidebar-scrollbox::before {
+  content: ""; display: block; height: 56px; margin: 4px 0 12px;
+  background: url("../assets/seraf-logo.svg") left center / contain no-repeat;
+}
+.navy .sidebar .sidebar-scrollbox::before,
+.coal .sidebar .sidebar-scrollbox::before,
+.ayu .sidebar .sidebar-scrollbox::before {
+  background-image: url("../assets/seraf-logo-dark.svg");
+}
+
+/* A long chapter title wraps in the side menu and the page title instead of running off. */
+.chapter li a, .menu-title { overflow-wrap: anywhere; }
+.content main h1 { overflow-wrap: anywhere; }
+
+/* Focus ring like the admin UI */
+a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--links); outline-offset: 2px; }
