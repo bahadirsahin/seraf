@@ -8,9 +8,9 @@ is_release_version() {
     [[ "$1" =~ $re ]]
 }
 
-# The [workspace.package] version of Cargo.toml.
+# The [workspace.package] version of Cargo.toml (or of the Cargo.toml-style file given as $1).
 workspace_version() {
-    sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml
+    sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "${1:-Cargo.toml}"
 }
 
 # changelog_has VERSION: CHANGELOG.md has a "## [VERSION]" heading.

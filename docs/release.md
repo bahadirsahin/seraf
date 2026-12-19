@@ -283,3 +283,41 @@ Operators who verify with cosign and pull by digest are not affected by an unsig
 ## 14. SLSA
 
 The GitHub artifact attestations reach **SLSA Build Level 2**. Level 3 needs the build in a reusable workflow; that is later work. macOS binaries are not promised to be reproducible.
+
+## 15. How releases are watched
+
+A release is checked when it is built. After that, nobody looks at it again unless something checks. `scripts/release-watch.sh` does that once a day, and anyone can run it too.
+
+**What it checks.** It only reads. It changes nothing on GitHub, in a registry or in your clone.
+
+| Check | What must be true |
+|---|---|
+| Tags and releases | Every `v*` tag has a published release and every release has a tag. There is at least one release. Every version that has a section in `CHANGELOG.md` has a tag or a release (the version now in `Cargo.toml` may still be in preparation: that gives a note). Names are `vX.Y.Z` or `vX.Y.Z-rc.N`. The pre-release flag matches `-rc.`. The release is immutable. |
+| Tags | Each tag is annotated and carries an SSH signature from a key in `.github/allowed_signers` of `main` (not of the tag). OpenPGP and X.509 signatures are not accepted. Its commit is on `main`, and `Cargo.toml` at that commit has the same version. |
+| Files | `SHA256SUMS` verifies with the exact release identity (section 3). `run.sh` and every other asset match it and the digests GitHub reports. No file is on the release without being in `SHA256SUMS`, and the other way round. The image digest is read from the text of `run.sh`; the script is never run. |
+| Signing run | The run named in the signing certificate is `release.yml`, started by a push, on the tag's commit. It succeeded and has an approval for the `release` environment. |
+| Registries | On Docker Hub and GHCR the tags are exactly: `X.Y.Z` and `X.Y.Z-rc.N` for each release, at that release's image digest, and `X.Y` for each minor that has a final release, at its newest final release (by number, so `0.10` is newer than `0.9`). Docker Hub has no other tag. GHCR also holds `sha256-<digest>` tags that GitHub attestations create. They are allowed only for the image digest of a known release, and only if the tag is an image index that lists nothing but Sigstore bundles. Their content is not verified. Any other tag, such as `latest` or `0`, is a problem. |
+| Image signatures | `cosign verify` passes for every release image in both registries, with the exact identity, issuer, repository, push trigger, tag commit and ref that `run.sh` uses. |
+
+**Daily run.** The workflow `.github/workflows/release-watch.yml` runs every day on `main`, and by hand from the Actions tab. It has read access only. The result is in the job summary. If a release is being published at that moment (first attempt, publish job started less than 3 hours ago), the check is skipped and the job ends green with a notice, because the tags and the release are half moved until the run ends. The next day's run checks again.
+
+**What an alarm means.** The job fails and GitHub emails you. Nothing else is raised: there is no issue and no other alert. A line that starts with `PROBLEM` means that something is not as it was signed or published. Do not retry first. Look at the line, then at the release and the registry, and treat it as in section 12: a published release is never changed, so the answer is the next patch version, and a registry change you did not make is a reason to rotate the Docker Hub token (section 13). A line that starts with `NOT CHECKED` means a check could not run (network, a rate limit, a missing tool). That also fails the job, because a check that did not run must not look like a pass. Run it again later. A tag without a release can also be left by a release run that failed after the tag was pushed.
+
+**Run it yourself.**
+
+```bash
+just release-watch                     # all releases
+just release-watch --version X.Y.Z     # files, signing run and images of one release (tags and registries are still all checked by name)
+```
+
+Run it from a checkout of `main`, so that `.github/allowed_signers` and `CHANGELOG.md` are the trusted copies. It needs `gh` (logged in, read access is enough), `cosign` 3, `curl`, `jq`, `git`, `ssh-keygen` and `openssl`. The exit code is 0 if all is well, 1 if there is a problem, and 2 if something could not be checked. Run it yourself from time to time, because the daily run cannot report that it did not start (see the limits).
+
+**The limits.**
+
+- It does not search the Sigstore transparency log. So it cannot notice a signature made with our release identity over a file that no release lists. A full search is too large, and the log cannot be searched by our identity. Someone who could sign in the name of the release workflow, and who left no tag, release or registry tag, would not be seen.
+- A workflow that never starts fails nothing. GitHub disables scheduled workflows after 60 days without activity in the repository, and an account takeover could disable this one on purpose. That is why you should run `just release-watch` yourself now and then.
+- A skipped check (a release is being published) ends green with a notice.
+- The approval of a signing run can be checked only as long as GitHub keeps the run (90 days at most for a public repository). For an older release, whose certificate is more than 85 days old, a missing run gives a note and is never counted as `ok`. For a younger one it is a problem. An approvals answer that exists but holds no approval is a problem at any age.
+- A release's title and notes can still be edited after publication, and they are not checked.
+- Only `run.sh`, `SHA256SUMS` and its bundle are downloaded. The other files are compared through the digest GitHub reports.
+- In the registries only the image signatures are checked, not the provenance attestations.
