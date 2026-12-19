@@ -1391,7 +1391,7 @@ impl Browser {
         };
         let form = &page[page.find("action=\"/variables/set\"").unwrap()..];
         let form = &form[..form.find("</form>").unwrap()];
-        let mut fields = vec![("scope".to_owned(), "global".to_owned())];
+        let mut fields = Vec::new();
         for tag in form.split("<input").skip(1) {
             let tag = &tag[..tag.find('>').unwrap()];
             // A control without a name (the file pickers) sends nothing.

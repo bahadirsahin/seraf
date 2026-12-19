@@ -62,6 +62,11 @@ export async function addForm(page: Page): Promise<void> {
   await page.goto('/variables/edit?scope=global');
 }
 
+/** Opens the Lifetime section of the form, if it is folded. */
+export async function openLifetime(page: Page): Promise<void> {
+  if (!(await page.locator('#x-none').isVisible())) await page.locator('#life > summary').click();
+}
+
 /** Signs in as the admin and opens the form of a variable of the fixture. */
 export async function editForm(page: Page, key: string): Promise<void> {
   await signIn(page, creds().admin);

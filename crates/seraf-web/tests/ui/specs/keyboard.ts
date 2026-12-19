@@ -9,7 +9,8 @@ async function domOrder(page: Page): Promise<string[]> {
     const d = (e: Element) =>
       `${e.tagName.toLowerCase()}#${e.id}|${e.getAttribute('name') ?? ''}|${(e.textContent ?? '').trim().slice(0, 30)}|${e.getAttribute('href') ?? ''}`;
     return [...document.querySelectorAll(sel)]
-      .filter((e) => (e as HTMLElement).getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden')
+      // What a closed <details> holds has boxes but is not shown; checkVisibility knows.
+      .filter((e) => e.getClientRects().length > 0 && e.checkVisibility({ visibilityProperty: true }))
       // A radio group is one Tab stop (its checked button); the arrow keys move inside it.
       .filter((e) => {
         const r = e as HTMLInputElement;

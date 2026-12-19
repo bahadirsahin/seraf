@@ -12,7 +12,7 @@ import {
   tick,
   type Role,
 } from './lib';
-import { addForm, binary, fakePem, keystore, serverAnswers } from './vf';
+import { addForm, binary, fakePem, keystore, serverAnswers, openLifetime } from './vf';
 
 export interface Screen {
   id: string;
@@ -168,6 +168,15 @@ export const screens: Screen[] = [
   { id: 'variables-saved', prepare: as('admin', '/variables?scope=global&done=saved&name=REGION') },
   { id: 'variables-deleted', prepare: as('admin', '/variables?scope=global&done=deleted&name=REGION') },
   { id: 'variable-new', prepare: as('admin', '/variables/edit?scope=global') },
+  {
+    id: 'variable-new-environment-expiry',
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=environment&repo=payments&env=prod')(p);
+      await p.fill('#k', 'API_KEY');
+      await openLifetime(p);
+      await p.check('#x-90');
+    },
+  },
   { id: 'variable-edit-plain', prepare: as('admin', '/variables/edit?scope=global&name=REGION') },
   { id: 'variable-edit-secured', prepare: as('admin', '/variables/edit?scope=global&name=REGISTRY_TOKEN') },
   {
@@ -198,6 +207,7 @@ export const screens: Screen[] = [
     errors: true,
     prepare: async (p) => {
       await as('admin', '/variables/edit?scope=global&name=REGION')(p);
+      await openLifetime(p);
       await p.check('#x-custom');
       await p.fill('#xd', '2020-12-10');
       await p.fill('#xt', '09:00');
@@ -210,6 +220,7 @@ export const screens: Screen[] = [
     prepare: async (p) => {
       await as('admin', '/variables/edit?scope=global&name=REGISTRY_TOKEN')(p);
       await p.fill('#v', 'changed');
+      await openLifetime(p);
       await p.check('#x-custom');
       await p.fill('#xd', '2020-12-10');
       await p.fill('#xt', '09:00');

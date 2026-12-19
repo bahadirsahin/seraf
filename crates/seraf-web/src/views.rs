@@ -312,8 +312,14 @@ pub struct VariableEdit {
     pub expiry_date: String,
     pub expiry_time: String,
     pub reminders: Vec<ReminderOpt>,
-    /// The line under Expiry, for the state the form was rendered in.
-    pub result: String,
+    /// The Lifetime section is open: an expiry is set, it has an error, or it is locked.
+    pub life_open: bool,
+    /// The lifetime in one line, shown while the section is folded.
+    pub life_line: String,
+    /// `global`, `repository` or `environment`.
+    pub scope: &'static str,
+    /// Where the variable is, in words.
+    pub place: String,
     pub scopes: Vec<ScopeOpt>,
     pub repo: String,
     pub env: String,

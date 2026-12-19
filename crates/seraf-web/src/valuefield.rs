@@ -258,16 +258,10 @@ pub fn texts() -> FieldTexts {
 
 // ---- the form's value field ---------------------------------------------------------------
 
-const HINT_TEXT_NEW: &str = "Required for a new variable.";
-const HINT_TEXT_KEEP: &str =
-    "Leave empty to keep the current value. Secured values are never shown.";
-const HINT_ML: &str = "Up to 64 KiB. Windows line endings (CRLF) are converted to Unix line endings (LF), and the final newline is kept.";
 const HINT_ML_SECURED: &str =
     "The value is hidden when you leave this field. Select Show to check it.";
 const HINT_ML_EXISTING: &str =
     "The current value is kept unless you replace it. Secured values are never shown.";
-const HINT_FILE: &str =
-    "Up to 48 KiB, because a file is stored as base64 and the stored value is limited to 64 KiB.";
 const HINT_FILE_EXISTING: &str =
     "The current file is kept unless you replace it. Secured files are never shown.";
 const HINT_SWITCH: &str =
@@ -479,15 +473,7 @@ pub fn build(
     // Text.
     let text_err = err_for(ValueFormat::Text);
     let text_hint = hint_key(ValueFormat::Text, stored_format, false);
-    let mut text_hints = vec![span(
-        "default",
-        if stored.is_some() {
-            HINT_TEXT_KEEP
-        } else {
-            HINT_TEXT_NEW
-        },
-        text_hint,
-    )];
+    let mut text_hints = Vec::new();
     if stored.is_some() {
         text_hints.push(span("switch", HINT_SWITCH, text_hint));
         text_hints.push(span("from-file", HINT_FROM_FILE, text_hint));
@@ -523,7 +509,7 @@ pub fn build(
         && !(after_error && chosen == ValueFormat::Multiline && error.is_some());
     let ml_err = err_for(ValueFormat::Multiline);
     let ml_key = hint_key(ValueFormat::Multiline, stored_format, ml_existing);
-    let mut ml_hints = vec![span("default", HINT_ML, ml_key)];
+    let mut ml_hints = Vec::new();
     let secured_sentence = Hint {
         key: "secured",
         text: HINT_ML_SECURED,
@@ -575,7 +561,7 @@ pub fn build(
         && !(after_error && chosen == ValueFormat::File && error.is_some());
     let file_err = err_for(ValueFormat::File);
     let file_key = hint_key(ValueFormat::File, stored_format, file_existing);
-    let mut file_hints = vec![span("default", HINT_FILE, file_key)];
+    let mut file_hints = Vec::new();
     if stored.is_some() {
         file_hints.push(span("existing", HINT_FILE_EXISTING, file_key));
         file_hints.push(span("to-file", HINT_TO_FILE, file_key));

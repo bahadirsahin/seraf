@@ -1604,6 +1604,15 @@ struct EditQuery {
     name: Option<String>,
 }
 
+/// `Global`, `payments` or `payments / prod`.
+fn place_text(t: &TargetRef) -> String {
+    match t {
+        TargetRef::Global => "Global".to_owned(),
+        TargetRef::Repository(r) => r.to_string(),
+        TargetRef::Environment(r, e) => format!("{r} / {e}"),
+    }
+}
+
 fn scope_opts(selected: &str) -> Vec<ScopeOpt> {
     [
         ("global", "Global"),
@@ -1641,6 +1650,9 @@ struct Was {
     reminders: Vec<u32>,
 }
 
+/// Ticked for a variable without an expiry, as the store sets them with a first one.
+const DEFAULT_REMINDERS: [u32; 3] = [30, 7, 1];
+
 impl LifeForm {
     fn new_variable() -> Self {
         Self {
@@ -1649,7 +1661,7 @@ impl LifeForm {
             expiry: "none",
             date: String::new(),
             time: String::new(),
-            remind: Vec::new(),
+            remind: DEFAULT_REMINDERS.to_vec(),
         }
     }
 
@@ -1662,6 +1674,15 @@ impl LifeForm {
         });
         // An unreadable lifetime is shown as the default and locked; nothing is sent back.
         let was = was.filter(|_| l.known);
+        // The boxes are shown ticked without an expiry: the same is what they were.
+        let was = was.map(|w| Was {
+            reminders: if w.expiry.is_none() {
+                DEFAULT_REMINDERS.to_vec()
+            } else {
+                w.reminders
+            },
+            ..w
+        });
         match l.expires_at.filter(|_| l.known) {
             Some(at) => {
                 let t = fmt_minute(at);
@@ -1694,37 +1715,29 @@ fn expiry_kind(s: &str) -> Option<&'static str> {
     }
 }
 
-/// The line under Expiry, for the state the form is shown in.
-fn expiry_result(life: &LifeForm, now: i64, failed: bool) -> String {
-    const UNSET: &str = "No expiry set yet. Fix the date above.";
-    if failed {
-        return UNSET.to_owned();
-    }
-    match life.expiry {
-        "none" => "No expiry. The value is served until you disable or delete it.".to_owned(),
-        "custom" => match (parse_date(&life.date), parse_time(&life.time)) {
-            (Some(d), Some(t)) => format!("Expires {} UTC", fmt_minute(d + t)),
-            _ => UNSET.to_owned(),
-        },
-        days => days.parse::<i64>().map_or_else(
-            |_| UNSET.to_owned(),
-            |d| {
-                format!(
-                    "Expires {} UTC",
-                    fmt_minute(now.div_euclid(60) * 60 + d * 86_400)
-                )
-            },
-        ),
-    }
+/// Whether the Lifetime section starts open: an expiry is set, or it holds an error.
+fn life_opens(life: &LifeForm, errors: &Errors) -> bool {
+    life.expiry != "none" || ["x-none", "xd"].iter().any(|f| errors.message(f).is_some())
+}
+
+/// The lifetime in one line. The form's script writes the same when it changes.
+fn life_line(life: &LifeForm) -> String {
+    let state = if life.enabled { "Enabled" } else { "Disabled" };
+    let expiry = match life.expiry {
+        "none" => "No expiry".to_owned(),
+        "custom" => format!("Expires {} {} UTC", life.date, life.time),
+        days => format!("Expires in {days} days"),
+    };
+    format!("{state} \u{b7} {expiry}")
 }
 
 fn reminder_opts(checked: &[u32]) -> Vec<ReminderOpt> {
     [
-        (30, "30 days before"),
-        (14, "14 days before"),
-        (7, "7 days before"),
-        (3, "3 days before"),
-        (1, "1 day before"),
+        (30, "30 days"),
+        (14, "14 days"),
+        (7, "7 days"),
+        (3, "3 days"),
+        (1, "1 day"),
     ]
     .into_iter()
     .map(|(days, label)| ReminderOpt {
@@ -1824,9 +1837,11 @@ async fn edit_view(
         .map_or(was, |l| l.was.clone())
         .filter(|_| existing || target.is_none());
     let life = life.or(stored).unwrap_or_else(LifeForm::new_variable);
-    let result = expiry_result(&life, st.clock.now(), errors.message("xd").is_some());
+    let life_open = locked || life_opens(&life, &errors);
+    let life_line = life_line(&life);
     let scope_s = match scope {
-        "repository" | "environment" => scope,
+        "repository" => "repository",
+        "environment" => "environment",
         _ => "global",
     };
     let back = target.as_ref().map_or_else(
@@ -1858,7 +1873,10 @@ async fn edit_view(
         expiry_date: life.date,
         expiry_time: life.time,
         reminders: reminder_opts(&life.remind),
-        result,
+        life_open,
+        life_line,
+        scope: scope_s,
+        place: target.as_ref().map(place_text).unwrap_or_default(),
         scopes: scope_opts(scope_s),
         repo: repo.to_owned(),
         env: env.to_owned(),
@@ -1955,6 +1973,29 @@ struct SetBody {
 }
 
 impl SetBody {
+    /// Whether this is the form of a variable that exists, sent for another key or scope, or
+    /// without saying which variable it was opened for (an older form). Either would write a
+    /// second variable.
+    fn renames(&self) -> bool {
+        let edit = [
+            &self.variable_was,
+            &self.version_was,
+            &self.created_was,
+            &self.format_was,
+            &self.enabled_was,
+            &self.expiry_was,
+            &self.reminders_was,
+        ];
+        edit.iter().any(|w| w.is_some())
+            && match (
+                VariableName::new(self.key.clone()),
+                parse_target(&self.scope, &self.repo, &self.env),
+            ) {
+                (Ok(n), Ok(t)) => self.variable_was.as_deref() != Some(&variable_qs(&t, &n)),
+                _ => true,
+            }
+    }
+
     fn opened(&self) -> Option<Opened> {
         Some(Opened {
             version: self.version_was.as_deref()?.parse().ok()?,
@@ -2031,13 +2072,10 @@ impl SetBody {
 /// Only what the user changed is sent: a part that equals what the form was loaded with is
 /// left alone, so a form that went stale (the variable was disabled, or given an expiry, in
 /// the meantime) does not undo that. A form without its loaded state sends every part.
-/// So does one sent for a variable that is not stored, or not the one it was opened for: what
-/// the form showed was never that variable's.
-/// Reminders follow the boxes as ticked, except for a first expiry with none ticked, which
-/// gets the default.
+/// So does one sent for a variable that is not stored: there is nothing to keep.
+/// Reminders follow the boxes as ticked.
 fn lifecycle_edit(
     f: &SetBody,
-    variable: &str,
     stored: Option<&LifecycleView>,
 ) -> Result<LifecycleEdit, (&'static str, String)> {
     let Some(kind) = expiry_kind(&f.expiry) else {
@@ -2048,8 +2086,7 @@ fn lifecycle_edit(
         ));
     };
     let ticked = f.ticked();
-    let same = f.opened().is_none_or(|o| o.variable == variable);
-    let was = f.was().filter(|_| same && stored.is_some());
+    let was = f.was().filter(|_| stored.is_some());
     let (expiry, reminders) = match kind {
         "none" if was.as_ref().is_some_and(|w| w.expiry.is_none()) => (ExpiryChoice::Keep, None),
         "none" => (ExpiryChoice::Never, None),
@@ -2086,13 +2123,14 @@ fn lifecycle_edit(
     let had_expiry = stored.is_some_and(|l| l.expires_at.is_some());
     let reminders = if kind == "none" {
         reminders
-    } else if was.as_ref().is_some_and(|w| w.reminders == ticked) {
-        // Unchanged: the store keeps them, or picks the default for a first expiry.
+    } else if was.as_ref().is_some_and(|w| w.reminders == ticked)
+        && (had_expiry || matches!(expiry, ExpiryChoice::Keep))
+    {
+        // Unchanged: the store keeps them.
         None
-    } else if was.is_some() || had_expiry || !ticked.is_empty() {
-        Some(ticked)
     } else {
-        None
+        // Also for a first expiry: the store's default would replace what the form shows.
+        Some(ticked)
     };
     let enabled = f.enabled.is_some();
     Ok(LifecycleEdit {
@@ -2205,10 +2243,7 @@ async fn plan_save(
         message: message.to_owned(),
         outdated: true,
     };
-    let opened = f
-        .opened()
-        .filter(|o| o.variable == variable_qs(target, name));
-    let (row, opened) = match (stored, opened) {
+    let (row, opened) = match (stored, f.opened()) {
         (None, Some(_)) => return Ok(Err(outdated(valuefield::DELETED))),
         (Some(r), Some(o)) if (o.version, o.created) != (r.version, r.created_at) => (r, o),
         _ => {
@@ -2279,6 +2314,9 @@ async fn variable_set(
 ) -> Result<Response, Response> {
     let a = need(&sess, &info)?;
     let cx = cx_of(&info, &sess);
+    if f.renames() {
+        return Ok(form_expired(&cx));
+    }
     let secured = f.secured.is_some();
     let life = f.life_form();
     // Never echo a typed value back: the form is shown again with an empty value field.
@@ -2333,11 +2371,7 @@ async fn variable_set(
     };
     let again = |field: &'static str, message: &str| show_again(field, message, at_value, outdated);
     let edit = if f.lifecycle == "1" {
-        match lifecycle_edit(
-            &f,
-            &variable_qs(&target, &name),
-            stored.as_ref().map(|r| &r.lifecycle),
-        ) {
+        match lifecycle_edit(&f, stored.as_ref().map(|r| &r.lifecycle)) {
             Ok(e) => e,
             Err((field, m)) => return again(field, &m).await,
         }
