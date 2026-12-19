@@ -1,7 +1,9 @@
 //! The UI's view of the variable store. No method returns a secured value.
 
 use crate::runners::UiActor;
-use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
+use seraf_core::{
+    EnvironmentName, FileName, RepositorySlug, SecretValue, ValueFormat, VariableName, Warnings,
+};
 
 /// Whether the store can be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,10 +231,54 @@ pub struct VariableRow {
     pub version: u32,
     /// Last change, Unix seconds.
     pub updated_at: i64,
-    /// The value of a plain variable. Always `None` when `secured` is true.
+    /// First write at this scope, Unix seconds.
+    pub created_at: i64,
+    /// The format of the newest version.
+    pub format: ValueFormat,
+    /// The file name of a File, if it has one.
+    pub file_name: Option<FileName>,
+    /// The size of the content in bytes. `None` for a secured Text value: a password's length
+    /// helps guessing, so an adapter never hands it over.
+    pub size_bytes: Option<u64>,
+    /// The number of lines. `None` for a secured Text value (as `size_bytes`), and for a file
+    /// that is not text.
+    pub line_count: Option<u32>,
+    /// The value of a plain Text or Multiline variable. Always `None` when `secured` is true,
+    /// and for a File: the content of a file is never shown.
     pub plain_value: Option<SecretValue>,
     /// Enabled, expiry and reminders.
     pub lifecycle: LifecycleView,
+}
+
+/// What a save does with the value (ADR 0026).
+#[derive(Debug, Clone, Copy)]
+pub enum ValueEdit<'a> {
+    /// Keep the current value and format (the variable must exist).
+    Keep,
+    /// Write the current content again under the other format. Only between Text and
+    /// Multiline; the store refuses the rest.
+    Switch(ValueFormat),
+    /// A new value. Its format rules are enforced by the store.
+    New {
+        /// The value as entered; for a File, its base64 text.
+        value: &'a SecretValue,
+        /// The format it is stored in.
+        format: ValueFormat,
+        /// The file name of a File.
+        file_name: Option<&'a FileName>,
+    },
+}
+
+impl<'a> ValueEdit<'a> {
+    /// A new Text value.
+    #[must_use]
+    pub const fn text(value: &'a SecretValue) -> Self {
+        Self::New {
+            value,
+            format: ValueFormat::Text,
+            file_name: None,
+        }
+    }
 }
 
 /// A repository and its environments.
@@ -255,6 +301,8 @@ pub struct SetResult {
     pub secured: bool,
     /// Why runners get "not found" for it now, if they do.
     pub withheld: Option<WithheldNow>,
+    /// The warnings of the checks on what was written (Multiline only). Never content.
+    pub warnings: Warnings,
 }
 
 /// Why the store refused.
@@ -276,6 +324,10 @@ pub enum VarStoreError {
     /// A lifecycle change was refused. The message says what to choose instead.
     #[error("{0}")]
     Refused(String),
+    /// The value, file name or format change broke a rule of ADR 0026. The message is the
+    /// approved text and has no content in it.
+    #[error("{0}")]
+    Value(String),
     /// The access data failed its integrity check: lifecycle changes are refused.
     #[error("the access data failed its integrity check")]
     AccessCheck,
@@ -303,15 +355,16 @@ pub trait VariableStore: Send + Sync {
     /// Every existing variable with its lifecycle (no values), for the state counts and
     /// filters. Sorted by target and name.
     fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError>;
-    /// Sets a variable. `value` of `None` keeps the current value (the variable must exist).
-    /// `edit` changes the lifecycle in the same transaction. The change and its audit entries
-    /// are written together, with `who`.
+    /// Sets a variable. `value` says what happens to the value: keep it, switch its format, or
+    /// a new one (a new one is the only way to create a variable). `edit` changes the lifecycle
+    /// in the same transaction. The change and its audit entries are written together, with
+    /// `who`.
     fn set(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
-        value: Option<&SecretValue>,
+        value: ValueEdit<'_>,
         choice: SecuredChoice,
         edit: &LifecycleEdit,
     ) -> Result<SetResult, VarStoreError>;
@@ -354,19 +407,100 @@ mod memory {
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
+    use seraf_core::{FormatChangeError, check_new_value, has_line_break, inspect_kept};
+
     use super::{
-        ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeView,
-        OverviewItem, REMINDER_DAYS, RepositoryEntry, SecretValue, SecuredChoice, SetResult,
-        StoreStatus, TargetRef, UiActor, VarStoreError, VariableName, VariableRow, VariableStore,
+        ExpiryChoice, FileName, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView,
+        NoticeView, OverviewItem, REMINDER_DAYS, RepositoryEntry, SecretValue, SecuredChoice,
+        SetResult, StoreStatus, TargetRef, UiActor, ValueEdit, ValueFormat, VarStoreError,
+        VariableName, VariableRow, VariableStore, Warnings,
     };
 
     struct Stored {
         target: TargetRef,
+        /// The text, or for a File its base64.
         value: String,
+        format: ValueFormat,
+        file_name: Option<FileName>,
+        size_bytes: u64,
+        line_count: Option<u32>,
         secured: bool,
         version: u32,
+        created_at: i64,
         updated_at: i64,
         lifecycle: LifecycleView,
+    }
+
+    /// What a [`ValueEdit`] leaves stored, worked out by the rules of `seraf_core`.
+    struct Content {
+        /// `None` keeps the stored text as it is.
+        value: Option<String>,
+        format: ValueFormat,
+        file_name: Option<FileName>,
+        size_bytes: u64,
+        line_count: Option<u32>,
+        warnings: Warnings,
+    }
+
+    fn value_error(e: &impl std::fmt::Display) -> VarStoreError {
+        VarStoreError::Value(e.to_string())
+    }
+
+    /// The rules of ADR 0026 for a change of value, as the store applies them.
+    fn content_of(old: Option<&Stored>, edit: ValueEdit<'_>) -> Result<Content, VarStoreError> {
+        match edit {
+            ValueEdit::New {
+                value,
+                format,
+                file_name,
+            } => {
+                let raw = value.expose_secret();
+                let checked =
+                    check_new_value(format, raw, file_name).map_err(|e| value_error(&e))?;
+                Ok(Content {
+                    value: Some(checked.content(raw).to_owned()),
+                    format,
+                    file_name: file_name.cloned(),
+                    size_bytes: u64::try_from(checked.content_len()).unwrap_or(u64::MAX),
+                    line_count: checked.line_count(),
+                    warnings: checked.warnings(),
+                })
+            }
+            ValueEdit::Keep | ValueEdit::Switch(_) => {
+                let old = old.ok_or(VarStoreError::NotFound)?;
+                let format = match edit {
+                    ValueEdit::Switch(to) => to,
+                    _ => old.format,
+                };
+                let is_file = |f: ValueFormat| f == ValueFormat::File;
+                if is_file(format) && !is_file(old.format) {
+                    return Err(value_error(&FormatChangeError::ToFileNeedsValue));
+                }
+                if is_file(old.format) && !is_file(format) {
+                    return Err(value_error(&FormatChangeError::FromFileNeedsValue));
+                }
+                // A Text value written before 0.4.0 keeps its format when it is only kept.
+                if matches!(edit, ValueEdit::Switch(ValueFormat::Text))
+                    && has_line_break(&old.value)
+                {
+                    return Err(value_error(&FormatChangeError::LineBreakInText));
+                }
+                let (line_count, warnings) = if is_file(format) {
+                    (old.line_count, Warnings::NONE)
+                } else {
+                    let (lines, warnings) = inspect_kept(format, &old.value);
+                    (Some(lines), warnings)
+                };
+                Ok(Content {
+                    value: None,
+                    format,
+                    file_name: old.file_name.clone(),
+                    size_bytes: old.size_bytes,
+                    line_count,
+                    warnings,
+                })
+            }
+        }
     }
 
     struct Event {
@@ -680,7 +814,7 @@ mod memory {
                 }
                 let name =
                     VariableName::new(name.clone()).map_err(|_| VarStoreError::Unavailable)?;
-                let plain_value = if s.secured {
+                let plain_value = if s.secured || s.format == ValueFormat::File {
                     None
                 } else {
                     Some(
@@ -688,11 +822,18 @@ mod memory {
                             .map_err(|_| VarStoreError::Unavailable)?,
                     )
                 };
+                // The size and line count of a secured Text value never leave this store.
+                let counted = !(s.secured && s.format == ValueFormat::Text);
                 out.push(VariableRow {
                     name,
                     secured: s.secured,
                     version: s.version,
                     updated_at: s.updated_at,
+                    created_at: s.created_at,
+                    format: s.format,
+                    file_name: s.file_name.clone(),
+                    size_bytes: counted.then_some(s.size_bytes),
+                    line_count: s.line_count.filter(|_| counted),
                     plain_value,
                     lifecycle: self.shown(&s.lifecycle),
                 });
@@ -718,7 +859,7 @@ mod memory {
             who: &UiActor,
             t: &TargetRef,
             name: &VariableName,
-            value: Option<&SecretValue>,
+            value: ValueEdit<'_>,
             choice: SecuredChoice,
             edit: &LifecycleEdit,
         ) -> Result<SetResult, VarStoreError> {
@@ -735,9 +876,14 @@ mod memory {
                     return Err(VarStoreError::AccessCheck);
                 }
                 let new = apply(edit, &s.lifecycle, now)?;
-                if let Some(v) = value {
-                    v.expose_secret().clone_into(&mut s.value);
+                let content = content_of(Some(s), value)?;
+                if let Some(v) = &content.value {
+                    v.clone_into(&mut s.value);
                 }
+                s.format = content.format;
+                s.file_name = content.file_name;
+                s.size_bytes = content.size_bytes;
+                s.line_count = content.line_count;
                 s.secured = want_secured;
                 s.version += 1;
                 s.updated_at = now;
@@ -748,13 +894,14 @@ mod memory {
                         created: false,
                         secured: s.secured,
                         withheld: new.withheld(now),
+                        warnings: content.warnings,
                     },
                     old,
                     new,
                     false,
                 )
             } else {
-                let v = value.ok_or(VarStoreError::NotFound)?;
+                let content = content_of(None, value)?;
                 if failed {
                     return Err(VarStoreError::AccessCheck);
                 }
@@ -763,9 +910,14 @@ mod memory {
                     key.clone(),
                     Stored {
                         target: t.clone(),
-                        value: v.expose_secret().to_owned(),
+                        value: content.value.unwrap_or_default(),
+                        format: content.format,
+                        file_name: content.file_name,
+                        size_bytes: content.size_bytes,
+                        line_count: content.line_count,
                         secured: want_secured,
                         version: 1,
+                        created_at: now,
                         updated_at: now,
                         lifecycle: new.clone(),
                     },
@@ -776,6 +928,7 @@ mod memory {
                         created: true,
                         secured: want_secured,
                         withheld: new.withheld(now),
+                        warnings: content.warnings,
                     },
                     LifecycleView::new(),
                     new,

@@ -91,6 +91,16 @@ fn wait_exit(child: &mut Child) -> std::process::ExitStatus {
     }
 }
 
+/// Sets the read timeout of a test connection. `false` if the server has closed it already:
+/// macOS refuses the option on such a socket (EINVAL).
+fn set_timeout(s: &UnixStream) -> bool {
+    match s.set_read_timeout(Some(Duration::from_secs(10))) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => false,
+        Err(e) => panic!("the read timeout: {e}"),
+    }
+}
+
 /// Waits until the UI's accept loop runs. The socket file appears at `bind`, before its
 /// `chmod` to 0660 (owner-only until then, under serafd's umask 077); the accept loop starts
 /// only after the `chmod`. A connection ends in an orderly close only once it has been
@@ -99,7 +109,9 @@ fn wait_until_serving(socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(mut s) = UnixStream::connect(socket) {
-            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            if !set_timeout(&s) {
+                return;
+            }
             let _ = s.write_all(
                 b"GET /static/seraf.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             );
@@ -121,8 +133,13 @@ fn wait_until_serving(socket: &Path) {
 
 /// One HTTP request over the UI socket. Empty if the server closed without a byte.
 fn http(socket: &Path, path: &str) -> String {
-    let mut s = UnixStream::connect(socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    request(UnixStream::connect(socket).unwrap(), path)
+}
+
+fn request(mut s: UnixStream, path: &str) -> String {
+    if !set_timeout(&s) {
+        return String::new();
+    }
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     // The server may close first: a failed write is the same as no answer.
     let _ = s.write_all(req.as_bytes());
@@ -487,15 +504,15 @@ fn the_ui_serves_over_its_socket_and_the_allowlist_decides_who_gets_a_byte() {
             "{allowed:?}: closed before any byte"
         );
         assert!(handle.stop(ui::STOP_WAIT), "the UI stops in time");
-        // Once stopped, nobody is accepted.
-        assert!(UnixStream::connect(&sock).is_err() || http(&sock, "/login").is_empty());
+        // Once stopped, nobody is accepted. One connection: the listener may close between two.
+        assert!(UnixStream::connect(&sock).map_or(true, |s| request(s, "/login").is_empty()));
     }
 }
 
 #[test]
 fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
     use seraf_core::{RepositorySlug, SecretValue, VariableName};
-    use seraf_web::{LifecycleEdit, SecuredChoice, TargetRef, UiActor, VariableStore};
+    use seraf_web::{LifecycleEdit, SecuredChoice, TargetRef, UiActor, ValueEdit, VariableStore};
 
     let store = unsealed_store();
     let vars = ui::StoreVariables::new(Arc::clone(&store));
@@ -510,7 +527,7 @@ fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
         &who,
         &TargetRef::Repository(repo.clone()),
         &key,
-        Some(&SecretValue::new("s3cret-value".to_owned()).unwrap()),
+        ValueEdit::text(&SecretValue::new("s3cret-value".to_owned()).unwrap()),
         SecuredChoice::Secured,
         &LifecycleEdit::default(),
     )
@@ -545,7 +562,7 @@ fn the_variable_adapter_audits_the_signed_in_user_not_the_container() {
 fn the_variable_adapter_changes_the_lifecycle_as_the_signed_in_user() {
     use seraf_core::{RepositorySlug, SecretValue, VariableName};
     use seraf_web::{
-        ExpiryChoice, LifecycleEdit, SecuredChoice, TargetRef, UiActor, VarStoreError,
+        ExpiryChoice, LifecycleEdit, SecuredChoice, TargetRef, UiActor, ValueEdit, VarStoreError,
         VariableStore, WithheldNow,
     };
 
@@ -559,8 +576,16 @@ fn the_variable_adapter_changes_the_lifecycle_as_the_signed_in_user() {
     let t = TargetRef::Repository(RepositorySlug::new("web").unwrap());
     let key = VariableName::new("TOKEN").unwrap();
     let value = SecretValue::new("s3cret-value".to_owned()).unwrap();
-    let set =
-        |edit: LifecycleEdit| vars.set(&who, &t, &key, Some(&value), SecuredChoice::Secured, &edit);
+    let set = |edit: LifecycleEdit| {
+        vars.set(
+            &who,
+            &t,
+            &key,
+            ValueEdit::text(&value),
+            SecuredChoice::Secured,
+            &edit,
+        )
+    };
 
     // A new variable with an expiry: enabled, 30 days out, with the default reminders.
     let r = set(LifecycleEdit {
@@ -1109,7 +1134,7 @@ fn the_runner_adapter_makes_tokens_and_revokes_like_the_cli() {
 fn the_variable_adapter_fails_closed_while_the_access_check_fails() {
     use seraf_core::{IdentityKind, IdentityName, SecretValue, VariableName};
     use seraf_web::{
-        ExpiryChoice, LifecycleEdit, SecuredChoice, TargetRef, UiActor, VarStoreError,
+        ExpiryChoice, LifecycleEdit, SecuredChoice, TargetRef, UiActor, ValueEdit, VarStoreError,
         VariableStore, WithheldNow,
     };
 
@@ -1136,7 +1161,7 @@ fn the_variable_adapter_fails_closed_while_the_access_check_fails() {
             &who,
             &TargetRef::Global,
             &key,
-            Some(&value),
+            ValueEdit::text(&value),
             SecuredChoice::Plain,
             &LifecycleEdit {
                 enabled: Some(false),
@@ -1191,7 +1216,7 @@ fn the_variable_adapter_fails_closed_while_the_access_check_fails() {
             &who,
             &TargetRef::Global,
             &key,
-            Some(&value),
+            ValueEdit::text(&value),
             SecuredChoice::Plain,
             &LifecycleEdit::default(),
         )
@@ -1205,7 +1230,7 @@ fn the_variable_adapter_fails_closed_while_the_access_check_fails() {
 fn the_variable_history_is_queried_by_subject_and_not_crowded_out() {
     use seraf_core::{RepositorySlug, SecretValue, VariableName};
     use seraf_web::{
-        ExpiryChoice, LifecycleEdit, SecuredChoice, TargetRef, UiActor, VariableStore,
+        ExpiryChoice, LifecycleEdit, SecuredChoice, TargetRef, UiActor, ValueEdit, VariableStore,
     };
 
     let store = unsealed_store();
@@ -1216,8 +1241,15 @@ fn the_variable_history_is_queried_by_subject_and_not_crowded_out() {
     let value = SecretValue::new("v".to_owned()).unwrap();
     let t = TargetRef::Repository(RepositorySlug::new("web").unwrap());
     let put = |name: &VariableName, edit: LifecycleEdit| {
-        vars.set(&who, &t, name, Some(&value), SecuredChoice::Secured, &edit)
-            .unwrap();
+        vars.set(
+            &who,
+            &t,
+            name,
+            ValueEdit::text(&value),
+            SecuredChoice::Secured,
+            &edit,
+        )
+        .unwrap();
     };
     put(
         &a,
@@ -1362,17 +1394,40 @@ impl Browser {
         let mut fields = vec![("scope".to_owned(), "global".to_owned())];
         for tag in form.split("<input").skip(1) {
             let tag = &tag[..tag.find('>').unwrap()];
-            let kind = attr(tag, "type").unwrap();
+            // A control without a name (the file pickers) sends nothing.
+            let (Some(kind), Some(name)) = (attr(tag, "type"), attr(tag, "name")) else {
+                continue;
+            };
             let sent = !matches!(kind.as_str(), "checkbox" | "radio") || tag.contains(" checked");
             if sent && !tag.contains(" disabled") {
-                fields.push((attr(tag, "name").unwrap(), attr(tag, "value").unwrap()));
+                fields.push((name, attr(tag, "value").unwrap()));
             }
+        }
+        // A textarea sends its text with CRLF line breaks, as a browser does; the first line
+        // break after the tag is not part of it.
+        for area in form.split("<textarea").skip(1) {
+            let tag = &area[..area.find('>').unwrap()];
+            if tag.contains(" disabled") {
+                continue;
+            }
+            let text = &area[area.find('>').unwrap() + 1..];
+            let text = text[..text.find("</textarea>").unwrap()]
+                .strip_prefix('\n')
+                .unwrap_or("");
+            let text = text
+                .replace("&#38;", "&")
+                .replace("&#60;", "<")
+                .replace("&#62;", ">")
+                .replace("&#34;", "\"")
+                .replace("&#39;", "'")
+                .replace('\n', "\r\n");
+            fields.push((attr(tag, "name").unwrap(), text));
         }
         EditForm { csrf, fields }
     }
 
-    /// Saves the form and requires the "saved" redirect.
-    fn save(&self, form: &EditForm) {
+    /// Posts the form and returns the whole answer.
+    fn post(&self, form: &EditForm) -> String {
         let body = form
             .fields
             .iter()
@@ -1390,7 +1445,12 @@ impl Browser {
             form.csrf,
             body.len()
         );
-        let r = self.send("POST /variables/set", &headers, &body);
+        self.send("POST /variables/set", &headers, &body)
+    }
+
+    /// Saves the form and requires the "saved" redirect.
+    fn save(&self, form: &EditForm) {
+        let r = self.post(form);
         assert!(r.contains("done=saved"), "{r}");
     }
 }
@@ -1560,5 +1620,374 @@ fn saving_the_edit_form_adds_a_version_only_for_a_new_value_or_flag() {
         assert_eq!(saved(&form.put("value", value)), ["variable.set"], "{key}");
         assert_eq!(version(key), (next, true, value.to_owned()));
     }
+    assert!(handle.stop(ui::STOP_WAIT));
+}
+
+// ---- Multiline and File values, over the socket and the real store ----
+
+/// The UI on a socket over a fresh store, and a signed-in browser.
+fn format_rig() -> (TempDir, Arc<Store>, Browser, ui::UiHandle) {
+    let dir = short_dir();
+    let store = unsealed_store();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let now = i64::try_from(now.as_secs()).unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let cfg = weak_config(&clock, &[]);
+    let accounts = ui::build_accounts(&store, &cfg).unwrap();
+    let sock = dir.path().join("f.sock");
+    let listener = socket::bind(&sock).unwrap();
+    let browser = Browser::sign_in(&accounts.auth, now, &sock);
+    let handle = ui::start(listener, accounts.state, cfg.limits).unwrap();
+    (dir, store, browser, handle)
+}
+
+/// Standard base64 of `bytes`: the form's script writes this into `file_b64`.
+fn b64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                char::from(ABC[((n >> (18 - 6 * i)) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// The audit details of one variable's `variable.set` rows, oldest first.
+fn set_details(store: &Store, key: &str) -> Vec<String> {
+    let mut rows = store.audit_events(1000).unwrap();
+    rows.sort_by_key(|e| e.id);
+    rows.into_iter()
+        .filter(|e| e.action == "variable.set" && e.detail.contains(key))
+        .map(|e| e.detail)
+        .collect()
+}
+
+/// A Multiline value goes through the form into the real store: CRLF becomes LF, saving it as
+/// shown adds no version, a switch to Text is refused while it has a line break and works when
+/// it has none, a warning comes back in the redirect and the audit entry, and a retyped
+/// secured value is a new version.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_multiline_value_goes_through_the_form_into_the_real_store() {
+    use seraf_core::VariableName;
+    use seraf_store::Target;
+
+    let (_dir, store, browser, handle) = format_rig();
+    let stored = |key: &str| {
+        let v = store
+            .get_variable(&Target::Global, &VariableName::new(key).unwrap(), None)
+            .unwrap()
+            .unwrap();
+        (v.version, v.format, v.value.expose_secret().to_owned())
+    };
+
+    // New: CRLF in, LF stored, the audit entry says what was done and never the value.
+    let form = browser
+        .edit_form("HOSTS")
+        .put("format", "multiline")
+        .put("value", "# hosts\r\nbuild-01\r\nbuild-02\r\n");
+    browser.save(&form);
+    assert_eq!(
+        stored("HOSTS"),
+        (
+            1,
+            seraf_core::ValueFormat::Multiline,
+            "# hosts\nbuild-01\nbuild-02\n".to_owned()
+        )
+    );
+    let details = set_details(&store, "HOSTS");
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert!(
+        details[0].contains("format=multiline") && details[0].contains("normalized=crlf"),
+        "{details:?}"
+    );
+    assert!(!details[0].contains("build-01"));
+
+    // Saved as shown, the textarea sends CRLF: no new version.
+    let form = browser.edit_form("HOSTS").put("expiry", "30");
+    assert!(
+        form.fields
+            .iter()
+            .any(|(k, v)| k == "value" && v.contains("\r\n"))
+    );
+    browser.save(&form);
+    assert_eq!(stored("HOSTS").0, 1, "as shown is no new value");
+
+    // A form that went stale does not switch the format back.
+    let form = browser.edit_form("HOSTS").put("format_was", "multiline");
+    assert_eq!(
+        form.fields
+            .iter()
+            .filter(|(k, _)| k == "format_was")
+            .count(),
+        1
+    );
+    browser.save(&form.put("format", "multiline").put("value", ""));
+    assert_eq!(stored("HOSTS").1, seraf_core::ValueFormat::Multiline);
+
+    // To Text with line breaks: refused with the approved text, nothing written.
+    let r = browser.post(&browser.edit_form("HOSTS").put("format", "text"));
+    assert!(
+        r.contains("A Text value cannot contain a line break. Choose Multiline text for values with line breaks."),
+        "{r}"
+    );
+    assert!(
+        r.contains("aria-invalid=\"true\"") && !r.contains("build-01\r"),
+        "{r}"
+    );
+    assert_eq!(stored("HOSTS").0, 1);
+
+    // One line, then to Text and back, without a new value: the same bytes, a new version.
+    let form = browser
+        .edit_form("HOSTS")
+        .put("format", "multiline")
+        .put("value", "one-line");
+    browser.save(&form);
+    assert_eq!(
+        stored("HOSTS"),
+        (2, seraf_core::ValueFormat::Multiline, "one-line".to_owned())
+    );
+    browser.save(
+        &browser
+            .edit_form("HOSTS")
+            .put("format", "text")
+            .put("value", ""),
+    );
+    assert_eq!(
+        stored("HOSTS"),
+        (3, seraf_core::ValueFormat::Text, "one-line".to_owned())
+    );
+    let details = set_details(&store, "HOSTS");
+    assert!(
+        details
+            .last()
+            .unwrap()
+            .contains("format=text from=multiline value=kept"),
+        "{details:?}"
+    );
+    browser.save(
+        &browser
+            .edit_form("HOSTS")
+            .put("format", "multiline")
+            .put("value", ""),
+    );
+    assert_eq!(stored("HOSTS").1, seraf_core::ValueFormat::Multiline);
+    assert_eq!(stored("HOSTS").0, 4);
+
+    // A private key warns in the redirect and the audit entry; the key is built at run time.
+    let key = format!(
+        "{}\nZml4dHVyZQ==\n{}\n",
+        ["-----BEGIN ", "PRIVATE KEY-----"].concat(),
+        ["-----END ", "PRIVATE KEY-----"].concat()
+    );
+    let form = browser
+        .edit_form("SIGNING")
+        .put("format", "multiline")
+        .put("secured", "on")
+        .put("value", &key);
+    let r = browser.post(&form);
+    assert!(
+        r.contains("done=saved") && r.contains("&warn=private-key"),
+        "{r}"
+    );
+    let details = set_details(&store, "SIGNING");
+    assert!(details[0].contains("warnings=private-key"), "{details:?}");
+    // The page shows the text, and an unknown code is ignored.
+    let page =
+        browser.get("/variables?scope=global&done=saved&name=SIGNING&warn=private-key,nonsense");
+    assert!(
+        page.contains("Looks like a private key: kept with its final newline."),
+        "{page}"
+    );
+    assert!(!page.contains("nonsense"));
+
+    // The same text typed again for a secured variable is a new version.
+    assert_eq!(stored("SIGNING").0, 1);
+    let form = browser.edit_form("SIGNING").put("value", &key);
+    browser.save(&form);
+    assert_eq!(stored("SIGNING").0, 2);
+    // Nothing of a secured value is in its page, and the stored counts are.
+    let page = browser.get("/variables/edit?scope=global&name=SIGNING");
+    assert!(!page.contains("Zml4dHVyZQ=="), "{page}");
+    assert!(page.contains("3 lines \u{b7} "), "{page}");
+    assert!(handle.stop(ui::STOP_WAIT));
+}
+
+/// A File goes through the form as base64 and its name: stored with its name and size, never in
+/// a page, saved as shown without a new version, refused to or from another format without a
+/// new value, and an empty one is refused.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_file_goes_through_the_form_into_the_real_store() {
+    use seraf_core::{ValueFormat, VariableName};
+    use seraf_store::Target;
+
+    let (_dir, store, browser, handle) = format_rig();
+    let stored = |key: &str| {
+        let v = store
+            .get_variable(&Target::Global, &VariableName::new(key).unwrap(), None)
+            .unwrap()
+            .unwrap();
+        (
+            v.version,
+            v.format,
+            v.file_name.map(|n| n.to_string()),
+            v.value.expose_secret().to_owned(),
+        )
+    };
+    let bytes: Vec<u8> = (0..2700_u32)
+        .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap())
+        .collect();
+    let content = b64(&bytes);
+    let new_file = |key: &str| {
+        browser
+            .edit_form(key)
+            .put("format", "file")
+            .put("secured", "on")
+            .put("file_b64", &content)
+            .put("file_name", "C:\\keys\\release.jks")
+    };
+    browser.save(&new_file("KEYSTORE"));
+    assert_eq!(
+        stored("KEYSTORE"),
+        (
+            1,
+            ValueFormat::File,
+            Some("release.jks".to_owned()),
+            content.clone()
+        )
+    );
+    let details = set_details(&store, "KEYSTORE");
+    assert!(
+        details[0].contains("format=file")
+            && details[0].contains("file_name=\"release.jks\"")
+            && details[0].contains("bytes=2700"),
+        "{details:?}"
+    );
+    assert!(!details[0].contains(&content[..40]));
+
+    // The page shows the file's name and size, and neither the content nor the name's path.
+    let page = browser.get("/variables/view?scope=global&name=KEYSTORE");
+    assert!(
+        page.contains("The content of a file is never shown."),
+        "{page}"
+    );
+    assert!(page.contains("<dt>File name</dt>") && page.contains("release.jks"));
+    assert!(page.contains("2.7 KiB \u{b7} binary"), "{page}");
+    assert!(page.contains("<code>seraf get KEYSTORE --to-file release.jks</code>"));
+    assert!(!page.contains(&content[..40]) && !page.contains("C:\\"));
+    let page = browser.get("/variables?scope=global");
+    assert!(
+        page.contains("release.jks \u{b7} 2.7 KiB") && page.contains("file .jks"),
+        "{page}"
+    );
+    let page = browser.get("/variables/edit?scope=global&name=KEYSTORE");
+    assert!(
+        !page.contains(&content[..40]),
+        "the file is not in its form"
+    );
+    assert!(
+        page.contains("release.jks \u{b7} 2.7 KiB \u{b7} binary"),
+        "{page}"
+    );
+
+    // Saved as shown: the lifetime only, no new version.
+    let form = browser.edit_form("KEYSTORE").put("expiry", "30");
+    assert!(
+        form.fields
+            .iter()
+            .any(|(k, v)| k == "format" && v == "file")
+    );
+    browser.save(&form);
+    assert_eq!(stored("KEYSTORE").0, 1);
+    // A new file with another name is a new version.
+    let form = browser
+        .edit_form("KEYSTORE")
+        .put("file_b64", &b64(b"another file"))
+        .put("file_name", "other.p12");
+    browser.save(&form);
+    assert_eq!(stored("KEYSTORE").0, 2);
+    assert_eq!(stored("KEYSTORE").2.as_deref(), Some("other.p12"));
+
+    // To and from File need a new value.
+    let r = browser.post(&browser.edit_form("KEYSTORE").put("format", "multiline"));
+    assert!(
+        r.contains("Enter a value. Changing the format from File needs a new value."),
+        "{r}"
+    );
+    browser.save(
+        &browser
+            .edit_form("NOTES")
+            .put("format", "text")
+            .put("value", "a note"),
+    );
+    let r = browser.post(&browser.edit_form("NOTES").put("format", "file"));
+    assert!(
+        r.contains("Choose a file. Changing the format to File needs a new value."),
+        "{r}"
+    );
+    assert!(r.contains("No file chosen. Choose the file again."), "{r}");
+    assert_eq!(stored("NOTES").0, 1);
+
+    // Empty, too large and badly named files are refused with the approved texts; the form is
+    // shown again without the file.
+    let r = browser.post(
+        &browser
+            .edit_form("EMPTY")
+            .put("format", "file")
+            .put("file_name", "empty.bin"),
+    );
+    assert!(
+        r.contains("The file is empty. Choose a file that has content."),
+        "{r}"
+    );
+    let big = b64(&vec![7_u8; 49_153]);
+    let r = browser.post(
+        &browser
+            .edit_form("BIG")
+            .put("format", "file")
+            .put("file_b64", &big)
+            .put("file_name", "big.bin"),
+    );
+    assert!(
+        r.contains(
+            "The file must be 48 KiB or smaller, which is 64 KiB as base64. big.bin is 48.1 KiB."
+        ),
+        "{r}"
+    );
+    assert!(!r.contains(&big[..40]));
+    let r = browser.post(
+        &browser
+            .edit_form("BAD")
+            .put("format", "file")
+            .put("file_b64", "Zm9v")
+            .put("file_name", ".."),
+    );
+    assert!(r.contains("aria-invalid=\"true\""), "{r}");
+    assert!(
+        store
+            .get_variable(&Target::Global, &VariableName::new("BAD").unwrap(), None)
+            .unwrap()
+            .is_none()
+    );
+    // An unknown format is refused on the first radio button.
+    let r = browser.post(
+        &browser
+            .edit_form("ODD")
+            .put("format", "binary")
+            .put("value", "x"),
+    );
+    assert!(r.contains("href=\"#f-text\""), "{r}");
     assert!(handle.stop(ui::STOP_WAIT));
 }

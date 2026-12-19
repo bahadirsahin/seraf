@@ -1,2 +1,2 @@
-{% if let Some(c) = done %}<div class="notice ok" role="status"><h2>{{ c.title }}</h2><p>{{ c.body }}{% if let Some(l) = c.link %} <a href="{{ l.href }}">{{ l.label }}</a>{% endif %}</p></div>
+{% if let Some(c) = done %}<div class="notice ok" role="status"><h2>{{ c.title }}</h2><p>{{ c.body }}{% if let Some(l) = c.link %} <a href="{{ l.href }}">{{ l.label }}</a>{% endif %}</p>{% for w in c.warnings %}<p><span class="sr-only">Warning: </span>{{ w }}</p>{% endfor %}</div>
 {% endif %}

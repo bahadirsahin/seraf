@@ -23,7 +23,7 @@ for (const s of screens) {
       });
     });
     // The keyboard does not depend on the viewport width: check it once per colour scheme.
-    if (info.project.name.startsWith('desktop')) {
+    if (info.project.name.startsWith('desktop') && !s.noKeyboard) {
       await test.step('keyboard', async () => {
         await checkKeyboard(page);
         if (s.errors) await checkErrorLinks(page);

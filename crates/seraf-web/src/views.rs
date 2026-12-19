@@ -4,6 +4,8 @@
 use askama::Template;
 use askama::filters::Safe;
 
+use crate::valuefield::ValueField;
+
 /// What the page frame needs.
 pub struct Chrome {
     pub title: &'static str,
@@ -115,6 +117,18 @@ pub struct Confirmation {
     pub title: String,
     pub body: String,
     pub link: Option<Link>,
+    /// The texts of the warnings of the checks on the value just saved (ADR 0026).
+    pub warnings: Vec<&'static str>,
+}
+
+/// A time shown as its UTC day, with the minute in `title` and the machine form in `datetime`.
+pub struct Stamp {
+    /// `2023-11-08T16:20Z`.
+    pub datetime: String,
+    /// `2023-11-08 16:20 UTC`.
+    pub title: String,
+    /// `2023-11-08`.
+    pub day: String,
 }
 
 #[derive(Template)]
@@ -194,8 +208,13 @@ pub struct Badge {
 
 pub struct VarRow {
     pub name: String,
+    /// What the Value column shows; `None` is the mask.
     pub value: Option<String>,
+    /// `text`, `multiline`, `file` or `file .jks`.
+    pub format_tag: String,
     pub secured: bool,
+    pub created: Stamp,
+    pub updated: Stamp,
     pub scope_label: String,
     pub scope: &'static str,
     pub repo: String,
@@ -272,7 +291,8 @@ pub struct VariableEdit {
     pub was: Option<WasFields>,
     pub existing: bool,
     pub key: String,
-    pub value: String,
+    /// The Format radio buttons and the value control.
+    pub vf: ValueField,
     pub secured: bool,
     pub enabled: bool,
     /// `none`, `30`, `90`, `365` or `custom`.
@@ -338,6 +358,19 @@ pub struct VariableDetail {
     pub repo: String,
     pub env: String,
     pub value: Option<String>,
+    /// The value is a File: its content is never shown.
+    pub is_file: bool,
+    /// The value is shown as a block (plain Multiline).
+    pub is_block: bool,
+    /// `Text`, `Multiline text` or `File`.
+    pub format_label: &'static str,
+    pub file_name: Option<String>,
+    /// `27 lines · 1742 bytes`; `None` where no size may be shown.
+    pub size: Option<String>,
+    /// The runner command of a File.
+    pub runner_command: Option<String>,
+    pub created: String,
+    pub updated: String,
     pub secured: bool,
     pub enabled: bool,
     pub badge: Option<Badge>,

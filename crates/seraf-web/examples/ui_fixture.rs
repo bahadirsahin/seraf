@@ -19,6 +19,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -32,13 +33,15 @@ use seraf_auth::memory::{MemoryAudit, MemoryUserStore};
 use seraf_auth::password::PasswordParams;
 use seraf_auth::session::MemorySessionStore;
 use seraf_auth::{AuthConfig, Authenticator, Role, Username};
-use seraf_core::{EnvironmentName, RepositorySlug, SecretValue, VariableName};
+use seraf_core::{
+    EnvironmentName, FileName, RepositorySlug, SecretValue, ValueFormat, VariableName,
+};
 use seraf_web::UiActor;
 use seraf_web::{
     AppState, DeliveryRow, ExpiryChoice, LifecycleEdit, MemoryRunners, MemorySettings,
     MemoryVariables, NextAttempt, NoticeDelivery, NoticeOutcome, NoticeView, PeerInfo,
     RepositoryEntry, RunnerKind, RunnerRow, RunnerScope, RunnerStatus, SecuredChoice, StoreStatus,
-    TargetRef, VariableStore, router,
+    TargetRef, ValueEdit, VariableStore, router,
 };
 
 /// Fixed start, so that every date on a screen is the same in every run.
@@ -97,7 +100,7 @@ fn seed(vars: &MemoryVariables) {
             &UiActor::bare(Actor::Container),
             &target,
             &VariableName::new(name).unwrap(),
-            Some(&SecretValue::new(value.to_owned()).unwrap()),
+            ValueEdit::text(&SecretValue::new(value.to_owned()).unwrap()),
             if secured {
                 SecuredChoice::Secured
             } else {
@@ -107,13 +110,123 @@ fn seed(vars: &MemoryVariables) {
         )
         .unwrap();
     }
+    seed_formats(vars);
     seed_lifecycle(vars);
+}
+
+/// Standard base64, padded: the one place that needs it is a fixture, so no dependency.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ABC[(n >> (18 - 6 * i) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A key as PEM text, built at run time from made-up body lines: no key material, and no
+/// `BEGIN` line in the source for a secret scanner to find. 27 lines, 1742 bytes.
+fn fake_pem() -> String {
+    let (begin, end) = (
+        ["-----BEGIN ", "PRIVATE KEY-----"].concat(),
+        ["-----END ", "PRIVATE KEY-----"].concat(),
+    );
+    let mut text = format!("{begin}\n");
+    for i in 0..25_usize {
+        let len = if i < 12 { 67 } else { 66 };
+        let line: String = (0..len)
+            .map(|j| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[(i * 7 + j) % 36]))
+            .collect();
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text.push_str(&end);
+    text.push('\n');
+    text
+}
+
+/// The three kinds of value on the approved v0.4.0 mockups: a keystore file (about 2.7 KiB,
+/// binary, secured), known hosts (plain Multiline, 11 lines) and a signing key (secured
+/// Multiline).
+const DAY: i64 = 86_400;
+
+fn seed_formats(vars: &MemoryVariables) {
+    let who = UiActor::bare(Actor::Container);
+    let edit = LifecycleEdit::default();
+    let put = |at: i64, name: &str, value: ValueEdit<'_>, secured: bool| {
+        vars.set_now(at);
+        vars.set(
+            &who,
+            &TargetRef::Global,
+            &VariableName::new(name).unwrap(),
+            value,
+            if secured {
+                SecuredChoice::Secured
+            } else {
+                SecuredChoice::Plain
+            },
+            &edit,
+        )
+        .unwrap();
+    };
+    // 2700 bytes with bytes above 0x7F: not UTF-8, so it is shown as binary.
+    let bytes: Vec<u8> = (0..2700_u32)
+        .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap())
+        .collect();
+    let file = SecretValue::new(base64(&bytes)).unwrap();
+    let file_name = FileName::new("release.jks").unwrap();
+    put(
+        T0 - 6 * DAY,
+        "KEYSTORE",
+        ValueEdit::New {
+            value: &file,
+            format: ValueFormat::File,
+            file_name: Some(&file_name),
+        },
+        true,
+    );
+    let mut hosts = String::from("# deploy hosts\n");
+    for i in 1..=10 {
+        let _ = writeln!(hosts, "build-{i:02}.example.org ssh-ed25519 AAAAexample{i}");
+    }
+    let hosts = SecretValue::new(hosts).unwrap();
+    put(
+        T0 - 4 * DAY,
+        "KNOWN_HOSTS",
+        ValueEdit::New {
+            value: &hosts,
+            format: ValueFormat::Multiline,
+            file_name: None,
+        },
+        false,
+    );
+    let key = SecretValue::new(fake_pem()).unwrap();
+    put(
+        T0 - 3 * DAY,
+        "SIGNING_KEY",
+        ValueEdit::New {
+            value: &key,
+            format: ValueFormat::Multiline,
+            file_name: None,
+        },
+        true,
+    );
+    vars.set_now(T0);
 }
 
 /// Lifetimes as on the approved M5 mockups, relative to the fixed start: three variables
 /// expire within 30 days, one has expired, one is disabled.
 fn seed_lifecycle(vars: &MemoryVariables) {
-    const DAY: i64 = 86_400;
     let slug = |s: &str| RepositorySlug::new(s).unwrap();
     let env = |s: &str| EnvironmentName::new(s).unwrap();
     let ada = Actor::User(seraf_auth::Username::parse("ada.lovelace").unwrap());

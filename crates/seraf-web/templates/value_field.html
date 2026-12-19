@@ -1,0 +1,120 @@
+{#
+THE VALUE FIELD: CONTRACT BETWEEN THIS MARKUP AND /static/value-field.js (ADR 0026)
+
+The script only toggles `hidden` and `disabled`, swaps ids, sets textContent from data-*
+attributes and moves values between controls. It never builds markup and never writes a value
+anywhere but into its own control. All texts come from this page (valuefield.rs).
+
+Wrapper  #value-field   (one per form; the radios `name=format` and the key `#k`, the Secured
+box `#s` and the form are outside it)
+  data-stored-format    "text" | "multiline" | "file", or "" for a new variable
+  data-secured-stored   "true" | "false": the stored variable is secured
+  data-new              "true" | "false": a variable that does not exist yet
+  data-after-error      "true" when the form is shown again after a refusal. For a new
+                        variable that counts as the admin having touched Secured.
+  Limits (bytes)        data-max-value (65536), data-max-file (49152), data-max-load (131072)
+  Texts; {placeholders} are replaced by the script:
+    data-err-too-large      {size}                 (KiB, one decimal, rounded up)
+    data-err-file-large     {name} {size}
+    data-err-file-empty, data-err-text-newline, data-err-not-text
+    data-no-file, data-no-file-again
+    data-file-chosen        {name} {size} {kind}   ("release.jks · 2.7 KiB · binary")
+    data-file-chosen-unnamed {size} {kind}
+    data-kind-binary, data-kind-text
+    data-runner-cmd         {key} {name}           (the name already shell-quoted)
+    data-kib                {n}                    ("{n} KiB")
+    data-lines-one, data-lines-many {n}, data-bytes-one, data-bytes-many {n},
+    data-counter-join       (" · ") : counter = lines + join + bytes, e.g. "1 line · 40 bytes"
+
+Groups: exactly three children  [data-for="text"], [data-for="multiline"], [data-for="file"]
+  The group of the ticked format is visible and enabled. The others carry `hidden` and every
+  control inside them (inputs, textarea, buttons, hidden inputs) carries `disabled`.
+  To switch: set hidden/disabled on both groups' controls, then SWAP IDS: the main control
+  [data-control] of the shown group gets id "v", the one that had "v" gets "v-<its format>",
+  and each group's <label> gets for= its control's id. The group's error slot swaps the same way:
+  "v-error" in the shown group, "v-error-<fmt>" in the others. Only one element may own id "v"
+  at a time (the error summary links to #v) and one id "v-error". All other ids are per group and never change.
+  Each group's <label> is its first child.
+  data-state on a group (the script keeps it current):
+    text       "open"
+    multiline  "open" (textarea shown; prefilled with a plain stored value)
+               "shown" (a secured box that was opened with Show: Hide is visible)
+               "hidden" (secured, left: counter box with Show and Replace; textarea hidden)
+               "existing" (a stored secured value: box with counter or mask and Replace only,
+                           textarea hidden AND disabled until Replace)
+               The server renders "open" or "existing".
+    file       "none" | "chosen" | "existing" (a stored file: box with its line and Replace
+               file, the file picker hidden). The server renders "none" or "existing".
+
+Every group has
+  [data-slot="error"]       <p class="error-message" id="v-error-<fmt>"> (id "v-error" in the
+                            shown group; swap it with the control's id) with
+                            [data-slot="error-text"]. Hidden when empty. To show an error:
+                            set the text, remove `hidden`, set aria-invalid="true" on the main
+                            control and add the slot's id to its aria-describedby. To clear:
+                            reverse. (The server renders it filled for a refusal.)
+  [data-control="<fmt>"]    the main control: text <input>, multiline <textarea>, file
+                            <input type=file> (it has no name and is never sent)
+  .hint#vh-<fmt>            holds <span data-hint="KEY"> sentences; show exactly the keys that
+                            apply, hide the rest. KEY per group:
+                              text       default | switch | from-file
+                              multiline  default | secured | existing | switch | from-file
+                              file       default | existing | to-file
+                            New variable: default (+ secured for multiline while Secured is
+                            ticked and the state is not "existing"). Existing variable, chosen
+                            format = stored format: "existing" in state "existing" (multiline,
+                            file), else default (+ secured as above). Chosen ≠ stored: to-file
+                            when File is chosen; from-file when the stored format is File;
+                            else switch. (Text and Multiline switch without a new value.)
+
+Multiline group, in order
+  label (for = control id) · error slot
+  [data-slot="box"]         .valuebox, shown in states hidden and existing
+    [data-slot="box-mask"]  the mask (shown when a stored secured Text value is switched here)
+    [data-slot="box-count"] #vcb-multiline, the counter (hidden while the mask shows)
+    buttons [data-action="show"] (state hidden only) and [data-action="replace"]
+  textarea[data-control]    name="value"; hidden in states hidden and existing
+  [data-slot="tools"]       shown in states open, shown
+    [data-action="hide"]    (state shown only)
+    [data-action="load"]    opens [data-slot="load-input"], a hidden <input type=file> with no
+                            name; read it, then clear its value
+    [data-slot="count"]     #vc-multiline, the counter
+  [data-slot="warnings"]    #vw-multiline, hidden until a check fires; inside it one
+                            <p data-warning="CODE" hidden> per code, in the server's order
+                            (private-key, no-final-newline, pem-invalid); show those that apply
+  hint
+
+File group, in order
+  label · error slot
+  [data-slot="pick"]        .filepick, shown in states none and chosen
+    input[data-control="file"] · label[data-slot="choose"] · [data-slot="status"] #fs-file
+  [data-slot="box"]         .valuebox, shown in state existing
+    [data-slot="box-status"], button [data-action="replace"] (Replace file)
+  [data-slot="runner"]      #fr-file: "Runners: " + [data-slot="runner-command"]. Shown in
+                            states existing and chosen. The text follows the key field #k and
+                            the file name.
+  hint
+  input[type=hidden][name=file_b64][data-slot="b64"] and
+  input[type=hidden][name=file_name][data-slot="name"]: the chosen file, as base64 and its name.
+  Both are empty unless a file is chosen, and disabled with the group.
+
+Only one control of the three carries name="value" and is enabled at a time, except that the
+Multiline textarea in state "existing" is disabled; an empty value sent means "no new value".
+#}
+<div class="field" id="value-field" data-stored-format="{{ vf.stored }}" data-secured-stored="{{ vf.secured_stored }}" data-new="{{ vf.is_new }}" data-after-error="{{ vf.after_error }}" data-max-value="{{ vf.texts.max_value }}" data-max-file="{{ vf.texts.max_file }}" data-max-load="{{ vf.texts.max_load }}" data-err-too-large="{{ vf.texts.err_too_large }}" data-err-file-large="{{ vf.texts.err_file_large }}" data-err-file-empty="{{ vf.texts.err_file_empty }}" data-err-text-newline="{{ vf.texts.err_text_newline }}" data-err-not-text="{{ vf.texts.err_not_text }}" data-no-file="{{ vf.texts.no_file }}" data-no-file-again="{{ vf.texts.no_file_again }}" data-file-chosen="{{ vf.texts.file_chosen }}" data-file-chosen-unnamed="{{ vf.texts.file_chosen_unnamed }}" data-kind-binary="{{ vf.texts.kind_binary }}" data-kind-text="{{ vf.texts.kind_text }}" data-runner-cmd="{{ vf.texts.runner_cmd }}" data-kib="{{ vf.texts.kib }}" data-lines-one="{{ vf.texts.lines_one }}" data-lines-many="{{ vf.texts.lines_many }}" data-bytes-one="{{ vf.texts.bytes_one }}" data-bytes-many="{{ vf.texts.bytes_many }}" data-counter-join="{{ vf.texts.counter_join }}">
+<div data-for="text" data-state="open"{% if vf.text.hidden %} hidden{% endif %}><label for="{{ vf.text.id }}">Value</label><p class="error-message" id="{{ vf.text.error_id }}" data-slot="error"{% if vf.text.error.is_none() %} hidden{% endif %}><span class="sr-only">Error:</span> <span data-slot="error-text">{% if let Some(m) = vf.text.error %}{{ m }}{% endif %}</span></p><input id="{{ vf.text.id }}" class="mono" name="value" type="password" autocomplete="off" spellcheck="false" value="{{ vf.text.value }}"{% if vf.text.keeps %} placeholder="Leave empty to keep the current value."{% endif %} data-control="text" aria-describedby="{{ vf.text.describedby }}"{% if vf.text.error.is_some() %} aria-invalid="true"{% endif %}{% if vf.text.hidden %} disabled{% endif %}><div class="hint" id="vh-text">{% for h in vf.text.hints %}<span data-hint="{{ h.key }}"{% if !h.shown %} hidden{% endif %}>{{ h.text }}</span> {% endfor %}</div></div>
+<div data-for="multiline" data-state="{{ vf.multiline.state }}"{% if vf.multiline.hidden %} hidden{% endif %}><label for="{{ vf.multiline.id }}">Value</label><p class="error-message" id="{{ vf.multiline.error_id }}" data-slot="error"{% if vf.multiline.error.is_none() %} hidden{% endif %}><span class="sr-only">Error:</span> <span data-slot="error-text">{% if let Some(m) = vf.multiline.error %}{{ m }}{% endif %}</span></p>
+<div class="valuebox" data-slot="box"{% if !vf.multiline.existing %} hidden{% endif %}><span class="masked" aria-label="Masked" data-slot="box-mask"{% if vf.multiline.stored_count.is_some() %} hidden{% endif %}>&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</span><span class="count" id="vcb-multiline" data-slot="box-count"{% if vf.multiline.existing && vf.multiline.stored_count.is_none() %} hidden{% endif %}>{% if let Some(c) = vf.multiline.stored_count %}{{ c }}{% else %}{{ vf.multiline.count }}{% endif %}</span><span class="tools"><button class="btn sm outline" type="button" data-action="show" aria-controls="{{ vf.multiline.id }}" hidden{% if vf.multiline.hidden %} disabled{% endif %}>Show<span class="sr-only"> value</span></button><button class="btn sm outline" type="button" data-action="replace" aria-controls="{{ vf.multiline.id }}"{% if vf.multiline.hidden %} disabled{% endif %}>Replace<span class="sr-only"> value</span></button></span></div>
+<textarea id="{{ vf.multiline.id }}" class="mono" name="value" rows="8" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-control="multiline" aria-describedby="{{ vf.multiline.describedby }}"{% if vf.multiline.error.is_some() %} aria-invalid="true"{% endif %}{% if vf.multiline.existing %} hidden{% endif %}{% if vf.multiline.existing || vf.multiline.hidden %} disabled{% endif %}>
+{{ vf.multiline.value }}</textarea>
+<div class="tools" data-slot="tools"{% if vf.multiline.existing %} hidden{% endif %}><button class="btn sm outline" type="button" data-action="hide" aria-controls="{{ vf.multiline.id }}" hidden{% if vf.multiline.hidden %} disabled{% endif %}>Hide<span class="sr-only"> value</span></button><button class="btn sm outline" type="button" data-action="load"{% if vf.multiline.hidden %} disabled{% endif %}>Load from file…</button><span class="count" id="vc-multiline" data-slot="count">{{ vf.multiline.count }}</span></div>
+<input type="file" id="vl-multiline" data-slot="load-input" tabindex="-1" aria-hidden="true" hidden{% if vf.multiline.hidden %} disabled{% endif %}>
+<div class="notice warn field-notice" id="vw-multiline" data-slot="warnings" role="status" hidden>{% for w in vf.multiline.warnings %}<p data-warning="{{ w.code }}" hidden><span class="sr-only">Warning: </span>{{ w.text }}</p>{% endfor %}</div>
+<div class="hint" id="vh-multiline">{% for h in vf.multiline.hints %}<span data-hint="{{ h.key }}"{% if !h.shown %} hidden{% endif %}>{{ h.text }}</span> {% endfor %}</div></div>
+<div data-for="file" data-state="{{ vf.file.state }}"{% if vf.file.hidden %} hidden{% endif %}><label for="{{ vf.file.id }}">File</label><p class="error-message" id="{{ vf.file.error_id }}" data-slot="error"{% if vf.file.error.is_none() %} hidden{% endif %}><span class="sr-only">Error:</span> <span data-slot="error-text">{% if let Some(m) = vf.file.error %}{{ m }}{% endif %}</span></p>
+<div class="filepick" data-slot="pick"{% if vf.file.existing %} hidden{% endif %}><input id="{{ vf.file.id }}" type="file" data-control="file" aria-describedby="{{ vf.file.describedby }}"{% if vf.file.error.is_some() %} aria-invalid="true"{% endif %}{% if vf.file.hidden || vf.file.existing %} disabled{% endif %}><label class="btn outline" for="{{ vf.file.id }}" data-slot="choose">Choose file…</label><span class="filestatus" id="fs-file" data-slot="status">{{ vf.file.status }}</span></div>
+<div class="valuebox" data-slot="box"{% if !vf.file.existing %} hidden{% endif %}><span class="filestatus" id="fsb-file" data-slot="box-status">{{ vf.file.stored_status }}</span><span class="tools"><button class="btn sm outline" type="button" data-action="replace" aria-controls="{{ vf.file.id }}"{% if vf.file.hidden %} disabled{% endif %}>Replace<span class="sr-only"> file</span></button></span></div>
+<p class="hint" id="fr-file" data-slot="runner"{% if !vf.file.existing %} hidden{% endif %}>Runners: <code data-slot="runner-command">{{ vf.file.runner }}</code></p>
+<div class="hint" id="vh-file">{% for h in vf.file.hints %}<span data-hint="{{ h.key }}"{% if !h.shown %} hidden{% endif %}>{{ h.text }}</span> {% endfor %}</div>
+<input type="hidden" name="file_b64" value="" data-slot="b64"{% if vf.file.hidden %} disabled{% endif %}><input type="hidden" name="file_name" value="" data-slot="name"{% if vf.file.hidden %} disabled{% endif %}></div>
+</div>

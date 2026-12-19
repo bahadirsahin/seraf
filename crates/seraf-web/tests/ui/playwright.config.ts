@@ -57,6 +57,14 @@ export default defineConfig({
       dependencies: ['setup'],
       use: { viewport: mobile, colorScheme: 'dark' },
     },
+    // How the value field behaves (specs/value-field.spec.ts). Once is enough: the viewport and
+    // the colour scheme change nothing here. It runs last and deletes what it saves.
+    {
+      name: 'behaviour',
+      testMatch: /value-field\.spec\.ts/,
+      dependencies: ['setup'],
+      use: { viewport: desktop, colorScheme: 'light' },
+    },
   ],
   webServer: {
     command: 'ui_fixture 18090 18091',

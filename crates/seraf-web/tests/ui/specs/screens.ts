@@ -12,6 +12,7 @@ import {
   tick,
   type Role,
 } from './lib';
+import { addForm, binary, fakePem, keystore, serverAnswers } from './vf';
 
 export interface Screen {
   id: string;
@@ -21,6 +22,11 @@ export interface Screen {
   errors?: boolean;
   /** Content that differs from run to run (keys, codes, audit times), covered by a mask. */
   mask?: string[];
+  /**
+   * The keyboard walk is not run: the screen shows a secured box that hides when the focus
+   * leaves it, so a Tab changes the page under the walk. value-field.spec.ts walks it.
+   */
+  noKeyboard?: boolean;
   /**
    * Content that is emptied before the screenshot, because its size changes the page width
    * (the audit log lists session ids and times). axe and the keyboard see it in full.
@@ -42,6 +48,26 @@ async function submitBad(page: Page, form: string) {
   await page.locator(`${form} button[type=submit]`).click();
   await page.waitForSelector('.error-summary');
 }
+
+/** The add form with a fake key typed into a Multiline box, after the focus has left it. */
+async function typedKey(page: Page) {
+  await addForm(page);
+  await page.fill('#k', 'SIGNING_KEY');
+  await page.check('#f-multiline');
+  await page.fill('#v', fakePem(26));
+  // The focus goes to nothing, as when the pointer is clicked on the page: no ring on a field.
+  await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+}
+
+/** The add form with release.jks chosen (a buffer made at run time). */
+const chosenKeystore = (secured: boolean) => async (page: Page) => {
+  await addForm(page);
+  await page.fill('#k', 'KEYSTORE');
+  await page.check('#f-file');
+  if (!secured) await page.uncheck('#s');
+  await page.setInputFiles('#v', keystore());
+  await page.waitForSelector('[data-for="file"][data-state="chosen"]');
+};
 
 /** The Settings page in one of the fixture's webhook states: none, ok or failed. */
 const settingsAs = (state: 'none' | 'ok' | 'failed') => async (page: Page) => {
@@ -189,6 +215,150 @@ export const screens: Screen[] = [
       await submitBad(p, 'form[action="/variables/delete"]');
     },
   },
+
+  // Multiline and File values (ADR 0026): one screen per mockup of v0.4.0, driven through the form.
+  { id: 'fv-01-format-selector', prepare: async (p) => { await addForm(p); await p.fill('#k', 'DB_HOST'); } },
+  {
+    id: 'fv-02a-multiline-empty',
+    prepare: async (p) => {
+      await addForm(p);
+      await p.fill('#k', 'SIGNING_KEY');
+      await p.check('#f-multiline');
+    },
+  },
+  { id: 'fv-02b-multiline-hidden', prepare: typedKey },
+  {
+    id: 'fv-02c-multiline-shown',
+    noKeyboard: true,
+    prepare: async (p) => {
+      await typedKey(p);
+      await p.getByRole('button', { name: 'Show value' }).click();
+    },
+  },
+  {
+    id: 'fv-03a-warning-private-key',
+    noKeyboard: true,
+    prepare: async (p) => {
+      await typedKey(p);
+      await p.getByRole('button', { name: 'Show value' }).click();
+      await p.waitForSelector('#vw-multiline:not([hidden])');
+    },
+  },
+  {
+    id: 'fv-03b-warning-pem-unparsed',
+    prepare: async (p) => {
+      await addForm(p);
+      await p.fill('#k', 'CA_BUNDLE');
+      await p.check('#f-multiline');
+      await p.uncheck('#s');
+      await p.fill('#v', ['-----BEGIN ', 'CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUexample\nthis block is cut off\n'].join(''));
+      await p.waitForSelector('#vw-multiline:not([hidden])');
+    },
+  },
+  {
+    id: 'fv-04a-file-none',
+    prepare: async (p) => {
+      await addForm(p);
+      await p.fill('#k', 'KEYSTORE');
+      await p.check('#f-file');
+    },
+  },
+  { id: 'fv-04b-file-chosen', prepare: chosenKeystore(true) },
+  { id: 'fv-04c-file-chosen-not-secured', prepare: chosenKeystore(false) },
+  { id: 'fv-05-variables-list', prepare: as('admin', '/variables?scope=global') },
+  { id: 'fv-06a-detail-multiline', prepare: as('admin', '/variables/view?scope=global&name=SIGNING_KEY') },
+  { id: 'fv-06b-detail-file', prepare: as('admin', '/variables/view?scope=global&name=KEYSTORE') },
+  { id: 'fv-06c-detail-multiline-plain', prepare: as('admin', '/variables/view?scope=global&name=KNOWN_HOSTS') },
+  {
+    id: 'fv-07a-error-too-large',
+    errors: true,
+    prepare: async (p) => {
+      await addForm(p);
+      await p.fill('#k', 'DEPLOY_KEY');
+      await p.check('#f-multiline');
+      await p.fill('#v', 'x'.repeat(73_012));
+      // The script would stop this on the page; the server's answer is what is shown here.
+      await serverAnswers(p);
+    },
+  },
+  {
+    id: 'fv-07b-error-file-too-large',
+    errors: true,
+    prepare: async (p) => {
+      await addForm(p);
+      await p.fill('#k', 'APP_KEYSTORE');
+      await p.check('#f-file');
+      await p.evaluate((b64) => {
+        (document.querySelector('[name=file_b64]') as HTMLInputElement).value = b64;
+        (document.querySelector('[name=file_name]') as HTMLInputElement).value = 'release.jks';
+      }, binary(53_350).toString('base64'));
+      await submitBad(p, 'form[action="/variables/set"]');
+    },
+  },
+  {
+    id: 'fv-07c-error-file-empty',
+    errors: true,
+    prepare: async (p) => {
+      await addForm(p);
+      await p.fill('#k', 'APP_KEYSTORE');
+      await p.check('#f-file');
+      await p.evaluate(() => {
+        (document.querySelector('[name=file_name]') as HTMLInputElement).value = 'release.jks';
+      });
+      await submitBad(p, 'form[action="/variables/set"]');
+    },
+  },
+  {
+    id: 'fv-07d-error-text-line-break',
+    errors: true,
+    prepare: async (p) => {
+      await addForm(p);
+      await p.fill('#k', 'DB_HOST');
+      await serverAnswers(p, { value: 'one\r\ntwo' });
+    },
+  },
+  { id: 'fv-08a-edit-multiline-secured', prepare: as('admin', '/variables/edit?scope=global&name=SIGNING_KEY') },
+  { id: 'fv-08b-edit-file-secured', prepare: as('admin', '/variables/edit?scope=global&name=KEYSTORE') },
+  {
+    id: 'fv-08c-edit-text-to-multiline',
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=global&name=REGISTRY_TOKEN')(p);
+      await p.check('#f-multiline');
+    },
+  },
+  {
+    id: 'fv-08d-edit-multiline-to-file',
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=global&name=SIGNING_KEY')(p);
+      await p.check('#f-file');
+    },
+  },
+  {
+    id: 'fv-08e-edit-file-to-multiline',
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=global&name=KEYSTORE')(p);
+      await p.check('#f-multiline');
+    },
+  },
+  {
+    id: 'fv-08f-edit-error-to-file',
+    errors: true,
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=global&name=SIGNING_KEY')(p);
+      await p.check('#f-file');
+      await submitBad(p, 'form[action="/variables/set"]');
+    },
+  },
+  {
+    id: 'fv-08g-edit-error-from-file',
+    errors: true,
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=global&name=KEYSTORE')(p);
+      await p.check('#f-multiline');
+      await submitBad(p, 'form[action="/variables/set"]');
+    },
+  },
+  { id: 'fv-09-saved-with-warning', prepare: as('admin', '/variables?scope=global&done=saved&name=SIGNING_KEY&warn=private-key') },
 
   // Account.
   { id: 'account', prepare: as('admin', '/account') },

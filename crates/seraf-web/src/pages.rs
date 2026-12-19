@@ -17,7 +17,9 @@ use seraf_auth::permission::{Permission, allows};
 use seraf_auth::{
     AuthError, Authed, Issued, LoginForm, RecoveryLoginForm, Role, SessionEnd, Stage,
 };
-use seraf_core::{EnvironmentName, IdentityName, RepositorySlug, SecretValue, VariableName};
+use seraf_core::{
+    EnvironmentName, IdentityName, RepositorySlug, ValueFormat, VariableName, Warning, Warnings,
+};
 use serde::{Deserialize, Deserializer};
 use std::fmt::Write as _;
 use zeroize::Zeroizing;
@@ -32,16 +34,18 @@ use crate::runners::{
 use crate::settings::{DeliveryRow, SettingsError, SettingsView, TestResult, UrlProblem};
 use crate::state::AppState;
 use crate::time::{expires_in, fmt_minute, fmt_ts, parse_date, parse_time};
+use crate::valuefield::{self, FormatState, ValueInput, ValuePlan};
 use crate::vars::{
     ExpiryChoice, LifecycleEdit, LifecycleView, NoticeDelivery, NoticeOutcome, NoticeView,
-    REMINDER_DAYS, SecuredChoice, StoreStatus, TargetRef, VarStoreError, VariableRow, WithheldNow,
+    REMINDER_DAYS, SecuredChoice, StoreStatus, TargetRef, ValueEdit, VarStoreError, VariableRow,
+    WithheldNow,
 };
 use crate::views::{
     Account, AccountCodes, Audit, AuditRow, Badge, Base, Chrome, Confirmation, DeleteConfirm,
     DeliveryView, DisableConfirm, ErrorPage, Errors, ExpiryNotice, FailedBanner, Flash, HistoryRow,
     LastDelivery, Link, Login, LoginRecovery, NameOpt, Notice, Opt, ReminderLine, ReminderOpt,
     RunnerRevokeConfirm, RunnerTokenForm, RunnerTokenShown, RunnerView, Runners, ScopeOpt, Sealed,
-    SettingsPage, SetupCodes, SetupPassword, SetupTotp, StateLink, Tab, UserBar, VarRow,
+    SettingsPage, SetupCodes, SetupPassword, SetupTotp, Stamp, StateLink, Tab, UserBar, VarRow,
     VariableDetail, VariableEdit, Variables, WasFields, WebhookSecretShown,
 };
 
@@ -874,6 +878,7 @@ async fn setup_totp_post(
                     title: "Two-factor key saved".to_owned(),
                     body: "Next, save the new recovery codes below.".to_owned(),
                     link: None,
+                    warnings: Vec::new(),
                 }),
                 codes: codes.iter().map(|c| c.to_string()).collect(),
                 csrf: issued.session.csrf.encode(),
@@ -1191,6 +1196,8 @@ struct VarsQuery {
     /// change.
     done: Option<String>,
     name: Option<String>,
+    /// The codes of the warnings about what was saved, separated by commas (`done=saved`).
+    warn: Option<String>,
 }
 
 /// The confirmation panel after a change. The name is checked, never shown raw. `withheld`
@@ -1200,6 +1207,11 @@ fn var_confirmation(
     add_href: &str,
     withheld: Option<WithheldNow>,
 ) -> Option<Confirmation> {
+    let warnings = if q.done.as_deref() == Some("saved") {
+        warning_texts(q.warn.as_deref())
+    } else {
+        Vec::new()
+    };
     let name = VariableName::new(q.name.as_deref()?).ok()?;
     let n = name.as_str();
     let (verb, body, label) = match q.done.as_deref()? {
@@ -1238,7 +1250,19 @@ fn var_confirmation(
             href: add_href.to_owned(),
             label,
         }),
+        warnings,
     })
+}
+
+/// The texts of the warning codes of `?warn=`: only the known codes, each once, in the order
+/// of `Warning::ALL`. Anything else is ignored, so nothing in a URL becomes text on the page.
+fn warning_texts(codes: Option<&str>) -> Vec<&'static str> {
+    let given: Vec<&str> = codes.unwrap_or("").split(',').collect();
+    Warning::ALL
+        .into_iter()
+        .filter(|w| given.contains(&w.code()))
+        .map(Warning::text)
+        .collect()
 }
 
 /// The refusal text for an access-integrity failure.
@@ -1248,18 +1272,27 @@ fn access_message(name: &str) -> String {
     )
 }
 
+/// A time as its UTC day with the minute in the tooltip.
+fn stamp(secs: i64) -> Stamp {
+    let m = fmt_minute(secs);
+    Stamp {
+        datetime: format!("{}T{}Z", &m[..10], &m[11..]),
+        title: format!("{m} UTC"),
+        day: m[..10].to_owned(),
+    }
+}
+
 fn var_row(t: &TargetRef, r: &VariableRow, now: i64) -> VarRow {
     let qs = target_qs(t);
     let (repo, env) = target_parts(t);
     let state = vstate(&r.lifecycle, now);
     VarRow {
         name: r.name.to_string(),
-        value: if r.secured {
-            None
-        } else {
-            r.plain_value.as_ref().map(|v| v.expose_secret().to_owned())
-        },
+        value: valuefield::list_value(r),
+        format_tag: valuefield::format_tag(r),
         secured: r.secured,
+        created: stamp(r.created_at),
+        updated: stamp(r.updated_at),
         scope_label: scope_label(t),
         scope: scope_name(t),
         repo,
@@ -1696,26 +1729,38 @@ fn reminder_opts(checked: &[u32]) -> Vec<ReminderOpt> {
     .collect()
 }
 
-/// The edit form. A plain variable's value is shown; a secured one never is. `life` is what
-/// was just submitted, or `None` to show the stored lifetime.
-#[allow(clippy::too_many_arguments)]
+/// What the edit form is shown for.
+struct EditShown<'a> {
+    errors: Errors,
+    /// What Secured shows for a variable that does not exist yet.
+    secured_default: bool,
+    /// The lifetime just submitted, or `None` to show the stored one.
+    life: Option<LifeForm>,
+    /// The format ticked and the stored format the form was loaded with.
+    format: FormatState,
+    name: Option<&'a str>,
+}
+
+/// The edit form. A plain variable's value is shown; a secured one never is, and a typed value
+/// never comes back.
 async fn edit_view(
     st: &AppState,
     cx: &ErrCtx,
-    scope: &str,
-    repo: &str,
-    env: &str,
-    name: Option<&str>,
-    errors: Errors,
-    secured_default: bool,
-    life: Option<LifeForm>,
+    (scope, repo, env): (&str, &str, &str),
+    shown: EditShown<'_>,
 ) -> Result<VariableEdit, Response> {
+    let EditShown {
+        errors,
+        secured_default,
+        life,
+        format,
+        name,
+    } = shown;
     let target = parse_target(scope, repo, env).ok();
-    let mut existing = false;
     let mut secured = secured_default;
-    let mut value = String::new();
     let mut stored = None;
     let mut was = None;
+    let mut row = None;
     if let (Some(t), Some(n)) = (&target, name)
         && let Ok(n) = VariableName::new(n)
     {
@@ -1724,16 +1769,22 @@ async fn edit_view(
         let list = blocking(move || vars.list(&t2))
             .await?
             .map_err(|e| store_error(e, cx))?;
-        if let Some(r) = list.iter().find(|r| r.name == n) {
-            existing = true;
+        row = list.into_iter().find(|r| r.name == n);
+        if let Some(r) = &row {
             secured = r.secured;
             stored = Some(LifeForm::of(&r.lifecycle));
             was = LifeForm::of(&r.lifecycle).was;
-            if let (false, Some(v)) = (r.secured, &r.plain_value) {
-                value = v.expose_secret().to_owned();
-            }
         }
     }
+    let existing = row.is_some();
+    let vf = valuefield::build(
+        name.unwrap_or(""),
+        row.as_ref(),
+        &format,
+        secured,
+        errors.message("v"),
+        !errors.is_empty(),
+    );
     // The lifetime is locked while the access data fails its check. That is asked of the store
     // once, here, and not taken from the request.
     let vars = st.vars.clone();
@@ -1776,7 +1827,7 @@ async fn edit_view(
         }),
         existing,
         key: name.unwrap_or("").to_owned(),
-        value,
+        vf,
         secured,
         enabled: life.enabled,
         expiry: life.expiry,
@@ -1803,13 +1854,21 @@ async fn variable_edit_get(
     let view = edit_view(
         &st,
         &cx,
-        q.scope.as_deref().unwrap_or("global"),
-        q.repo.as_deref().unwrap_or(""),
-        q.env.as_deref().unwrap_or(""),
-        q.name.as_deref(),
-        Errors::default(),
-        false,
-        None,
+        (
+            q.scope.as_deref().unwrap_or("global"),
+            q.repo.as_deref().unwrap_or(""),
+            q.env.as_deref().unwrap_or(""),
+        ),
+        EditShown {
+            errors: Errors::default(),
+            secured_default: false,
+            life: None,
+            format: FormatState {
+                chosen: None,
+                was: None,
+            },
+            name: q.name.as_deref(),
+        },
     )
     .await?;
     Ok(page(
@@ -1825,6 +1884,16 @@ struct SetBody {
     key: String,
     #[serde(default, deserialize_with = "zs")]
     value: Zeroizing<String>,
+    /// `text`, `multiline` or `file`; absent: the stored format, or Text for a new variable.
+    format: Option<String>,
+    /// The stored format the form was loaded with.
+    format_was: Option<String>,
+    /// A chosen file as standard base64, written by the form's script.
+    #[serde(default, deserialize_with = "zs")]
+    file_b64: Zeroizing<String>,
+    /// The name of the chosen file.
+    #[serde(default)]
+    file_name: String,
     secured: Option<String>,
     #[serde(default)]
     scope: String,
@@ -1986,21 +2055,52 @@ fn lifecycle_edit(
     })
 }
 
-/// Whether `sent` is the stored plain value as the edit form shows it. The field is a one-line
-/// input, so a browser drops the line breaks of a stored value. Never true for a secured
-/// variable: its value is not shown.
-fn is_as_shown(sent: &SecretValue, stored: &VariableRow) -> bool {
-    stored.plain_value.as_ref().is_some_and(|v| {
-        let kept = |c: &char| !matches!(c, '\r' | '\n');
-        sent.expose_secret() == v.expose_secret()
-            || sent
-                .expose_secret()
-                .chars()
-                .eq(v.expose_secret().chars().filter(kept))
-    })
+/// The form shown again after a refusal, with the format ticked as it was and no typed value.
+async fn set_again(
+    st: AppState,
+    cx: ErrCtx,
+    f: &SetBody,
+    life: Option<LifeForm>,
+    field: &'static str,
+    message: String,
+) -> Result<Response, Response> {
+    let format = FormatState {
+        chosen: valuefield::parse_format(f.format.as_deref()).ok().flatten(),
+        was: f.format_was.as_deref().and_then(|s| s.parse().ok()),
+    };
+    let v = edit_view(
+        &st,
+        &cx,
+        (&f.scope, &f.repo, &f.env),
+        EditShown {
+            errors: Errors::one(field, message),
+            secured_default: f.secured.is_some(),
+            life,
+            format,
+            name: Some(&f.key),
+        },
+    )
+    .await?;
+    Ok(fragment(StatusCode::OK, &v))
 }
 
-#[allow(clippy::too_many_lines)]
+/// What the store is asked to do for a save, from the plan for the value.
+fn value_edit(plan: &ValuePlan) -> ValueEdit<'_> {
+    match plan {
+        ValuePlan::New {
+            value,
+            format,
+            file_name,
+        } => ValueEdit::New {
+            value,
+            format: *format,
+            file_name: file_name.as_ref(),
+        },
+        ValuePlan::Keep { switch: Some(to) } => ValueEdit::Switch(*to),
+        ValuePlan::Keep { switch: None } => ValueEdit::Keep,
+    }
+}
+
 async fn variable_set(
     State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
@@ -2013,35 +2113,12 @@ async fn variable_set(
     let life = f.life_form();
     // Never echo a typed value back: the form is shown again with an empty value field.
     let again = |field: &'static str, message: &str| {
-        let st = st.clone();
-        let (scope, repo, env, key) = (
-            f.scope.clone(),
-            f.repo.clone(),
-            f.env.clone(),
-            f.key.clone(),
-        );
         let cx = ErrCtx {
             htmx: cx.htmx,
             authed: cx.authed.clone(),
             in_shell: cx.in_shell,
         };
-        let message = message.to_owned();
-        let life = life.clone();
-        async move {
-            let v = edit_view(
-                &st,
-                &cx,
-                &scope,
-                &repo,
-                &env,
-                Some(&key),
-                Errors::one(field, message),
-                secured,
-                life,
-            )
-            .await?;
-            Ok::<Response, Response>(fragment(StatusCode::OK, &v))
-        }
+        set_again(st.clone(), cx, &f, life.clone(), field, message.to_owned())
     };
     let name = match VariableName::new(f.key.clone()) {
         Ok(n) => n,
@@ -2051,19 +2128,6 @@ async fn variable_set(
         Ok(t) => t,
         Err((field, m)) => return again(field, m).await,
     };
-    let value = if f.value.is_empty() {
-        None
-    } else {
-        match SecretValue::new(f.value.to_string()) {
-            Ok(v) => Some(v),
-            Err(e) => return again("v", &format!("That value is not valid. {e}.")).await,
-        }
-    };
-    let choice = if secured {
-        SecuredChoice::Secured
-    } else {
-        SecuredChoice::Plain
-    };
     let vars = st.vars.clone();
     let (t2, n2) = (target.clone(), name.clone());
     let stored = blocking(move || vars.list(&t2))
@@ -2071,6 +2135,20 @@ async fn variable_set(
         .map_err(|e| store_error(e, &cx))?
         .into_iter()
         .find(|r| r.name == n2);
+    // A plain variable's form carries its value: sent back as shown, it is not a new one.
+    let plan = match valuefield::plan(
+        &ValueInput {
+            format: f.format.as_deref(),
+            format_was: f.format_was.as_deref(),
+            value: &f.value,
+            file_b64: &f.file_b64,
+            file_name: &f.file_name,
+        },
+        stored.as_ref(),
+    ) {
+        Ok(p) => p,
+        Err((field, m)) => return again(field, &m).await,
+    };
     let edit = if f.lifecycle == "1" {
         match lifecycle_edit(&f, stored.as_ref().map(|r| &r.lifecycle)) {
             Ok(e) => e,
@@ -2079,10 +2157,14 @@ async fn variable_set(
     } else {
         LifecycleEdit::default()
     };
-    // A plain variable's form carries its value: sent back as shown, it is not a new one.
-    let value = value.filter(|v| !stored.as_ref().is_some_and(|r| is_as_shown(v, r)));
+    let choice = if secured {
+        SecuredChoice::Secured
+    } else {
+        SecuredChoice::Plain
+    };
     // Without a new value or flag only the lifetime can change, and that adds no version.
-    let lifetime_only = value.is_none() && stored.is_some_and(|r| r.secured == secured);
+    let lifetime_only = matches!(plan, ValuePlan::Keep { switch: None })
+        && stored.is_some_and(|r| r.secured == secured);
     let actor = ui_actor(&a, &info);
     let vars = st.vars.clone();
     let t2 = target.clone();
@@ -2090,20 +2172,18 @@ async fn variable_set(
     let n2 = name.clone();
     let r = blocking(move || {
         if !lifetime_only {
-            vars.set(&actor, &t2, &n2, value.as_ref(), choice, &edit)
-                .map(|_| ())
+            vars.set(&actor, &t2, &n2, value_edit(&plan), choice, &edit)
+                .map(|r| r.warnings)
         } else if edit.is_empty() {
-            Ok(())
+            Ok(Warnings::NONE)
         } else {
-            vars.set_lifecycle(&actor, &t2, &n2, &edit).map(|_| ())
+            vars.set_lifecycle(&actor, &t2, &n2, &edit)
+                .map(|_| Warnings::NONE)
         }
     })
     .await?;
     match r {
-        Ok(()) => Ok(redirect(
-            true,
-            &format!("/variables?{}&done=saved&name={saved}", target_qs(&target)),
-        )),
+        Ok(warnings) => Ok(redirect(true, &saved_url(&target, &saved, warnings))),
         Err(VarStoreError::NotFound) => {
             again(
                 "v",
@@ -2118,6 +2198,7 @@ async fn variable_set(
             )
             .await
         }
+        Err(VarStoreError::Value(m)) => again("v", &m).await,
         Err(VarStoreError::Invalid(m)) => again("k", m).await,
         Err(VarStoreError::Refused(m)) => again("xd", &m).await,
         Err(VarStoreError::AccessCheck) => again("k", &access_message(&saved)).await,
@@ -2525,6 +2606,26 @@ async fn notices_of(
         .map_err(|e| store_error(e, cx))
 }
 
+/// The value the detail page may show: never a secured one, never a file.
+fn shown_value(row: &VariableRow) -> Option<String> {
+    if row.secured || row.format == ValueFormat::File {
+        return None;
+    }
+    row.plain_value
+        .as_ref()
+        .map(|v| v.expose_secret().to_owned())
+}
+
+/// The URL a saved variable redirects to, with the warning codes when there are any.
+fn saved_url(target: &TargetRef, saved: &str, warnings: Warnings) -> String {
+    let mut to = format!("/variables?{}&done=saved&name={saved}", target_qs(target));
+    if !warnings.is_empty() {
+        to.push_str("&warn=");
+        to.push_str(&warnings.codes());
+    }
+    to
+}
+
 async fn variable_view_get(
     State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
@@ -2601,13 +2702,16 @@ async fn variable_view_get(
         scope: scope_name(&target),
         repo,
         env,
-        value: if row.secured {
-            None
-        } else {
-            row.plain_value
-                .as_ref()
-                .map(|v| v.expose_secret().to_owned())
-        },
+        value: shown_value(&row),
+        is_file: row.format == ValueFormat::File,
+        is_block: row.format == ValueFormat::Multiline,
+        format_label: valuefield::format_label(row.format),
+        file_name: row.file_name.as_ref().map(ToString::to_string),
+        size: valuefield::size_text(&row),
+        runner_command: (row.format == ValueFormat::File)
+            .then(|| valuefield::runner_command(name.as_str(), row.file_name.as_ref())),
+        created: format!("{} UTC", fmt_minute(row.created_at)),
+        updated: format!("{} UTC", fmt_minute(row.updated_at)),
         secured: row.secured,
         enabled: l.enabled,
         badge: badge_of(l, now),
@@ -2932,6 +3036,7 @@ fn account_confirmation(done: Option<&str>) -> Option<Confirmation> {
             title: "Password changed".to_owned(),
             body: "You are signed in here only; every other session was signed out. Use the new password next time.".to_owned(),
             link: None,
+            warnings: Vec::new(),
         }),
         _ => None,
     }
@@ -3236,6 +3341,7 @@ fn runner_confirmation(q: &RunnersQuery) -> Option<Confirmation> {
         title: format!("{name} revoked"),
         body: "Its certificates stopped working. It can enroll again with a new token; its rules are kept.".to_owned(),
         link: None,
+        warnings: Vec::new(),
     })
 }
 

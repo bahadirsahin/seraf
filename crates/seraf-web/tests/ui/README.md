@@ -10,6 +10,10 @@ Every screen in `specs/screens.ts` (signed out, first sign-in, variables, accoun
 2. **axe-core** with the tags `wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`, `wcag22aa` and `best-practice`: zero violations. Switching a rule off needs an entry in `ALLOWLIST` in `specs/a11y.ts` with the reason; it is empty, and the aim is to fix the UI instead.
 3. **Keyboard** (desktop projects): the skip link is first; Tab visits every focusable element once, in document order (no positive `tabindex`); Shift+Tab reverses it; focus moves on from the last element (no trap); every stop shows the focus ring of the tokens (`--focus`, at least 2px) inside the window; on screens with an error summary, each link moves focus to its field.
 
+## Behaviour of the value field
+
+`specs/value-field.spec.ts` (project `behaviour`, desktop and light only: the viewport changes nothing there) drives the form of ADR 0026 the way a person does: the format choice, the secured box that hides when the focus leaves it, Load from file, Choose file and its size checks, a pasted line break, a submit while a file is still being read, the form after a refusal, and saving each format and reading it back. `fixtures/value-checks.json` holds texts (with `{BEGIN X}` and `{END X}` in place of key headers, so that no key header is in the repository) with their line and byte counts and warnings, file names with their shell words, and sizes with their KiB text. `src/valuefield.rs` checks the server's rules against the same file, and this spec checks the script. The variables the spec saves have names of their own and are deleted again, so that the screens never see them. A screen can set `noKeyboard` when it shows a state that changes on Tab (the secured box hides when the focus leaves it); the spec walks the keys there instead.
+
 ## How it runs
 
 ```
@@ -48,6 +52,9 @@ specs/lib.ts          control port, TOTP, sign-in helpers
 specs/setup.spec.ts   makes one onboarded user per role
 specs/screens.ts      the screens
 specs/screens.spec.ts the three checks per screen
+specs/vf.ts           helpers for Multiline and File values (fake keys and files built at run time)
+specs/value-field.spec.ts  how the value field behaves (project "behaviour", run once, deletes what it saves)
+fixtures/value-checks.json  texts, file names and sizes shared with the Rust test in src/valuefield.rs
 specs/a11y.ts         axe and its allowlist
 specs/keyboard.ts     keyboard checks
 baselines/            PNG baselines
