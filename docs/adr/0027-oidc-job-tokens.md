@@ -44,6 +44,16 @@ The core names no platform; a platform is a preset (ADR 0017). Version 1.0.0 shi
 
 Issuers, mappings and policies are access data in the store, covered by the MACs of ADR 0019.
 
+### Rows that failed their check, and old copies
+
+Issuers, repository mappings and policies are part of the access data of ADR 0019. An old copy of such a row would let a job in without any certificate, so they get stricter rules than the rest:
+
+- `serafd access accept` refuses while one of these rows failed its check or is not proven current. The operator removes such rows with a command, or runs `serafd access reset`.
+- **What proves a row:** the copy the server verified before, or else a set MAC that matches the whole stored state, or the state a restore started from.
+- **A removal signs nothing.** The server remembers the proven rows that are left, together with the generation and the state of all other access data at that moment. If anything differs later, every row is in doubt. Nothing older counts again, and the check stays failed until `access accept`.
+
+**Limit:** this memory ends when the server is sealed or restarted. Until `access accept`, the file still holds the last signed generation and set MAC. Someone who can write to the volume can undo a removal, and after a seal or restart the removed rows count again. This is the rollback limit of ADR 0019. The removal command therefore tells the operator to run `access accept` soon, and not to seal or restart the server before that.
+
 ## Consequences
 
 - Jobs need no key and no enrollment. They need the server's address, pin and name.
