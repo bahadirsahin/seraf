@@ -20,9 +20,9 @@ Each file records one decision: the context, what was decided and what follows f
 | [0014](0014-container-image-build.md) | Container image build: native per-architecture builds on Alpine | Accepted |
 | [0015](0015-encrypted-store-key-hierarchy-and-database-layout.md) | Encrypted store: key hierarchy, sealing and database layout | Accepted (amended by 0016, 0017 and 0022) |
 | [0016](0016-recovery-key-for-the-encrypted-store.md) | Recovery key for the encrypted store | Accepted (amended by 0022) |
-| [0017](0017-ci-neutral-variables-scopes-and-platform-presets.md) | CI-neutral variables, scopes and platform presets | Accepted |
-| [0018](0018-internal-ca-and-runner-enrollment.md) | Internal CA and runner enrollment | Accepted (amended by 0023) |
-| [0019](0019-runner-api-and-identities.md) | Runner API and identities | Accepted (amends 0003, 0009, 0010; amended by 0022 and 0023) |
+| [0017](0017-ci-neutral-variables-scopes-and-platform-presets.md) | CI-neutral variables, scopes and platform presets | Accepted (amended by 0027) |
+| [0018](0018-internal-ca-and-runner-enrollment.md) | Internal CA and runner enrollment | Accepted (amended by 0023 and 0027) |
+| [0019](0019-runner-api-and-identities.md) | Runner API and identities | Accepted (amends 0003, 0009, 0010; amended by 0022, 0023 and 0027) |
 | [0020](0020-admin-ui-and-operator-authentication.md) | Admin UI and operator authentication | Accepted (amends 0007; amended by 0022 and 0025) |
 | [0021](0021-release-and-supply-chain.md) | Release and supply chain | Accepted (amends 0011) |
 | [0022](0022-master-key-rotation-backup-and-restore.md) | Master-key rotation, backup and restore | Accepted (amends 0015, 0016, 0019 and 0020; amended by 0023) |
@@ -30,6 +30,7 @@ Each file records one decision: the context, what was decided and what follows f
 | [0024](0024-variable-expiry-disable-and-notifications.md) | Variable expiry, enable/disable and expiry notifications | Accepted (amends 0015, 0016, 0019, 0020, 0022 and 0025) |
 | [0025](0025-merge-editor-and-viewer-into-one-user-role.md) | Merge the editor and viewer roles into one user role | Accepted (supersedes the role table of 0020) |
 | [0026](0026-multiline-and-file-variables.md) | Multiline and file variables | Accepted (amends 0010, 0015, 0019 and 0020) |
+| [0027](0027-oidc-job-tokens.md) | OIDC job tokens | Proposed (amends 0017, 0018 and 0019) |
 | [0028](0028-a-note-on-each-variable.md) | A note on each variable | Accepted (amends 0015 and 0022) |
 | [0029](0029-remember-a-refused-older-copy.md) | Remember a refused older copy across seal and restart | Accepted (amends 0019 and 0023) |
 | [0031](0031-maintainer-tools-in-rust.md) | Maintainer tools in Rust | Accepted |

@@ -1,0 +1,60 @@
+# 27. OIDC job tokens
+
+- Status: Proposed (amends [ADR 0017](0017-ci-neutral-variables-scopes-and-platform-presets.md), [ADR 0018](0018-internal-ca-and-runner-enrollment.md) and [ADR 0019](0019-runner-api-and-identities.md))
+- Date: 2026-12-19
+
+## Context
+
+Machines authenticate with client certificates (ADRs 0003, 0018 and 0019). A CI job on a fresh or hosted runner has no enrolled machine and no place to keep a key, but its platform gives it a signed, short-lived identity token (OpenID Connect, OIDC). Version 1.0.0 accepts such tokens as a second credential next to certificates.
+
+The core names no platform; a platform is a preset (ADR 0017). Version 1.0.0 ships one OIDC preset, for GitHub Actions. The tokens of Bitbucket Pipelines are not yet verified here (self-hosted runners, claims of pull requests and tags, lifetime), so its runners keep using certificates and a preset follows in a later release. Adding it needs no change to the core, the storage or the API.
+
+## Decision
+
+### One credential per request
+
+- A request carries either a client certificate or a token in the `seraf-id-token` metadata key, never both.
+- The job checks the server with the CA pin and the server name, as at enrollment, before it sends the token.
+- `serafd` verifies the token on every request. There are no sessions.
+
+### Token checks
+
+- **Issuer:** one configured by the operator, matched by exact string. Nothing is fetched for any other issuer.
+- **Audience:** exactly one value, equal to the one the operator set for this issuer. Presets give no default, because a platform's default audience can be shared with other services.
+- **Algorithm:** from the issuer's allow-list, by default RS256. ES256 and PS256 can be selected. `none` and HMAC are never accepted.
+- **Signature:** by one of the issuer's keys, named by the token's `kid`.
+- **Time:** `exp` and `iat` are required, `nbf` is checked when present, with 60 seconds of skew. A token is refused 15 minutes after `iat`, even if the platform made it valid for longer. The operator can change the skew (at most 5 minutes) and the maximum age per issuer.
+
+### From a token to access
+
+- A verified token gives a principal with the method `oidc`, which may only read variables and its own status.
+- A **trust policy** maps the token to one identity of the new kind `job`. If no policy matches, or several with different identities do, the request is refused.
+- A policy names a repository by the platform's immutable id and its owner's id, never by name, through a mapping to the seraf repository. It must also name a ref or an environment, unless the operator explicitly allows any ref.
+- The token's claims fix the context of the request. The identity's rules are those of ADR 0019.
+- A **protected environment** is served only by a policy that names it and an exact ref. This is checked on every request.
+- Presets list the **triggers** they accept (GitHub Actions: `push`, `workflow_dispatch`, `schedule`, `release`). A policy can allow more, but never for a protected environment.
+
+### Issuer keys
+
+- `serafd` fetches keys only from the issuer's configured discovery and key URLs: HTTPS only, no redirects, with limits on size and time. The key URL in the discovery document must match what the preset expects, or have the same origin and lie under the issuer's path for a custom issuer.
+- Private addresses are refused unless the operator allows them for that issuer. HTTPS is required there too.
+- It uses the outbound client and the address checks of the webhook (ADR 0024), shared as one module.
+- Keys are refreshed every hour. An unknown `kid` causes at most one refetch per issuer per minute. After failed refreshes the old keys are used for at most 24 hours.
+- An issuer can instead have a pinned key set, for servers that must not connect out.
+
+Issuers, mappings and policies are access data in the store, covered by the MACs of ADR 0019.
+
+## Consequences
+
+- Jobs need no key and no enrollment. They need the server's address, pin and name.
+- A leaked token works for at most the maximum age, within the rules of one identity and one context. Replay within that time is not prevented; sessions are a later option.
+- `serafd` makes outbound connections once an issuer is configured. Operators must allow them or pin the keys. Which certificate authorities it trusts for them is compiled in and changes only with a release.
+- A key that a platform has revoked can stay trusted for up to 24 hours if refreshes fail.
+- Access is bound to immutable platform ids, so the operator maps an id when adding a repository. That the platforms never reuse these ids is an assumption: their documentation, as far as checked, does not promise it.
+- The admin UI has no OIDC pages in 1.0.0; the command line covers everything.
+
+## Amendments to other ADRs
+
+- **ADR 0017:** 1.0.0 supports both platforms with certificates, but OIDC only for GitHub Actions.
+- **ADR 0018:** the third identity kind, `job`, has no certificate. The CA never issues one for it. "Authorization looks only at the identity, never at the method" no longer holds in full: rules are still written once and work the same, but a token is also bound to its policy (context, protected environments) and may only read.
+- **ADR 0019:** a second credential method, `oidc`. Without a certificate, a token opens the calls that read variables and the caller's own status.

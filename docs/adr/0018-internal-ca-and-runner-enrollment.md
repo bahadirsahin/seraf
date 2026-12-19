@@ -1,6 +1,6 @@
 # 18. Internal CA and runner enrollment
 
-- Status: Accepted (amends [ADR 0003](0003-grpc-over-mutual-tls-for-the-runner-api.md) and [ADR 0009](0009-runner-enrollment-with-one-time-tokens.md))
+- Status: Accepted (amends [ADR 0003](0003-grpc-over-mutual-tls-for-the-runner-api.md) and [ADR 0009](0009-runner-enrollment-with-one-time-tokens.md)); amended by [ADR 0027](0027-oidc-job-tokens.md)
 - Date: 2026-12-16
 
 ## Context
