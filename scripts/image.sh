@@ -9,8 +9,16 @@
 #   release  (ADR 0021; needs SERAF_IMAGE_PLATFORM=linux/amd64 or linux/arm64) fresh builder, targets
 #          "verify" and "verify-cli", then writes target/release/<arch>/{bin/serafd,bin/seraf,
 #          serafd-image.oci.tar}; smoke-tests and scans that exact archive
+#   reproduce  only the build part of `release` (same platform rule, same fresh builder, same
+#          outputs), without the smoke test, the scan and the image load. Used by scripts/reproduce.sh,
+#          so a new advisory cannot fail a reproduction.
 # Env: SERAF_IMAGE (default serafd:dev), SERAF_IMAGE_PLATFORM (default linux/<host arch>),
-#      SOURCE_DATE_EPOCH (default: commit time of HEAD).
+#      SOURCE_DATE_EPOCH (default: commit time of HEAD),
+#      SERAF_SOURCE_DIR and SERAF_RELEASE_OUT, read in `reproduce` mode ONLY (every other mode ignores
+#      them): SERAF_SOURCE_DIR (default: this repository's top level; scripts/reproduce.sh sets it to a
+#      clean checkout of a release tag, which then supplies the build context, docker/Dockerfile,
+#      the version and the revision) and SERAF_RELEASE_OUT (default target/release; the <arch>
+#      directory goes below it).
 # Must work with macOS's bash 3.2 (no empty "${a[@]}" under set -u). Never pipe into grep -q/head.
 set -euo pipefail
 
@@ -19,7 +27,18 @@ BUILDKIT_IMAGE="mirror.gcr.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba57299
 BUILDER="serafd-buildkit-v0.35.2"
 
 fail() { echo "image.sh: $*" >&2; exit 1; }
-cd "$(git rev-parse --show-toplevel)"
+source_dir="" release_out="target/release"
+if [ "${1:-}" = reproduce ]; then
+    source_dir="${SERAF_SOURCE_DIR:-}"
+    release_out="${SERAF_RELEASE_OUT:-target/release}"
+fi
+if [ -n "$source_dir" ]; then
+    [ -f "$source_dir/Cargo.toml" ] && [ -f "$source_dir/docker/Dockerfile" ] \
+        || fail "SERAF_SOURCE_DIR '$source_dir' is not a source tree"
+    cd "$source_dir"
+else
+    cd "$(git rev-parse --show-toplevel)"
+fi
 
 image="${SERAF_IMAGE:-serafd:dev}"
 platform="${SERAF_IMAGE_PLATFORM:-linux/$(docker version --format '{{.Server.Arch}}')}"
@@ -118,10 +137,12 @@ scan() {
         --no-progress --timeout 10m ${ignore[@]+"${ignore[@]}"}
 }
 
-release() {
-    case "$platform" in linux/amd64 | linux/arm64) ;; *) fail "release: set SERAF_IMAGE_PLATFORM to linux/amd64 or linux/arm64" ;; esac
-    local arch="${platform#linux/}"
-    local out="target/release/$arch"
+# The build part of `release`, shared with `reproduce`: a fresh builder, the checks of the Dockerfile
+# stages, then bin/serafd, bin/seraf and the OCI archive under $out. Sets $arch, $out, $image, $tarball.
+release_build() {
+    case "$platform" in linux/amd64 | linux/arm64) ;; *) fail "$1: set SERAF_IMAGE_PLATFORM to linux/amd64 or linux/arm64" ;; esac
+    arch="${platform#linux/}"
+    out="$release_out/$arch"
     image="serafd:release-$arch"
     tarball="$out/serafd-image.oci.tar"
     check_fresh_sources
@@ -141,6 +162,11 @@ release() {
     docker buildx build "${args[@]}" --target binaries --output "type=local,dest=$out/bin" .
     docker buildx build "${args[@]}" --target serafd \
         --output "type=oci,name=$image,dest=$tarball,rewrite-timestamp=true" .
+}
+
+release() {
+    local arch out
+    release_build release
     local id
     id="$(docker load --quiet --input "$tarball" | sed -n 's/^Loaded image\( ID\)\{0,1\}: //p' | tail -n 1)"
     [ -n "$id" ] || fail "release: docker load printed no image"
@@ -166,11 +192,20 @@ release() {
     rm "$out/serafd.from-image"
 }
 
+# Only the build: the same bytes as `release` would produce, nothing that depends on today's
+# advisories or on the Docker daemon's image store.
+reproduce() {
+    local arch out
+    release_build reproduce
+    echo "reproduced build for $platform: $tarball and $out/bin"
+}
+
 case "${1:-}" in
     build) build ;;
     smoke) smoke ;;
     scan) scan ;;
     check) build; smoke; scan ;;
     release) release ;;
-    *) echo "usage: $0 build|smoke|scan|check|release" >&2; exit 2 ;;
+    reproduce) reproduce ;;
+    *) echo "usage: $0 build|smoke|scan|check|release|reproduce" >&2; exit 2 ;;
 esac

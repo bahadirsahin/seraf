@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Offline self-test of the rendered run.sh (ADR 0021): nothing here talks to a registry or to GitHub.
 #   release-selftest.sh FILES_DIR VERSION
+#   release-selftest.sh --reproduce      (offline tests of the pure parts of scripts/reproduce.sh)
 # FILES_DIR holds run.sh and the archives. A fake `curl` serves them from FILES_DIR. Checks that the
 # baked values cannot be overridden by the environment, that bad settings are refused, that a missing
 # cosign stops `verify` and `deploy`, that `deploy --ui` validates its input and prepares the host
@@ -9,6 +10,346 @@
 set -euo pipefail
 
 fail() { echo "release-selftest: FAIL: $*" >&2; exit 1; }
+
+# The pure parts of scripts/reproduce.sh: argument parsing, version checks, parsing of run.sh and the
+# index, the comparison and the verdict (exit status). No network, no Docker, no build. Runs in a
+# subshell, because reproduce.sh defines its own helpers.
+# The variables set by the sourced functions (want_version, archs, EXPECTED, ...) are read here.
+# shellcheck disable=SC2154,SC2034,SC2016
+reproduce_selftest() {
+    local here
+    here="$(cd "$(dirname "$0")" && pwd)"
+    # shellcheck source=/dev/null
+    . "$here/reproduce.sh"
+    fail() { echo "release-selftest: FAIL (reproduce): $*" >&2; exit 1; }
+    work="$(mktemp -d)"   # global on purpose: the EXIT trap runs after this function returns
+    trap 'rm -rf "$work"' EXIT
+    local h1 h2 d1 d2
+    h1="$(printf 'a%.0s' {1..64})"
+    h2="$(printf 'b%.0s' {1..64})"
+    d1="sha256:$h1"
+    d2="sha256:$h2"
+
+    # Arguments.
+    ok_args() { parse_args "$@" || fail "refused good arguments: $* ($ARGS_ERROR)"; }
+    bad_args() { if parse_args "$@"; then fail "accepted bad arguments: $*"; fi; }
+    ok_args 0.3.0
+    [ "$want_version" = 0.3.0 ] && [ -z "$want_arch" ] && [ "$want_macos" = 0 ] || fail "defaults wrong"
+    ok_args v0.3.0-rc.2 --arch both --with-macos
+    [ "$want_version" = 0.3.0-rc.2 ] && [ "$want_arch" = both ] && [ "$want_macos" = 1 ] || fail "options wrong"
+    ok_args --arch=arm64 1.20.3
+    [ "$want_arch" = arm64 ] || fail "--arch= form"
+    bad_args
+    bad_args --arch both
+    bad_args 0.3
+    bad_args 01.2.3
+    bad_args 0.3.0-rc.0
+    bad_args 0.3.0-beta
+    bad_args 'v0.3.0;touch x'
+    bad_args '$(id)'
+    bad_args 0.3.0 0.3.1
+    bad_args 0.3.0 --arch
+    bad_args 0.3.0 --arch riscv64
+    bad_args 0.3.0 --arch amd64 --arch arm64
+    bad_args 0.3.0 --bogus
+    bad_args 0.3.0 --with-macos=yes
+    want_arch="" resolve_archs arm64 || fail "resolve arm64"
+    [ "$archs" = arm64 ] || fail "default arch is not the host's"
+    want_arch=both resolve_archs amd64
+    [ "$archs" = "amd64 arm64" ] || fail "both"
+    want_arch=amd64 resolve_archs arm64
+    [ "$archs" = amd64 ] || fail "explicit arch"
+    if resolve_archs s390x; then fail "accepted an unsupported host"; fi
+    [ "$(arch_triple amd64)" = x86_64-linux ] && [ "$(arch_triple arm64)" = aarch64-linux ] || fail "arch_triple"
+
+    # Comparison and verdict.
+    local rc
+    check_verdict() { # WANT_RC DESCRIPTION
+        rc=0
+        verdict || rc=$?
+        [ "$rc" = "$1" ] || fail "$2: expected exit $1, got $rc"
+    }
+    reset() { EXPECTED=""; RESULTS=""; }
+    reset; expect_item a; expect_item b
+    compare_value a "$h1" "$h1"; compare_value b "$d1" "$d1"
+    check_verdict 0 "all match"
+    reset; expect_item a; expect_item b
+    compare_value a "$h1" "$h1"; compare_value b "$d1" "$d2"
+    check_verdict 1 "one mismatch"
+    reset; expect_item a; expect_item b
+    compare_value a "$h1" "$h1"
+    check_verdict 2 "an expected item has no result"
+    case "$TABLE" in *"no result"*) ;; *) fail "the table does not show the missing item" ;; esac
+    reset; expect_item a
+    compare_value a "$h1" ""
+    check_verdict 2 "empty rebuilt value"
+    reset; expect_item a
+    compare_value a "" "$h1"
+    check_verdict 2 "empty published value"
+    reset; expect_item a
+    compare_value a "$h1" "not-a-digest"
+    check_verdict 2 "malformed value"
+    reset; expect_item a; expect_item b
+    compare_value a "$h1" "$h2"; record b ERROR "build failed"
+    check_verdict 1 "a mismatch wins over an error"
+    reset; expect_item a; expect_item b
+    compare_value a "$h1" "$h1"; record b SKIP "on purpose"
+    check_verdict 2 "an expected item that was skipped is not a match"
+    reset; expect_item a
+    compare_value a "$h1" "$h1"; record x SKIP "not compared on purpose"
+    check_verdict 0 "skipped extras do not fail"
+    case "$TABLE" in *SKIP*) ;; *) fail "SKIP is not shown" ;; esac
+    reset; record x SKIP "only skips"
+    check_verdict 2 "nothing compared"
+    reset; expect_item a
+    record a MATCH "$h1"; record a MISMATCH "second result differs"
+    check_verdict 1 "two results for one item: the worst counts"
+    reset; expect_item a
+    compare_value a "$d1" "$h1"
+    check_verdict 1 "a digest with and without the prefix is a different value"
+
+    # run.sh is parsed, never run.
+    {
+        echo '#!/usr/bin/env bash'
+        echo "touch '$work/pwned'"
+        echo "readonly RELEASE_VERSION='0.3.0'"
+        echo "readonly RELEASE_COMMIT='$(printf 'c%.0s' {1..40})'"
+        echo "readonly IMAGE_DIGEST='$d1'"
+    } >"$work/run.sh"
+    [ "$(run_sh_value "$work/run.sh" IMAGE_DIGEST 'sha256:[0-9a-f]{64}')" = "$d1" ] || fail "run.sh digest not read"
+    [ "$(run_sh_value "$work/run.sh" RELEASE_VERSION '[0-9.rc-]+')" = 0.3.0 ] || fail "run.sh version not read"
+    [ ! -e "$work/pwned" ] || fail "run.sh was executed"
+    if run_sh_value "$work/run.sh" IMAGE_DIGEST 'sha256:[0-9a-f]{63}' >/dev/null; then fail "short digest accepted"; fi
+    if run_sh_value "$work/run.sh" NO_SUCH_NAME '.*' >/dev/null; then fail "missing name accepted"; fi
+    printf "readonly IMAGE_DIGEST='%s'\nreadonly IMAGE_DIGEST='%s'\n" "$d1" "$d2" >"$work/dup.sh"
+    if run_sh_value "$work/dup.sh" IMAGE_DIGEST 'sha256:[0-9a-f]{64}' >/dev/null; then fail "a doubled line was accepted"; fi
+    printf "readonly IMAGE_DIGEST='%s'; touch x\n" "$d1" >"$work/inj.sh"
+    if run_sh_value "$work/inj.sh" IMAGE_DIGEST 'sha256:[0-9a-f]{64}' >/dev/null; then fail "trailing code was accepted"; fi
+
+    # SHA256SUMS lookups.
+    printf '%s  run.sh\n%s  other.tar.gz\n%s  other.tar.gz\n' "$h1" "$h1" "$h2" >"$work/SUMS"
+    [ "$(sums_hash "$work/SUMS" run.sh)" = "$h1" ] || fail "sums_hash"
+    if sums_hash "$work/SUMS" missing >/dev/null; then fail "sums_hash found a missing name"; fi
+    if sums_hash "$work/SUMS" other.tar.gz >/dev/null; then fail "sums_hash accepted a name listed twice"; fi
+    if sums_hash "$work/SUMS" run >/dev/null; then fail "sums_hash matched a part of a name"; fi
+
+    # The published index.
+    local m1 m2
+    m1="sha256:$(printf '1%.0s' {1..64})"
+    m2="sha256:$(printf '2%.0s' {1..64})"
+    printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests": [ {"digest":"%s","size":7,"platform":{"architecture":"amd64","os":"linux"}},{"digest":"%s","size":9,"platform":{"architecture":"arm64","os":"linux"}}]}\n' \
+        "$m1" "$m2" >"$work/index.json"
+    [ "$(index_manifest_digest "$work/index.json" amd64)" = "$m1" ] || fail "amd64 manifest"
+    [ "$(index_manifest_digest "$work/index.json" arm64)" = "$m2" ] || fail "arm64 manifest"
+    if index_manifest_digest "$work/index.json" riscv64 >/dev/null; then fail "an absent platform was found"; fi
+    sed 's/arm64/amd64/' "$work/index.json" >"$work/index-dup.json"
+    if index_manifest_digest "$work/index-dup.json" amd64 >/dev/null; then fail "two amd64 entries were accepted"; fi
+    sed 's#image.index.v1+json#image.other#' "$work/index.json" >"$work/index-bad.json"
+    if index_manifest_digest "$work/index-bad.json" amd64 >/dev/null; then fail "a wrong media type was accepted"; fi
+    echo '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":"sha256:xyz","platform":{"architecture":"amd64","os":"linux"}}]}' >"$work/index-short.json"
+    if index_manifest_digest "$work/index-short.json" amd64 >/dev/null; then fail "a short digest was accepted"; fi
+
+    # Archive members.
+    local pk="$work/pk/seraf-0.3.0-x86_64-linux"
+    mkdir -p "$pk"
+    : >"$pk/seraf"; : >"$pk/LICENSE"; : >"$pk/README.md"
+    tar -czf "$work/good.tar.gz" -C "$work/pk" seraf-0.3.0-x86_64-linux
+    member_names_ok "$work/good.tar.gz" seraf-0.3.0-x86_64-linux seraf yes || fail "good members refused"
+    if member_names_ok "$work/good.tar.gz" seraf-0.3.0-x86_64-linux seraf no; then fail "an unexpected README.md was accepted"; fi
+    : >"$pk/extra"
+    tar -czf "$work/extra.tar.gz" -C "$work/pk" seraf-0.3.0-x86_64-linux
+    if member_names_ok "$work/extra.tar.gz" seraf-0.3.0-x86_64-linux seraf yes; then fail "an extra member was accepted"; fi
+    rm "$pk/extra" "$pk/LICENSE"
+    tar -czf "$work/short.tar.gz" -C "$work/pk" seraf-0.3.0-x86_64-linux
+    if member_names_ok "$work/short.tar.gz" seraf-0.3.0-x86_64-linux seraf yes; then fail "a missing member was accepted"; fi
+    # Member types: a link or a special file never passes, even with an allowed name.
+    local mk="$work/mk"
+    mkdir -p "$mk/seraf-0.3.0-x86_64-linux"
+    local mkd="$mk/seraf-0.3.0-x86_64-linux" nm0=seraf-0.3.0-x86_64-linux
+    : >"$mkd/seraf"; : >"$mkd/LICENSE"; : >"$mkd/README.md"
+    tar -czf "$work/plain.tar.gz" -C "$mk" "$nm0"
+    member_names_ok "$work/plain.tar.gz" "$nm0" seraf yes || fail "plain archive refused"
+    rm "$mkd/seraf"; ln -s /etc/passwd "$mkd/seraf"
+    tar -czf "$work/symlink.tar.gz" -C "$mk" "$nm0"
+    if member_names_ok "$work/symlink.tar.gz" "$nm0" seraf yes; then fail "a symlink member was accepted"; fi
+    rm "$mkd/seraf"; : >"$mkd/seraf"
+    rm "$mkd/README.md"; ln "$mkd/LICENSE" "$mkd/README.md"
+    tar -czf "$work/hardlink.tar.gz" -C "$mk" "$nm0"
+    # a hard link has an allowed name: the unpacked tree must be refused
+    dl="$work/dl-t" ; mkdir -p "$dl"; cp "$work/hardlink.tar.gz" "$dl/$nm0.tar.gz"
+    if unpack_published "$nm0" seraf yes; then fail "a hard link was accepted"; fi
+    [ ! -e "$work/pub/$nm0" ] || fail "a refused tree was left behind"
+    cp "$work/symlink.tar.gz" "$dl/$nm0.tar.gz"
+    if unpack_published "$nm0" seraf yes; then fail "a symlink archive was unpacked"; fi
+    cp "$work/plain.tar.gz" "$dl/$nm0.tar.gz"
+    unpack_published "$nm0" seraf yes || fail "a plain archive was refused"
+    # tree_is_plain on its own: symlink, fifo and hard link inside an unpacked tree
+    mkdir -p "$work/tp/a"
+    : >"$work/tp/a/f"
+    tree_is_plain "$work/tp" || fail "plain tree refused"
+    ln -s f "$work/tp/a/l"
+    if tree_is_plain "$work/tp"; then fail "tree with a symlink accepted"; fi
+    rm "$work/tp/a/l"; mkfifo "$work/tp/a/p"
+    if tree_is_plain "$work/tp"; then fail "tree with a fifo accepted"; fi
+    rm "$work/tp/a/p"; ln "$work/tp/a/f" "$work/tp/a/h"
+    if tree_is_plain "$work/tp"; then fail "tree with a hard link accepted"; fi
+
+    # Full modes, including setuid, setgid and sticky.
+    : >"$work/m"
+    chmod 0755 "$work/m"; [ "$(file_mode "$work/m")" = 0755 ] || fail "mode 0755 read as $(file_mode "$work/m")"
+    chmod 0644 "$work/m"; [ "$(file_mode "$work/m")" = 0644 ] || fail "mode 0644"
+    chmod 4755 "$work/m"; [ "$(file_mode "$work/m")" = 4755 ] || fail "setuid not shown: $(file_mode "$work/m")"
+    chmod 2755 "$work/m"; [ "$(file_mode "$work/m")" = 2755 ] || fail "setgid not shown"
+    chmod 1755 "$work/m"; [ "$(file_mode "$work/m")" = 1755 ] || fail "sticky not shown"
+
+    # Published files must match SHA256SUMS: a bad one is recorded as MISMATCH, so the verdict is 1.
+    dl="$work/dl-s"; mkdir -p "$dl"
+    sums_file="$work/dl-s/SHA256SUMS"
+    printf 'good\n' >"$dl/a.tar.gz"; printf 'bad\n' >"$dl/b.tar.gz"
+    printf '%s  a.tar.gz\n%s  b.tar.gz\n' "$(sha256_of "$dl/a.tar.gz")" "$h1" >"$sums_file"
+    reset; expect_item "published a.tar.gz"; expect_item "published b.tar.gz"
+    record_published a.tar.gz; record_published b.tar.gz
+    check_verdict 1 "an archive that does not match SHA256SUMS"
+    [ ! -e "$dl/b.tar.gz" ] || fail "an archive that does not match SHA256SUMS was kept"
+    reset; expect_item "published c.tar.gz"
+    record_published c.tar.gz
+    check_verdict 2 "an archive that is not even listed"
+
+    # The canonical index: the published bytes must be exactly what release-index.sh would write.
+    canonical_index 0.3.0 "$work/index.json" "$work/idx1" || fail "canonical_index failed on a good index"
+    canonical_index 0.3.0 "$work/idx1" "$work/idx2" || fail "canonical_index failed on its own output"
+    cmp -s "$work/idx1" "$work/idx2" || fail "canonical_index is not stable"
+    if cmp -s "$work/index.json" "$work/idx1"; then fail "a loosely formatted index was taken as canonical"; fi
+    jq -c '. + {extra: 1}' "$work/idx1" >"$work/idx-extra.json"
+    canonical_index 0.3.0 "$work/idx-extra.json" "$work/idx3" || fail "canonical_index failed with extra fields"
+    if cmp -s "$work/idx-extra.json" "$work/idx3"; then fail "an index with an extra field was taken as canonical"; fi
+    canonical_index 0.4.0 "$work/idx1" "$work/idx4" || fail "canonical_index with another version"
+    if cmp -s "$work/idx1" "$work/idx4"; then fail "the version is not part of the index"; fi
+    printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":"%s","size":1,"platform":{"architecture":"amd64","os":"linux"}}]}\n' "$m1" >"$work/idx-one.json"
+    if canonical_index 0.3.0 "$work/idx-one.json" "$work/idx5" 2>/dev/null; then fail "an index with one platform was accepted"; fi
+
+    # Signed tags: only an SSH signature by an allowed key passes.
+    has_ssh_signature $'tag v1\n\nmsg\n-----BEGIN SSH SIGNATURE-----\nabc\n-----END SSH SIGNATURE-----' || fail "ssh block not seen"
+    if has_ssh_signature $'tag v1\n\nmsg\n-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----'; then fail "PGP block accepted"; fi
+    if has_ssh_signature $'tag v1\n\nmsg\n-----BEGIN SIGNED MESSAGE-----\nabc'; then fail "X.509 block accepted"; fi
+    if has_ssh_signature "tag v1 unsigned"; then fail "unsigned tag accepted"; fi
+    if command -v ssh-keygen >/dev/null 2>&1; then
+        local tr="$work/tagrepo"
+        mkdir "$tr"
+        ssh-keygen -q -t ed25519 -N '' -C test -f "$work/k1" >/dev/null
+        ssh-keygen -q -t ed25519 -N '' -C test -f "$work/k2" >/dev/null
+        printf '* %s\n' "$(cut -d' ' -f1,2 "$work/k1.pub")" >"$work/signers"
+        (
+            cd "$tr"
+            git init -q .
+            git config user.email t@example.org; git config user.name t
+            git config gpg.format ssh; git config commit.gpgsign false
+            git commit -q --allow-empty -m one
+            git config user.signingkey "$work/k1.pub"; git tag -s -m signed v1
+            git config user.signingkey "$work/k2.pub"; git tag -s -m other-key v2
+            git tag -a -m unsigned v3
+            # a tag object with a PGP block: git would pick gpg for it
+            { git cat-file tag v3; printf -- '-----BEGIN PGP SIGNATURE-----\nAAAA\n-----END PGP SIGNATURE-----\n'; } >"$work/pgp.tag"
+            pgp_obj="$(git hash-object -t tag -w --literally "$work/pgp.tag")"
+            git update-ref refs/tags/v4 "$pgp_obj"
+            # A gpg that accepts everything: git would trust the PGP block of v4 if it could run gpg.
+            mkdir -p "$work/fakegpg"
+            printf '#!/bin/sh\ncat >/dev/null\necho "[GNUPG:] NEWSIG"\necho "[GNUPG:] GOODSIG 0123456789ABCDEF fake"\necho "[GNUPG:] VALIDSIG 0123456789ABCDEF 2026-01-01 1700000000 0 4 0 1 10 00 0123456789ABCDEF"\necho "[GNUPG:] TRUST_ULTIMATE 0 pgp"\nexit 0\n' >"$work/fakegpg/gpg"
+            chmod +x "$work/fakegpg/gpg"
+            PATH="$work/fakegpg:$PATH" git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$work/signers" verify-tag refs/tags/v4 >/dev/null 2>&1 \
+                || fail "test setup: the stub gpg does not make a PGP tag verify, so the test below proves nothing"
+            if PATH="$work/fakegpg:$PATH" verify_ssh_tag refs/tags/v4 "$work/signers" >/dev/null 2>&1; then fail "a tag with a PGP block was accepted"; fi
+            verify_ssh_tag refs/tags/v1 "$work/signers" >/dev/null 2>&1 || fail "a good SSH-signed tag was refused"
+            if verify_ssh_tag refs/tags/v2 "$work/signers" >/dev/null 2>&1; then fail "a tag signed by an unknown key was accepted"; fi
+            if verify_ssh_tag refs/tags/v3 "$work/signers" >/dev/null 2>&1; then fail "an unsigned tag was accepted"; fi
+            if verify_ssh_tag refs/tags/v4 "$work/signers" >/dev/null 2>&1; then fail "a tag with a PGP block was accepted"; fi
+        ) || exit 1
+    else
+        echo "release-selftest: ssh-keygen missing; the live tag test was skipped"
+    fi
+
+    # Is the commit on main (the private ref)?
+    local br="$work/branchrepo"
+    mkdir "$br"
+    (
+        cd "$br"
+        git init -q -b main .
+        git config user.email t@example.org; git config user.name t; git config commit.gpgsign false
+        git commit -q --allow-empty -m a; git tag onmain
+        git switch -q -c side; git commit -q --allow-empty -m b; git tag onside
+        commit_on_branch onmain main || fail "an ancestor of main was refused"
+        if commit_on_branch onside main; then fail "a commit that is not on main was accepted"; fi
+    ) || exit 1
+
+    # Only a directory this script made is ever deleted.
+    mkdir -p "$work/wd/other/v1.2.3" "$work/wd/mine/v1.2.3" "$work/wd/mine/notv"
+    : >"$work/wd/other/v1.2.3/keep"
+    : >"$work/wd/mine/v1.2.3/$WORK_MARKER"; : >"$work/wd/mine/v1.2.3/f"
+    : >"$work/wd/mine/notv/$WORK_MARKER"
+    if safe_remove_workdir "$work/wd/other/v1.2.3"; then fail "a directory without the marker was deleted"; fi
+    [ -f "$work/wd/other/v1.2.3/keep" ] || fail "the unmarked directory lost a file"
+    if safe_remove_workdir "wd/mine/v1.2.3"; then fail "a relative path was accepted"; fi
+    if safe_remove_workdir "$work/wd/mine/notv"; then fail "a directory not named vX was deleted"; fi
+    if safe_remove_workdir /; then fail "the root was accepted"; fi
+    ln -s "$work/wd/mine/v1.2.3" "$work/wd/mine/v9.9.9"
+    if safe_remove_workdir "$work/wd/mine/v9.9.9"; then fail "a symlink was followed"; fi
+    safe_remove_workdir "$work/wd/mine/v1.2.3" || fail "a marked work directory was not deleted"
+    [ ! -e "$work/wd/mine/v1.2.3" ] || fail "the marked directory is still there"
+
+    # Cleanup removes the worktree and the private refs, and nothing else.
+    local cr="$work/cleanrepo"
+    mkdir "$cr"
+    (
+        cd "$cr"
+        git init -q -b main .
+        git config user.email t@example.org; git config user.name t; git config commit.gpgsign false
+        git commit -q --allow-empty -m a
+        git worktree add -q --detach "$work/wt-mine" HEAD
+        git worktree add -q --detach "$work/wt-other" HEAD
+        git update-ref refs/reproduce/tags/v1 HEAD
+        git update-ref refs/reproduce/heads/main HEAD
+        git update-ref refs/tags/v1 HEAD
+        git update-ref refs/heads/keep HEAD
+        root="$cr" src="$work/wt-mine" worktree_added=1 private_refs="refs/reproduce/tags/v1 refs/reproduce/heads/main refs/heads/keep"
+        cleanup_run
+        [ ! -e "$work/wt-mine" ] || fail "the worktree was not removed"
+        [ -d "$work/wt-other" ] || fail "another worktree was removed"
+        if git rev-parse -q --verify refs/reproduce/tags/v1 >/dev/null; then fail "a private ref was left"; fi
+        if git rev-parse -q --verify refs/reproduce/heads/main >/dev/null; then fail "a private ref was left"; fi
+        git rev-parse -q --verify refs/tags/v1 >/dev/null || fail "a normal tag was removed"
+        git rev-parse -q --verify refs/heads/keep >/dev/null || fail "a ref outside refs/reproduce was removed"
+    ) || exit 1
+
+    # The EXIT trap: a run that did not finish always ends in 2, in this bash too.
+    local t_rc
+    exit_status() { # FINISHED_VALUE COMMANDS...
+        local fin="$1"
+        shift
+        t_rc=0
+        bash -c ". '$here/reproduce.sh'; finished=$fin; trap on_exit EXIT; $*" >/dev/null 2>&1 || t_rc=$?
+    }
+    exit_status 0 'set -u; : "$not_set_anywhere"'; [ "$t_rc" = 2 ] || fail "unbound variable ended in $t_rc, not 2"
+    exit_status 0 'exit 0'; [ "$t_rc" = 2 ] || fail "an unfinished exit 0 ended in $t_rc, not 2"
+    exit_status 0 'exit 1'; [ "$t_rc" = 2 ] || fail "an unfinished exit 1 ended in $t_rc, not 2"
+    exit_status 0 'false'; [ "$t_rc" = 2 ] || fail "set -e stop ended in $t_rc, not 2"
+    exit_status 0 'exit 2'; [ "$t_rc" = 2 ] || fail "exit 2 ended in $t_rc"
+    exit_status 1 'exit 1'; [ "$t_rc" = 1 ] || fail "a finished mismatch ended in $t_rc, not 1"
+    exit_status 1 'exit 0'; [ "$t_rc" = 0 ] || fail "a finished match ended in $t_rc, not 0"
+
+    # image.sh reads SERAF_SOURCE_DIR and SERAF_RELEASE_OUT only in reproduce mode.
+    local out_rel out_rep
+    out_rel="$(SERAF_SOURCE_DIR=/nonexistent SERAF_IMAGE_PLATFORM=linux/s390x "$here/image.sh" release 2>&1 || true)"
+    case "$out_rel" in *"not a source tree"*) fail "release mode read SERAF_SOURCE_DIR" ;; *"linux/amd64 or linux/arm64"*) ;; *) fail "release mode: unexpected output: $out_rel" ;; esac
+    out_rep="$(SERAF_SOURCE_DIR=/nonexistent SERAF_IMAGE_PLATFORM=linux/s390x "$here/image.sh" reproduce 2>&1 || true)"
+    case "$out_rep" in *"not a source tree"*) ;; *) fail "reproduce mode ignored SERAF_SOURCE_DIR: $out_rep" ;; esac
+
+    echo "release-selftest: reproduce ok"
+}
+
+if [ "${1:-}" = --reproduce ]; then
+    (reproduce_selftest)
+    exit 0
+fi
 [ $# -eq 2 ] || fail "usage: FILES_DIR VERSION"
 files="$(cd "$1" && pwd)"
 version="$2"

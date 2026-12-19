@@ -42,7 +42,7 @@ if [ "$event" = push ] && [[ "$ref" == refs/tags/v* ]]; then
 
     signers=.github/allowed_signers
     [ -s "$signers" ] || fail "$signers is missing or empty; add the maintainer's SSH signing key (fail closed)"
-    git -c "gpg.ssh.allowedSignersFile=$signers" tag -v "$tag" \
+    verify_ssh_tag "refs/tags/$tag" "$signers" \
         || fail "$tag is not signed by a key in $signers"
 
     git merge-base --is-ancestor "$sha" refs/remotes/origin/main || fail "$sha is not on main"
