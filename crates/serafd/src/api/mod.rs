@@ -70,8 +70,10 @@ pub struct ApiConfig {
     pub shutdown_grace: Duration,
     /// The time source for certificate renewal.
     pub clock: Clock,
-    /// Most `Enroll` calls a minute from one source (an IPv4 address or an IPv6 /56).
-    /// Tests raise it; the production value is 3.
+    /// Most `Enroll` calls a minute over all callers (`--enroll-limit`).
+    pub enroll_per_minute: u32,
+    /// Most `Enroll` calls a minute from one source, an IPv4 address or an IPv6 /56
+    /// (`--enroll-limit-per-source`). Tests raise it.
     pub enroll_per_source: u32,
 }
 
@@ -91,6 +93,7 @@ impl ApiConfig {
             refresh_interval: Duration::from_secs(3600),
             shutdown_grace: Duration::from_secs(5),
             clock: Arc::new(crate::ca::now),
+            enroll_per_minute: ratelimit::ENROLLS_PER_MINUTE,
             enroll_per_source: ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
         }
     }
@@ -119,8 +122,12 @@ pub struct Shared {
     enrolls: Arc<Semaphore>,
     /// The limit on `Enroll` calls per minute, over all callers.
     enroll_rate: ratelimit::TokenBucket,
+    /// What `enroll_rate` allows, for the log lines.
+    enroll_per_minute: u32,
     /// The limit on `Enroll` calls per minute from one source.
     enroll_source_rate: ratelimit::KeyedLimit<std::net::IpAddr>,
+    /// What `enroll_source_rate` allows, for the log lines.
+    enroll_per_source_per_minute: u32,
     /// The limit on `Renew` calls per identity.
     renew_rate: ratelimit::KeyedLimit<seraf_core::IdentityId>,
     /// Permits per identity for authenticated requests. A request takes its identity's
@@ -147,8 +154,12 @@ impl Shared {
             wake,
             calls: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             enrolls: Arc::new(Semaphore::new(MAX_ENROLLS_IN_FLIGHT)),
-            enroll_rate: ratelimit::TokenBucket::enroll(),
-            enroll_source_rate: ratelimit::enroll_per_source(),
+            enroll_rate: ratelimit::TokenBucket::enroll(ratelimit::ENROLLS_PER_MINUTE),
+            enroll_per_minute: ratelimit::ENROLLS_PER_MINUTE,
+            enroll_source_rate: ratelimit::enroll_per_source(
+                ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
+            ),
+            enroll_per_source_per_minute: ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
             renew_rate: ratelimit::renew_per_identity(),
             identity_calls: ratelimit::InFlightPerKey::new(MAX_IN_FLIGHT_PER_IDENTITY),
             identity_wait: IDENTITY_WAIT,
@@ -161,8 +172,16 @@ impl Shared {
     /// The same, with at most `per_minute` `Enroll` calls a minute from one source.
     #[must_use]
     pub fn with_enroll_per_source(mut self, per_minute: u32) -> Self {
-        self.enroll_source_rate =
-            ratelimit::KeyedLimit::new(per_minute, per_minute, Duration::from_secs(60));
+        self.enroll_source_rate = ratelimit::enroll_per_source(per_minute);
+        self.enroll_per_source_per_minute = per_minute;
+        self
+    }
+
+    /// The same, with at most `per_minute` `Enroll` calls a minute over all callers.
+    #[must_use]
+    pub fn with_enroll_per_minute(mut self, per_minute: u32) -> Self {
+        self.enroll_rate = ratelimit::TokenBucket::enroll(per_minute);
+        self.enroll_per_minute = per_minute;
         self
     }
 
