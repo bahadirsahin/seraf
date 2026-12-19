@@ -122,7 +122,8 @@ fn start_server() -> Server {
     config.shutdown_grace = Duration::from_millis(500);
     config.enroll_per_source = 1000;
     let api = start(Arc::clone(&store), config).unwrap();
-    api.control().notifier.poke(true);
+    // No signal here: `start` opens the port by itself. A signal that comes after that would end
+    // the cycle, and port 0 would give the next one another port.
     let end = Instant::now() + Duration::from_secs(20);
     while api.control().status.get() != Listener::Listening {
         assert!(Instant::now() < end, "the listener did not open");
