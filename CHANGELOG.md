@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- *(web)* in the browser tests, wait until a chosen file is read before checking the form ([#137](https://github.com/bahadirsahin/seraf/pull/137))
 - *(docs)* document multiline and file variables for v0.4.0 ([#127](https://github.com/bahadirsahin/seraf/pull/127))
 - *(docs)* say when install-cli needs root and what seraf ls needs ([#124](https://github.com/bahadirsahin/seraf/pull/124))
 - *(adr)* record the multiline and file variables design (ADR 0026) ([#112](https://github.com/bahadirsahin/seraf/pull/112))
