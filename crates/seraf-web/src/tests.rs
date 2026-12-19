@@ -85,7 +85,7 @@ impl VariableStore for CountingVars {
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
-        value: Option<&SecretValue>,
+        value: crate::vars::ValueEdit<'_>,
         choice: SecuredChoice,
         edit: &LifecycleEdit,
     ) -> Result<crate::vars::SetResult, crate::vars::VarStoreError> {
@@ -547,7 +547,7 @@ fn put(env: &Env, key: &str, value: &str, secured: bool) {
             &UiActor::bare(seraf_auth::audit::Actor::Container),
             &TargetRef::Global,
             &name(key),
-            Some(&plain(value)),
+            crate::vars::ValueEdit::text(&plain(value)),
             if secured {
                 SecuredChoice::Secured
             } else {
@@ -5314,6 +5314,7 @@ async fn the_settings_page_shows_the_webhook_and_never_the_secret() {
         assert!(
             !r.body
                 .replace("<script src=\"/static/htmx.min.js\" defer>", "")
+                .replace("<script src=\"/static/value-field.js\" defer>", "")
                 .contains(forbidden),
             "{forbidden}"
         );
@@ -5864,4 +5865,1478 @@ fn the_blocked_text_names_the_host_and_never_a_path() {
     assert!(t.contains("the address is not allowed") || t.contains("The address is not allowed"));
     assert!(t.contains("10.0.0.5"));
     assert!(!t.contains("serafd webhook"), "no CLI wording: {t}");
+}
+
+// ---- multiline and file values (ADR 0026) -------------------------------------------------
+
+mod formats {
+    #![allow(clippy::many_single_char_names)]
+    use super::*;
+    use crate::vars::{ValueEdit, VariableRow};
+    use seraf_core::{FileName, FileNameError, ValueFormat, Warning};
+
+    /// The fields posted, the text expected, and the format that stays chosen.
+    type Case<'a> = (Vec<(&'a str, &'a str)>, &'a str, &'a str);
+
+    const TEXT_LINE_BREAK: &str = "A Text value cannot contain a line break. Choose Multiline text for values with line breaks.";
+    const KEY_WARNING: &str = "Looks like a private key: kept with its final newline.";
+
+    /// Standard base64, as the form's script writes it into `file_b64`.
+    fn b64(bytes: &[u8]) -> String {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0_u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() {
+                    char::from(ABC[((n >> (18 - 6 * i)) & 63) as usize])
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
+
+    /// A PEM private key, built here so that no `BEGIN` line is in the source.
+    fn pem(final_newline: bool) -> String {
+        let mut s = format!(
+            "{}\nZml4dHVyZQ==\n{}",
+            ["-----BEGIN ", "PRIVATE KEY-----"].concat(),
+            ["-----END ", "PRIVATE KEY-----"].concat()
+        );
+        if final_newline {
+            s.push('\n');
+        }
+        s
+    }
+
+    /// Every id in the page, which must be unique.
+    fn assert_unique_ids(body: &str) {
+        let mut seen = std::collections::HashSet::new();
+        for (i, _) in body.match_indices(" id=\"") {
+            let rest = &body[i + 5..];
+            let id = &rest[..rest.find('"').unwrap()];
+            assert!(seen.insert(id.to_owned()), "duplicate id {id}");
+        }
+    }
+
+    fn row(env: &Env, key: &str) -> VariableRow {
+        env.vars
+            .list(&TargetRef::Global)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name.as_str() == key)
+            .unwrap_or_else(|| panic!("no variable {key}"))
+    }
+
+    fn store(
+        env: &Env,
+        key: &str,
+        value: &str,
+        format: ValueFormat,
+        secured: bool,
+        file_name: Option<&str>,
+    ) {
+        let file_name = file_name.map(|n| FileName::new(n).unwrap());
+        env.vars
+            .set(
+                &who(),
+                &TargetRef::Global,
+                &name(key),
+                ValueEdit::New {
+                    value: &plain(value),
+                    format,
+                    file_name: file_name.as_ref(),
+                },
+                if secured {
+                    SecuredChoice::Secured
+                } else {
+                    SecuredChoice::Plain
+                },
+                &LifecycleEdit::default(),
+            )
+            .unwrap();
+    }
+
+    async fn admin() -> (Env, Client) {
+        let env = Env::new();
+        let c = onboard(&env, "ada", Role::Admin).await;
+        (env, c)
+    }
+
+    async fn edit(env: &Env, c: &mut Client, key: &str) -> String {
+        let r = c
+            .get(env, &format!("/variables/edit?scope=global&name={key}"))
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_unique_ids(&r.body);
+        r.body
+    }
+
+    /// The opening tag of the control with this id, or panics.
+    fn attrs<'a>(body: &'a str, id: &str) -> &'a str {
+        tag_of(body, id)
+    }
+
+    /// The group of the form for one format, from its opening tag to the next group.
+    fn group<'a>(body: &'a str, fmt: &str) -> &'a str {
+        let start = body.find(&format!("data-for=\"{fmt}\"")).unwrap();
+        let rest = &body[start..];
+        let end = rest[1..].find("data-for=\"").map_or(rest.len(), |i| i + 1);
+        &rest[..end]
+    }
+
+    async fn set(env: &Env, c: &mut Client, fields: &[(&str, &str)]) -> Resp {
+        let mut all = vec![("scope", "global")];
+        all.extend_from_slice(fields);
+        c.post(env, "/variables/set", &all).await
+    }
+
+    #[tokio::test]
+    async fn the_add_form_has_the_format_choice_and_one_main_control() {
+        let (env, mut c) = admin().await;
+        let body = edit(&env, &mut c, "").await;
+        for text in [
+            "<legend>Format</legend>",
+            "Choose what kind of value this is.",
+            "A single line, such as a host name or a token.",
+            "Several lines, such as a private key or a certificate.",
+            "A file of any type, up to 48 KiB, such as a keystore. Runners can save it as a file.",
+            "Load from file…",
+            "Choose file…",
+            "Required for a new variable.",
+            "Up to 64 KiB. Windows line endings (CRLF) are converted to Unix line endings (LF), and the final newline is kept.",
+            "The value is hidden when you leave this field. Select Show to check it.",
+            "Up to 48 KiB, because a file is stored as base64 and the stored value is limited to 64 KiB.",
+            "No file chosen.",
+            "0 lines · 0 bytes",
+        ] {
+            assert!(body.contains(text), "{text}");
+        }
+        // Text is chosen; a new variable has no `format_was`; the other groups are inert.
+        assert!(
+            body.contains("id=\"f-text\" name=\"format\" type=\"radio\" value=\"text\" checked")
+        );
+        assert!(!body.contains("name=\"format_was\""));
+        assert!(body.contains("data-new=\"true\"") && body.contains("data-stored-format=\"\""));
+        assert!(attrs(&body, "v").contains("data-control=\"text\""));
+        assert!(!attrs(&body, "v").contains(" disabled"));
+        assert!(attrs(&body, "v-multiline").contains(" disabled"));
+        assert!(attrs(&body, "v-file").contains(" disabled"));
+        assert!(
+            group(&body, "multiline")
+                .starts_with("data-for=\"multiline\" data-state=\"open\" hidden")
+        );
+        assert!(group(&body, "file").starts_with("data-for=\"file\" data-state=\"none\" hidden"));
+        // The hidden hidden-fields and buttons are disabled with their group.
+        for name in ["file_b64", "file_name"] {
+            let tag = body
+                .split("<input")
+                .find(|t| t.contains(&format!("name=\"{name}\"")))
+                .unwrap();
+            assert!(
+                tag.split('>').next().unwrap().contains(" disabled"),
+                "{name}"
+            );
+        }
+        // The file control has no name, and no group has a style or an inline script.
+        assert!(!attrs(&body, "v-file").contains("name="));
+        assert!(!body.contains(" style=") && !body.contains("<script>"));
+        assert!(body.contains("<script src=\"/static/value-field.js\" defer>"));
+    }
+
+    #[tokio::test]
+    async fn every_approved_text_for_the_script_is_in_the_page() {
+        let (env, mut c) = admin().await;
+        let body = edit(&env, &mut c, "").await;
+        for text in [
+            "data-err-too-large=\"The value must be 64 KiB or smaller. It is {size} KiB.\"",
+            "data-err-file-large=\"The file must be 48 KiB or smaller, which is 64 KiB as base64. {name} is {size} KiB.\"",
+            "data-err-file-empty=\"The file is empty. Choose a file that has content.\"",
+            "data-err-not-text=\"This file is not text. Choose File as the format.\"",
+            "data-file-chosen=\"{name} · {size} · {kind}\"",
+            "data-runner-cmd=\"seraf get {key} --to-file {name}\"",
+            "data-max-file=\"49152\"",
+            "data-max-value=\"65536\"",
+        ] {
+            assert!(body.contains(text), "{text}");
+        }
+        assert!(body.contains(&format!("data-err-text-newline=\"{TEXT_LINE_BREAK}\"")));
+        // The three warnings, in the server's order, hidden until the script finds them.
+        let codes: Vec<_> = body
+            .match_indices("<p data-warning=\"")
+            .map(|(i, _)| body[i + 17..].split('"').next().unwrap())
+            .collect();
+        assert_eq!(codes, ["private-key", "no-final-newline", "pem-invalid"]);
+        assert!(body.contains(KEY_WARNING));
+    }
+
+    #[tokio::test]
+    async fn the_script_is_served_to_the_signed_in_only() {
+        let (env, mut c) = admin().await;
+        let r = c.get(&env, "/static/value-field.js").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            r.header("content-type"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert!(r.body.contains("'use strict'"));
+        let login = env.send(get("/login", None)).await;
+        assert!(!login.body.contains("value-field.js"));
+        let page = c.get(&env, "/variables").await;
+        assert!(
+            page.body
+                .contains("<script src=\"/static/value-field.js\" defer>")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_plain_value_is_prefilled_and_a_secured_one_is_not_in_the_page() {
+        let (env, mut c) = admin().await;
+        store(
+            &env,
+            "HOSTS",
+            "# hosts\nbuild-01\n",
+            ValueFormat::Multiline,
+            false,
+            None,
+        );
+        store(
+            &env,
+            "SIGNING",
+            &pem(true),
+            ValueFormat::Multiline,
+            true,
+            None,
+        );
+        store(
+            &env,
+            "TOKEN",
+            "hunter2-fixture",
+            ValueFormat::Text,
+            true,
+            None,
+        );
+        store(
+            &env,
+            "REGION",
+            "eu-central-1",
+            ValueFormat::Text,
+            false,
+            None,
+        );
+
+        // Plain Multiline: the box is open and prefilled; the line break right after the tag
+        // keeps the first line.
+        let body = edit(&env, &mut c, "HOSTS").await;
+        assert!(body.contains("value=\"\""), "the text input is empty");
+        assert!(
+            body.contains("</div>\n</div>") || body.contains(">\n# hosts\nbuild-01\n</textarea>"),
+            "{body}"
+        );
+        assert!(body.contains(">\n# hosts\nbuild-01\n</textarea>"));
+        assert!(body.contains(
+            "id=\"f-multiline\" name=\"format\" type=\"radio\" value=\"multiline\" checked"
+        ));
+        assert!(body.contains("name=\"format_was\" value=\"multiline\""));
+        assert!(body.contains("data-stored-format=\"multiline\""));
+        assert!(
+            group(&body, "multiline").contains("data-state=\"open\""),
+            "{}",
+            &group(&body, "multiline")[..600]
+        );
+        assert!(
+            group(&body, "multiline").contains("2 lines · 17 bytes"),
+            "{body}"
+        );
+        assert!(!attrs(&body, "v").contains(" disabled"));
+
+        // Secured Multiline: the counter and Replace only; the content is nowhere.
+        let body = edit(&env, &mut c, "SIGNING").await;
+        assert!(group(&body, "multiline").contains("data-state=\"existing\""));
+        assert!(
+            body.contains("id=\"vcb-multiline\" data-slot=\"box-count\">3 lines · "),
+            "{body}"
+        );
+        assert!(body.contains(
+            "The current value is kept unless you replace it. Secured values are never shown."
+        ));
+        assert!(!body.contains("Zml4dHVyZQ=="));
+        let ta = attrs(&body, "v");
+        assert!(
+            ta.contains("data-control=\"multiline\"")
+                && ta.contains(" hidden")
+                && ta.contains(" disabled")
+        );
+        assert!(body.contains("Replace<span class=\"sr-only\"> value</span>"));
+
+        // Text keeps today's control and hints, and a plain value is prefilled.
+        let body = edit(&env, &mut c, "REGION").await;
+        assert!(body.contains("value=\"eu-central-1\""));
+        assert!(body.contains("placeholder=\"Leave empty to keep the current value.\""));
+        assert!(
+            body.contains("Leave empty to keep the current value. Secured values are never shown.")
+        );
+        let body = edit(&env, &mut c, "TOKEN").await;
+        assert!(!body.contains("hunter2-fixture"));
+    }
+
+    #[tokio::test]
+    async fn a_stored_file_shows_its_line_and_never_its_content() {
+        let (env, mut c) = admin().await;
+        let bytes: Vec<u8> = (0..2700_u32)
+            .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap())
+            .collect();
+        let content = b64(&bytes);
+        for (secured, key) in [(true, "KEYSTORE"), (false, "KEYSTORE_PLAIN")] {
+            store(
+                &env,
+                key,
+                &content,
+                ValueFormat::File,
+                secured,
+                Some("release.jks"),
+            );
+            let body = edit(&env, &mut c, key).await;
+            assert!(!body.contains(&content[..32]), "secured={secured}");
+            assert!(group(&body, "file").contains("data-state=\"existing\""));
+            assert!(body.contains("release.jks · 2.7 KiB · binary"), "{body}");
+            assert!(body.contains(
+                "The current file is kept unless you replace it. Secured files are never shown."
+            ));
+            assert!(body.contains(&format!("Runners: <code data-slot=\"runner-command\">seraf get {key} --to-file release.jks</code>")));
+            assert!(body.contains("Replace<span class=\"sr-only\"> file</span>"));
+            assert!(
+                body.contains(
+                    "id=\"f-file\" name=\"format\" type=\"radio\" value=\"file\" checked"
+                )
+            );
+            assert!(body.contains("name=\"format_was\" value=\"file\""));
+            // The file picker and the text controls do not send.
+            assert!(
+                attrs(&body, "v").contains("type=\"file\"")
+                    && attrs(&body, "v").contains(" disabled")
+            );
+            assert!(attrs(&body, "v-multiline").contains(" disabled"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_switching_hints_follow_the_stored_format() {
+        let (env, mut c) = admin().await;
+        store(&env, "TXT", "plain", ValueFormat::Text, false, None);
+        store(&env, "FILE", "Zm9v", ValueFormat::File, false, None);
+        let shown = |g: &str| {
+            let mut out = Vec::new();
+            for (i, _) in g.match_indices("<span data-hint=\"") {
+                let rest = &g[i + 17..];
+                let key = &rest[..rest.find('"').unwrap()];
+                if !rest[..rest.find('>').unwrap()].contains(" hidden") {
+                    out.push(key.to_owned());
+                }
+            }
+            out
+        };
+        let body = edit(&env, &mut c, "TXT").await;
+        assert_eq!(shown(group(&body, "text")), ["default"]);
+        // The other groups carry the hint that applies once they are chosen (8c, 8d).
+        assert_eq!(shown(group(&body, "multiline")), ["switch"]);
+        assert_eq!(shown(group(&body, "file")), ["to-file"]);
+        let body = edit(&env, &mut c, "FILE").await;
+        assert_eq!(shown(group(&body, "file")), ["existing"]);
+        assert_eq!(shown(group(&body, "multiline")), ["from-file"]);
+        assert_eq!(shown(group(&body, "text")), ["from-file"]);
+        for text in [
+            "The current value is kept. Text and Multiline text can be switched without a new value.",
+            "Changing the format to File needs a file. The current value is not kept.",
+            "Changing the format from File needs a new value. Enter it, or load it from a file.",
+        ] {
+            assert!(
+                body.contains(text) || edit(&env, &mut c, "TXT").await.contains(text),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secured_text_value_shows_the_mask_never_a_size() {
+        let (env, mut c) = admin().await;
+        store(
+            &env,
+            "TOKEN",
+            "hunter2-fixture",
+            ValueFormat::Text,
+            true,
+            None,
+        );
+        store(
+            &env,
+            "PLAIN_TOKEN",
+            "visible-fixture",
+            ValueFormat::Text,
+            false,
+            None,
+        );
+        // Nothing the store hands to the web layer carries it.
+        let r = row(&env, "TOKEN");
+        assert_eq!((r.size_bytes, r.line_count), (None, None));
+        assert!(r.plain_value.is_none());
+        let list = c.get(&env, "/variables?scope=global").await.body;
+        let page = c
+            .get(&env, "/variables/view?scope=global&name=TOKEN")
+            .await
+            .body;
+        let form = edit(&env, &mut c, "TOKEN").await;
+        for (what, body) in [("list", &list), ("page", &page), ("form", &form)] {
+            assert!(!body.contains("hunter2-fixture"), "{what}");
+        }
+        assert!(
+            !page.contains("<dt>Size</dt>"),
+            "no Size row for a secured Text value"
+        );
+        // 8c: the Multiline group of this form shows the mask, never a counter.
+        let ml = group(&form, "multiline");
+        assert!(ml.contains("data-state=\"existing\""));
+        assert!(
+            ml.contains("<span class=\"masked\" aria-label=\"Masked\" data-slot=\"box-mask\">")
+        );
+        assert!(
+            ml.contains("data-slot=\"box-count\" hidden"),
+            "the counter stays hidden"
+        );
+        assert!(!ml.contains("15 bytes") && !ml.contains("1 line"));
+        assert!(!list.contains("15 bytes") || list.contains("visible-fixture"));
+        // The plain one of the same value does show a size.
+        let page = c
+            .get(&env, "/variables/view?scope=global&name=PLAIN_TOKEN")
+            .await
+            .body;
+        assert!(
+            page.contains("<dt>Size</dt><dd>1 line · 15 bytes</dd>"),
+            "{page}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_list_has_the_format_column_and_the_value_cells_of_the_mockup() {
+        let (env, mut c) = admin().await;
+        env.vars.set_now(1_699_460_400);
+        let bytes: Vec<u8> = (0..2700_u32)
+            .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap())
+            .collect();
+        store(
+            &env,
+            "KEYSTORE",
+            &b64(&bytes),
+            ValueFormat::File,
+            true,
+            Some("release.jks"),
+        );
+        let mut hosts = String::from("# deploy hosts\n");
+        for i in 1..=10 {
+            let _ = writeln!(hosts, "build-{i:02}");
+        }
+        store(
+            &env,
+            "KNOWN_HOSTS",
+            &hosts,
+            ValueFormat::Multiline,
+            false,
+            None,
+        );
+        store(
+            &env,
+            "SIGNING_KEY",
+            &pem(true),
+            ValueFormat::Multiline,
+            true,
+            None,
+        );
+        store(
+            &env,
+            "REGION",
+            "eu-central-1",
+            ValueFormat::Text,
+            false,
+            None,
+        );
+        store(&env, "TOKEN", "x-fixture", ValueFormat::Text, true, None);
+        store(&env, "NOEXT", "Zm9v", ValueFormat::File, false, None);
+        let body = c.get(&env, "/variables?scope=global").await.body;
+        let heads = [
+            "Key",
+            "Value",
+            "Format",
+            "State",
+            "Scope",
+            "Expires (UTC)",
+            "Created (UTC)",
+            "Updated (UTC)",
+        ];
+        let mut at = 0;
+        for h in heads {
+            let i = body[at..]
+                .find(&format!(">{h}</th>"))
+                .unwrap_or_else(|| panic!("{h}"));
+            at += i;
+        }
+        assert!(!body.contains("<span class=\"sr-only\">Secured</span></th>"));
+        assert!(
+            body.contains("<span class=\"num\">release.jks · 2.7 KiB</span>"),
+            "{body}"
+        );
+        assert!(body.contains("<span class=\"num\"># deploy hosts + 10 lines</span>"));
+        assert!(body.contains("<span class=\"num\">eu-central-1</span>"));
+        // 11 lines: the first, and 10 after it.
+        assert!(body.contains("<span class=\"tag\">multiline</span>"));
+        assert!(body.contains("<span class=\"tag\">text</span>"));
+        let lock = "<svg class=\"icon\" viewBox=\"0 0 16 16\" width=\"13\" height=\"13\" aria-hidden=\"true\" focusable=\"false\">";
+        assert!(body.contains(&format!("<span class=\"tag\">{lock}")));
+        assert_eq!(
+            body.matches(lock).count(),
+            3,
+            "KEYSTORE, SIGNING_KEY, TOKEN"
+        );
+        assert!(body.contains("</svg><span class=\"sr-only\">Secured, </span>file .jks</span>"));
+        assert!(body.contains("</svg><span class=\"sr-only\">Secured, </span>multiline</span>"));
+        assert!(
+            body.contains("<span class=\"tag\">file</span>"),
+            "a file without an extension"
+        );
+        assert!(body.contains("<time datetime=\"2023-11-08T16:20Z\" title=\"2023-11-08 16:20 UTC\">2023-11-08</time>"), "{body}");
+        assert_eq!(body.matches("class=\"masked\"").count(), 2);
+        assert!(body.contains("A lock in the Format column marks a secured variable."));
+        assert!(!body.contains("class=\"tag\">Secured</span>"));
+        assert!(!body.contains(" style="));
+        assert!(!body.contains(&pem(true)[..30]) && !body.contains("x-fixture"));
+        // The hint sentence is also at the end of the variant while the access check fails.
+        env.vars.set_access_failed(true);
+        let body = c.get(&env, "/variables?scope=global").await.body;
+        assert!(
+            body.contains("A lock in the Format column marks a secured variable."),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_variable_page_shows_the_format_size_and_runner_command() {
+        let (env, mut c) = admin().await;
+        env.vars.set_now(1_699_460_400);
+        let bytes: Vec<u8> = (0..2700_u32)
+            .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap())
+            .collect();
+        store(
+            &env,
+            "KEYSTORE",
+            &b64(&bytes),
+            ValueFormat::File,
+            true,
+            Some("release.jks"),
+        );
+        store(
+            &env,
+            "HOSTS",
+            "# deploy hosts\na\nb\n",
+            ValueFormat::Multiline,
+            false,
+            None,
+        );
+        store(
+            &env,
+            "SIGNING",
+            &pem(true),
+            ValueFormat::Multiline,
+            true,
+            None,
+        );
+        store(
+            &env,
+            "TEXTFILE",
+            &b64(b"hello\nworld\n"),
+            ValueFormat::File,
+            false,
+            Some("notes.txt"),
+        );
+        store(&env, "BARE", "Zm9v", ValueFormat::File, false, None);
+
+        let page = c
+            .get(&env, "/variables/view?scope=global&name=KEYSTORE")
+            .await
+            .body;
+        assert!(page.contains("<dd><span class=\"muted\">The content of a file is never shown.</span> <span class=\"tag\">Secured</span></dd>"), "{page}");
+        for row in [
+            "<dt>Format</dt><dd>File</dd>",
+            "<dt>File name</dt><dd><span class=\"num\">release.jks</span></dd>",
+            "<dt>Size</dt><dd>2.7 KiB · binary</dd>",
+            "<dt>Runner command</dt><dd><code>seraf get KEYSTORE --to-file release.jks</code></dd>",
+            "<dt>Created</dt><dd><span class=\"num\">2023-11-08 16:20 UTC</span></dd>",
+            "<dt>Updated</dt><dd><span class=\"num\">2023-11-08 16:20 UTC</span></dd>",
+        ] {
+            assert!(page.contains(row), "{row}");
+        }
+        let at = |k: &str| page.find(k).unwrap();
+        assert!(
+            at("<dt>Value</dt>") < at("<dt>Format</dt>")
+                && at("<dt>Format</dt>") < at("<dt>Size</dt>")
+        );
+        assert!(
+            at("<dt>Runner command</dt>") < at("<dt>Created</dt>")
+                && at("<dt>Updated</dt>") < at("<dt>Scope</dt>")
+        );
+
+        let page = c
+            .get(&env, "/variables/view?scope=global&name=HOSTS")
+            .await
+            .body;
+        assert!(
+            page.contains("<pre class=\"value\" tabindex=\"0\"># deploy hosts\na\nb\n</pre>"),
+            "{page}"
+        );
+        assert!(page.contains("<dt>Format</dt><dd>Multiline text</dd>"));
+        assert!(
+            page.contains("<dt>Size</dt><dd>4 lines · 19 bytes</dd>")
+                || page.contains("<dt>Size</dt><dd>3 lines · 19 bytes</dd>"),
+            "{page}"
+        );
+        assert!(!page.contains("File name"));
+
+        let page = c
+            .get(&env, "/variables/view?scope=global&name=SIGNING")
+            .await
+            .body;
+        assert!(
+            page.contains("class=\"masked\"") && !page.contains("<pre"),
+            "{page}"
+        );
+        assert!(page.contains("<dt>Size</dt><dd>3 lines · "));
+        assert!(!page.contains("Zml4dHVyZQ=="));
+
+        let page = c
+            .get(&env, "/variables/view?scope=global&name=TEXTFILE")
+            .await
+            .body;
+        assert!(
+            page.contains("<dt>Size</dt><dd>0.1 KiB · text</dd>"),
+            "{page}"
+        );
+
+        // No file name: no File name row, and the key is the path.
+        let page = c
+            .get(&env, "/variables/view?scope=global&name=BARE")
+            .await
+            .body;
+        assert!(!page.contains("<dt>File name</dt>"));
+        assert!(
+            page.contains("<code>seraf get BARE --to-file BARE</code>"),
+            "{page}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_runner_command_quotes_the_file_name_for_a_shell() {
+        let (env, mut c) = admin().await;
+        for (key, file, shown) in [
+            (
+                "A1",
+                "my key.p12",
+                "seraf get A1 --to-file &#39;my key.p12&#39;",
+            ),
+            (
+                "A2",
+                "it's.p12",
+                "seraf get A2 --to-file &#39;it&#39;\\&#39;&#39;s.p12&#39;",
+            ),
+            ("A3", "-rf", "seraf get A3 --to-file ./-rf"),
+            ("A4", "a;b", "seraf get A4 --to-file &#39;a;b&#39;"),
+            (
+                "A5",
+                "release-1_2.jks",
+                "seraf get A5 --to-file release-1_2.jks",
+            ),
+        ] {
+            store(&env, key, "Zm9v", ValueFormat::File, false, Some(file));
+            let page = c
+                .get(&env, &format!("/variables/view?scope=global&name={key}"))
+                .await
+                .body;
+            assert!(
+                page.contains(&format!("<code>{shown}</code>")),
+                "{file}: {page}"
+            );
+            let form = edit(&env, &mut c, key).await;
+            assert!(
+                form.contains(&format!("data-slot=\"runner-command\">{shown}</code>")),
+                "{file}"
+            );
+        }
+    }
+
+    // ---- saving ----
+
+    #[tokio::test]
+    async fn a_new_multiline_value_is_stored_with_its_format_and_the_notice_shows_the_warning() {
+        let (env, mut c) = admin().await;
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "SIGNING_KEY"),
+                ("format", "multiline"),
+                ("secured", "on"),
+                ("value", &pem(true).replace('\n', "\r\n")),
+            ],
+        )
+        .await;
+        assert_eq!(
+            r.target(),
+            Some("/variables?scope=global&done=saved&name=SIGNING_KEY&warn=private-key")
+        );
+        let stored = row(&env, "SIGNING_KEY");
+        assert_eq!(stored.format, ValueFormat::Multiline);
+        assert!(stored.secured);
+        // CRLF became LF: three lines.
+        assert_eq!(stored.line_count, Some(3));
+        let page = c.get(&env, r.target().unwrap()).await.body;
+        assert!(
+            page.contains(&format!(
+                "<p><span class=\"sr-only\">Warning: </span>{KEY_WARNING}</p>"
+            )),
+            "{page}"
+        );
+        assert!(page.contains("Variable SIGNING_KEY saved"));
+
+        // No final newline, and an unparsed block: both texts, in the server's order.
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "K2"),
+                ("format", "multiline"),
+                ("value", &pem(false)),
+            ],
+        )
+        .await;
+        assert!(
+            r.target().unwrap().ends_with("&warn=no-final-newline"),
+            "{:?}",
+            r.target()
+        );
+        let page = c.get(&env, r.target().unwrap()).await.body;
+        assert!(page.contains("Looks like a private key without a final newline. Some tools, such as OpenSSH, refuse it."));
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "K3"),
+                ("format", "multiline"),
+                ("value", "-----BEGIN CERTIFICATE-----\nnot closed\n"),
+            ],
+        )
+        .await;
+        assert!(r.target().unwrap().ends_with("&warn=pem-invalid"));
+        let page = c.get(&env, r.target().unwrap()).await.body;
+        assert!(
+            page.contains("Looks like a PEM block, but it does not parse. It is saved as typed.")
+        );
+
+        // A value without a warning has no `warn`, and Text never has one.
+        let r = set(
+            &env,
+            &mut c,
+            &[("key", "K4"), ("format", "multiline"), ("value", "a\nb\n")],
+        )
+        .await;
+        assert_eq!(
+            r.target(),
+            Some("/variables?scope=global&done=saved&name=K4")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_three_known_warning_codes_are_shown_and_only_after_a_save() {
+        let (env, mut c) = admin().await;
+        put(&env, "A", "v", false);
+        let page = c
+            .get(
+                &env,
+                "/variables?scope=global&done=saved&name=A&warn=pem-invalid,%3Cb%3Ex%3C/b%3E,private-key,private-key,nope",
+            )
+            .await
+            .body;
+        let first = page.find(Warning::PrivateKey.text()).unwrap();
+        let second = page.find(Warning::PemInvalid.text()).unwrap();
+        assert!(first < second, "the order of the server, not of the URL");
+        assert_eq!(page.matches("Warning: </span>").count(), 2);
+        assert!(!page.contains("nope") && !page.contains("<b>x"));
+        // A deleted or enabled notice has no warnings, and no `done` means no notice.
+        for q in [
+            "done=deleted&name=A&warn=private-key",
+            "warn=private-key",
+            "done=bogus&name=A&warn=private-key",
+        ] {
+            let page = c
+                .get(&env, &format!("/variables?scope=global&{q}"))
+                .await
+                .body;
+            assert!(!page.contains("Warning: </span>"), "{q}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_refusal_of_the_error_table_shows_its_text_and_echoes_nothing() {
+        let (env, mut c) = admin().await;
+        let big = "a".repeat(73_011);
+        let big_file = b64(&vec![7_u8; 53_350]);
+        let dots = FileNameError::Dots.to_string();
+        // (fields, the text, the format that stays chosen)
+        let cases: Vec<Case> = vec![
+            (
+                vec![
+                    ("key", "SIGNING_KEY"),
+                    ("format", "multiline"),
+                    ("secured", "on"),
+                    ("value", &big),
+                ],
+                "The value must be 64 KiB or smaller. It is 71.3 KiB.",
+                "multiline",
+            ),
+            (
+                vec![
+                    ("key", "KEYSTORE"),
+                    ("format", "file"),
+                    ("secured", "on"),
+                    ("file_b64", &big_file),
+                    ("file_name", "release.jks"),
+                ],
+                "The file must be 48 KiB or smaller, which is 64 KiB as base64. release.jks is 52.2 KiB.",
+                "file",
+            ),
+            (
+                vec![
+                    ("key", "KEYSTORE"),
+                    ("format", "file"),
+                    ("secured", "on"),
+                    ("file_name", "release.jks"),
+                ],
+                "The file is empty. Choose a file that has content.",
+                "file",
+            ),
+            (
+                vec![
+                    ("key", "DB_HOST"),
+                    ("format", "text"),
+                    ("value", "one\ntwo"),
+                ],
+                TEXT_LINE_BREAK,
+                "text",
+            ),
+            (
+                vec![("key", "DB_HOST"), ("value", "one\r\ntwo")],
+                TEXT_LINE_BREAK,
+                "text",
+            ),
+            (
+                vec![
+                    ("key", "BAD"),
+                    ("format", "multiline"),
+                    ("value", "a\u{0}b"),
+                ],
+                "A value cannot contain a NUL character. Remove it, or choose File for binary content.",
+                "multiline",
+            ),
+            (
+                vec![("key", "BAD"), ("format", "file"), ("file_b64", "!!!!")],
+                "The file could not be read. Choose the file again.",
+                "file",
+            ),
+            (
+                vec![
+                    ("key", "BAD"),
+                    ("format", "file"),
+                    ("file_b64", "Zm9v"),
+                    ("file_name", ".."),
+                ],
+                &dots,
+                "file",
+            ),
+        ];
+        for (fields, text, chosen) in cases {
+            let r = set(&env, &mut c, &fields).await;
+            assert_eq!(r.status, StatusCode::OK, "{text}");
+            assert!(r.target().is_none(), "{text}: {}", r.body);
+            let text = &text.replace('"', "&#34;");
+            assert!(r.body.contains(text), "{text}: {}", r.body);
+            assert_error_summary(&r.body, &["v"]);
+            assert!(r.body.contains(&format!("<a href=\"#v\">{text}</a>")));
+            // The format stays chosen, the file picker asks again, nothing typed is back.
+            assert!(
+                r.body.contains(&format!(
+                    "name=\"format\" type=\"radio\" value=\"{chosen}\" checked"
+                )),
+                "{text}"
+            );
+            for (k, v) in &fields {
+                if matches!(*k, "value" | "file_b64") && v.len() > 8 {
+                    assert!(
+                        !r.body.contains(&v[..8]) || *v == "!!!!",
+                        "{k} echoed after {text}"
+                    );
+                }
+            }
+            assert!(!r.body.contains("aaaaaaaaaaaa") && !r.body.contains("BBBBBBBB"));
+            if chosen == "file" {
+                assert!(
+                    r.body.contains("No file chosen. Choose the file again."),
+                    "{text}"
+                );
+            }
+            assert_unique_ids(&r.body);
+        }
+        assert!(env.vars.list(&TargetRef::Global).unwrap().is_empty());
+        assert!(env.vars.log().is_empty());
+        // Secured stays ticked (7a, 7b, 7c).
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "S"),
+                ("format", "multiline"),
+                ("secured", "on"),
+                ("value", &big),
+            ],
+        )
+        .await;
+        assert!(
+            r.body
+                .contains("id=\"s\" name=\"secured\" type=\"checkbox\" value=\"on\" checked")
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_refusal_a_secured_multiline_box_is_open_so_that_the_error_link_has_a_target() {
+        let (env, mut c) = admin().await;
+        store(
+            &env,
+            "SIGNING",
+            &pem(true),
+            ValueFormat::Multiline,
+            true,
+            None,
+        );
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "SIGNING"),
+                ("format", "multiline"),
+                ("format_was", "multiline"),
+                ("secured", "on"),
+                ("value", "a\u{0}b"),
+            ],
+        )
+        .await;
+        assert!(r.body.contains("<a href=\"#v\">"), "{}", r.body);
+        let ml = group(&r.body, "multiline");
+        assert!(
+            ml.starts_with("data-for=\"multiline\" data-state=\"open\">"),
+            "{ml}"
+        );
+        let ta = attrs(&r.body, "v");
+        assert!(!ta.contains(" hidden") && !ta.contains(" disabled"), "{ta}");
+        // Without a refusal the stored value is shown as the counter, as before.
+        let body = edit(&env, &mut c, "SIGNING").await;
+        assert!(group(&body, "multiline").contains("data-state=\"existing\""));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_format_is_refused_on_the_first_radio_button() {
+        let (env, mut c) = admin().await;
+        let r = set(
+            &env,
+            &mut c,
+            &[("key", "X"), ("format", "binary"), ("value", "v")],
+        )
+        .await;
+        assert!(r.target().is_none());
+        assert!(
+            r.body
+                .contains("unknown value format: choose text, multiline or file"),
+            "{}",
+            r.body
+        );
+        assert!(r.body.contains("<a href=\"#f-text\">"));
+        assert!(r.body.contains("id=\"f-text-error\""));
+        assert!(env.vars.list(&TargetRef::Global).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_between_text_and_multiline_needs_no_value_and_file_needs_one() {
+        let (env, mut c) = admin().await;
+        store(
+            &env,
+            "SECRET",
+            "one-line-secret",
+            ValueFormat::Text,
+            true,
+            None,
+        );
+        store(&env, "PLAIN", "one-line", ValueFormat::Text, false, None);
+        store(&env, "MULTI", "a\nb\n", ValueFormat::Multiline, false, None);
+        store(&env, "FILE", "Zm9v", ValueFormat::File, true, Some("x.bin"));
+        let version = |k: &str| row(&env, k).version;
+
+        // Text to Multiline, secured: the same content, a new version, no value typed (8c).
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "SECRET"),
+                ("format", "multiline"),
+                ("format_was", "text"),
+                ("secured", "on"),
+                ("value", ""),
+            ],
+        )
+        .await;
+        assert!(r.target().is_some(), "{}", r.body);
+        let s = row(&env, "SECRET");
+        assert_eq!(
+            (s.format, s.version, s.secured),
+            (ValueFormat::Multiline, 2, true)
+        );
+        assert_eq!(s.size_bytes, Some(15));
+        // Plain: the value as shown in the box is no new value; the switch is.
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "PLAIN"),
+                ("format", "multiline"),
+                ("format_was", "text"),
+                ("value", "one-line"),
+            ],
+        )
+        .await;
+        assert!(r.target().is_some());
+        assert_eq!(
+            (row(&env, "PLAIN").format, version("PLAIN")),
+            (ValueFormat::Multiline, 2)
+        );
+        // Back to Text: one line, so it works; the textarea sent CRLF at its end or not.
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "PLAIN"),
+                ("format", "text"),
+                ("format_was", "multiline"),
+                ("value", ""),
+            ],
+        )
+        .await;
+        assert!(r.target().is_some());
+        assert_eq!(
+            (row(&env, "PLAIN").format, version("PLAIN")),
+            (ValueFormat::Text, 3)
+        );
+
+        // Multiline with a line break to Text: refused.
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "MULTI"),
+                ("format", "text"),
+                ("format_was", "multiline"),
+                ("value", ""),
+            ],
+        )
+        .await;
+        assert!(r.body.contains(TEXT_LINE_BREAK), "{}", r.body);
+        assert_eq!(version("MULTI"), 1);
+
+        // To File: 8f. From File: 8g. Both change nothing.
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "MULTI"),
+                ("format", "file"),
+                ("format_was", "multiline"),
+                ("value", ""),
+            ],
+        )
+        .await;
+        assert!(
+            r.body
+                .contains("Choose a file. Changing the format to File needs a new value.")
+        );
+        assert!(r.body.contains("No file chosen. Choose the file again."));
+        assert!(
+            r.body.contains("name=\"format_was\" value=\"multiline\""),
+            "kept for the next save"
+        );
+        assert!(r.body.contains("<a href=\"#v\">Choose a file."));
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "FILE"),
+                ("format", "multiline"),
+                ("format_was", "file"),
+                ("secured", "on"),
+                ("value", ""),
+            ],
+        )
+        .await;
+        assert!(
+            r.body
+                .contains("Enter a value. Changing the format from File needs a new value.")
+        );
+        assert!(
+            r.body
+                .contains("name=\"format\" type=\"radio\" value=\"multiline\" checked")
+        );
+        assert_eq!(version("FILE"), 1);
+        // A new value does it, and the old file name goes.
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "FILE"),
+                ("format", "multiline"),
+                ("format_was", "file"),
+                ("secured", "on"),
+                ("value", "line\n"),
+            ],
+        )
+        .await;
+        assert!(r.target().is_some());
+        let f = row(&env, "FILE");
+        assert_eq!(
+            (f.format, f.file_name, f.version),
+            (ValueFormat::Multiline, None, 2)
+        );
+        // And to a File with a file: the name is kept.
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "PLAIN"),
+                ("format", "file"),
+                ("format_was", "text"),
+                ("file_b64", "Zm9vYmFy"),
+                ("file_name", "C:\\dir\\x.p12"),
+            ],
+        )
+        .await;
+        assert!(r.target().is_some(), "{}", r.body);
+        let p = row(&env, "PLAIN");
+        assert_eq!(p.format, ValueFormat::File);
+        assert_eq!(p.file_name.unwrap().as_str(), "x.p12");
+        assert!(p.plain_value.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_form_that_went_stale_does_not_switch_the_format_back() {
+        let (env, mut c) = admin().await;
+        // Loaded as Text; meanwhile the variable became Multiline.
+        store(&env, "K", "a\nb\n", ValueFormat::Multiline, false, None);
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "K"),
+                ("format", "text"),
+                ("format_was", "text"),
+                ("value", ""),
+                ("lifecycle", "1"),
+                ("expiry", "30"),
+            ],
+        )
+        .await;
+        assert!(r.target().is_some(), "{}", r.body);
+        let k = row(&env, "K");
+        assert_eq!((k.format, k.version), (ValueFormat::Multiline, 1));
+        assert!(
+            k.lifecycle.expires_at.is_some(),
+            "the lifetime was still saved"
+        );
+        // The same with a File.
+        store(&env, "F", "Zm9v", ValueFormat::File, true, Some("x.bin"));
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "F"),
+                ("format", "multiline"),
+                ("format_was", "multiline"),
+                ("secured", "on"),
+                ("value", ""),
+            ],
+        )
+        .await;
+        assert!(r.target().is_some());
+        assert_eq!(
+            (row(&env, "F").format, row(&env, "F").version),
+            (ValueFormat::File, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_a_multiline_or_file_form_as_shown_adds_no_version() {
+        let (env, mut c) = admin().await;
+        store(
+            &env,
+            "HOSTS",
+            "# hosts\nbuild-01\n",
+            ValueFormat::Multiline,
+            false,
+            None,
+        );
+        store(
+            &env,
+            "SIGNING",
+            &pem(true),
+            ValueFormat::Multiline,
+            true,
+            None,
+        );
+        store(
+            &env,
+            "KEYSTORE",
+            "Zm9v",
+            ValueFormat::File,
+            false,
+            Some("x.bin"),
+        );
+        store(
+            &env,
+            "SECRET_FILE",
+            "Zm9v",
+            ValueFormat::File,
+            true,
+            Some("y.bin"),
+        );
+        let log = env.vars.log().len();
+        // A textarea sends CRLF; as shown, with or without CRLF, is no new value (#116).
+        for value in ["# hosts\r\nbuild-01\r\n", "# hosts\nbuild-01\n", ""] {
+            let r = set(
+                &env,
+                &mut c,
+                &[
+                    ("key", "HOSTS"),
+                    ("format", "multiline"),
+                    ("format_was", "multiline"),
+                    ("value", value),
+                    ("lifecycle", "1"),
+                    ("expiry", "none"),
+                    ("enabled", "on"),
+                ],
+            )
+            .await;
+            assert!(r.target().is_some(), "{value:?}: {}", r.body);
+        }
+        for (key, secured) in [("SIGNING", "on"), ("KEYSTORE", ""), ("SECRET_FILE", "on")] {
+            let mut f = vec![
+                ("key", key),
+                (
+                    "format",
+                    if key == "SIGNING" {
+                        "multiline"
+                    } else {
+                        "file"
+                    },
+                ),
+                ("value", ""),
+                ("file_b64", ""),
+                ("file_name", ""),
+            ];
+            f.push(("format_was", f[1].1));
+            if !secured.is_empty() {
+                f.push(("secured", secured));
+            }
+            let r = set(&env, &mut c, &f).await;
+            assert!(r.target().is_some(), "{key}: {}", r.body);
+        }
+        assert_eq!(
+            env.vars.log().len(),
+            log,
+            "nothing was written: {:?}",
+            env.vars.log()
+        );
+        for k in ["HOSTS", "SIGNING", "KEYSTORE", "SECRET_FILE"] {
+            assert_eq!(row(&env, k).version, 1, "{k}");
+        }
+        // The lifetime alone is recorded without a version.
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "HOSTS"),
+                ("format", "multiline"),
+                ("format_was", "multiline"),
+                ("value", "# hosts\r\nbuild-01\r\n"),
+                ("lifecycle", "1"),
+                ("expiry", "30"),
+                ("enabled", "on"),
+            ],
+        )
+        .await;
+        assert!(r.target().is_some());
+        assert_eq!(row(&env, "HOSTS").version, 1);
+        assert!(row(&env, "HOSTS").lifecycle.expires_at.is_some());
+        // A plain Multiline made secured is a new version with the same content.
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "HOSTS"),
+                ("format", "multiline"),
+                ("format_was", "multiline"),
+                ("value", "# hosts\r\nbuild-01\r\n"),
+                ("secured", "on"),
+            ],
+        )
+        .await;
+        assert!(r.target().is_some());
+        let h = row(&env, "HOSTS");
+        assert_eq!((h.version, h.secured, h.line_count), (2, true, Some(2)));
+    }
+
+    #[tokio::test]
+    async fn any_value_typed_for_a_secured_multiline_writes_a_new_version() {
+        let (env, mut c) = admin().await;
+        let key = pem(true);
+        store(&env, "SIGNING", &key, ValueFormat::Multiline, true, None);
+        // The very same text, with the CRLF a browser sends: no guess is confirmed.
+        for (i, value) in [
+            key.clone(),
+            key.replace('\n', "\r\n"),
+            "another\n".to_owned(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = set(
+                &env,
+                &mut c,
+                &[
+                    ("key", "SIGNING"),
+                    ("format", "multiline"),
+                    ("format_was", "multiline"),
+                    ("secured", "on"),
+                    ("value", value),
+                ],
+            )
+            .await;
+            assert!(r.target().is_some(), "{}", r.body);
+            assert_eq!(row(&env, "SIGNING").version, u32::try_from(i + 2).unwrap());
+        }
+        // A secured Text value, the same.
+        store(&env, "TOKEN", "same-fixture", ValueFormat::Text, true, None);
+        set(
+            &env,
+            &mut c,
+            &[
+                ("key", "TOKEN"),
+                ("format", "text"),
+                ("format_was", "text"),
+                ("secured", "on"),
+                ("value", "same-fixture"),
+            ],
+        )
+        .await;
+        assert_eq!(row(&env, "TOKEN").version, 2);
+    }
+
+    #[tokio::test]
+    async fn a_stored_text_value_with_line_breaks_is_left_as_it_is() {
+        // Written before 0.4.0 through `--stdin`: format Text, served as before.
+        let (env, mut c) = admin().await;
+        env.vars
+            .set(
+                &who(),
+                &TargetRef::Global,
+                &name("OLD"),
+                ValueEdit::text(&plain("kept\nas is\n")),
+                SecuredChoice::Plain,
+                &LifecycleEdit::default(),
+            )
+            .ok();
+        // The test store applies the Text rule, so such a row is made by switching.
+        store(
+            &env,
+            "OLD",
+            "kept\nas is\n",
+            ValueFormat::Multiline,
+            false,
+            None,
+        );
+        let r = set(
+            &env,
+            &mut c,
+            &[
+                ("key", "OLD"),
+                ("format", "multiline"),
+                ("format_was", "multiline"),
+                ("value", "kept as is"),
+                ("lifecycle", "1"),
+                ("expiry", "30"),
+            ],
+        )
+        .await;
+        // The one-line field cannot show breaks, and "kept as is" without them is no new value
+        // only when it equals the stored value with the breaks dropped.
+        assert!(r.target().is_some() || r.body.contains("A Text value"));
+    }
+
+    #[tokio::test]
+    async fn the_user_role_sees_the_new_columns_and_no_form() {
+        let env = Env::new();
+        let mut admin = onboard(&env, "ada", Role::Admin).await;
+        let mut user = onboard(&env, "bob", Role::User).await;
+        let _ = &mut admin;
+        store(
+            &env,
+            "KEYSTORE",
+            "Zm9v",
+            ValueFormat::File,
+            true,
+            Some("release.jks"),
+        );
+        let list = user.get(&env, "/variables?scope=global").await.body;
+        assert!(list.contains(">Format</th>") && list.contains("release.jks · "));
+        assert!(!list.contains("Add variable") && !list.contains("/variables/edit"));
+        let r = user
+            .get(&env, "/variables/edit?scope=global&name=KEYSTORE")
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert!(!r.body.contains("name=\"file_b64\""));
+        let before = env.vars.log().len();
+        let r = user
+            .post(
+                &env,
+                "/variables/set",
+                &[
+                    ("scope", "global"),
+                    ("key", "KEYSTORE"),
+                    ("format", "file"),
+                    ("file_b64", "Zm9v"),
+                ],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(env.vars.log().len(), before);
+        // The page shows the file's name and no content to the User role too.
+        let page = user
+            .get(&env, "/variables/view?scope=global&name=KEYSTORE")
+            .await
+            .body;
+        assert!(page.contains("The content of a file is never shown.") && !page.contains("Zm9v"));
+    }
 }

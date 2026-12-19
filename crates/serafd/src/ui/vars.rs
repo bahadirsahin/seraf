@@ -8,15 +8,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use seraf_core::{Scope, SecretValue, VariableName};
+use seraf_core::{FileName, Scope, ValueFormat, VariableName};
 use seraf_store::{
     AccessError, Delivery, ExpirySpec, Lifecycle, LifecycleChange, NoticeState, Reminders,
-    SealState, SkipReason, Store, StoreError, Target, TargetName, variable_audit_subject,
+    SealState, SkipReason, Store, StoreError, Target, TargetName, ValueChange,
+    variable_audit_subject,
 };
 use seraf_web::{
     ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeDelivery,
     NoticeOutcome, NoticeView, OverviewItem, RepositoryEntry, SecuredChoice, SetResult,
-    StoreStatus, TargetRef, UiActor, VarStoreError, VariableRow, VariableStore, WithheldNow,
+    StoreStatus, TargetRef, UiActor, ValueEdit, VarStoreError, VariableRow, VariableStore,
+    WithheldNow,
 };
 use tracing::{error, warn};
 
@@ -66,6 +68,11 @@ fn map_err(e: &StoreError) -> VarStoreError {
         StoreError::CannotUnsecure => VarStoreError::CannotUnsecure,
         StoreError::VariableNotFound => VarStoreError::NotFound,
         StoreError::AccessIntegrity => VarStoreError::AccessCheck,
+        // The approved texts of ADR 0026; they name a size or a file name at most, never
+        // content.
+        StoreError::ValueRule(_) | StoreError::FileName(_) | StoreError::FormatChange(_) => {
+            VarStoreError::Value(e.to_string())
+        }
         other => {
             // The text has no value or key in it (see StoreError).
             error!("the UI's store call failed: {other}");
@@ -206,6 +213,15 @@ fn lifecycle_of(rows: Option<&HashMap<String, LifecycleView>>, key: &str) -> Lif
     })
 }
 
+/// What the store says about a variable's newest version after the last read.
+struct Shown {
+    secured: bool,
+    version: u32,
+    format: ValueFormat,
+    file_name: Option<FileName>,
+    plain_value: Option<seraf_core::SecretValue>,
+}
+
 impl VariableStore for StoreVariables {
     fn access_verified(&self) -> bool {
         // Only an integrity failure is a verdict; any other failure is reported by the calls
@@ -254,10 +270,15 @@ impl VariableStore for StoreVariables {
         let lifecycles = self.lifecycles()?;
         let mut rows = Vec::with_capacity(infos.len());
         for info in infos {
-            let mut secured = info.secured;
-            let mut plain_value = None;
-            let mut version = info.current_version;
-            if !secured {
+            let mut row = Shown {
+                secured: info.secured,
+                version: info.current_version,
+                format: info.format,
+                file_name: info.file_name.clone(),
+                plain_value: None,
+            };
+            // The content of a file is never read for the UI, and a secured value never is.
+            if !row.secured && row.format != ValueFormat::File {
                 match self
                     .store
                     .get_variable(&target, &info.name, None)
@@ -266,21 +287,31 @@ impl VariableStore for StoreVariables {
                     // Deleted between the listing and the read.
                     None => continue,
                     Some(v) => {
-                        secured = v.secured;
-                        version = v.version;
-                        if !v.secured {
-                            plain_value = Some(v.value);
+                        row.secured = v.secured;
+                        row.version = v.version;
+                        row.format = v.format;
+                        row.file_name = v.file_name;
+                        // Secured or turned into a file in between: the value is dropped.
+                        if !v.secured && v.format != ValueFormat::File {
+                            row.plain_value = Some(v.value);
                         }
                     }
                 }
             }
             let lifecycle = lifecycle_of(lifecycles.as_ref(), &target_key(t, info.name.as_str()));
+            // The size and line count of a secured Text value stop here.
+            let counted = !(row.secured && row.format == ValueFormat::Text);
             rows.push(VariableRow {
                 name: info.name,
-                secured,
-                version,
+                secured: row.secured,
+                version: row.version,
                 updated_at: info.updated_at,
-                plain_value,
+                created_at: info.created_at,
+                format: row.format,
+                file_name: row.file_name,
+                size_bytes: counted.then_some(info.size_bytes),
+                line_count: info.line_count.filter(|_| counted),
+                plain_value: row.plain_value,
                 lifecycle,
             });
         }
@@ -317,7 +348,7 @@ impl VariableStore for StoreVariables {
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
-        value: Option<&SecretValue>,
+        value: ValueEdit<'_>,
         choice: SecuredChoice,
         edit: &LifecycleEdit,
     ) -> Result<SetResult, VarStoreError> {
@@ -328,11 +359,23 @@ impl VariableStore for StoreVariables {
         let change = change_of(edit)?;
         let (out, lifecycle) = self
             .store
-            .put_variable_lifecycle_as(
+            .put_variable_change_as(
                 acting_of(who)?,
                 &name_of(t),
                 name,
-                value,
+                match value {
+                    ValueEdit::Keep => ValueChange::Keep,
+                    ValueEdit::Switch(to) => ValueChange::Switch(to),
+                    ValueEdit::New {
+                        value,
+                        format,
+                        file_name,
+                    } => ValueChange::New {
+                        value,
+                        format,
+                        file_name,
+                    },
+                },
                 choice,
                 change.as_ref(),
             )
@@ -351,6 +394,7 @@ impl VariableStore for StoreVariables {
             created: out.created,
             secured: out.secured,
             withheld,
+            warnings: out.warnings,
         })
     }
 
@@ -455,6 +499,7 @@ impl VariableStore for StoreVariables {
 mod tests {
     use super::*;
     use seraf_auth::audit::Actor;
+    use seraf_core::SecretValue;
     use seraf_store::{KdfParams, Passphrase, RecoveryKey};
 
     fn ui_user() -> UiActor {
@@ -482,7 +527,7 @@ mod tests {
             &ui_user(),
             &TargetRef::Global,
             &name,
-            Some(&value),
+            ValueEdit::text(&value),
             SecuredChoice::Plain,
             &seraf_web::LifecycleEdit::default(),
         )
@@ -492,7 +537,7 @@ mod tests {
             &UiActor::bare(Actor::Container),
             &TargetRef::Global,
             &name,
-            Some(&value),
+            ValueEdit::text(&value),
             SecuredChoice::Plain,
             &seraf_web::LifecycleEdit::default(),
         )
@@ -514,5 +559,206 @@ mod tests {
             .collect();
         assert_eq!(cli.len(), 1);
         assert!(!cli[0].detail.contains("uid=") && !cli[0].detail.contains("session="));
+    }
+
+    fn open_store() -> Arc<Store> {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .initialize(
+                &Passphrase::from_bytes(b"correct horse battery staple 42").unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        store
+    }
+
+    fn put(
+        vars: &StoreVariables,
+        name: &str,
+        edit: ValueEdit<'_>,
+        choice: SecuredChoice,
+    ) -> Result<SetResult, VarStoreError> {
+        vars.set(
+            &UiActor::bare(Actor::Container),
+            &TargetRef::Global,
+            &VariableName::new(name).unwrap(),
+            edit,
+            choice,
+            &seraf_web::LifecycleEdit::default(),
+        )
+    }
+
+    fn row(vars: &StoreVariables, name: &str) -> VariableRow {
+        vars.list(&TargetRef::Global)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name.as_str() == name)
+            .unwrap()
+    }
+
+    fn new_value(value: &SecretValue, format: ValueFormat) -> ValueEdit<'_> {
+        ValueEdit::New {
+            value,
+            format,
+            file_name: None,
+        }
+    }
+
+    #[test]
+    fn the_size_and_lines_of_a_secured_text_value_never_reach_the_ui() {
+        let vars = StoreVariables::new(open_store());
+        let word = SecretValue::new("hunter2-fixture".to_owned()).unwrap();
+        let text = SecretValue::new("one\ntwo\nthree\n".to_owned()).unwrap();
+        put(
+            &vars,
+            "SECRET_TEXT",
+            new_value(&word, ValueFormat::Text),
+            SecuredChoice::Secured,
+        )
+        .unwrap();
+        put(
+            &vars,
+            "PLAIN_TEXT",
+            new_value(&word, ValueFormat::Text),
+            SecuredChoice::Plain,
+        )
+        .unwrap();
+        put(
+            &vars,
+            "SECRET_LINES",
+            new_value(&text, ValueFormat::Multiline),
+            SecuredChoice::Secured,
+        )
+        .unwrap();
+        let secret = row(&vars, "SECRET_TEXT");
+        assert!(secret.secured && secret.plain_value.is_none());
+        assert_eq!((secret.size_bytes, secret.line_count), (None, None));
+        let plain = row(&vars, "PLAIN_TEXT");
+        assert_eq!(plain.size_bytes, Some(15));
+        assert_eq!(plain.line_count, Some(1));
+        assert_eq!(
+            plain.plain_value.unwrap().expose_secret(),
+            "hunter2-fixture"
+        );
+        let lines = row(&vars, "SECRET_LINES");
+        assert!(lines.plain_value.is_none());
+        assert_eq!(lines.format, ValueFormat::Multiline);
+        assert_eq!((lines.size_bytes, lines.line_count), (Some(14), Some(3)));
+        // A secured Text value switched to Multiline shows its counts only from then on.
+        put(
+            &vars,
+            "SECRET_TEXT",
+            ValueEdit::Switch(ValueFormat::Multiline),
+            SecuredChoice::Secured,
+        )
+        .unwrap();
+        let switched = row(&vars, "SECRET_TEXT");
+        assert_eq!(switched.format, ValueFormat::Multiline);
+        assert_eq!(switched.size_bytes, Some(15));
+    }
+
+    #[test]
+    fn a_file_is_listed_with_its_name_and_size_but_never_its_content() {
+        let vars = StoreVariables::new(open_store());
+        // Base64 of "fixture-bytes".
+        let b64 = SecretValue::new("Zml4dHVyZS1ieXRlcw==".to_owned()).unwrap();
+        let file_name = FileName::new("release.jks").unwrap();
+        for (name, choice) in [
+            ("FILE_PLAIN", SecuredChoice::Plain),
+            ("FILE_SECRET", SecuredChoice::Secured),
+        ] {
+            put(
+                &vars,
+                name,
+                ValueEdit::New {
+                    value: &b64,
+                    format: ValueFormat::File,
+                    file_name: Some(&file_name),
+                },
+                choice,
+            )
+            .unwrap();
+            let r = row(&vars, name);
+            assert_eq!(r.format, ValueFormat::File);
+            assert!(
+                r.plain_value.is_none(),
+                "the content of a file is never shown"
+            );
+            assert_eq!(
+                r.file_name.as_ref().map(FileName::as_str),
+                Some("release.jks")
+            );
+            assert!(r.size_bytes.is_some_and(|n| (13..=15).contains(&n)));
+        }
+    }
+
+    #[test]
+    fn a_value_that_breaks_a_rule_comes_back_as_the_approved_text() {
+        let vars = StoreVariables::new(open_store());
+        let multi = SecretValue::new("a\nb".to_owned()).unwrap();
+        let err = put(
+            &vars,
+            "T",
+            new_value(&multi, ValueFormat::Text),
+            SecuredChoice::Plain,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            VarStoreError::Value(
+                "A Text value cannot contain a line break. Choose Multiline text for values with line breaks.".to_owned()
+            )
+        );
+        put(
+            &vars,
+            "M",
+            new_value(&multi, ValueFormat::Multiline),
+            SecuredChoice::Plain,
+        )
+        .unwrap();
+        for (edit, text) in [
+            (
+                ValueEdit::Switch(ValueFormat::File),
+                "Choose a file. Changing the format to File needs a new value.",
+            ),
+            (
+                ValueEdit::Switch(ValueFormat::Text),
+                "A Text value cannot contain a line break. Choose Multiline text for values with line breaks.",
+            ),
+        ] {
+            let err = put(&vars, "M", edit, SecuredChoice::Plain).unwrap_err();
+            assert_eq!(err, VarStoreError::Value(text.to_owned()));
+        }
+        let empty = SecretValue::new("   ".to_owned()).unwrap();
+        let name = FileName::new("x.bin").unwrap();
+        let err = put(
+            &vars,
+            "F",
+            ValueEdit::New {
+                value: &empty,
+                format: ValueFormat::File,
+                file_name: Some(&name),
+            },
+            SecuredChoice::Plain,
+        )
+        .unwrap_err();
+        assert!(matches!(err, VarStoreError::Value(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_warning_of_the_checks_comes_back_with_the_result() {
+        let vars = StoreVariables::new(open_store());
+        let begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let end = ["-----END ", "PRIVATE KEY-----"].concat();
+        let key = SecretValue::new(format!("{begin}\nZml4dHVyZQ==\n{end}\n")).unwrap();
+        let out = put(
+            &vars,
+            "K",
+            new_value(&key, ValueFormat::Multiline),
+            SecuredChoice::Secured,
+        )
+        .unwrap();
+        assert_eq!(out.warnings.codes(), "private-key");
     }
 }

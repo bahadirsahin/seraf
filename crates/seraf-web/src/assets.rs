@@ -11,6 +11,11 @@ pub const FILES: &[(&str, &str, &[u8])] = &[
         include_bytes!("../assets/htmx.min.js"),
     ),
     (
+        "value-field.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../assets/value-field.js"),
+    ),
+    (
         "tokens.css",
         "text/css; charset=utf-8",
         include_bytes!("../assets/tokens.css"),

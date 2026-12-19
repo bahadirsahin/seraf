@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use seraf_core::{
     Checked, EnvironmentName, FileName, FormatChangeError, Normalized, RepositorySlug, Scope,
-    SecretValue, ValueFormat, VariableName, Warnings, check_new_value, count_lines, has_line_break,
+    SecretValue, ValueFormat, VariableName, Warnings, check_new_value, has_line_break,
     inspect_kept,
 };
 use zeroize::Zeroizing;
@@ -190,7 +190,7 @@ pub enum SecuredChoice {
     Plain,
 }
 
-/// What [`Store::put_variable`] did.
+/// What [`Store::put_variable_change`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetOutcome {
     /// The version just written (1 for a new variable).
@@ -236,7 +236,7 @@ pub enum ValueChange<'a> {
     },
 }
 
-/// [`ValueChange`] plus the callers that predate formats.
+/// [`ValueChange`], plus the value without a format that the test helpers write.
 enum Change<'a> {
     Keep,
     Switch(ValueFormat),
@@ -245,8 +245,9 @@ enum Change<'a> {
         format: ValueFormat,
         file_name: Option<&'a FileName>,
     },
-    /// A value from a caller that does not name a format: Text, as in 0.3.0. Line breaks stay
-    /// allowed, so such callers keep working until they pass a format.
+    /// A value written as 0.3.0 did: Text, with line breaks allowed. Only tests write it, to
+    /// stand for what a database from before the formats holds.
+    #[cfg(any(test, feature = "test-util"))]
     Legacy(&'a SecretValue),
 }
 
@@ -268,14 +269,17 @@ impl<'a> From<ValueChange<'a>> for Change<'a> {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl<'a> Change<'a> {
     fn of_value(value: Option<&'a SecretValue>) -> Self {
         value.map_or(Self::Keep, Self::Legacy)
     }
+}
 
+impl Change<'_> {
     /// Whether the change brings its own value (and so may create the variable).
     fn has_value(&self) -> bool {
-        matches!(self, Self::New { .. } | Self::Legacy(_))
+        !matches!(self, Self::Keep | Self::Switch(_))
     }
 }
 
@@ -460,6 +464,7 @@ struct StoredFormat {
 }
 
 impl StoredFormat {
+    #[cfg(any(test, feature = "test-util"))]
     const TEXT: Self = Self {
         format: ValueFormat::Text,
         file_name: None,
@@ -817,6 +822,7 @@ impl Store {
     /// # Errors
     ///
     /// As [`Store::put_variable`].
+    #[cfg(any(test, feature = "test-util"))]
     pub fn set_variable(
         &self,
         target: &Target,
@@ -833,7 +839,8 @@ impl Store {
             .map(|outcome| outcome.version)
     }
 
-    /// Writes a new version of a variable.
+    /// Writes a new version of a variable as 0.3.0 did: Text, without the rules of the formats.
+    /// Test support; the product calls [`Store::put_variable_change_as`].
     ///
     /// `choice` decides the `secured` flag: see [`SecuredChoice`]. Making a
     /// plain variable secured re-encrypts all its versions. A secured
@@ -847,6 +854,7 @@ impl Store {
     /// unsealed, [`StoreError::CannotUnsecure`], [`StoreError::Integrity`] if
     /// stored data fails authentication, and database errors (including for a
     /// target whose repository or environment does not exist).
+    #[cfg(any(test, feature = "test-util"))]
     pub fn put_variable(
         &self,
         target: &Target,
@@ -857,14 +865,21 @@ impl Store {
         self.put_variable_in(target, name, &Change::Legacy(value), choice)
     }
 
-    /// [`Store::put_variable`] with a [`ValueChange`]: a new value in a format (Text,
-    /// Multiline or File, with its file name), the same value again, or a switch between
-    /// Text and Multiline (ADR 0026). The rules of the format are enforced here on every new
-    /// value, and the audit entry says what was done (never the content).
+    /// Writes a new version of a variable: a new value in a format (Text, Multiline or File,
+    /// with its file name), the same value again, or a switch between Text and Multiline
+    /// (ADR 0026). The rules of the format are enforced here on every new value, and the audit
+    /// entry says what was done (never the content).
+    ///
+    /// `choice` decides the `secured` flag: see [`SecuredChoice`]. Making a plain variable
+    /// secured re-encrypts all its versions. A secured variable cannot be made plain again.
+    /// Everything, including the audit entry, happens in one transaction.
     ///
     /// # Errors
     ///
-    /// As [`Store::put_variable`], [`StoreError::ValueRule`] if the value does not fit its
+    /// [`StoreError::Sealed`] / [`StoreError::NotInitialized`] unless unsealed,
+    /// [`StoreError::CannotUnsecure`], [`StoreError::Integrity`] if stored data fails
+    /// authentication, database errors (including for a target whose repository or environment
+    /// does not exist), [`StoreError::ValueRule`] if the value does not fit its
     /// format, [`StoreError::FormatChange`] if a switch is not allowed, and
     /// [`StoreError::VariableNotFound`] for [`ValueChange::Keep`] or [`ValueChange::Switch`]
     /// on a variable that does not exist.
@@ -905,8 +920,7 @@ impl Store {
         })
     }
 
-    /// [`Store::put_variable`] for a change made by `actor` (a signed-in UI user, say),
-    /// addressed by names.
+    /// [`Store::put_variable`] for a change made by `actor`, addressed by names. Test support.
     ///
     /// A missing repository or environment is created in the same transaction, and
     /// audited as `actor` too (`repository.create`, `environment.create`), before the
@@ -919,6 +933,7 @@ impl Store {
     ///
     /// As [`Store::put_variable`], and [`StoreError::VariableNotFound`] for a `value` of
     /// `None` and no such variable (also if its repository or environment does not exist).
+    #[cfg(any(test, feature = "test-util"))]
     pub fn put_variable_as<'a>(
         &self,
         actor: impl Into<Acting<'a>>,
@@ -933,7 +948,7 @@ impl Store {
     }
 
     /// [`Store::put_variable_as`] that also applies a lifecycle `change` (switch, expiry,
-    /// reminders) in the same transaction as the value (ADR 0024). Returns what the write did
+    /// reminders) in the same transaction as the value (ADR 0024). Test support. Returns what the write did
     /// and the lifecycle the variable has now.
     ///
     /// A new variable starts from the default lifecycle (enabled, no expiry) and any stale
@@ -947,6 +962,7 @@ impl Store {
     /// As [`Store::put_variable_as`] (inside [`AccessError::Store`]),
     /// [`AccessError::AccessIntegrity`], and [`AccessError::Lifecycle`] if the change is not
     /// valid (the message says what to choose). Nothing is written after an error.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn put_variable_lifecycle_as<'a>(
         &self,
         actor: impl Into<Acting<'a>>,
@@ -966,16 +982,27 @@ impl Store {
         )
     }
 
-    /// [`Store::put_variable_lifecycle_as`] with a [`ValueChange`] in place of the optional
-    /// value (ADR 0026): this is what the admin UI and `serafd var set` call. A new value
-    /// creates the variable and a missing repository or environment, as there; a
-    /// [`ValueChange::Keep`] or [`ValueChange::Switch`] needs the variable to exist and
-    /// creates nothing. If any step fails, nothing is written.
+    /// [`Store::put_variable_change`] for a change made by `actor`, addressed by names, that
+    /// also applies a `lifecycle` change (switch, expiry, reminders) in the same transaction
+    /// (ADR 0024, ADR 0026): this is what the admin UI and `serafd var set` call. Returns what
+    /// the write did and the lifecycle the variable has now.
+    ///
+    /// A new value creates the variable and a missing repository or environment, audited as
+    /// `actor` too, before the `variable.set` entry; a [`ValueChange::Keep`] or
+    /// [`ValueChange::Switch`] needs the variable to exist and creates nothing. If any step
+    /// fails, nothing is written.
+    ///
+    /// A new variable starts from the default lifecycle (enabled, no expiry) and any stale
+    /// lifecycle row of that name is removed, whether or not a `lifecycle` change is given.
+    /// A new value does not touch an existing variable's lifecycle unless `lifecycle` says so.
+    /// While the access data has failed its integrity check, creating a variable or changing
+    /// its lifecycle is refused; updating the value of an existing one still works.
     ///
     /// # Errors
     ///
-    /// As [`Store::put_variable_lifecycle_as`], and as [`Store::put_variable_change`] (inside
-    /// [`AccessError::Store`]).
+    /// As [`Store::put_variable_change`] (inside [`AccessError::Store`]),
+    /// [`AccessError::AccessIntegrity`], and [`AccessError::Lifecycle`] if the change is not
+    /// valid (the message says what to choose). Nothing is written after an error.
     pub fn put_variable_change_as<'a>(
         &self,
         actor: impl Into<Acting<'a>>,
@@ -1504,6 +1531,7 @@ fn plan_change<'a>(
                 switched_from: None,
             })
         }
+        #[cfg(any(test, feature = "test-util"))]
         (Change::Legacy(value), _, _, _) => {
             let content = value.expose_secret().as_bytes();
             let fmt = StoredFormat::TEXT;
@@ -1511,7 +1539,7 @@ fn plan_change<'a>(
                 audit: new_value_audit(&fmt, content.len(), Normalized::default(), Warnings::NONE),
                 fmt,
                 content,
-                line_count: Some(count_lines(content)),
+                line_count: Some(seraf_core::count_lines(content)),
                 size_bytes: u64::try_from(content.len()).map_err(|_| StoreError::Integrity)?,
                 warnings: Warnings::NONE,
                 normalized: Normalized::default(),

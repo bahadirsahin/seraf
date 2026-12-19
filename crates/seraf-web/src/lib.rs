@@ -30,6 +30,8 @@ mod state;
 #[cfg(feature = "ui")]
 mod time;
 #[cfg(feature = "ui")]
+mod valuefield;
+#[cfg(feature = "ui")]
 mod vars;
 #[cfg(feature = "ui")]
 mod views;
@@ -63,5 +65,6 @@ pub use vars::MemoryVariables;
 pub use vars::{
     ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeDelivery,
     NoticeOutcome, NoticeView, OverviewItem, REMINDER_DAYS, RepositoryEntry, SecuredChoice,
-    SetResult, StoreStatus, TargetRef, VarStoreError, VariableRow, VariableStore, WithheldNow,
+    SetResult, StoreStatus, TargetRef, ValueEdit, VarStoreError, VariableRow, VariableStore,
+    WithheldNow,
 };

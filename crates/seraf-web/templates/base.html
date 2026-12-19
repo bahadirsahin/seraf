@@ -9,6 +9,8 @@
 <link rel="stylesheet" href="/static/tokens.css">
 <link rel="stylesheet" href="/static/seraf.css">
 <script src="/static/htmx.min.js" defer></script>
+{% if chrome.user.is_some() %}<script src="/static/value-field.js" defer></script>
+{% endif %}
 </head>
 {% if let Some(t) = chrome.csrf %}<body hx-headers='{"X-CSRF-Token":"{{ t }}"}'>{% else %}<body>{% endif %}
 <a class="skip" href="#main">Skip to content</a>
