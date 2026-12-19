@@ -76,6 +76,9 @@ fn scope_value_message(e: &clap::error::Error, is_var: bool) -> Option<String> {
             "serafd: the value of --env is not an environment name (not shown): use 1 to 64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, e.g. `--env production`"
                 .to_owned(),
         )
+    } else if is_var && arg.starts_with("--format ") {
+        // The text of `seraf_core::UnknownFormat`; the value is not shown.
+        Some(format!("serafd: {}", seraf_core::UnknownFormat))
     } else if is_var {
         date_value_message(&arg, &value)
     } else {

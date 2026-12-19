@@ -11,18 +11,19 @@ use std::collections::HashMap;
 
 use seraf_auth::audit::Actor;
 use seraf_core::{
-    EnvironmentName, MAX_VALUE_LEN, RepositorySlug, SecretValue, ValueError, VariableName,
-    format_utc,
+    EnvironmentName, FileName, MAX_VALUE_LEN, RepositorySlug, SecretValue, ValueError, ValueFormat,
+    ValueRuleError, VariableName, Warning, check_new_value, format_utc,
 };
 use seraf_store::{
     AccessError, ExpirySpec, Lifecycle, LifecycleChange, LifecycleError, LifecycleOutcome,
     ListedVariable, SealState, SecuredChoice, SetOutcome, Store, StoreError, Target, TargetName,
-    Withheld,
+    ValueChange, Withheld,
 };
 use zeroize::Zeroizing;
 
 use super::protocol::{
-    MAX_BODY, Request, Response, Selector, Status, VarEntry, VarLifecycle, WireState, encode_list,
+    MAX_BODY, Request, Response, Selector, SetSummary, Status, VarEntry, VarLifecycle, WireState,
+    encode_list,
 };
 use crate::expiry::{self, texts};
 
@@ -37,9 +38,22 @@ pub(crate) fn handle(store: &Store, req: Request) -> Response {
             secured,
             create,
             lifecycle,
+            format,
+            file_name,
             value,
         } => set(
-            store, state, &target, &name, secured, create, &lifecycle, value,
+            store,
+            state,
+            &target,
+            &name,
+            secured,
+            create,
+            &lifecycle,
+            NewValue {
+                format,
+                file_name: file_name.as_deref(),
+                bytes: value,
+            },
         ),
         Request::VarDelete { target, name } => delete(store, state, &target, &name),
         Request::VarExpire {
@@ -72,6 +86,10 @@ fn store_failure(err: &StoreError, state: WireState) -> Response {
     match err {
         StoreError::Sealed | StoreError::NotInitialized => {
             fail(Status::InvalidState, state, err.to_string())
+        }
+        // The value, the file name or the format is not acceptable: the text says what to change.
+        StoreError::ValueRule(_) | StoreError::FileName(_) | StoreError::FormatChange(_) => {
+            fail(Status::BadRequest, state, err.to_string())
         }
         _ => fail(Status::Error, state, err.to_string()),
     }
@@ -177,6 +195,15 @@ fn entry(listed: &ListedVariable, lifecycles: Option<&Lifecycles>) -> VarEntry {
         secured: listed.info.secured,
         version: listed.info.current_version,
         updated_at: listed.info.updated_at,
+        format: listed.info.format,
+        // The name and the size are those of a File only: the size of a Text or Multiline
+        // value is never sent, secured or not.
+        file_name: listed
+            .info
+            .file_name
+            .clone()
+            .filter(|_| listed.info.format == ValueFormat::File),
+        file_size: (listed.info.format == ValueFormat::File).then_some(listed.info.size_bytes),
         // No row means the default: enabled, no expiry. `None` is for an untrusted store.
         lifecycle: lifecycles.map(|all| {
             let lc = all.get(&key).copied().unwrap_or(Lifecycle::DEFAULT);
@@ -333,6 +360,13 @@ fn access_failure(err: &AccessError, state: WireState, name: Option<&VariableNam
     }
 }
 
+/// A new value as the request carried it: not yet checked.
+struct NewValue<'a> {
+    format: ValueFormat,
+    file_name: Option<&'a str>,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
 #[allow(clippy::too_many_arguments)] // one argument per field of the request
 fn set(
     store: &Store,
@@ -342,10 +376,17 @@ fn set(
     secured: SecuredChoice,
     create: bool,
     lifecycle: &LifecycleChange,
-    mut value: Zeroizing<Vec<u8>>,
+    new: NewValue<'_>,
 ) -> Reply {
     require_unsealed(store, state)?;
-    let value = value_from_bytes(&mut value, state)?;
+    // The rules are enforced here whatever the client checked: the file name, the format's
+    // rules on the raw input, and (in the store) once more on what is written.
+    let file_name = new
+        .file_name
+        .map(FileName::new)
+        .transpose()
+        .map_err(|e| fail(Status::BadRequest, state, e.to_string()))?;
+    let value = checked_value(new.bytes, new.format, file_name.as_ref(), state)?;
     // Without `--create` a missing repository or environment is refused with its own words;
     // with it the store creates them in the same transaction as the value.
     if !create {
@@ -353,11 +394,15 @@ fn set(
     }
     let target = target_name(target).ok_or_else(|| no_target(state))?;
     let change = (!lifecycle.is_empty()).then_some(lifecycle);
-    match store.put_variable_lifecycle_as(
+    match store.put_variable_change_as(
         &Actor::Container,
         &target,
         name,
-        Some(&value),
+        ValueChange::New {
+            value: &value,
+            format: new.format,
+            file_name: file_name.as_ref(),
+        },
         secured,
         change,
     ) {
@@ -369,11 +414,17 @@ fn set(
             } else {
                 store.variable_lifecycle(&target, name).unwrap_or(after)
             };
+            let summary = SetSummary {
+                format: outcome.format,
+                normalized: outcome.normalized,
+                warnings: outcome.warnings.iter().collect::<Vec<Warning>>(),
+            };
             Ok(Response::new(
                 Status::Ok,
                 state,
                 set_message(name, &target, outcome, &after),
-            ))
+            )
+            .with_body(summary.encode()))
         }
         Err(AccessError::Store(StoreError::CannotUnsecure)) => Err(fail(
             Status::Conflict,
@@ -388,36 +439,46 @@ fn set(
     }
 }
 
-/// What is wrong with a value, in words that never repeat it.
-fn value_problem(err: &ValueError) -> String {
-    match err {
-        ValueError::TooLong { .. } => format!(
-            "the value is too long: the maximum is {MAX_VALUE_LEN} bytes; shorten it and try again"
-        ),
-        ValueError::ContainsNul => {
-            "the value contains a NUL character: remove it and try again".into()
-        }
-    }
-}
-
-/// Moves the bytes into a validated value. The bytes are zeroized on every path.
-fn value_from_bytes(
-    bytes: &mut Zeroizing<Vec<u8>>,
+/// Runs the rules of `format` on the raw input before anything is built from it, so the
+/// approved texts show and not the older ones of `SecretValue`, and moves the bytes into a
+/// value. The bytes are zeroized on every path.
+fn checked_value(
+    mut bytes: Zeroizing<Vec<u8>>,
+    format: ValueFormat,
+    file_name: Option<&FileName>,
     state: WireState,
 ) -> Result<SecretValue, Response> {
-    match String::from_utf8(std::mem::take(&mut **bytes)) {
-        Ok(text) => {
-            SecretValue::new(text).map_err(|e| fail(Status::BadRequest, state, value_problem(&e)))
-        }
+    let refuse = |text: String| fail(Status::BadRequest, state, text);
+    // A raw Text or Multiline value over the limit is too long, whatever else is wrong with
+    // it and even if normalization would shorten it: the store keeps the raw size in bounds.
+    if format != ValueFormat::File && bytes.len() > MAX_VALUE_LEN {
+        return Err(refuse(
+            ValueRuleError::TooLong { len: bytes.len() }.to_string(),
+        ));
+    }
+    let mut text = match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(text) => Zeroizing::new(text),
         Err(e) => {
             // Zeroized when dropped.
             drop(Zeroizing::new(e.into_bytes()));
-            Err(fail(
-                Status::BadRequest,
-                state,
-                "the value is not valid UTF-8: use a UTF-8 text value and try again",
-            ))
+            return Err(refuse(if format == ValueFormat::File {
+                ValueRuleError::FileNotBase64.to_string()
+            } else {
+                crate::var::NOT_UTF8.to_owned()
+            }));
         }
+    };
+    check_new_value(format, &text, file_name).map_err(|e| refuse(e.to_string()))?;
+    // The rules above already ran, so `SecretValue::new` is not expected to refuse; if it
+    // does, each reason gets its own approved text, not the older ones of `ValueError`.
+    SecretValue::new(std::mem::take(&mut *text)).map_err(|e| refuse(value_error_text(&e)))
+}
+
+/// The approved text for each reason `SecretValue::new` can refuse a value.
+fn value_error_text(e: &ValueError) -> String {
+    match e {
+        ValueError::TooLong { len } => ValueRuleError::TooLong { len: *len }.to_string(),
+        ValueError::ContainsNul => ValueRuleError::ContainsNul.to_string(),
     }
 }
 
@@ -433,6 +494,14 @@ fn set_message(
     }
     if outcome.newly_secured {
         notes.push_str(", now secured");
+    }
+    // Text, the default format, is not mentioned.
+    match outcome.format {
+        ValueFormat::Text => {}
+        other => {
+            notes.push_str(", ");
+            notes.push_str(other.as_str());
+        }
     }
     let mut message = format!(
         "{name} set in {}: version {} ({notes})",
@@ -751,6 +820,8 @@ mod tests {
                 secured,
                 create,
                 lifecycle: LifecycleChange::default(),
+                format: ValueFormat::Text,
+                file_name: None,
                 value: secret(value),
             },
         )
@@ -797,6 +868,8 @@ mod tests {
                     secured: SecuredChoice::Keep,
                     create: false,
                     lifecycle: LifecycleChange::default(),
+                    format: ValueFormat::Text,
+                    file_name: None,
                     value: secret(b"v"),
                 },
                 Request::VarDelete {
@@ -1037,11 +1110,429 @@ mod tests {
             false,
             &[0xff],
         );
-        assert!(r.message.starts_with("the value is not valid UTF-8: "));
+        assert_eq!(r.message, crate::var::NOT_UTF8);
         assert!(listing(&s, Selector::All).is_empty());
         // Empty is a valid value.
         let r = set(&s, Selector::Global, "E", SecuredChoice::Keep, false, b"");
         assert_eq!(r.status, Status::Ok);
+    }
+
+    /// A `VarSet` in a format, with a file name, for the tests of ADR 0026.
+    fn set_format(
+        store: &Store,
+        n: &str,
+        format: ValueFormat,
+        file_name: Option<&str>,
+        value: &[u8],
+    ) -> Response {
+        call(
+            store,
+            Request::VarSet {
+                target: Selector::Global,
+                name: name(n),
+                secured: SecuredChoice::Keep,
+                create: false,
+                lifecycle: LifecycleChange::default(),
+                format,
+                file_name: file_name.map(str::to_owned),
+                value: secret(value),
+            },
+        )
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64ct::{Base64, Encoding};
+        Base64::encode_string(bytes)
+    }
+
+    #[test]
+    fn the_server_enforces_the_rules_of_each_format() {
+        use ValueFormat::{File, Multiline, Text};
+        let s = unsealed_store();
+        // Text refuses a line break, whatever the client checked.
+        for value in [&b"a\nb"[..], b"a\r\nb", b"token\n", b"a\rb"] {
+            let r = set_format(&s, "T", Text, None, value);
+            assert_eq!(r.status, Status::BadRequest);
+            assert_eq!(
+                r.message,
+                "A Text value cannot contain a line break. Choose Multiline text for values with line breaks."
+            );
+            assert!(r.body.is_empty());
+        }
+        // A NUL, in text and in multiline text, with the approved text.
+        for format in [Text, Multiline] {
+            let r = set_format(&s, "T", format, None, b"a\0b");
+            assert_eq!(r.status, Status::BadRequest);
+            assert_eq!(
+                r.message,
+                "A value cannot contain a NUL character. Remove it, or choose File for binary content."
+            );
+        }
+        // Over 64 KiB, with the approved size text.
+        let r = set_format(&s, "T", Multiline, None, &vec![b'x'; 65_536 + 1]);
+        assert_eq!(r.status, Status::BadRequest);
+        assert_eq!(
+            r.message,
+            "The value must be 64 KiB or smaller. It is 64.1 KiB."
+        );
+        // A file name only goes with File.
+        for format in [Text, Multiline] {
+            let r = set_format(&s, "T", format, Some("a.jks"), b"v");
+            assert_eq!(r.status, Status::BadRequest);
+            assert_eq!(
+                r.message,
+                "A file name only goes with the File format. Remove the file name, or choose File."
+            );
+        }
+        // Not UTF-8 text, and the same bytes as a file that is not base64.
+        let r = set_format(&s, "T", Multiline, None, &[0xff, 0xfe]);
+        assert_eq!(r.message, crate::var::NOT_UTF8);
+        let r = set_format(&s, "F", File, None, &[0xff, 0xfe]);
+        assert_eq!(
+            r.message,
+            "The file could not be read. Choose the file again."
+        );
+        // Nothing was stored by any of them.
+        assert!(listing(&s, Selector::All).is_empty());
+    }
+
+    #[test]
+    fn the_server_checks_the_file_and_its_name() {
+        use ValueFormat::File;
+        let s = unsealed_store();
+        let good = b64(b"\x00\x01\xffbinary");
+        // Not base64: not canonical, not padded, whitespace, not ASCII, empty.
+        for bad in [
+            "not base64!",
+            "AAA",
+            "AAEC\n",
+            "AAE=\u{e9}",
+            // A base64 whose last character has non-zero padding bits.
+            "AAF=",
+        ] {
+            let r = set_format(&s, "F", File, None, bad.as_bytes());
+            assert_eq!(r.status, Status::BadRequest, "{bad:?}");
+            assert_eq!(
+                r.message, "The file could not be read. Choose the file again.",
+                "{bad:?}"
+            );
+        }
+        let r = set_format(&s, "F", File, None, b"");
+        assert_eq!(
+            r.message,
+            "The file is empty. Choose a file that has content."
+        );
+        // The file name rules, with the approved texts.
+        for (name, text) in [
+            (
+                "   ",
+                Some(
+                    "The file name is empty. Give a file name of 1 to 128 bytes, or leave it out.",
+                ),
+            ),
+            (
+                "dir/",
+                Some(
+                    "The file name is empty. Give a file name of 1 to 128 bytes, or leave it out.",
+                ),
+            ),
+            (
+                "a\tb",
+                Some("The file name contains a hidden character. Rename the file and try again."),
+            ),
+            (
+                "a\u{202e}b",
+                Some("The file name contains a hidden character. Rename the file and try again."),
+            ),
+            (
+                "..",
+                Some(
+                    "The file name cannot be \".\" or \"..\". Give the name of the file, such as release.jks.",
+                ),
+            ),
+        ] {
+            // An empty name is "none" on the wire, so it is a valid request.
+            let r = set_format(&s, "F", File, Some(name), good.as_bytes());
+            match text {
+                Some(text) => {
+                    assert_eq!(r.status, Status::BadRequest, "{name:?}");
+                    assert_eq!(r.message, text, "{name:?}");
+                }
+                None => assert_eq!(r.status, Status::Ok, "{name:?}: {}", r.message),
+            }
+        }
+        let long = "n".repeat(129);
+        let r = set_format(&s, "F", File, Some(&long), good.as_bytes());
+        assert_eq!(
+            r.message,
+            "The file name is 129 bytes long. Give a file name of at most 128 bytes."
+        );
+        // The path is dropped and the name stored.
+        let r = set_format(
+            &s,
+            "G",
+            File,
+            Some("/home/me/Keys\\release.jks"),
+            good.as_bytes(),
+        );
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        let entries = decode_list(&call(&s, Request::VarList(Selector::All)).body)
+            .unwrap()
+            .entries;
+        let g = entries.iter().find(|e| e.name.as_str() == "G").unwrap();
+        assert_eq!(
+            g.file_name.as_ref().map(FileName::as_str),
+            Some("release.jks")
+        );
+        // A file over 48 KiB (its base64 over 64 KiB is cut by the framing; one byte over the
+        // limit as a file is refused by the rule).
+        let big = b64(&vec![7_u8; seraf_core::MAX_FILE_BYTES + 3]);
+        let r = set_format(&s, "H", File, Some("big.bin"), big.as_bytes());
+        assert_eq!(r.status, Status::BadRequest);
+        assert!(
+            r.message.starts_with(
+                "The file must be 48 KiB or smaller, which is 64 KiB as base64. big.bin is "
+            ),
+            "{}",
+            r.message
+        );
+        let r = set_format(&s, "H", File, None, big.as_bytes());
+        assert!(r.message.contains(" The file is 48."), "{}", r.message);
+    }
+
+    #[test]
+    fn each_value_error_has_its_own_approved_text() {
+        assert_eq!(
+            value_error_text(&ValueError::TooLong {
+                len: seraf_core::MAX_VALUE_LEN + 1
+            }),
+            "The value must be 64 KiB or smaller. It is 64.1 KiB."
+        );
+        assert_eq!(
+            value_error_text(&ValueError::ContainsNul),
+            "A value cannot contain a NUL character. Remove it, or choose File for binary content."
+        );
+    }
+
+    #[test]
+    fn a_raw_value_over_the_limit_is_too_long_before_any_other_check() {
+        use ValueFormat::{Multiline, Text};
+        let s = unsealed_store();
+        let limit = seraf_core::MAX_VALUE_LEN;
+        // A hand-made frame: one byte over the limit raw, and exactly at it after CRLF
+        // becomes LF. The size of what was received counts, so it is refused as too long.
+        let mut crlf = vec![b'x'; limit - 1];
+        crlf.extend_from_slice(b"\r\n");
+        // Over the limit and also with a NUL or not UTF-8: too long still comes first.
+        let mut nul = vec![b'x'; limit + 1];
+        nul[3] = 0;
+        let mut not_utf8 = vec![b'x'; limit + 1];
+        not_utf8[3] = 0xff;
+        for (format, value) in [
+            (Multiline, &crlf),
+            (Multiline, &nul),
+            (Text, &nul),
+            (Multiline, &not_utf8),
+            (Text, &not_utf8),
+        ] {
+            let r = set_format(&s, "BIG", format, None, value);
+            assert_eq!(r.status, Status::BadRequest);
+            assert!(
+                r.message
+                    .starts_with("The value must be 64 KiB or smaller. It is 64."),
+                "{}",
+                r.message
+            );
+        }
+        assert!(listing(&s, Selector::All).is_empty());
+    }
+
+    #[test]
+    fn a_set_answers_with_its_format_and_warnings_and_never_a_size() {
+        use ValueFormat::{File, Multiline, Text};
+        let s = unsealed_store();
+        let r = set_format(&s, "T", Text, None, MARKER.as_bytes());
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert_eq!(r.message, "T set in global: version 1 (secured, new)");
+        let summary = SetSummary::decode(&r.body).unwrap();
+        assert_eq!(summary.format, Text);
+        assert!(summary.warnings.is_empty() && summary.normalized.is_empty());
+
+        // CRLF and a byte order mark are normalized, and said so in the summary only.
+        let r = set_format(&s, "M", Multiline, None, "\u{feff}a\r\nb\r\n".as_bytes());
+        assert_eq!(
+            r.message,
+            "M set in global: version 1 (secured, new, multiline)"
+        );
+        let summary = SetSummary::decode(&r.body).unwrap();
+        assert!(summary.normalized.crlf && summary.normalized.bom);
+        // A private key with and without its final line break.
+        let begin = format!("-----BEGIN {} KEY-----", "OPENSSH PRIVATE");
+        let end = format!("-----END {} KEY-----", "OPENSSH PRIVATE");
+        let key = format!("{begin}\nAAAA\n{end}\n");
+        let r = set_format(&s, "K", Multiline, None, key.as_bytes());
+        assert_eq!(
+            SetSummary::decode(&r.body).unwrap().warnings,
+            vec![Warning::PrivateKey]
+        );
+        let r = set_format(&s, "K", Multiline, None, key.trim_end().as_bytes());
+        assert_eq!(
+            SetSummary::decode(&r.body).unwrap().warnings,
+            vec![Warning::NoFinalNewline]
+        );
+        let broken = format!("{begin}\nAAAA\n");
+        let r = set_format(&s, "B", Multiline, None, broken.as_bytes());
+        assert!(
+            SetSummary::decode(&r.body)
+                .unwrap()
+                .warnings
+                .contains(&Warning::PemInvalid)
+        );
+        // A file.
+        let r = set_format(&s, "F", File, Some("x.p12"), b64(b"\0\x01\x02").as_bytes());
+        assert_eq!(r.message, "F set in global: version 1 (secured, new, file)");
+        assert_eq!(SetSummary::decode(&r.body).unwrap().format, File);
+        // The message and the body hold no value, and no size of a Text value.
+        for r in [
+            set_format(&s, "T", Text, None, MARKER.as_bytes()),
+            set_format(&s, "T", Text, None, b"x"),
+        ] {
+            assert_eq!(r.body.len(), 3);
+            assert!(!r.message.contains(MARKER));
+            assert!(!r.message.contains("byte") && !r.message.contains("KiB"));
+        }
+    }
+
+    #[test]
+    fn the_listing_has_formats_and_file_names_but_no_size_of_text() {
+        use ValueFormat::{File, Multiline, Text};
+        let s = unsealed_store();
+        set_format(&s, "T", Text, None, b"secret-text-of-some-length");
+        set_format(&s, "M", Multiline, None, b"a\nb\n");
+        set_format(
+            &s,
+            "F",
+            File,
+            Some("release.jks"),
+            b64(&[3_u8; 100]).as_bytes(),
+        );
+        let body = call(&s, Request::VarList(Selector::All)).body;
+        let entries = decode_list(&body).unwrap().entries;
+        let by = |n: &str| entries.iter().find(|e| e.name.as_str() == n).unwrap();
+        assert_eq!(
+            (by("T").format, by("T").file_size, by("T").file_name.clone()),
+            (Text, None, None)
+        );
+        assert_eq!((by("M").format, by("M").file_size), (Multiline, None));
+        assert_eq!(by("F").format, File);
+        assert_eq!(
+            by("F").file_name.as_ref().map(FileName::as_str),
+            Some("release.jks")
+        );
+        // Three quarters of the base64: at most 2 bytes over the file's size.
+        assert!((100..=102).contains(&by("F").file_size.unwrap()));
+    }
+
+    #[test]
+    fn setting_a_new_value_changes_the_format_of_an_existing_variable() {
+        use ValueFormat::{File, Multiline, Text};
+        let s = unsealed_store();
+        let store_format = |n: &str| {
+            let v = s
+                .get_variable(&Target::Global, &name(n), None)
+                .unwrap()
+                .unwrap();
+            (v.version, v.format, v.file_name.map(|f| f.to_string()))
+        };
+        set_format(&s, "V", Text, None, b"one");
+        assert_eq!(store_format("V"), (1, Text, None));
+        let r = set_format(&s, "V", Multiline, None, b"a\nb");
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert_eq!(store_format("V"), (2, Multiline, None));
+        let r = set_format(&s, "V", File, Some("k.p12"), b64(b"\0\x01").as_bytes());
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert_eq!(store_format("V"), (3, File, Some("k.p12".into())));
+        let r = set_format(&s, "V", Text, None, b"back");
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        assert_eq!(store_format("V"), (4, Text, None));
+        // The secured flag stays (a new variable is secured, in every format).
+        assert!(
+            s.get_variable(&Target::Global, &name("V"), None)
+                .unwrap()
+                .unwrap()
+                .secured
+        );
+    }
+
+    #[test]
+    fn a_file_with_every_byte_value_is_stored_byte_for_byte() {
+        let s = unsealed_store();
+        let bytes: Vec<u8> = (0..=255_u8)
+            .cycle()
+            .take(seraf_core::MAX_FILE_BYTES)
+            .collect();
+        let r = set_format(
+            &s,
+            "BIN",
+            ValueFormat::File,
+            Some("all.bin"),
+            b64(&bytes).as_bytes(),
+        );
+        assert_eq!(r.status, Status::Ok, "{}", r.message);
+        let v = s
+            .get_variable(&Target::Global, &name("BIN"), None)
+            .unwrap()
+            .unwrap();
+        use base64ct::{Base64, Encoding};
+        let back = Base64::decode_vec(v.value.expose_secret()).unwrap();
+        assert!(back == bytes, "the decoded file differs");
+        // One byte more is refused.
+        let mut more = bytes;
+        more.push(0);
+        let r = set_format(&s, "BIN", ValueFormat::File, None, b64(&more).as_bytes());
+        assert_eq!(r.status, Status::BadRequest);
+    }
+
+    #[test]
+    fn the_audit_entry_names_the_format_and_never_the_content() {
+        use ValueFormat::{File, Multiline};
+        let s = unsealed_store();
+        let line = "audit-probe-line-77";
+        let file_bytes = [b"audit-probe-file-88".as_slice(), &[9_u8; 11]].concat();
+        let file_b64 = b64(&file_bytes);
+        set_format(&s, "M", Multiline, None, format!("{line}\r\n").as_bytes());
+        set_format(
+            &s,
+            "F",
+            File,
+            Some("k.p12 uid=0 \"x\""),
+            file_b64.as_bytes(),
+        );
+        let events = s.audit_events(50).unwrap();
+        let detail = |needle: &str| {
+            let Some(e) = events
+                .iter()
+                .find(|e| e.action == "variable.set" && e.detail.contains(needle))
+            else {
+                panic!("no entry for {needle}: {events:?}")
+            };
+            e.detail.clone()
+        };
+        let m = detail("format=multiline");
+        assert!(m.contains("normalized=crlf"), "{m}");
+        let f = detail("format=file");
+        // Neither the text, the file bytes nor their base64 are in any entry.
+        for e in &events {
+            for secret in [line, "audit-probe-file-88", file_b64.as_str()] {
+                assert!(
+                    !e.detail.contains(secret),
+                    "content in the audit detail: {e:?}"
+                );
+            }
+        }
+        assert!(f.contains("bytes=30"), "{f}");
+        // The name is quoted and escaped, so it cannot pass for another field.
+        assert!(f.contains("file_name=\"k.p12 uid=0 \\\"x\\\"\""), "{f}");
     }
 
     #[test]
@@ -1098,6 +1589,9 @@ mod tests {
             secured: true,
             version: 1,
             updated_at: 0,
+            format: ValueFormat::Text,
+            file_name: None,
+            file_size: None,
             lifecycle: None,
         };
         let entries = [entry("A"), entry("B"), entry("C")];
@@ -1129,6 +1623,8 @@ mod tests {
                 secured: SecuredChoice::Keep,
                 create,
                 lifecycle: change,
+                format: ValueFormat::Text,
+                file_name: None,
                 value: secret(b"v"),
             },
         )

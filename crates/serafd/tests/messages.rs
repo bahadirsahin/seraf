@@ -153,6 +153,7 @@ fn catalogue() -> Vec<String> {
         ProtocolError::BadVersion(5),
         ProtocolError::BadVersion(6),
         ProtocolError::BadVersion(7),
+        ProtocolError::BadVersion(8),
         ProtocolError::BadOpcode(99),
         ProtocolError::BadCode,
         ProtocolError::BadLength(7),
