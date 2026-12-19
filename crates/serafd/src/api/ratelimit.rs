@@ -9,9 +9,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::net::IpAddr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
 /// Lines per window that the production limiter logs.
@@ -102,6 +103,9 @@ pub const RENEWS_PER_HOUR: u32 = 6;
 pub const RENEW_BURST: u32 = 3;
 /// Most keys a [`KeyedLimit`] remembers; a new key beyond that is refused.
 const MAX_KEYS: usize = 10_000;
+/// What a source is told to wait when the key map is full: nothing in the map says when
+/// a slot frees up, so this is a fixed guess of one minute.
+pub const FULL_MAP_RETRY_SECS: u64 = 60;
 
 /// How fast a bucket fills and how much it holds.
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +126,22 @@ impl Rate {
     fn full(self) -> u128 {
         u128::from(self.burst).saturating_mul(self.unit())
     }
+
+    /// Whole seconds, at least 1 and rounded up, until a bucket at `level` holds one
+    /// call. The bucket gains `per_window` units per nanosecond, so the wait in
+    /// nanoseconds is the missing units divided by that, rounded up. The arithmetic is
+    /// all `u128` integer, and a bucket that never refills waits `u64::MAX` seconds.
+    fn wait_secs(self, level: u128) -> u64 {
+        let missing = self.unit().saturating_sub(level);
+        let per_window = u128::from(self.per_window);
+        // Round up: any remainder needs one more nanosecond.
+        let nanos = if per_window == 0 {
+            u128::MAX
+        } else {
+            missing.div_ceil(per_window)
+        };
+        u64::try_from(nanos.div_ceil(1_000_000_000).max(1)).unwrap_or(u64::MAX)
+    }
 }
 
 /// The level of one bucket.
@@ -141,7 +161,9 @@ impl Level {
     }
 
     /// Refills for the time since the last call, then takes one call if there is one.
-    fn take(&mut self, rate: Rate, now: Instant) -> bool {
+    /// If there is none, the error is the whole seconds (at least 1, rounded up) until
+    /// there will be one.
+    fn try_take(&mut self, rate: Rate, now: Instant) -> Result<(), u64> {
         // A whole window brings back `per_window` calls: `per_window` units per elapsed
         // nanosecond.
         let gained = now
@@ -152,10 +174,14 @@ impl Level {
         self.updated = now;
         if self.level >= rate.unit() {
             self.level -= rate.unit();
-            true
+            Ok(())
         } else {
-            false
+            Err(rate.wait_secs(self.level))
         }
+    }
+
+    fn take(&mut self, rate: Rate, now: Instant) -> bool {
+        self.try_take(rate, now).is_ok()
     }
 
     /// Whether the bucket is back to full at `now`, so that forgetting it changes nothing.
@@ -201,10 +227,21 @@ impl TokenBucket {
     /// Takes one call from the bucket at time `now`; `false` means the limit is reached.
     #[must_use]
     pub fn take(&self, now: Instant) -> bool {
+        self.try_take(now).is_ok()
+    }
+
+    /// Takes one call from the bucket at time `now`. If the limit is reached, the error
+    /// is the whole seconds to wait until the next call can succeed (at least 1, rounded
+    /// up).
+    ///
+    /// # Errors
+    ///
+    /// The seconds to wait.
+    pub fn try_take(&self, now: Instant) -> Result<(), u64> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state
             .get_or_insert_with(|| Level::full(self.rate, now))
-            .take(self.rate, now)
+            .try_take(self.rate, now)
     }
 }
 
@@ -235,18 +272,29 @@ impl<K: Eq + Hash> KeyedLimit<K> {
     /// If the map is full of active keys, a key that is not in it is refused.
     #[must_use]
     pub fn take(&self, key: K, now: Instant) -> bool {
+        self.try_take(key, now).is_ok()
+    }
+
+    /// Takes one call for `key` at time `now`. If its limit is reached, the error is the
+    /// whole seconds to wait (at least 1, rounded up); a key refused because the map is
+    /// full gets [`FULL_MAP_RETRY_SECS`].
+    ///
+    /// # Errors
+    ///
+    /// The seconds to wait.
+    pub fn try_take(&self, key: K, now: Instant) -> Result<(), u64> {
         let rate = self.rate;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.len() >= MAX_KEYS && !state.contains_key(&key) {
             state.retain(|_, level| !level.is_idle(rate, now));
             if state.len() >= MAX_KEYS {
-                return false;
+                return Err(FULL_MAP_RETRY_SECS);
             }
         }
         state
             .entry(key)
             .or_insert_with(|| Level::full(rate, now))
-            .take(rate, now)
+            .try_take(rate, now)
     }
 }
 
@@ -264,6 +312,119 @@ pub fn enroll_per_source() -> KeyedLimit<IpAddr> {
 #[must_use]
 pub fn renew_per_identity<K: Eq + Hash>() -> KeyedLimit<K> {
     KeyedLimit::new(RENEW_BURST, RENEWS_PER_HOUR, Duration::from_secs(3600))
+}
+
+/// Requests in progress per key (for example per identity): at most `max` at a time.
+///
+/// The map holds only keys that have a request waiting or running. Every such request
+/// counts as a user of its key's slot, and the slot goes away with its last user, so the
+/// map cannot grow without bound. The count and the map are changed under one mutex that
+/// is never held across an await, so a request that arrives while the last one leaves
+/// either finds the slot, which then stays, or makes a new one: two requests of one key
+/// never see two different slots while one of them holds a permit.
+#[derive(Debug)]
+pub struct InFlightPerKey<K> {
+    max: usize,
+    slots: Mutex<HashMap<K, Slot>>,
+}
+
+#[derive(Debug)]
+struct Slot {
+    permits: Arc<Semaphore>,
+    /// Requests that wait for or hold a permit of this slot.
+    users: usize,
+}
+
+/// Why [`InFlightPerKey::acquire`] gave no permit: the wait ran out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitedTooLong;
+
+/// A permit of one key. Dropping it, in whatever way, frees the permit and, for the last
+/// user of a key, the key's slot.
+#[derive(Debug)]
+pub struct KeyPermit<K: Eq + Hash> {
+    // Field order is drop order: the permit goes before the registration.
+    _permit: OwnedSemaphorePermit,
+    _registration: Registration<K>,
+}
+
+/// One user of a slot. It exists from before the wait starts, so a request that is
+/// cancelled while it waits gives its place up too.
+#[derive(Debug)]
+struct Registration<K: Eq + Hash> {
+    owner: Arc<InFlightPerKey<K>>,
+    key: K,
+}
+
+impl<K: Eq + Hash> Drop for Registration<K> {
+    fn drop(&mut self) {
+        let mut slots = self
+            .owner
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = slots.get_mut(&self.key) {
+            slot.users = slot.users.saturating_sub(1);
+            if slot.users == 0 {
+                slots.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone> InFlightPerKey<K> {
+    /// A limit of `max` requests at a time for each key.
+    #[must_use]
+    pub fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            slots: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Waits up to `wait` for a permit of `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`WaitedTooLong`] if the wait ran out.
+    pub async fn acquire(
+        self: &Arc<Self>,
+        key: K,
+        wait: Duration,
+    ) -> Result<KeyPermit<K>, WaitedTooLong> {
+        let permits = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            let slot = slots.entry(key.clone()).or_insert_with(|| Slot {
+                permits: Arc::new(Semaphore::new(self.max)),
+                users: 0,
+            });
+            slot.users += 1;
+            Arc::clone(&slot.permits)
+        };
+        // From here on, every way out drops the registration.
+        let registration = Registration {
+            owner: Arc::clone(self),
+            key,
+        };
+        match tokio::time::timeout(wait, permits.acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(KeyPermit {
+                _permit: permit,
+                _registration: registration,
+            }),
+            // The semaphore is never closed, so an error here is the wait running out
+            // for all practical purposes; either way no permit was given.
+            Ok(Err(_)) | Err(_) => Err(WaitedTooLong),
+        }
+    }
+
+    /// How many keys have a request waiting or running.
+    #[must_use]
+    pub fn tracked(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
 }
 
 #[cfg(test)]
@@ -302,6 +463,177 @@ mod tests {
             assert!(bucket.take(later));
         }
         assert!(!bucket.take(later));
+    }
+
+    // The wait comes from the bucket, in whole seconds, rounded up, at least 1.
+    #[test]
+    fn the_enroll_bucket_says_how_long_to_wait() {
+        let bucket = TokenBucket::enroll();
+        let start = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(bucket.try_take(start), Ok(()));
+        }
+        // One call comes back every six seconds.
+        assert_eq!(bucket.try_take(start), Err(6));
+        // The wait counts down as time passes (time only moves forward here).
+        assert_eq!(bucket.try_take(start + Duration::from_nanos(1)), Err(6));
+        assert_eq!(
+            bucket.try_take(start + Duration::from_millis(5_000)),
+            Err(1)
+        );
+        assert_eq!(
+            bucket.try_take(start + Duration::from_millis(5_999)),
+            Err(1)
+        );
+        assert_eq!(bucket.try_take(start + Duration::from_secs(6)), Ok(()));
+        // Just taken: the next one is six seconds away again.
+        assert_eq!(bucket.try_take(start + Duration::from_secs(6)), Err(6));
+    }
+
+    #[test]
+    fn the_keyed_limit_says_how_long_to_wait_for_each_key() {
+        let limit = renew_per_identity();
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(limit.try_take("a", start), Ok(()));
+        }
+        // 6 an hour: one call every ten minutes.
+        assert_eq!(limit.try_take("a", start), Err(600));
+        assert_eq!(
+            limit.try_take("a", start + Duration::from_secs(599)),
+            Err(1)
+        );
+        assert_eq!(
+            limit.try_take("a", start + Duration::from_millis(599_001)),
+            Err(1)
+        );
+        assert_eq!(
+            limit.try_take("a", start + Duration::from_secs(600)),
+            Ok(())
+        );
+        // Another key has its own bucket.
+        assert_eq!(limit.try_take("b", start), Ok(()));
+    }
+
+    #[test]
+    fn a_wait_that_is_not_whole_seconds_is_rounded_up() {
+        // 7 calls a minute: 8.571428571... seconds for one call.
+        let bucket = TokenBucket::new(1, 7, Duration::from_secs(60));
+        let start = Instant::now();
+        assert_eq!(bucket.try_take(start), Ok(()));
+        assert_eq!(bucket.try_take(start), Err(9));
+        assert_eq!(bucket.try_take(start + Duration::from_secs(8)), Err(1));
+        assert_eq!(
+            bucket.try_take(start + Duration::from_millis(8_571)),
+            Err(1)
+        );
+        assert_eq!(
+            bucket.try_take(start + Duration::from_nanos(8_571_428_572)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_wait_cannot_overflow() {
+        // The largest window and burst the types allow.
+        let bucket = TokenBucket::new(u32::MAX, 1, Duration::from_secs(u64::MAX));
+        let start = Instant::now();
+        assert_eq!(bucket.try_take(start), Ok(()));
+        for _ in 0..3 {
+            let _ = bucket.try_take(start);
+        }
+        // A bucket that never refills waits as long as can be said.
+        let never = TokenBucket::new(1, 0, Duration::from_secs(60));
+        assert_eq!(never.try_take(start), Ok(()));
+        assert_eq!(never.try_take(start), Err(u64::MAX));
+        let slow = TokenBucket::new(1, 1, Duration::from_secs(u64::MAX));
+        assert_eq!(slow.try_take(start), Ok(()));
+        assert!(slow.try_take(start).is_err());
+    }
+
+    #[test]
+    fn a_source_refused_because_the_map_is_full_waits_a_minute() {
+        let limit = KeyedLimit::new(3, 3, Duration::from_secs(3600));
+        let start = Instant::now();
+        for key in 0..MAX_KEYS {
+            for _ in 0..3 {
+                assert_eq!(limit.try_take(key, start), Ok(()));
+            }
+        }
+        assert_eq!(limit.try_take(MAX_KEYS, start), Err(FULL_MAP_RETRY_SECS));
+        assert_eq!(FULL_MAP_RETRY_SECS, 60);
+        // A key already in the map gets the wait of its own bucket.
+        assert_eq!(limit.try_take(0, start), Err(1200));
+        // Once the buckets are full again, the new key fits.
+        assert_eq!(
+            limit.try_take(MAX_KEYS, start + Duration::from_secs(3600)),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permit_per_key_counts_each_key_apart_and_the_entry_goes_with_the_last_user() {
+        let limit = InFlightPerKey::new(2);
+        let wait = Duration::from_millis(30);
+        let a1 = limit.acquire("a", wait).await.unwrap();
+        let a2 = limit.acquire("a", wait).await.unwrap();
+        assert_eq!(limit.acquire("a", wait).await.unwrap_err(), WaitedTooLong);
+        // The refused request left its place at once.
+        assert_eq!(limit.tracked(), 1);
+        let b = limit.acquire("b", wait).await.unwrap();
+        assert_eq!(limit.tracked(), 2);
+        drop(a1);
+        let a3 = limit.acquire("a", wait).await.unwrap();
+        drop((a2, a3, b));
+        assert_eq!(limit.tracked(), 0);
+    }
+
+    // A request that comes while the last one of its key leaves must either find the
+    // entry, which then stays, or make a new one. If the entry could go away while a
+    // permit of it was still held, a newcomer would get a second set of permits and the
+    // key would run more than `max` at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn removing_and_inserting_an_entry_never_allows_more_than_the_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const MAX: usize = 2;
+        let limit = InFlightPerKey::new(MAX);
+        let active = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for task in 0..5_u64 {
+            let (limit, active, most) =
+                (Arc::clone(&limit), Arc::clone(&active), Arc::clone(&most));
+            tasks.push(tokio::spawn(async move {
+                for round in 0..200_u64 {
+                    // Some waits are too short on purpose: the refusals and the
+                    // cancellations race with the removals too.
+                    let wait = if (task + round) % 3 == 0 {
+                        Duration::from_micros(20)
+                    } else {
+                        Duration::from_secs(10)
+                    };
+                    let Ok(permit) = limit.acquire(7_u8, wait).await else {
+                        continue;
+                    };
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                    // Rest a little, so the number of users of the key swings between
+                    // none and all of them: that is when an entry is removed and made.
+                    tokio::time::sleep(Duration::from_millis((task + round) % 3)).await;
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(
+            most.load(Ordering::SeqCst) <= MAX,
+            "more requests than the limit were let in"
+        );
+        assert_eq!(limit.tracked(), 0);
     }
 
     #[test]

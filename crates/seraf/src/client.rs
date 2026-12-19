@@ -42,7 +42,7 @@ use tower::service_fn;
 
 use crate::config::ServerAddr;
 use crate::exit::Failure;
-use crate::messages::{self, CallInfo};
+use crate::messages::{self, CallInfo, CallKind};
 
 /// How long the TCP connection and, separately, the TLS handshake may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -489,11 +489,15 @@ impl Session {
     ///
     /// The failure to show, with its exit code.
     pub async fn enroll(&self, request: EnrollRequest) -> Result<EnrollResponse, Failure> {
+        let call = CallInfo {
+            kind: CallKind::Enroll,
+            ..self.call.clone()
+        };
         let response = self
             .enrollment()
             .enroll(request)
             .await
-            .map_err(|s| self.fail(&s, &self.call))?;
+            .map_err(|s| self.fail(&s, &call))?;
         check_server_revision(response.metadata())?;
         Ok(response.into_inner())
     }
@@ -504,11 +508,15 @@ impl Session {
     ///
     /// The failure to show, with its exit code.
     pub async fn renew(&self, csr: Vec<u8>) -> Result<RenewResponse, Failure> {
+        let call = CallInfo {
+            kind: CallKind::Renew,
+            ..self.call.clone()
+        };
         let response = self
             .identities()
             .renew(RenewRequest { csr })
             .await
-            .map_err(|s| self.fail(&s, &self.call))?;
+            .map_err(|s| self.fail(&s, &call))?;
         check_server_revision(response.metadata())?;
         Ok(response.into_inner())
     }

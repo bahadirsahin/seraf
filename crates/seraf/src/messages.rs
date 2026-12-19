@@ -14,10 +14,50 @@
 use std::path::Path;
 
 use seraf_core::format_utc;
-use seraf_proto::{HEADER_REASON, Reason};
+use seraf_proto::{HEADER_REASON, HEADER_RETRY_AFTER, Reason};
 use tonic::Status;
 
 use crate::exit::{self, Failure};
+
+/// Which call an answer belongs to, for the answers whose text depends on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallKind {
+    /// `Enroll`.
+    Enroll,
+    /// `Renew`.
+    Renew,
+    /// Any other call.
+    #[default]
+    Other,
+}
+
+/// The longest wait, in seconds, that `seraf-retry-after` may name.
+const MAX_RETRY_AFTER_SECS: u64 = 86_400;
+
+/// The wait in the `seraf-retry-after` trailer: digits only, 1 to 86400 seconds.
+/// Anything else is treated as missing.
+#[must_use]
+pub fn parse_retry_after(value: &str) -> Option<u64> {
+    if value.is_empty() || value.len() > 5 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|n| (1..=MAX_RETRY_AFTER_SECS).contains(n))
+}
+
+/// A wait in words: up to 120 seconds as seconds, above that as minutes, rounded up.
+#[must_use]
+pub fn wait_text(seconds: u64) -> String {
+    if seconds == 1 {
+        "1 second".to_owned()
+    } else if seconds <= 120 {
+        format!("{seconds} seconds")
+    } else {
+        format!("{} minutes", seconds.div_ceil(60))
+    }
+}
 
 /// What a call was about, to fill the parameters of a message.
 #[derive(Clone, Debug, Default)]
@@ -34,6 +74,10 @@ pub struct CallInfo {
     pub cert_not_after: Option<i64>,
     /// The server's release version, from its response headers.
     pub server_version: Option<String>,
+    /// Which call this was.
+    pub kind: CallKind,
+    /// The wait the server named in `seraf-retry-after`, if it sent a valid one.
+    pub retry_after: Option<u64>,
 }
 
 const MAX_ECHO_CHARS: usize = 64;
@@ -1554,9 +1598,42 @@ pub fn for_reason(reason: Reason, call: &CallInfo, server_message: &str) -> Fail
         // G15
         Reason::TooLarge => "the answer would exceed 4 MiB of values: ask for fewer variables, for example with --only".to_owned(),
         // G16
-        Reason::RateLimited => {
-            "too many enrollment attempts on this server: wait a minute, then try again".to_owned()
-        }
+        Reason::RateLimited => match (call.kind, call.retry_after) {
+            // T2
+            (CallKind::Enroll, Some(wait)) => format!(
+                "too many enrollment attempts on this server: wait {}, then try again",
+                wait_text(wait)
+            ),
+            (CallKind::Enroll, None) => {
+                "too many enrollment attempts on this server: wait a minute, then try again"
+                    .to_owned()
+            }
+            // T3, T4
+            (CallKind::Renew, Some(wait)) => format!(
+                "this identity renewed too often: wait {}, then run `seraf renew` again",
+                wait_text(wait)
+            ),
+            (CallKind::Renew, None) => {
+                "this identity renewed too often: wait ten minutes, then run `seraf renew` again"
+                    .to_owned()
+            }
+            // Any other call: the server's own text, with a next step.
+            (CallKind::Other, wait) => {
+                let next = wait.map_or_else(
+                    || "wait a little, then try again".to_owned(),
+                    |w| format!("wait {}, then try again", wait_text(w)),
+                );
+                with_next_step(server_message, &next)
+            }
+        },
+        // T1: the identity is this machine's own id.
+        Reason::TooManyRequests => format!(
+            "too many requests at once for {}: run fewer jobs at the same time with this identity, or give each runner its own identity",
+            call.identity.as_deref().map_or_else(
+                || "this identity".to_owned(),
+                |i| format!("identity `{}`", echo(i))
+            )
+        ),
         // G17
         Reason::ClientTooOld => format!(
             "this client uses API revision {} and the server needs a later one: upgrade seraf to {} or later",
@@ -1599,8 +1676,17 @@ pub fn from_status(status: &Status, call: &CallInfo) -> Failure {
         .get(HEADER_REASON)
         .and_then(|v| v.to_str().ok())
         .and_then(Reason::parse);
+    let retry_after = status
+        .metadata()
+        .get(HEADER_RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after);
+    let call = CallInfo {
+        retry_after,
+        ..call.clone()
+    };
     match reason {
-        Some(reason) => for_reason(reason, call, status.message()),
+        Some(reason) => for_reason(reason, &call, status.message()),
         None => unknown_reason(status.code(), status.message()),
     }
 }
@@ -1635,6 +1721,8 @@ mod tests {
             identity: Some("0b9e5c6a-3f0e-4d8e-9a51-7a3c2f1e4b6d".into()),
             cert_not_after: Some(1_800_000_000),
             server_version: Some("0.1.0".into()),
+            kind: CallKind::Other,
+            retry_after: None,
         }
     }
 
@@ -2356,7 +2444,12 @@ mod tests {
         // A message that is not the server's own text never repeats the server's text.
         for reason in Reason::ALL {
             let echoes = matches!(reason, Reason::BadRequest | Reason::Internal);
-            let text = for_reason(reason, &call(), SENTINEL).message;
+            // `rate-limited` echoes only for a call that has no text of its own.
+            let enroll = CallInfo {
+                kind: CallKind::Enroll,
+                ..call()
+            };
+            let text = for_reason(reason, &enroll, SENTINEL).message;
             assert!(
                 text.contains(SENTINEL) == echoes,
                 "a reason echoes the server's text when it should not, or the reverse"
@@ -2403,6 +2496,155 @@ mod tests {
         assert!(f.code == exit::DENIED);
         assert!(f.message == "server text: do this");
         let f = from_status(&Status::unavailable("down: wait"), &call());
+        assert!(f.code == exit::UNAVAILABLE);
+    }
+
+    fn limited(kind: CallKind, retry_after: Option<u64>) -> String {
+        let info = CallInfo {
+            kind,
+            retry_after,
+            ..call()
+        };
+        for_reason(Reason::RateLimited, &info, "the server's own text: do this").message
+    }
+
+    // T2, T3, T4: the text belongs to the call, and the wait is the server's.
+    #[test]
+    fn rate_limited_gives_the_text_of_the_call() {
+        assert!(
+            limited(CallKind::Enroll, Some(18))
+                == "too many enrollment attempts on this server: wait 18 seconds, then try again"
+        );
+        assert!(
+            limited(CallKind::Enroll, None)
+                == "too many enrollment attempts on this server: wait a minute, then try again"
+        );
+        assert!(
+            limited(CallKind::Renew, Some(540))
+                == "this identity renewed too often: wait 9 minutes, then run `seraf renew` again"
+        );
+        assert!(
+            limited(CallKind::Renew, None)
+                == "this identity renewed too often: wait ten minutes, then run `seraf renew` again"
+        );
+        // Any other call: the server's own text, with a next step.
+        assert!(limited(CallKind::Other, None) == "the server's own text: do this");
+        assert!(limited(CallKind::Other, Some(30)) == "the server's own text: do this");
+        let f = for_reason(
+            Reason::RateLimited,
+            &CallInfo {
+                retry_after: Some(30),
+                ..call()
+            },
+            "slow down",
+        );
+        assert!(f.message == "slow down: wait 30 seconds, then try again");
+        assert!(f.code == 4);
+        let f = for_reason(Reason::RateLimited, &call(), "");
+        assert!(f.message == "the server refused the request: wait a little, then try again");
+    }
+
+    #[test]
+    fn waits_are_said_in_whole_seconds_then_minutes_rounded_up() {
+        assert!(wait_text(1) == "1 second");
+        assert!(wait_text(2) == "2 seconds");
+        assert!(wait_text(120) == "120 seconds");
+        assert!(wait_text(121) == "3 minutes");
+        assert!(wait_text(180) == "3 minutes");
+        assert!(wait_text(181) == "4 minutes");
+        assert!(wait_text(540) == "9 minutes");
+        assert!(wait_text(86_400) == "1440 minutes");
+    }
+
+    #[test]
+    fn the_retry_trailer_is_read_strictly() {
+        assert!(parse_retry_after("1") == Some(1));
+        assert!(parse_retry_after("86400") == Some(86_400));
+        assert!(parse_retry_after("18") == Some(18));
+        for bad in [
+            "",
+            "0",
+            "86401",
+            "99999",
+            "100000",
+            "-1",
+            "+5",
+            " 5",
+            "5 ",
+            "1.5",
+            "1e3",
+            "0x10",
+            "five",
+            "00",
+            "١٢",
+            "18\n",
+            "999999999999999999999999",
+        ] {
+            // "00" is zero; the others are not plain digits or are out of range.
+            assert!(parse_retry_after(bad).is_none(), "accepted a bad wait");
+        }
+    }
+
+    #[test]
+    fn statuses_carry_the_wait_only_when_it_is_valid() {
+        use tonic::metadata::MetadataValue;
+        let status = |wait: Option<&'static str>| {
+            let mut status = Status::resource_exhausted("the server's text: x");
+            status
+                .metadata_mut()
+                .insert(HEADER_REASON, MetadataValue::from_static("rate-limited"));
+            if let Some(wait) = wait {
+                status
+                    .metadata_mut()
+                    .insert(HEADER_RETRY_AFTER, MetadataValue::from_static(wait));
+            }
+            status
+        };
+        let enroll = CallInfo {
+            kind: CallKind::Enroll,
+            ..call()
+        };
+        let text = |wait| from_status(&status(wait), &enroll).message;
+        assert!(text(Some("18")).contains("wait 18 seconds, then"));
+        for bad in ["0", "86401", "soon", "-3", "1 2"] {
+            assert!(text(Some(bad)).contains("wait a minute, then"));
+        }
+        assert!(text(None).contains("wait a minute, then"));
+        let f = from_status(&status(Some("18")), &enroll);
+        assert!(f.code == exit::UNAVAILABLE);
+    }
+
+    // T1: the new reason, with this machine's own identity, exit code 4.
+    #[test]
+    fn too_many_requests_names_the_identity_and_exits_4() {
+        let f = for_reason(Reason::TooManyRequests, &call(), "the server's text: y");
+        assert!(
+            f.message
+                == "too many requests at once for identity `0b9e5c6a-3f0e-4d8e-9a51-7a3c2f1e4b6d`: run fewer jobs at the same time with this identity, or give each runner its own identity"
+        );
+        assert!(f.code == 4 && f.code == exit::UNAVAILABLE);
+        let bare = for_reason(Reason::TooManyRequests, &CallInfo::default(), "");
+        assert!(
+            bare.message
+                .starts_with("too many requests at once for this identity: ")
+        );
+        assert!(Reason::TooManyRequests.as_str() == "too-many-requests");
+        assert!(Reason::parse("too-many-requests") == Some(Reason::TooManyRequests));
+    }
+
+    // A client from before this reason existed does not know "too-many-requests": it
+    // prints the server's own text, which is T1, and exits 4 by the gRPC code.
+    #[test]
+    fn a_client_that_does_not_know_the_reason_shows_the_servers_text_and_exits_4() {
+        use tonic::metadata::MetadataValue;
+        let server_text = "too many requests at once for identity `abc`: run fewer jobs at the same time with this identity, or give each runner its own identity";
+        let mut status = Status::resource_exhausted(server_text);
+        status.metadata_mut().insert(
+            HEADER_REASON,
+            MetadataValue::from_static("a-reason-from-a-newer-server"),
+        );
+        let f = from_status(&status, &call());
+        assert!(f.message == server_text);
         assert!(f.code == exit::UNAVAILABLE);
     }
 

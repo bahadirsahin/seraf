@@ -2685,3 +2685,6 @@ mod lifecycle;
 
 // Value formats on the runner API (ADR 0026).
 mod formats;
+
+// v0.5.0: the limit on requests in progress per identity, and the retry hint.
+mod limits;
