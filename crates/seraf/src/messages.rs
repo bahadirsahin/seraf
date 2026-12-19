@@ -756,7 +756,20 @@ pub enum DirectoryFault {
 /// the file. `at` is the exact directory or symlink at fault.
 #[must_use]
 pub fn to_file_unsafe_directory(path: &Path, at: &Path, fault: DirectoryFault) -> Failure {
-    let (what, why) = match fault {
+    let (what, why) = fault_parts(fault);
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot write {}: the {what} {} {why}: use a private directory, such as one from `mktemp -d`",
+            show(path),
+            show(at)
+        ),
+    )
+}
+
+/// What a directory or symlink that is not trusted is, and why it is not.
+fn fault_parts(fault: DirectoryFault) -> (&'static str, String) {
+    match fault {
         DirectoryFault::OtherOwner(uid) => (
             "directory",
             format!("belongs to another user (uid {uid}), who could swap the file"),
@@ -770,15 +783,7 @@ pub fn to_file_unsafe_directory(path: &Path, at: &Path, fault: DirectoryFault) -
             "symlink",
             format!("belongs to another user (uid {uid}), who could swap the file"),
         ),
-    };
-    Failure::new(
-        exit::ERROR,
-        format!(
-            "cannot write {}: the {what} {} {why}: use a private directory, such as one from `mktemp -d`",
-            show(path),
-            show(at)
-        ),
-    )
+    }
 }
 
 /// C65: the directory cannot be opened.
@@ -991,6 +996,242 @@ fn name_list(names: &[String]) -> String {
         "the file variables"
     };
     format!("{noun} {}", shown.join(", "))
+}
+
+// ---------------------------------------------------------------------------
+// `run` with File values and signals (ADR 0026, step B3): C74 to C80
+// ---------------------------------------------------------------------------
+
+/// Why a place for the files of `seraf run` cannot be used.
+#[derive(Debug)]
+pub enum PlaceFault {
+    /// The path is not absolute (an automatic place must be).
+    NotAbsolute,
+    /// A directory or symlink on the way that other users could change.
+    Untrusted {
+        /// The directory or symlink.
+        at: std::path::PathBuf,
+        /// Why it is not trusted.
+        fault: DirectoryFault,
+    },
+    /// The directory cannot be opened.
+    Unusable(std::io::Error),
+    /// The directory that was opened is not the one that was checked.
+    Changed,
+    /// `$XDG_RUNTIME_DIR` must be this user's own, with mode 0700.
+    NotPrivate {
+        /// Its owner.
+        uid: u32,
+        /// Its permission bits.
+        mode: u32,
+    },
+    /// The directory for the files cannot be made.
+    Create(std::io::Error),
+    /// The directory for the files cannot be locked.
+    Lock(std::io::Error),
+    /// Every directory that was made was locked or removed by someone else before it could be
+    /// used, several times in a row.
+    Busy,
+    /// A file cannot be written.
+    Write(std::io::Error),
+    /// A file could not be written, and the directory could not be removed either: C81.
+    NotCleaned {
+        /// The directory that was left.
+        dir: std::path::PathBuf,
+        /// Why the file could not be written.
+        write: Box<PlaceFault>,
+        /// Why the directory could not be removed.
+        why: String,
+    },
+    /// The new directory is open to group or others.
+    DirMode(u32),
+    /// The new directory belongs to another user.
+    DirOwner(u32),
+    /// The new file is open to group or others.
+    FileMode(u32),
+    /// The new file belongs to another user.
+    FileOwner(u32),
+}
+
+/// The reason, as one phrase that follows "it" or a place's name.
+#[must_use]
+pub fn place_fault(fault: &PlaceFault) -> String {
+    match fault {
+        PlaceFault::NotAbsolute => "it is not an absolute path".to_owned(),
+        PlaceFault::Untrusted { at, fault } => {
+            let (what, why) = fault_parts(*fault);
+            format!("the {what} {} {why}", show(at))
+        }
+        PlaceFault::Unusable(e) => format!("it cannot be opened ({})", clean(&e.to_string(), 120)),
+        PlaceFault::Changed => "it was replaced while it was being checked".to_owned(),
+        PlaceFault::NotPrivate { uid, mode } => format!(
+            "it must belong to this user and have mode 0700, and it has uid {uid} and mode {:04o}",
+            mode & 0o7777
+        ),
+        PlaceFault::Create(e) => format!(
+            "no directory can be made in it ({})",
+            clean(&e.to_string(), 120)
+        ),
+        PlaceFault::Lock(e) => format!(
+            "the directory made in it cannot be locked ({})",
+            clean(&e.to_string(), 120)
+        ),
+        PlaceFault::Busy => {
+            "other runs kept locking or removing the directories made in it (run again)".to_owned()
+        }
+        PlaceFault::Write(e) => format!(
+            "a file cannot be written in it ({})",
+            clean(&e.to_string(), 120)
+        ),
+        PlaceFault::NotCleaned { dir, why, .. } => format!(
+            "a file cannot be written in it and the directory {} cannot be removed ({})",
+            show(dir),
+            clean(why, 120)
+        ),
+        PlaceFault::DirMode(mode) => format!(
+            "the file system gave the new directory mode {:04o}, which lets other users in",
+            mode & 0o7777
+        ),
+        PlaceFault::DirOwner(uid) => format!(
+            "the file system gave the new directory to another user (uid {uid}), who could read it"
+        ),
+        PlaceFault::FileMode(mode) => format!(
+            "the file system gave the new file mode {:04o}, which lets other users read it",
+            mode & 0o7777
+        ),
+        PlaceFault::FileOwner(uid) => format!(
+            "the file system gave the new file to another user (uid {uid}), who could read it"
+        ),
+    }
+}
+
+/// C74: the directory of `--files-dir` cannot be used. There is no fallback: the user chose it.
+#[must_use]
+pub fn files_dir_unusable(dir: &Path, fault: &PlaceFault) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot put the files of the file variables in {}: {}, so nothing was run: give --files-dir a private directory, such as one from `mktemp -d`",
+            show(dir),
+            place_fault(fault)
+        ),
+    )
+}
+
+/// C75: no place worked. Each one that was tried is named, with why.
+#[must_use]
+pub fn no_place_for_files(tried: &[(std::path::PathBuf, PlaceFault)]) -> Failure {
+    let list = tried
+        .iter()
+        .map(|(dir, fault)| format!("{} ({})", show(dir), place_fault(fault)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot find a private place for the files of the file variables, so nothing was run; tried {list}: create a private directory with `mktemp -d` and pass it with --files-dir"
+        ),
+    )
+}
+
+/// C81: a file could not be written and the directory could not be removed either. No other
+/// place is tried and nothing is run.
+#[must_use]
+pub fn files_not_cleaned(dir: &Path, write: &PlaceFault, why: &str) -> Failure {
+    let written = match write {
+        PlaceFault::Write(e) => clean(&e.to_string(), 120),
+        other => place_fault(other),
+    };
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "a file could not be written in {} ({written}) and the directory could not be removed ({}), so nothing was run: it may contain the values of file variables: delete it, then try again",
+            show_temp(dir),
+            clean(why, 120)
+        ),
+    )
+}
+
+/// C76: the name that holds a file's path is already used by another variable.
+#[must_use]
+pub fn file_variable_collision(derived: &str) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "`{}` would be set twice, as the path of a file variable and by another variable, so nothing was run: use `seraf ls` to see the names, and rename one of the variables on the server",
+            echo(derived)
+        ),
+    )
+}
+
+/// C77: two file variables would get file names that differ only in case.
+#[must_use]
+pub fn file_names_clash(first: &str, second: &str) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "the file variables `{}` and `{}` would be written to file names that differ only in case, which some file systems treat as one file, so nothing was run: use `seraf ls` to see the names, and rename one of the variables on the server",
+            echo(first),
+            echo(second)
+        ),
+    )
+}
+
+/// C78: the directory of the files could not be removed after the command ended. A line for
+/// standard error; the exit code stays the command's.
+#[must_use]
+pub fn files_not_removed(dir: &Path, error: &std::io::Error) -> String {
+    format!(
+        "could not remove {} ({}), which may contain the values of file variables: delete it",
+        show_temp(dir),
+        clean(&error.to_string(), 120)
+    )
+}
+
+/// C78c: the name of the run directory now leads to another directory, a symlink or a file
+/// instead of the one `seraf` made, so it was not removed. A line for standard error; the exit
+/// code stays the command's.
+#[must_use]
+pub fn directory_replaced(dir: &Path) -> String {
+    format!(
+        "something else is now at {}, so it was not removed; the files of the file variables may have been moved elsewhere: check it before you delete it",
+        show_temp(dir)
+    )
+}
+
+/// C78d: the name of the run directory is gone, but the directory itself still exists: the
+/// command renamed it, and a copy of the values may be in it. A line for standard error; the
+/// exit code stays the command's.
+#[must_use]
+pub fn directory_moved(dir: &Path) -> String {
+    format!(
+        "{} was moved by the command, so it was not removed, and it may contain the values of file variables: find it and delete it",
+        show_temp(dir)
+    )
+}
+
+/// C79: signal handlers cannot be installed.
+#[must_use]
+pub fn signals_unavailable(error: &std::io::Error) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot set up signal handling: {}, so nothing was written or run: check the limits on file descriptors, then try again",
+            clean(&error.to_string(), 120)
+        ),
+    )
+}
+
+/// C80: the command was started but waiting for it failed.
+#[must_use]
+pub fn wait_failed(error: &std::io::Error) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot wait for the command: {}: check whether it is still running, and stop it if it is",
+            clean(&error.to_string(), 120)
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1764,6 +2005,88 @@ mod tests {
                 "C69b".into(),
                 export_only_names_files(&["KEYSTORE".into()]),
                 64,
+            ),
+            (
+                "C74".into(),
+                files_dir_unusable(&path("/srv/x"), &PlaceFault::Changed),
+                1,
+            ),
+            (
+                "C75".into(),
+                no_place_for_files(&[
+                    (
+                        "/run/user/1000".into(),
+                        PlaceFault::NotPrivate {
+                            uid: 0,
+                            mode: 0o755,
+                        },
+                    ),
+                    (
+                        "/dev/shm".into(),
+                        PlaceFault::Write(std::io::Error::from_raw_os_error(28)),
+                    ),
+                    (
+                        "/tmp".into(),
+                        PlaceFault::Untrusted {
+                            at: "/tmp".into(),
+                            fault: DirectoryFault::Shared,
+                        },
+                    ),
+                ]),
+                1,
+            ),
+            ("C76".into(), file_variable_collision("KEY_FILE"), 1),
+            ("C77".into(), file_names_clash("Key", "KEY"), 1),
+            (
+                "C78".into(),
+                Failure::new(
+                    exit::OK,
+                    files_not_removed(
+                        &path("/tmp/seraf-run-1-0123456789abcdef"),
+                        &std::io::Error::from_raw_os_error(13),
+                    ),
+                ),
+                0,
+            ),
+            (
+                "C78c".into(),
+                Failure::new(
+                    exit::OK,
+                    directory_replaced(&path("/tmp/seraf-run-1-0123456789abcdef")),
+                ),
+                0,
+            ),
+            (
+                "C78d".into(),
+                Failure::new(
+                    exit::OK,
+                    directory_moved(&path("/tmp/seraf-run-1-0123456789abcdef")),
+                ),
+                0,
+            ),
+            (
+                "C81".into(),
+                files_not_cleaned(
+                    &path("/tmp/seraf-run-1-0123456789abcdef"),
+                    &PlaceFault::Write(std::io::Error::from_raw_os_error(28)),
+                    "Permission denied (os error 13)",
+                ),
+                1,
+            ),
+            (
+                "C75b".into(),
+                no_place_for_files(&[("/tmp".into(), PlaceFault::Busy)]),
+                1,
+            ),
+            (
+                "C79".into(),
+                signals_unavailable(&std::io::Error::from_raw_os_error(24)),
+                1,
+            ),
+            (
+                "C80".into(),
+                wait_failed(&std::io::Error::from_raw_os_error(10)),
+                1,
             ),
             (
                 "C48a".into(),

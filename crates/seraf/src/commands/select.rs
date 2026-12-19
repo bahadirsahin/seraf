@@ -189,6 +189,9 @@ pub struct Fetched {
     pub format: ValueKind,
     /// The name as the server knows it, without the prefix.
     pub source: String,
+    /// The file name of a File value, as the server sent it. Never a path: `run` uses only its
+    /// checked extension.
+    pub file_name: Option<String>,
 }
 
 /// Fetches the selected variables, sorted by name.
@@ -227,7 +230,8 @@ pub async fn fetch(
             ));
         }
         let format = ValueKind::from_wire(variable.format);
-        found.push((name, value, variable.secured, format));
+        let file_name = variable.file_name.take();
+        found.push((name, value, variable.secured, format, file_name));
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     found.dedup_by(|a, b| a.0 == b.0);
@@ -249,12 +253,13 @@ pub async fn fetch(
     }
     Ok(found
         .into_iter()
-        .map(|(name, value, secured, format)| Fetched {
+        .map(|(name, value, secured, format, file_name)| Fetched {
             name: selection.env_name(&name),
             value,
             secured,
             format,
             source: name,
+            file_name,
         })
         .collect())
 }

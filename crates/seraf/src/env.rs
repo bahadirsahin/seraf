@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 /// The variables `seraf` reads. Nothing else is copied out of the process environment.
-pub const READ: [&str; 10] = [
+pub const READ: [&str; 12] = [
     "SERAF_CONFIG_DIR",
     "SERAF_REPO",
     "SERAF_ENV",
@@ -18,6 +18,9 @@ pub const READ: [&str; 10] = [
     "BITBUCKET_DEPLOYMENT_ENVIRONMENT",
     "GITHUB_ACTIONS",
     "GITHUB_REPOSITORY",
+    // Where `seraf run` puts the files of File values (ADR 0026).
+    "XDG_RUNTIME_DIR",
+    "TMPDIR",
 ];
 
 /// The environment variables of a run, only those `seraf` reads.
