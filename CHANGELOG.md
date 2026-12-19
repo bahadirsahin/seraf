@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.1](https://github.com/bahadirsahin/seraf/releases/tag/v0.4.0-rc.1) - 2026-12-19
+
 ### Upgrade notes
 
 - **Back up first.** Take `docker exec serafd /serafd backup > seraf-before-upgrade.db` before you switch images (see `docs/release.md`, "Upgrading and rolling back"). This release adds database migration 0007 (value formats and file names), and migrations only go forward: an older image cannot open the upgraded database. **To go back you need that backup**; restore it with the old image as described in `docs/release.md`. The first start after the upgrade logs once, at level info: "database upgraded from schema version N to M: an older serafd cannot open it any more, so keep the backup from before the upgrade until you are sure you will not go back".
@@ -18,6 +20,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Control protocol v9.** The `serafd` CLI and the daemon must be the same version. This matters only inside the one container, where both come from the same image. A restore or a rollback to an older image must change both.
 - **`serafd webhook show` spelling.** The failure reason for a receiver that answered with a bad status is now printed as `http_status`, not `http-status`. Scripts that read this output need updating.
 - **Wording of the CA rollover.** `serafd status`, `ca show` and `ca rotate` now say "ready once every machine has renewed, by DATE at the latest". Scripts that match the old text `ready by DATE at the latest` need updating.
+
+### Added
+
+- *(web)* add and edit multiline and file values in the admin UI ([#126](https://github.com/bahadirsahin/seraf/pull/126))
+- *(seraf)* give file values to a command with seraf run ([#125](https://github.com/bahadirsahin/seraf/pull/125))
+- *(serafd)* set multiline and file values with var set ([#119](https://github.com/bahadirsahin/seraf/pull/119))
+- *(seraf)* read multiline and file values with seraf get ([#117](https://github.com/bahadirsahin/seraf/pull/117))
+- *(store)* store multiline and file values with their format ([#115](https://github.com/bahadirsahin/seraf/pull/115))
+
+### Fixed
+
+- *(serafd)* make operator messages about expiry, CA rotation and webhooks clearer ([#128](https://github.com/bahadirsahin/seraf/pull/128))
+- *(web)* refuse an outdated variable form instead of replacing a newer value ([#129](https://github.com/bahadirsahin/seraf/pull/129))
+
+### Other
+
+- *(docs)* document multiline and file variables for v0.4.0 ([#127](https://github.com/bahadirsahin/seraf/pull/127))
+- *(docs)* say when install-cli needs root and what seraf ls needs ([#124](https://github.com/bahadirsahin/seraf/pull/124))
+- *(adr)* record the multiline and file variables design (ADR 0026) ([#112](https://github.com/bahadirsahin/seraf/pull/112))
 
 ## [0.3.0](https://github.com/bahadirsahin/seraf/releases/tag/v0.3.0) - 2026-12-19
 
