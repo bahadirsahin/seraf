@@ -137,7 +137,8 @@ Everything runs inside the container with `docker exec`. These commands exist to
 | unseal after a restart | `docker exec -it serafd /serafd unseal` |
 | see the seal state (`uninitialized`, `sealed`, `unsealed`) | `docker exec serafd /serafd status` |
 | set a variable (value typed twice, never shown) | `docker exec -it serafd /serafd var set --repo myapp --env production DB_PASSWORD` |
-| read a value from stdin | `… \| docker exec -i serafd /serafd var set --repo myapp --stdin TLS_KEY` |
+| read a value from stdin (input with a line break is saved as multiline) | `… \| docker exec -i serafd /serafd var set --repo myapp --stdin TLS_KEY` |
+| store a binary file, such as a keystore (up to 48 KiB) | `docker exec -i serafd /serafd var set --repo myapp --format file --file-name release.jks --stdin KEYSTORE < release.jks` |
 | list variables (names and metadata, never values) | `docker exec serafd /serafd var ls --repo myapp` |
 | add a runner, and say what it may read | `docker exec serafd /serafd identity add runner-01` then `rule add runner-01 --repo myapp` |
 | create a one-time enrollment token | `docker exec serafd /serafd token create runner-01` |
@@ -154,13 +155,15 @@ Passphrases, recovery keys and values are read from the terminal or stdin only, 
 |---|---|
 | read one value (plain values print as stored; a secured value is refused on a terminal unless `--reveal`) | `seraf get DB_PASSWORD` |
 | read an older version | `seraf get DB_PASSWORD --version 2` |
+| write a value to a private file (mode 0600), such as a key or a keystore | `seraf get DEPLOY_KEY --to-file "$dir/id_ed25519"` (`$dir` from `mktemp -d`) |
 | pipe a secret into another tool | `seraf get REGISTRY_TOKEN \| docker login -u ci --password-stdin registry.example.com` |
 | list the names, scopes and versions this runner can read (never the values) | `seraf ls` (`--json` for scripts); outside a CI job it needs `--repo NAME` or a default repository from `seraf enroll --default-repo` |
 | show the server, this runner's identity and certificate, and the context | `seraf status` |
 | run a command with the variables as env vars | `seraf run -- ./deploy.sh` |
 | run with only some variables | `seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh` |
+| give a command a file variable (its path is in `KEYSTORE_FILE`; the file is removed when the command ends) | `seraf run --only KEYSTORE -- ./gradlew assembleRelease` |
 | prefix every name | `seraf run --prefix APP_ -- ./app` |
-| export plain variables as shell `export` lines, or as JSON | `seraf export` · `seraf export --format json` |
+| export plain variables as shell `export` lines, or as JSON (file variables are left out) | `seraf export` · `seraf export --format json` |
 | include secured variables in the export (never to a terminal) | `seraf export --include-secured --only DB_PASSWORD` |
 | renew the runner certificate when it is due | `seraf renew` |
 | take this runner out of service | `sudo seraf unenroll` |
@@ -364,6 +367,7 @@ Design decisions are recorded as [architecture decision records](docs/adr/README
 | [0017](docs/adr/0017-ci-neutral-variables-scopes-and-platform-presets.md) | Variables, scopes and platform presets |
 | [0018](docs/adr/0018-internal-ca-and-runner-enrollment.md) | Internal CA and runner enrollment |
 | [0021](docs/adr/0021-release-and-supply-chain.md) | Release and supply chain |
+| [0026](docs/adr/0026-multiline-and-file-variables.md) | Multiline and file variables |
 
 Found a vulnerability? Please report it **privately**, as described in [SECURITY.md](SECURITY.md).
 
