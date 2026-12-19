@@ -315,6 +315,9 @@ pub enum VarStoreError {
     /// No such variable, repository or environment.
     #[error("not found")]
     NotFound,
+    /// A variable to create exists already.
+    #[error("the variable exists already")]
+    Exists,
     /// A secured variable cannot be made plain.
     #[error("a secured variable cannot be made plain")]
     CannotUnsecure,
@@ -369,6 +372,18 @@ pub trait VariableStore: Send + Sync {
     /// in the same transaction. The change and its audit entries are written together, with
     /// `who`.
     fn set(
+        &self,
+        who: &UiActor,
+        t: &TargetRef,
+        name: &VariableName,
+        value: ValueEdit<'_>,
+        choice: SecuredChoice,
+        edit: &LifecycleEdit,
+    ) -> Result<SetResult, VarStoreError>;
+    /// [`VariableStore::set`] for a variable that must not exist yet, else
+    /// [`VarStoreError::Exists`] and nothing is written. The check and the write are one step,
+    /// so of two people who add the same name one is refused.
+    fn create(
         &self,
         who: &UiActor,
         t: &TargetRef,
@@ -530,6 +545,7 @@ mod memory {
         status: AtomicU8,
         now: Mutex<i64>,
         access_failed: std::sync::atomic::AtomicBool,
+        list_stale: std::sync::atomic::AtomicBool,
     }
 
     impl Default for MemoryVariables {
@@ -651,6 +667,7 @@ mod memory {
                 status: AtomicU8::new(2),
                 now: Mutex::new(1_700_000_000),
                 access_failed: std::sync::atomic::AtomicBool::new(false),
+                list_stale: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -668,6 +685,11 @@ mod memory {
         /// failed its integrity check, and hides every lifecycle.
         pub fn set_access_failed(&self, failed: bool) {
             self.access_failed.store(failed, Ordering::SeqCst);
+        }
+
+        /// Makes the next `list` find nothing, as one that ran before somebody else's write.
+        pub fn set_list_stale(&self) {
+            self.list_stale.store(true, Ordering::SeqCst);
         }
 
         /// Registers a repository with environments.
@@ -799,103 +821,22 @@ mod memory {
         }
     }
 
-    impl VariableStore for MemoryVariables {
-        fn status(&self) -> StoreStatus {
-            match self.status.load(Ordering::SeqCst) {
-                0 => StoreStatus::Uninitialized,
-                1 => StoreStatus::Sealed,
-                _ => StoreStatus::Unsealed,
-            }
-        }
-
-        fn access_verified(&self) -> bool {
-            !self.access_failed.load(Ordering::SeqCst)
-        }
-
-        fn targets(&self) -> Result<Vec<RepositoryEntry>, VarStoreError> {
-            Ok(lock(&self.repos).clone())
-        }
-
-        fn list(&self, t: &TargetRef) -> Result<Vec<VariableRow>, VarStoreError> {
-            let tk = target_key(t);
-            let mut out = Vec::new();
-            for ((k, name), s) in lock(&self.data).iter() {
-                if *k != tk {
-                    continue;
-                }
-                let name =
-                    VariableName::new(name.clone()).map_err(|_| VarStoreError::Unavailable)?;
-                let plain_value = if s.secured || s.format == ValueFormat::File {
-                    None
-                } else {
-                    Some(
-                        SecretValue::new(s.value.clone())
-                            .map_err(|_| VarStoreError::Unavailable)?,
-                    )
-                };
-                // The size and line count of a secured Text value never leave this store.
-                let counted = !(s.secured && s.format == ValueFormat::Text);
-                out.push(VariableRow {
-                    name,
-                    secured: s.secured,
-                    version: s.version,
-                    updated_at: s.updated_at,
-                    created_at: s.created_at,
-                    format: s.format,
-                    file_name: s.file_name.clone(),
-                    size_bytes: counted.then_some(s.size_bytes),
-                    line_count: s.line_count.filter(|_| counted),
-                    plain_value,
-                    lifecycle: self.shown(&s.lifecycle),
-                });
-            }
-            Ok(out)
-        }
-
-        fn plain_value_at(
-            &self,
-            t: &TargetRef,
-            name: &VariableName,
-            version: u32,
-        ) -> Result<Option<SecretValue>, VarStoreError> {
-            let key = (target_key(t), name.as_str().to_owned());
-            let data = lock(&self.data);
-            let Some(s) = data.get(&key).filter(|s| !s.secured) else {
-                return Ok(None);
-            };
-            let at = usize::try_from(version).ok().and_then(|v| v.checked_sub(1));
-            at.and_then(|i| s.versions.get(i))
-                .filter(|(_, format)| *format != ValueFormat::File)
-                .map(|(v, _)| SecretValue::new(v.clone()))
-                .transpose()
-                .map_err(|_| VarStoreError::Unavailable)
-        }
-
-        fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError> {
-            let mut out = Vec::new();
-            for ((_, name), s) in lock(&self.data).iter() {
-                out.push(OverviewItem {
-                    target: s.target.clone(),
-                    name: VariableName::new(name.clone())
-                        .map_err(|_| VarStoreError::Unavailable)?,
-                    lifecycle: self.shown(&s.lifecycle),
-                });
-            }
-            Ok(out)
-        }
-
-        fn set(
+    impl MemoryVariables {
+        fn write(
             &self,
             who: &UiActor,
             t: &TargetRef,
             name: &VariableName,
-            value: ValueEdit<'_>,
-            choice: SecuredChoice,
+            (value, choice): (ValueEdit<'_>, SecuredChoice),
             edit: &LifecycleEdit,
+            must_be_new: bool,
         ) -> Result<SetResult, VarStoreError> {
             let key = (target_key(t), name.as_str().to_owned());
             let now = *lock(&self.now);
             let mut data = lock(&self.data);
+            if must_be_new && data.contains_key(&key) {
+                return Err(VarStoreError::Exists);
+            }
             let want_secured = choice == SecuredChoice::Secured;
             let failed = self.access_failed.load(Ordering::SeqCst);
             let (result, old, new, created) = if let Some(s) = data.get_mut(&key) {
@@ -973,6 +914,119 @@ mod memory {
             self.record(who, &key, "variable.set", "value");
             self.record_lifecycle(who, &key, &old, &new);
             Ok(result)
+        }
+    }
+
+    impl VariableStore for MemoryVariables {
+        fn status(&self) -> StoreStatus {
+            match self.status.load(Ordering::SeqCst) {
+                0 => StoreStatus::Uninitialized,
+                1 => StoreStatus::Sealed,
+                _ => StoreStatus::Unsealed,
+            }
+        }
+
+        fn access_verified(&self) -> bool {
+            !self.access_failed.load(Ordering::SeqCst)
+        }
+
+        fn targets(&self) -> Result<Vec<RepositoryEntry>, VarStoreError> {
+            Ok(lock(&self.repos).clone())
+        }
+
+        fn list(&self, t: &TargetRef) -> Result<Vec<VariableRow>, VarStoreError> {
+            if self.list_stale.swap(false, Ordering::SeqCst) {
+                return Ok(Vec::new());
+            }
+            let tk = target_key(t);
+            let mut out = Vec::new();
+            for ((k, name), s) in lock(&self.data).iter() {
+                if *k != tk {
+                    continue;
+                }
+                let name =
+                    VariableName::new(name.clone()).map_err(|_| VarStoreError::Unavailable)?;
+                let plain_value = if s.secured || s.format == ValueFormat::File {
+                    None
+                } else {
+                    Some(
+                        SecretValue::new(s.value.clone())
+                            .map_err(|_| VarStoreError::Unavailable)?,
+                    )
+                };
+                // The size and line count of a secured Text value never leave this store.
+                let counted = !(s.secured && s.format == ValueFormat::Text);
+                out.push(VariableRow {
+                    name,
+                    secured: s.secured,
+                    version: s.version,
+                    updated_at: s.updated_at,
+                    created_at: s.created_at,
+                    format: s.format,
+                    file_name: s.file_name.clone(),
+                    size_bytes: counted.then_some(s.size_bytes),
+                    line_count: s.line_count.filter(|_| counted),
+                    plain_value,
+                    lifecycle: self.shown(&s.lifecycle),
+                });
+            }
+            Ok(out)
+        }
+
+        fn plain_value_at(
+            &self,
+            t: &TargetRef,
+            name: &VariableName,
+            version: u32,
+        ) -> Result<Option<SecretValue>, VarStoreError> {
+            let key = (target_key(t), name.as_str().to_owned());
+            let data = lock(&self.data);
+            let Some(s) = data.get(&key).filter(|s| !s.secured) else {
+                return Ok(None);
+            };
+            let at = usize::try_from(version).ok().and_then(|v| v.checked_sub(1));
+            at.and_then(|i| s.versions.get(i))
+                .filter(|(_, format)| *format != ValueFormat::File)
+                .map(|(v, _)| SecretValue::new(v.clone()))
+                .transpose()
+                .map_err(|_| VarStoreError::Unavailable)
+        }
+
+        fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError> {
+            let mut out = Vec::new();
+            for ((_, name), s) in lock(&self.data).iter() {
+                out.push(OverviewItem {
+                    target: s.target.clone(),
+                    name: VariableName::new(name.clone())
+                        .map_err(|_| VarStoreError::Unavailable)?,
+                    lifecycle: self.shown(&s.lifecycle),
+                });
+            }
+            Ok(out)
+        }
+
+        fn set(
+            &self,
+            who: &UiActor,
+            t: &TargetRef,
+            name: &VariableName,
+            value: ValueEdit<'_>,
+            choice: SecuredChoice,
+            edit: &LifecycleEdit,
+        ) -> Result<SetResult, VarStoreError> {
+            self.write(who, t, name, (value, choice), edit, false)
+        }
+
+        fn create(
+            &self,
+            who: &UiActor,
+            t: &TargetRef,
+            name: &VariableName,
+            value: ValueEdit<'_>,
+            choice: SecuredChoice,
+            edit: &LifecycleEdit,
+        ) -> Result<SetResult, VarStoreError> {
+            self.write(who, t, name, (value, choice), edit, true)
         }
 
         fn set_lifecycle(

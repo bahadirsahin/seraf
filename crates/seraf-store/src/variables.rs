@@ -976,9 +976,9 @@ impl Store {
             actor,
             target,
             name,
-            &Change::of_value(value),
-            choice,
+            (&Change::of_value(value), choice),
             change,
+            false,
         )
     }
 
@@ -1012,7 +1012,30 @@ impl Store {
         choice: SecuredChoice,
         lifecycle: Option<&LifecycleChange>,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
-        self.put_variable_lifecycle_in(actor, target, name, &value.into(), choice, lifecycle)
+        let value = (&value.into(), choice);
+        self.put_variable_lifecycle_in(actor, target, name, value, lifecycle, false)
+    }
+
+    /// [`Store::put_variable_change_as`] for a variable that must not exist yet: this is what
+    /// Add in the admin UI calls. The check and the write happen under one hold of the
+    /// connection, so of two callers that add the same name one gets the error. A disabled or
+    /// expired variable exists too.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_variable_change_as`], and [`StoreError::VariableExists`] if there is a
+    /// variable of this name at `target`; nothing is written then, not even an audit entry.
+    pub fn create_variable_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        value: ValueChange<'_>,
+        choice: SecuredChoice,
+        lifecycle: Option<&LifecycleChange>,
+    ) -> Result<(SetOutcome, Lifecycle), AccessError> {
+        let value = (&value.into(), choice);
+        self.put_variable_lifecycle_in(actor, target, name, value, lifecycle, true)
     }
 
     fn put_variable_lifecycle_in<'a>(
@@ -1020,9 +1043,9 @@ impl Store {
         actor: impl Into<Acting<'a>>,
         target: &TargetName,
         name: &VariableName,
-        value: &Change<'_>,
-        choice: SecuredChoice,
+        (value, choice): (&Change<'_>, SecuredChoice),
         change: Option<&LifecycleChange>,
+        must_be_new: bool,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
@@ -1031,6 +1054,9 @@ impl Store {
                 Some(resolved) => stored_variable_exists(conn, &resolved, name)?,
                 None => false,
             };
+            if exists && must_be_new {
+                return Err(StoreError::VariableExists.into());
+            }
             let mode = if exists { Mode::Update } else { Mode::Create };
             let key = target.lifecycle_key(name);
             let (outcome, _, after) =

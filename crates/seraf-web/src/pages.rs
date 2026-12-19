@@ -1760,6 +1760,8 @@ struct EditShown<'a> {
     /// What the form was opened at, or `None` for the version stored now.
     opened: Option<Opened>,
     name: Option<&'a str>,
+    /// An Add that was refused: shown as that, also if there is a variable of this name.
+    adding: bool,
 }
 
 /// What the form was loaded with, as its hidden fields.
@@ -1787,13 +1789,14 @@ async fn edit_view(
         format,
         opened,
         name,
+        adding,
     } = shown;
     let target = parse_target(scope, repo, env).ok();
     let mut secured = secured_default;
     let mut stored = None;
     let mut was = None;
     let mut row = None;
-    if let (Some(t), Some(n)) = (&target, name)
+    if let (Some(t), Some(n), false) = (&target, name, adding)
         && let Ok(n) = VariableName::new(n)
     {
         let vars = st.vars.clone();
@@ -1848,17 +1851,13 @@ async fn edit_view(
         || "/variables".to_owned(),
         |t| format!("/variables?{}", target_qs(t)),
     );
-    let delete_href = (existing)
-        .then(|| {
-            target.as_ref().map(|t| {
-                format!(
-                    "/variables/delete?{}&name={}",
-                    target_qs(t),
-                    name.unwrap_or("")
-                )
-            })
-        })
-        .flatten();
+    let delete_href = target.as_ref().filter(|_| existing).map(|t| {
+        format!(
+            "/variables/delete?{}&name={}",
+            target_qs(t),
+            name.unwrap_or("")
+        )
+    });
     Ok(VariableEdit {
         errors,
         locked,
@@ -1882,6 +1881,7 @@ async fn edit_view(
         env: env.to_owned(),
         back_href: back,
         delete_href,
+        taken_href: None,
     })
 }
 
@@ -1911,6 +1911,7 @@ async fn variable_edit_get(
             },
             opened: None,
             name: q.name.as_deref(),
+            adding: false,
         },
     )
     .await?;
@@ -1973,11 +1974,9 @@ struct SetBody {
 }
 
 impl SetBody {
-    /// Whether this is the form of a variable that exists, sent for another key or scope, or
-    /// without saying which variable it was opened for (an older form). Either would write a
-    /// second variable.
-    fn renames(&self) -> bool {
-        let edit = [
+    /// Whether this is the form of a variable that existed when it was opened, and not an Add.
+    fn is_edit(&self) -> bool {
+        [
             &self.variable_was,
             &self.version_was,
             &self.created_was,
@@ -1985,8 +1984,15 @@ impl SetBody {
             &self.enabled_was,
             &self.expiry_was,
             &self.reminders_was,
-        ];
-        edit.iter().any(|w| w.is_some())
+        ]
+        .iter()
+        .any(|w| w.is_some())
+    }
+
+    /// Whether this is an edit sent for another key or scope, or without saying which variable
+    /// it was opened for (an older form). Either would write a second variable.
+    fn renames(&self) -> bool {
+        self.is_edit()
             && match (
                 VariableName::new(self.key.clone()),
                 parse_target(&self.scope, &self.repo, &self.env),
@@ -2165,7 +2171,7 @@ async fn set_again(
             .and_then(|s| s.parse().ok())
             .filter(|_| !outdated),
     };
-    let v = edit_view(
+    let mut v = edit_view(
         &st,
         &cx,
         (&f.scope, &f.repo, &f.env),
@@ -2176,9 +2182,19 @@ async fn set_again(
             format,
             opened: f.opened().filter(|_| !outdated),
             name: Some(&f.key),
+            adding: !f.is_edit(),
         },
     )
     .await?;
+    v.taken_href = match (
+        parse_target(&f.scope, &f.repo, &f.env),
+        v.errors.message("k"),
+    ) {
+        (Ok(t), Some(KEY_TAKEN)) => {
+            Some(format!("/variables/edit?{}&name={}", target_qs(&t), f.key))
+        }
+        _ => None,
+    };
     Ok(fragment(StatusCode::OK, &v))
 }
 
@@ -2287,6 +2303,11 @@ async fn plan_save(
     )
 }
 
+/// An Add for a name there is already, disabled and expired variables included. The form adds a
+/// link to that variable.
+const KEY_TAKEN: &str =
+    "A variable with this name already exists in this scope. Nothing was saved.";
+
 /// The field and the message for a save of `name` the store refused, or `None` if it failed.
 fn store_refusal(e: &VarStoreError, name: &str) -> Option<(&'static str, String)> {
     Some(match e {
@@ -2294,6 +2315,7 @@ fn store_refusal(e: &VarStoreError, name: &str) -> Option<(&'static str, String)
             "v",
             "A new variable needs a value. Enter one and save again.".to_owned(),
         ),
+        VarStoreError::Exists => ("k", KEY_TAKEN.to_owned()),
         VarStoreError::CannotUnsecure => (
             "s",
             "A secured variable cannot be made plain. Delete it and create it again.".to_owned(),
@@ -2304,6 +2326,54 @@ fn store_refusal(e: &VarStoreError, name: &str) -> Option<(&'static str, String)
         VarStoreError::AccessCheck => ("k", access_message(name)),
         _ => return None,
     })
+}
+
+/// What a save writes.
+#[derive(Clone, Copy)]
+enum SaveKind {
+    /// A variable that must not exist. The store checks that again with the write: somebody may
+    /// have added the name since the form's handler looked.
+    Add,
+    /// A new version, and the lifetime.
+    Edit,
+    /// Only the lifetime, without a new version: the value and the flag are as they were.
+    Lifetime,
+}
+
+fn save(
+    vars: &dyn crate::vars::VariableStore,
+    who: &crate::runners::UiActor,
+    (t, n): (&TargetRef, &VariableName),
+    kind: SaveKind,
+    plan: &ValuePlan,
+    choice: SecuredChoice,
+    edit: &LifecycleEdit,
+) -> Result<Warnings, VarStoreError> {
+    let value = value_edit(plan);
+    match kind {
+        SaveKind::Add => Ok(vars.create(who, t, n, value, choice, edit)?.warnings),
+        SaveKind::Edit => Ok(vars.set(who, t, n, value, choice, edit)?.warnings),
+        SaveKind::Lifetime if edit.is_empty() => Ok(Warnings::NONE),
+        SaveKind::Lifetime => vars.set_lifecycle(who, t, n, edit).map(|_| Warnings::NONE),
+    }
+}
+
+/// The errors of a refused save: the refusal at `field`, and `at_value` if the value is lost.
+fn save_errors(field: &'static str, message: &str, at_value: Option<&'static str>) -> Errors {
+    let mut errors = Errors::one(field, message);
+    if let Some(m) = at_value.filter(|_| field != "v") {
+        // In the order of the page: only the key comes before the value.
+        let at = usize::from(field == "k");
+        let message = m.to_owned();
+        errors.list.insert(
+            at,
+            FieldError {
+                field: "v",
+                message,
+            },
+        );
+    }
+    errors
 }
 
 async fn variable_set(
@@ -2327,19 +2397,7 @@ async fn variable_set(
                 authed: cx.authed.clone(),
                 in_shell: cx.in_shell,
             };
-            let mut errors = Errors::one(field, message);
-            if let Some(m) = at_value.filter(|_| field != "v") {
-                // In the order of the page: only the key comes before the value.
-                let at = usize::from(field == "k");
-                let message = m.to_owned();
-                errors.list.insert(
-                    at,
-                    FieldError {
-                        field: "v",
-                        message,
-                    },
-                );
-            }
+            let errors = save_errors(field, message, at_value);
             set_again(st.clone(), cx, &f, life.clone(), errors, outdated)
         };
     let name = match VariableName::new(f.key.clone()) {
@@ -2361,6 +2419,10 @@ async fn variable_set(
         .map_err(|e| store_error(e, &cx))?
         .into_iter()
         .find(|r| r.name == n2);
+    let adding = !f.is_edit();
+    if adding && stored.is_some() {
+        return show_again("k", KEY_TAKEN, f.value_again(), false).await;
+    }
     let SavePlan {
         value: plan,
         at_value,
@@ -2383,24 +2445,30 @@ async fn variable_set(
     } else {
         SecuredChoice::Plain
     };
-    // Without a new value or flag only the lifetime can change, and that adds no version.
-    let lifetime_only = matches!(plan, ValuePlan::Keep { switch: None })
-        && stored.is_some_and(|r| r.secured == secured);
+    let kind = if adding {
+        SaveKind::Add
+    } else if matches!(plan, ValuePlan::Keep { switch: None })
+        && stored.is_some_and(|r| r.secured == secured)
+    {
+        SaveKind::Lifetime
+    } else {
+        SaveKind::Edit
+    };
     let actor = ui_actor(&a, &info);
     let vars = st.vars.clone();
     let t2 = target.clone();
     let saved = name.as_str().to_owned();
     let n2 = name.clone();
     let r = blocking(move || {
-        if !lifetime_only {
-            vars.set(&actor, &t2, &n2, value_edit(&plan), choice, &edit)
-                .map(|r| r.warnings)
-        } else if edit.is_empty() {
-            Ok(Warnings::NONE)
-        } else {
-            vars.set_lifecycle(&actor, &t2, &n2, &edit)
-                .map(|_| Warnings::NONE)
-        }
+        save(
+            vars.as_ref(),
+            &actor,
+            (&t2, &n2),
+            kind,
+            &plan,
+            choice,
+            &edit,
+        )
     })
     .await?;
     match r {

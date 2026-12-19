@@ -67,6 +67,7 @@ fn map_err(e: &StoreError) -> VarStoreError {
         StoreError::Sealed | StoreError::NotInitialized => VarStoreError::Sealed,
         StoreError::CannotUnsecure => VarStoreError::CannotUnsecure,
         StoreError::VariableNotFound => VarStoreError::NotFound,
+        StoreError::VariableExists => VarStoreError::Exists,
         StoreError::AccessIntegrity => VarStoreError::AccessCheck,
         // The approved texts of ADR 0026; they name a size or a file name at most, never
         // content.
@@ -222,6 +223,62 @@ struct Shown {
     plain_value: Option<seraf_core::SecretValue>,
 }
 
+impl StoreVariables {
+    /// [`VariableStore::set`], or [`VariableStore::create`] if it `must_be_new`.
+    fn write(
+        &self,
+        who: &UiActor,
+        t: &TargetRef,
+        name: &VariableName,
+        (value, choice): (ValueEdit<'_>, SecuredChoice),
+        edit: &LifecycleEdit,
+        must_be_new: bool,
+    ) -> Result<SetResult, VarStoreError> {
+        let choice = match choice {
+            SecuredChoice::Secured => seraf_store::SecuredChoice::Secured,
+            SecuredChoice::Plain => seraf_store::SecuredChoice::Plain,
+        };
+        let change = change_of(edit)?;
+        let value = match value {
+            ValueEdit::Keep => ValueChange::Keep,
+            ValueEdit::Switch(to) => ValueChange::Switch(to),
+            ValueEdit::New {
+                value,
+                format,
+                file_name,
+            } => ValueChange::New {
+                value,
+                format,
+                file_name,
+            },
+        };
+        let (who, target, change) = (acting_of(who)?, name_of(t), change.as_ref());
+        let store = &self.store;
+        let (out, lifecycle) = if must_be_new {
+            store.create_variable_as(who, &target, name, value, choice, change)
+        } else {
+            store.put_variable_change_as(who, &target, name, value, choice, change)
+        }
+        .map_err(access_err)?;
+        // Without a change the lifecycle is not consulted and the store reports the default:
+        // ask for the real state. If that cannot be read, the state is unknown, not "served".
+        let withheld = if change.is_some() {
+            withheld_of(&lifecycle)
+        } else {
+            self.store
+                .variable_lifecycle(&name_of(t), name)
+                .map_or(Some(WithheldNow::Unknown), |l| withheld_of(&l))
+        };
+        Ok(SetResult {
+            version: out.version,
+            created: out.created,
+            secured: out.secured,
+            withheld,
+            warnings: out.warnings,
+        })
+    }
+}
+
 impl VariableStore for StoreVariables {
     fn access_verified(&self) -> bool {
         // Only an integrity failure is a verdict; any other failure is reported by the calls
@@ -370,50 +427,19 @@ impl VariableStore for StoreVariables {
         choice: SecuredChoice,
         edit: &LifecycleEdit,
     ) -> Result<SetResult, VarStoreError> {
-        let choice = match choice {
-            SecuredChoice::Secured => seraf_store::SecuredChoice::Secured,
-            SecuredChoice::Plain => seraf_store::SecuredChoice::Plain,
-        };
-        let change = change_of(edit)?;
-        let (out, lifecycle) = self
-            .store
-            .put_variable_change_as(
-                acting_of(who)?,
-                &name_of(t),
-                name,
-                match value {
-                    ValueEdit::Keep => ValueChange::Keep,
-                    ValueEdit::Switch(to) => ValueChange::Switch(to),
-                    ValueEdit::New {
-                        value,
-                        format,
-                        file_name,
-                    } => ValueChange::New {
-                        value,
-                        format,
-                        file_name,
-                    },
-                },
-                choice,
-                change.as_ref(),
-            )
-            .map_err(access_err)?;
-        // Without a change the lifecycle is not consulted and the store reports the default:
-        // ask for the real state. If that cannot be read, the state is unknown, not "served".
-        let withheld = if change.is_some() {
-            withheld_of(&lifecycle)
-        } else {
-            self.store
-                .variable_lifecycle(&name_of(t), name)
-                .map_or(Some(WithheldNow::Unknown), |l| withheld_of(&l))
-        };
-        Ok(SetResult {
-            version: out.version,
-            created: out.created,
-            secured: out.secured,
-            withheld,
-            warnings: out.warnings,
-        })
+        self.write(who, t, name, (value, choice), edit, false)
+    }
+
+    fn create(
+        &self,
+        who: &UiActor,
+        t: &TargetRef,
+        name: &VariableName,
+        value: ValueEdit<'_>,
+        choice: SecuredChoice,
+        edit: &LifecycleEdit,
+    ) -> Result<SetResult, VarStoreError> {
+        self.write(who, t, name, (value, choice), edit, true)
     }
 
     fn set_lifecycle(
