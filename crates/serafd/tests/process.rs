@@ -1626,6 +1626,71 @@ fn a_bad_server_name_or_listen_address_is_a_usage_error() {
 }
 
 #[test]
+fn enroll_limits_outside_their_bounds_are_usage_errors_that_name_the_range() {
+    for (flag, value, range) in [
+        ("--enroll-limit", "0", "1..=600"),
+        ("--enroll-limit", "601", "1..=600"),
+        ("--enroll-limit-per-source", "0", "1..=60"),
+        ("--enroll-limit-per-source", "61", "1..=60"),
+    ] {
+        let out = run(&["serve", flag, value]);
+        assert_eq!(out.status.code(), Some(2), "{flag} {value}");
+        assert!(text(&out.stderr).contains(range), "{flag} {value}");
+    }
+}
+
+#[test]
+fn serve_logs_the_enrollment_limits_once_at_start() {
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let db = dir.path().join("seraf.db");
+    let socket = dir.path().join("c.sock");
+    let mut child = Command::new(BIN)
+        .args([
+            "serve",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--listen",
+            LISTEN,
+            "--enroll-limit",
+            "7",
+            "--enroll-limit-per-source",
+            "2",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&socket);
+    kill(
+        Pid::from_raw(i32::try_from(child.id()).unwrap()),
+        Signal::SIGTERM,
+    )
+    .unwrap();
+    let mut log = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut log)
+        .unwrap();
+    wait_exit(&mut child);
+    let wanted = "enrollment limits: 7 a minute in total, 2 a minute from one source";
+    assert_eq!(log.matches(wanted).count(), 1, "{log}");
+    assert!(
+        log.lines()
+            .any(|l| l.contains(" INFO ") && l.contains(wanted)),
+        "{log}"
+    );
+}
+
+#[test]
 fn a_secret_shaped_like_owner_and_name_in_repo_is_never_shown() {
     let secret = "wJalrXUtnFEMIK7MDENG/bPxRfiCYEXAMPLEKEY";
     for args in [

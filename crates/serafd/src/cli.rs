@@ -937,6 +937,23 @@ pub struct ServeArgs {
     /// one is shown by `token create`.
     #[arg(long = "server-name", value_name = "NAME", value_parser = parse_server_name)]
     pub server_name: Vec<String>,
+    /// Most enrollments a minute that the server answers, over all machines (1 to 600)
+    #[arg(
+        long = "enroll-limit",
+        value_name = "N",
+        default_value_t = crate::api::ratelimit::ENROLLS_PER_MINUTE,
+        value_parser = clap::value_parser!(u32).range(1..=600)
+    )]
+    pub enroll_limit: u32,
+    /// Most enrollments a minute from one source address: an IPv4 address or an IPv6 /56
+    /// (1 to 60). Raise it if many machines enroll from behind one address
+    #[arg(
+        long = "enroll-limit-per-source",
+        value_name = "N",
+        default_value_t = crate::api::ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
+        value_parser = clap::value_parser!(u32).range(1..=60)
+    )]
+    pub enroll_limit_per_source: u32,
     /// Serve the admin UI (ADR 0020) on its own Unix socket. Needs a build with the `ui`
     /// feature (the release image has it) and a socket directory the host created.
     #[arg(long)]
@@ -1065,6 +1082,70 @@ mod tests {
         assert_eq!(args.log_level, LogLevel::Info);
         assert_eq!(args.listen, "0.0.0.0:8443".parse().unwrap());
         assert!(args.server_name.is_empty());
+    }
+
+    fn enroll_limits_of(extra: &[&str]) -> Result<(u32, u32), clap::Error> {
+        let mut full = vec!["serafd", "serve"];
+        full.extend_from_slice(extra);
+        match Cli::try_parse_from(full)?.command {
+            Command::Serve(args) => Ok((args.enroll_limit, args.enroll_limit_per_source)),
+            _ => panic!("not serve"),
+        }
+    }
+
+    #[test]
+    fn the_enroll_limits_default_to_ten_and_three() {
+        assert_eq!(enroll_limits_of(&[]).unwrap(), (10, 3));
+    }
+
+    #[test]
+    fn the_enroll_limits_take_values_inside_their_bounds_only() {
+        for (value, ok) in [("0", false), ("1", true), ("600", true), ("601", false)] {
+            let got = enroll_limits_of(&["--enroll-limit", value]);
+            assert_eq!(got.is_ok(), ok, "--enroll-limit {value}");
+            if let Ok((total, per_source)) = got {
+                assert_eq!((total, per_source), (value.parse().unwrap(), 3));
+            }
+        }
+        for (value, ok) in [("0", false), ("1", true), ("60", true), ("61", false)] {
+            let got = enroll_limits_of(&["--enroll-limit-per-source", value]);
+            assert_eq!(got.is_ok(), ok, "--enroll-limit-per-source {value}");
+            if let Ok((total, per_source)) = got {
+                assert_eq!((total, per_source), (10, value.parse().unwrap()));
+            }
+        }
+        // The message names the range.
+        let text = enroll_limits_of(&["--enroll-limit", "601"])
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("1..=600"), "{text}");
+        let text = enroll_limits_of(&["--enroll-limit-per-source=61"])
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("1..=60"), "{text}");
+        // Not numbers, and negative ones, are refused too; a per-source limit above the total
+        // is allowed.
+        for bad in ["abc", "-1", "", "1.5"] {
+            assert!(enroll_limits_of(&["--enroll-limit", bad]).is_err(), "{bad}");
+        }
+        let both = ["--enroll-limit", "2", "--enroll-limit-per-source", "9"];
+        assert_eq!(enroll_limits_of(&both).unwrap(), (2, 9));
+    }
+
+    #[test]
+    fn the_help_of_the_enroll_limits_says_the_range_and_shows_the_default() {
+        let help = Cli::command()
+            .find_subcommand_mut("serve")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [
+            "Most enrollments a minute that the server answers, over all machines (1 to 600) [default: 10]",
+            "Most enrollments a minute from one source address: an IPv4 address or an IPv6 /56 (1 to 60). Raise it if many machines enroll from behind one address [default: 3]",
+        ] {
+            assert!(flat.contains(text), "{flat}");
+        }
     }
 
     #[test]

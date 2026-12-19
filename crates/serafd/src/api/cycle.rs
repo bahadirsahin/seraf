@@ -275,6 +275,7 @@ async fn run(
     let shared = Arc::new(
         Shared::new(Arc::clone(store), Some(control.notifier.clone()))
             .with_ca(Arc::clone(&ca))
+            .with_enroll_per_minute(config.enroll_per_minute)
             .with_enroll_per_source(config.enroll_per_source),
     );
     let mut server = tokio::spawn(serve(shared, incoming, stop_signal));
