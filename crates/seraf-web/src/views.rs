@@ -279,6 +279,16 @@ pub struct ScopeOpt {
     pub selected: bool,
 }
 
+/// What an edit form was opened at, so that a save cannot replace a newer value unseen.
+#[derive(Clone)]
+pub struct Opened {
+    pub version: u32,
+    /// When the variable was created: one deleted and created again starts over at version 1.
+    pub created: i64,
+    /// The variable's target and name as a query string: the rest means nothing for another.
+    pub variable: String,
+}
+
 #[derive(Template)]
 #[template(path = "variable_edit.html")]
 #[allow(clippy::struct_excessive_bools)] // what the template shows or hides
@@ -289,6 +299,8 @@ pub struct VariableEdit {
     pub locked: bool,
     /// What the form was loaded with, so that a save sends only what the user changed.
     pub was: Option<WasFields>,
+    /// The variable and version the form was opened at; `None` for a new variable.
+    pub opened: Option<Opened>,
     pub existing: bool,
     pub key: String,
     /// The Format radio buttons and the value control.

@@ -484,6 +484,43 @@ test('a refusal by the server stops a second save with nothing new', async ({ pa
   expect(sent).toEqual([]);
 });
 
+for (const key of ['LOG_LEVEL', 'REGISTRY_TOKEN', 'SIGNING_KEY']) {
+  test(`an outdated form stops a second save until the value is entered again: ${key}`, async ({ page }) => {
+    await editForm(page, key);
+    await serverAnswers(page, { version_was: '999', value: 'typed' });
+    await expect(page.locator('#v-error')).toContainText('was changed after you opened this form');
+    const sent = requests(page);
+    await save(page);
+    await expect(page.locator('#v')).toBeFocused();
+    await page.waitForTimeout(200);
+    expect(sent).toEqual([]);
+    await page.fill('#v', 'typed again');
+    await expect(page.locator('#v-error')).toBeHidden();
+    // Nothing is stored, so that the other tests find the fixture as it was.
+    await page.route('**/variables/set', (route) => route.abort());
+    await save(page);
+    await expect.poll(() => sent.length).toBe(1);
+  });
+}
+
+test('a new value lost to an error of another field stops the next save', async ({ page }) => {
+  await editForm(page, 'REGISTRY_TOKEN');
+  await page.fill('#v', 'rotated');
+  await page.check('#x-custom');
+  await page.fill('#xd', '2020-12-10');
+  await page.fill('#xt', '09:00');
+  await page.locator('form[action="/variables/set"]').evaluate((f) => ((f as HTMLFormElement).noValidate = true));
+  await save(page);
+  await expect(page.locator('#xd-error')).toBeVisible();
+  await expect(page.locator('#v-error')).toContainText('Enter it again');
+  const sent = requests(page);
+  await page.check('#x-none');
+  await save(page);
+  await expect(page.locator('#v')).toBeFocused();
+  await page.waitForTimeout(200);
+  expect(sent).toEqual([]);
+});
+
 test('a file still being read is given up when the format changes', async ({ page }) => {
   await page.addInitScript(() => {
     const read = File.prototype.arrayBuffer;

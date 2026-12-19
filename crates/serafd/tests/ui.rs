@@ -1620,6 +1620,40 @@ fn saving_the_edit_form_adds_a_version_only_for_a_new_value_or_flag() {
         assert_eq!(saved(&form.put("value", value)), ["variable.set"], "{key}");
         assert_eq!(version(key), (next, true, value.to_owned()));
     }
+
+    // A form opened before another save: what its admin did not touch keeps the newer value,
+    // and a value they typed is refused instead of replacing one they have not seen.
+    for (key, secured) in [("STALE", false), ("STALE_SEALED", true)] {
+        let put = |value: &str| {
+            store
+                .put_variable_as(
+                    &Actor::Container,
+                    &TargetName::Global,
+                    &VariableName::new(key).unwrap(),
+                    Some(&SecretValue::new(value.to_owned()).unwrap()),
+                    if secured {
+                        SecuredChoice::Secured
+                    } else {
+                        SecuredChoice::Plain
+                    },
+                )
+                .unwrap();
+        };
+        put("opened-at");
+        let untouched = browser.edit_form(key).put("expiry", "30");
+        let typed = browser.edit_form(key).put("value", "typed-marker");
+        put("newer");
+        assert_eq!(saved(&untouched), ["variable.expiry"], "{key}");
+        let r = browser.post(&typed);
+        assert!(!r.contains("done=saved"), "{key}: {r}");
+        assert!(
+            r.contains("was changed after you opened this form"),
+            "{key}: {r}"
+        );
+        assert!(!r.contains("typed-marker"), "{key}");
+        assert!(!secured || !r.contains("newer\""), "{key}");
+        assert_eq!(version(key), (2, secured, "newer".to_owned()));
+    }
     assert!(handle.stop(ui::STOP_WAIT));
 }
 

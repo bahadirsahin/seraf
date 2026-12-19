@@ -318,6 +318,24 @@ impl VariableStore for StoreVariables {
         Ok(rows)
     }
 
+    fn plain_value_at(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+        version: u32,
+    ) -> Result<Option<seraf_core::SecretValue>, VarStoreError> {
+        let Some(target) = self.find(t).map_err(|e| map_err(&e))? else {
+            return Ok(None);
+        };
+        // `secured` is the variable's flag now, also for an old version.
+        Ok(self
+            .store
+            .get_variable(&target, name, Some(version))
+            .map_err(|e| map_err(&e))?
+            .filter(|v| !v.secured && v.format != ValueFormat::File)
+            .map(|v| v.value))
+    }
+
     fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError> {
         let lifecycles = self.lifecycles()?;
         self.store

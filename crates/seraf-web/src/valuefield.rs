@@ -238,7 +238,7 @@ pub fn texts() -> FieldTexts {
         err_text_newline: ValueRuleError::TextLineBreak.to_string(),
         err_not_text: NOT_TEXT,
         no_file: "No file chosen.",
-        no_file_again: "No file chosen. Choose the file again.",
+        no_file_again: FILE_AGAIN,
         file_chosen: "{name} \u{b7} {size} \u{b7} {kind}",
         file_chosen_unnamed: "{size} \u{b7} {kind}",
         kind_binary: "binary",
@@ -588,7 +588,7 @@ pub fn build(
         state: if file_existing { "existing" } else { "none" },
         existing: file_existing,
         status: if after_error {
-            "No file chosen. Choose the file again."
+            FILE_AGAIN
         } else {
             "No file chosen."
         },
@@ -686,10 +686,10 @@ pub fn is_as_shown(
     sent: &str,
     asked: ValueFormat,
     loaded: ValueFormat,
-    stored: &VariableRow,
+    plain: Option<&SecretValue>,
 ) -> bool {
     let one_line = asked == ValueFormat::Text && loaded == ValueFormat::Text;
-    stored.plain_value.as_ref().is_some_and(|v| {
+    plain.is_some_and(|v| {
         let v = v.expose_secret();
         sent == v
             || lf(sent).eq(lf(v))
@@ -698,6 +698,48 @@ pub fn is_as_shown(
                     .chars()
                     .eq(v.chars().filter(|c| !matches!(c, '\r' | '\n'))))
     })
+}
+
+/// The refusal of a save that would replace a value the admin has not seen.
+pub const OUTDATED_PLAIN: &str = "This variable was changed after you opened this form, and your change was not saved. Check the current value on the variable's page, then make your change again.";
+/// The same for a secured variable, whose value is never shown.
+pub const OUTDATED_SECURED: &str = "This variable was changed after you opened this form, and your change was not saved. To replace the newer value, enter your value again.";
+
+/// The refusal of a save of a variable that is gone.
+pub const DELETED: &str = "This variable was deleted after you opened this form, and your change was not saved. To create it again, enter a value.";
+/// Next to the error of another field, when the form came with a new value: that is never sent
+/// back, so without this the next save would keep the old value and report success.
+pub const VALUE_AGAIN: &str = "Your new value was not saved. Enter it again.";
+/// The same for a file.
+pub const FILE_AGAIN: &str = "No file chosen. Choose the file again.";
+
+/// For a form opened at a version that is not the current one: whether its save would replace
+/// the value or the format. `opened` is the value of the version the form was opened at, if the
+/// form showed it. Sent back as it was then (or as it is now), it is no change: the newer value
+/// stays. For a secured variable anything typed is a change, whatever it is, so the answer
+/// confirms no guess.
+pub fn replaces_unseen(
+    input: &ValueInput<'_>,
+    current: &VariableRow,
+    opened: Option<&SecretValue>,
+) -> Result<bool, Refusal> {
+    let given = parse_format(input.format)?;
+    if given.is_some_and(|g| input.format_was != Some(g.as_str())) {
+        return Ok(true);
+    }
+    let asked = given.unwrap_or(current.format);
+    if asked == ValueFormat::File {
+        return Ok(!input.file_b64.is_empty() || !input.file_name.is_empty());
+    }
+    let unchanged = !current.secured
+        && (is_as_shown(input.value, asked, asked, opened)
+            || is_as_shown(
+                input.value,
+                asked,
+                current.format,
+                current.plain_value.as_ref(),
+            ));
+    Ok(!input.value.is_empty() && !unchanged)
 }
 
 /// Decides what a save does with the value (ADR 0026), from what the form sent and the
@@ -723,8 +765,14 @@ pub fn plan(input: &ValueInput<'_>, stored: Option<&VariableRow>) -> Result<Valu
     let has_content = match asked {
         ValueFormat::Text | ValueFormat::Multiline => {
             !input.value.is_empty()
-                && !stored
-                    .is_some_and(|r| is_as_shown(input.value, asked, loaded.unwrap_or(r.format), r))
+                && !stored.is_some_and(|r| {
+                    is_as_shown(
+                        input.value,
+                        asked,
+                        loaded.unwrap_or(r.format),
+                        r.plain_value.as_ref(),
+                    )
+                })
         }
         ValueFormat::File => !input.file_b64.is_empty() || !input.file_name.is_empty(),
     };
