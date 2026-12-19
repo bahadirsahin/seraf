@@ -1863,12 +1863,6 @@ fn rows_edited_behind_the_stores_back_have_no_effect_until_the_next_unseal() {
         store.authenticate(&cert, T0 + 5, peer()),
         Err(AccessError::Unauthenticated(AuthFailure::Revoked))
     ));
-    // The report names the difference from the copy in memory.
-    let report = store.verify_access().unwrap();
-    let diffs = report.differences_from_memory.unwrap();
-    assert!(diffs.iter().any(|d| d.starts_with("identities ")));
-    assert!(diffs.iter().any(|d| d.starts_with("certificates ")));
-    assert_eq!(report.failed_rows.len(), 2);
     // An added identity is not listed either.
     exec(
         &store,
@@ -1881,12 +1875,20 @@ fn rows_edited_behind_the_stores_back_have_no_effect_until_the_next_unseal() {
             .iter()
             .all(|i| i.name != n("sneaky"))
     );
+    // Without a `verify` the state stays as it was.
     assert_eq!(
         store.access_status(),
         AccessStatus::Verified {
             generation: generation(&store)
         }
     );
+    // `verify` names the difference from the copy in memory, and the state is failed.
+    let report = store.verify_access().unwrap();
+    let diffs = report.differences_from_memory.unwrap();
+    assert!(diffs.iter().any(|d| d.starts_with("identities ")));
+    assert!(diffs.iter().any(|d| d.starts_with("certificates ")));
+    assert_eq!(report.failed_rows.len(), 3);
+    assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
 }
 
 #[test]
@@ -1917,6 +1919,429 @@ fn a_touched_integrity_row_fails_the_next_change() {
         count(&store, "SELECT count(*) FROM identities WHERE name = 'x'"),
         0
     );
+}
+
+/// A store whose database holds a complete older copy of the access data, from before `r1` was
+/// revoked, written back while the store runs. Returns the older and the verified generation.
+fn rolled_back_while_running() -> (Store, u64, u64) {
+    let store = populated();
+    let old_generation = generation(&store);
+    exec(
+        &store,
+        "CREATE TEMP TABLE old_ids AS SELECT * FROM identities; \
+         CREATE TEMP TABLE old_certs AS SELECT * FROM certificates; \
+         CREATE TEMP TABLE old_tokens AS SELECT * FROM enrollment_tokens; \
+         CREATE TEMP TABLE old_rules AS SELECT * FROM access_rules; \
+         CREATE TEMP TABLE old_set AS SELECT * FROM access_integrity",
+    );
+    store.revoke_identity(&n("r1")).unwrap();
+    let verified = generation(&store);
+    exec(
+        &store,
+        "PRAGMA foreign_keys = OFF; \
+         DELETE FROM enrollment_tokens; DELETE FROM certificates; DELETE FROM access_rules; \
+         DELETE FROM identities; DELETE FROM access_integrity; \
+         INSERT INTO identities SELECT * FROM old_ids; \
+         INSERT INTO access_rules SELECT * FROM old_rules; \
+         INSERT INTO certificates SELECT * FROM old_certs; \
+         INSERT INTO enrollment_tokens SELECT * FROM old_tokens; \
+         INSERT INTO access_integrity SELECT * FROM old_set; \
+         PRAGMA foreign_keys = ON",
+    );
+    (store, old_generation, verified)
+}
+
+fn assert_refused_as_not_the_verified_data(store: &Store) -> IntegrityReport {
+    let report = store.verify_access().unwrap();
+    // The database itself is consistent: only the comparison can tell.
+    assert!(report.failed_rows.is_empty() && report.set_mac_ok);
+    assert!(report.refused && !report.is_ok());
+    let advice = report.advice();
+    assert!(advice.contains(&report.fingerprint()), "{advice}");
+    assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
+    report
+}
+
+#[test]
+fn verify_never_passes_an_older_copy_that_the_server_refused() {
+    let (store, old, _) = rolled_back_while_running();
+    assert!(matches!(
+        store.create_identity(&n("x"), IdentityKind::Runner),
+        Err(AccessError::AccessIntegrity)
+    ));
+    let report = assert_refused_as_not_the_verified_data(&store);
+    assert_eq!(report.generation, Some(old));
+    let diffs = report.differences_from_memory.unwrap();
+    assert!(
+        diffs.iter().any(|d| d.starts_with("identities ")),
+        "{diffs:?}"
+    );
+    // Asking again gives the same answer.
+    assert_refused_as_not_the_verified_data(&store);
+}
+
+#[test]
+fn verify_notices_an_older_copy_before_any_change_does() {
+    let (store, _, _) = rolled_back_while_running();
+    assert!(matches!(
+        store.access_status(),
+        AccessStatus::Verified { .. }
+    ));
+    let report = assert_refused_as_not_the_verified_data(&store);
+    assert!(!report.differences_from_memory.unwrap().is_empty());
+}
+
+#[test]
+fn verify_fails_without_a_copy_to_compare_with_while_the_server_refuses_the_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seraf.db");
+    let store = file_store(&path);
+    add_ca(&store, 1, CaState::Active);
+    enroll(&store, "r1", IdentityKind::Runner, 1, T0);
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    exec(
+        &store,
+        "UPDATE access_integrity SET generation = generation + 5",
+    );
+    store.unseal(&pass()).unwrap();
+    assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
+    exec(
+        &store,
+        "UPDATE access_integrity SET generation = generation - 5",
+    );
+    let report = assert_refused_as_not_the_verified_data(&store);
+    assert!(report.differences_from_memory.is_none());
+}
+
+/// `accept` with the fingerprint of an older copy does what the operator asked: the older
+/// data is used. The generation still rises above the one that was verified last.
+#[test]
+fn accepting_an_older_copy_never_repeats_a_generation() {
+    let (store, old, verified) = rolled_back_while_running();
+    assert!(verified > old);
+    let report = assert_refused_as_not_the_verified_data(&store);
+    let new = store.accept_access(old, &report.fingerprint()).unwrap();
+    assert!(new > verified, "{new} {verified}");
+    assert!(store.verify_access().unwrap().is_ok());
+}
+
+fn backup_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let dir = tempfile::tempdir_in(base).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn files_in(dir: &Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
+}
+
+#[test]
+fn a_normal_backup_is_verified_and_audited() {
+    let store = populated();
+    let dir = backup_dir();
+    let (path, summary) = store.backup_into(dir.path(), false).unwrap();
+    assert!(path.exists());
+    assert_eq!(summary.generation_verified, Some(true));
+    let events = audit_actions(&store, "store.backup");
+    assert_eq!(events.len(), 1);
+    assert!(events[0].detail.contains("(verified)"), "{events:?}");
+}
+
+#[test]
+fn a_backup_is_refused_while_the_access_data_has_failed() {
+    let (store, _, _) = rolled_back_while_running();
+    assert!(
+        store
+            .create_identity(&n("x"), IdentityKind::Runner)
+            .is_err()
+    );
+    let dir = backup_dir();
+    for staging in [false, true] {
+        assert!(matches!(
+            store.backup_into(dir.path(), staging),
+            Err(StoreError::BackupAccessUnverified)
+        ));
+    }
+    assert_eq!(files_in(dir.path()), 0);
+    assert!(audit_actions(&store, "store.backup").is_empty());
+    assert_eq!(
+        StoreError::BackupAccessUnverified.to_string(),
+        "the server does not trust its access data now, so it makes no backup that would look verified: run `serafd access verify` and do what it says; do not seal the server if it warns against that"
+    );
+}
+
+#[test]
+fn a_backup_refuses_an_older_copy_the_server_has_not_noticed_yet() {
+    let (store, _, _) = rolled_back_while_running();
+    assert!(matches!(
+        store.access_status(),
+        AccessStatus::Verified { .. }
+    ));
+    let dir = backup_dir();
+    assert!(matches!(
+        store.backup_into(dir.path(), false),
+        Err(StoreError::BackupAccessUnverified)
+    ));
+    assert_eq!(files_in(dir.path()), 0);
+    assert!(audit_actions(&store, "store.backup").is_empty());
+    assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
+}
+
+#[test]
+fn lists_mark_the_rows_that_differ_from_the_held_copy() {
+    let (store, _, _) = rolled_back_while_running();
+    assert!(
+        store
+            .create_identity(&n("x"), IdentityKind::Runner)
+            .is_err()
+    );
+    let ids = store.list_identities().unwrap();
+    let verified = |name: &str| ids.iter().find(|i| i.name == n(name)).unwrap().verified;
+    assert!(!verified("r1"));
+    assert!(verified("p1"));
+}
+
+#[test]
+fn lists_mark_every_row_when_no_copy_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = failed_file_store(
+        dir.path(),
+        "UPDATE identities SET created_at = created_at + 1",
+    );
+    assert!(store.list_identities().unwrap().iter().all(|i| !i.verified));
+    assert!(store.list_rules(None).unwrap().iter().all(|r| !r.verified));
+    assert!(
+        store
+            .list_protected_environments()
+            .unwrap()
+            .iter()
+            .all(|p| !p.verified)
+    );
+}
+
+#[test]
+fn lists_mark_nothing_when_all_is_well() {
+    let store = populated();
+    assert!(store.list_identities().unwrap().iter().all(|i| i.verified));
+    assert!(store.list_rules(None).unwrap().iter().all(|r| r.verified));
+    assert!(
+        store
+            .list_protected_environments()
+            .unwrap()
+            .iter()
+            .all(|p| p.verified)
+    );
+}
+
+#[test]
+fn the_advice_for_data_that_differs_from_the_held_copy() {
+    let (store, _, _) = rolled_back_while_running();
+    let report = assert_refused_as_not_the_verified_data(&store);
+    assert!(!report.differences_from_memory.as_ref().unwrap().is_empty());
+    let (g, f) = (report.generation.unwrap(), report.fingerprint());
+    assert_eq!(
+        report.advice(),
+        format!(
+            "the data verifies on its own, but it is not the data this server verified last, so it may be an older copy that someone put back: do not seal or restart the server, because it would then use this data; first stop whoever can write to the volume, then run `serafd access reset` (every machine must enroll again), or, only if you can explain the differences above, first block the runners' access to the port, then run `serafd access accept --generation {g} --fingerprint {f}` and then at once revoke again what was revoked since"
+        )
+    );
+}
+
+#[test]
+fn the_advice_for_data_that_is_the_held_copy_again() {
+    let store = populated();
+    exec(
+        &store,
+        "UPDATE access_integrity SET generation = generation + 5",
+    );
+    assert!(
+        store
+            .create_identity(&n("x"), IdentityKind::Runner)
+            .is_err()
+    );
+    exec(
+        &store,
+        "UPDATE access_integrity SET generation = generation - 5",
+    );
+    let report = assert_refused_as_not_the_verified_data(&store);
+    assert_eq!(report.differences_from_memory, Some(Vec::new()));
+    let (g, f) = (report.generation.unwrap(), report.fingerprint());
+    assert_eq!(
+        report.advice(),
+        format!(
+            "the data is again the data this server verified last, but it was changed in between: find out who can write to the volume, then run `serafd access accept --generation {g} --fingerprint {f}`"
+        )
+    );
+}
+
+#[test]
+fn the_advice_for_data_without_a_held_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seraf.db");
+    let store = file_store(&path);
+    add_ca(&store, 1, CaState::Active);
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    exec(
+        &store,
+        "UPDATE access_integrity SET generation = generation + 5",
+    );
+    store.unseal(&pass()).unwrap();
+    exec(
+        &store,
+        "UPDATE access_integrity SET generation = generation - 5",
+    );
+    let report = assert_refused_as_not_the_verified_data(&store);
+    assert!(report.differences_from_memory.is_none());
+    let (g, f) = (report.generation.unwrap(), report.fingerprint());
+    assert_eq!(
+        report.advice(),
+        format!(
+            "the data verifies now, but it did not when the server was unsealed, and there is no verified copy to compare it with: review it with `serafd identity ls` and `serafd rule ls`, compare the generation with the highest one in the server's log, then run `serafd access accept --generation {g} --fingerprint {f}` if it is right, or `serafd access reset` if it is not"
+        )
+    );
+}
+
+#[test]
+fn a_difference_shows_both_sides_and_no_secret() {
+    let (store, _, _) = rolled_back_while_running();
+    let report = assert_refused_as_not_the_verified_data(&store);
+    let diffs = report.differences_from_memory.unwrap();
+    let line = diffs.iter().find(|d| d.contains("name r1")).unwrap();
+    assert!(
+        line.starts_with("identities ")
+            && line.contains(": now name r1, kind runner, status active")
+            && line.contains("; verified last: name r1, kind runner, status revoked"),
+        "{line}"
+    );
+    // The tokens of the older copy are listed without their verifiers.
+    let text = diffs.join("\n");
+    assert!(!text.contains(&"08".repeat(32)), "{text}");
+    assert!(!text.contains("verifier"), "{text}");
+}
+
+#[test]
+fn a_difference_in_a_field_that_is_not_shown_says_so() {
+    let store = populated();
+    exec(
+        &store,
+        "UPDATE certificate_authorities SET key_blob = zeroblob(80) WHERE ca_id = 1",
+    );
+    let diffs = store
+        .verify_access()
+        .unwrap()
+        .differences_from_memory
+        .unwrap();
+    assert!(
+        diffs.len() == 1 && diffs[0].ends_with(" (a field that is not shown differs)"),
+        "{diffs:?}"
+    );
+}
+
+/// Only the stored MAC of a row is changed: the row fails, so the server must refuse the data,
+/// and the advised `accept` must work.
+#[test]
+fn a_changed_row_mac_alone_fails_verify_and_can_be_accepted() {
+    let store = populated();
+    exec(
+        &store,
+        "UPDATE identities SET mac = zeroblob(32) WHERE name = 'r1'",
+    );
+    let report = store.verify_access().unwrap();
+    assert!(!report.is_ok() && report.failed_rows.len() == 1);
+    assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
+    store
+        .accept_access(report.generation.unwrap(), &report.fingerprint())
+        .unwrap();
+    assert!(store.verify_access().unwrap().is_ok());
+}
+
+#[test]
+fn a_row_on_one_side_only_says_which_side() {
+    let store = populated();
+    exec(
+        &store,
+        "INSERT INTO identities VALUES (x'00000000000040008000000000000001', 1, 'sneaky', 2, NULL, 1, 1, NULL, zeroblob(32)); \
+         DELETE FROM access_rules",
+    );
+    let diffs = store
+        .verify_access()
+        .unwrap()
+        .differences_from_memory
+        .unwrap();
+    assert!(
+        diffs
+            .iter()
+            .any(|d| d.contains("only in the database: name sneaky")),
+        "{diffs:?}"
+    );
+    assert!(
+        diffs.iter().any(|d| d.starts_with("access_rules ")
+            && d.contains("only in the data this server verified last")),
+        "{diffs:?}"
+    );
+}
+
+#[test]
+fn rows_edited_with_an_untouched_integrity_row_fail_verify_and_can_be_accepted() {
+    let store = populated();
+    exec(&store, "UPDATE identities SET created_at = created_at + 1");
+    assert!(matches!(
+        store.access_status(),
+        AccessStatus::Verified { .. }
+    ));
+    let report = store.verify_access().unwrap();
+    assert!(!report.is_ok());
+    assert!(!report.failed_rows.is_empty());
+    assert!(matches!(store.access_status(), AccessStatus::Failed(_)));
+    let (g, f) = (report.generation.unwrap(), report.fingerprint());
+    let new = store.accept_access(g, &f).unwrap();
+    assert!(new > g);
+    assert!(store.verify_access().unwrap().is_ok());
+}
+
+#[test]
+fn last_seen_updates_and_an_empty_store_never_fail_verify() {
+    let store = populated();
+    exec(&store, "UPDATE identities SET last_seen_at = 12345");
+    assert!(store.verify_access().unwrap().is_ok());
+    assert!(matches!(
+        store.access_status(),
+        AccessStatus::Verified { .. }
+    ));
+    let empty = new_store();
+    assert!(empty.verify_access().unwrap().is_ok());
+    assert!(matches!(empty.access_status(), AccessStatus::Empty));
+}
+
+#[test]
+fn the_audit_entry_of_accept_says_when_the_generation_is_below_the_verified_one() {
+    let (store, old, verified) = rolled_back_while_running();
+    let report = assert_refused_as_not_the_verified_data(&store);
+    store.accept_access(old, &report.fingerprint()).unwrap();
+    let events = audit_actions(&store, "access.accept");
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0].detail.contains(&format!(
+            "the accepted generation is below generation {verified}, which this server verified last"
+        )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn the_audit_entry_of_accept_has_no_note_for_data_that_is_not_older() {
+    let store = populated();
+    exec(&store, "UPDATE identities SET created_at = created_at + 1");
+    let report = store.verify_access().unwrap();
+    store
+        .accept_access(report.generation.unwrap(), &report.fingerprint())
+        .unwrap();
+    let events = audit_actions(&store, "access.accept");
+    assert!(!events[0].detail.contains("below"), "{events:?}");
 }
 
 #[test]
@@ -2197,9 +2622,9 @@ fn accept_is_refused_unless_the_check_failed() {
     ));
     let text = AccessError::NothingToAccept.to_string();
     assert!(text.contains("serafd access verify"), "{text}");
-    // Not even a tampered database changes that, until the state has failed.
+    // Not even a tampered database changes that, until the state has failed: that is, until
+    // `verify` or a change has found it.
     exec(&store, "UPDATE identities SET created_at = created_at + 1");
-    let report = store.verify_access().unwrap();
     assert!(matches!(
         store.accept_access(report.generation.unwrap(), &report.fingerprint()),
         Err(AccessError::NothingToAccept)
@@ -2234,8 +2659,9 @@ fn rules_and_protections_can_be_reviewed_while_the_check_has_failed() {
             .unwrap()
             .verified
     };
+    // No copy was held, so every row is marked.
     assert!(!verified("web"));
-    assert!(verified("api"));
+    assert!(!verified("api"));
     assert_eq!(store.list_rules(Some(&n("r1"))).unwrap().len(), 2);
     assert!(matches!(
         store.list_rules(Some(&n("nobody"))),
@@ -2247,7 +2673,7 @@ fn rules_and_protections_can_be_reviewed_while_the_check_has_failed() {
             .iter()
             .map(|p| (p.environment.to_string(), p.verified))
             .collect::<Vec<_>>(),
-        [("prod".to_owned(), true), ("stage".to_owned(), false)]
+        [("prod".to_owned(), false), ("stage".to_owned(), false)]
     );
     // The report says what the failed rows contain.
     let AccessStatus::Failed(report) = store.access_status() else {

@@ -206,7 +206,7 @@ It binds the row to its table and its key. A row cannot be forged, edited, moved
 
 It is stored with the generation in a one-row table. Every change of the access data increases the generation and rewrites the set MAC in the same transaction.
 
-**Use.** At unseal, serafd checks every row MAC and the set MAC and keeps the verified access data in memory. Every decision is made from that copy. A change is written to the database and the copy together. It is refused if the database's generation or set MAC no longer match the copy. Rows changed behind serafd's back while it runs therefore have no effect, and the next unseal or change detects them.
+**Use.** At unseal, serafd checks every row MAC and the set MAC and keeps the verified access data in memory. Every decision is made from that copy. A change is written to the database and the copy together. It is refused if the database's generation or set MAC no longer match the copy. Rows changed behind serafd's back while it runs therefore have no effect. The next unseal detects them, with one exception: a complete older copy passes the check (see "Limits"). While serafd runs, `serafd access verify` and an unsealed `serafd backup` detect what SQLite reads from the file. That can lag behind, because SQLite caches pages. A change detects only a changed generation or set MAC.
 
 **Failure.** If a check fails, unseal still succeeds, so the operator can work. Then:
 - the runner API answers every call with `access-integrity`;
@@ -223,6 +223,8 @@ Both are audited. A row that fails is never used, and nothing gets a new MAC wit
 **Limits.** A complete rollback passes the check: all protected tables and the set MAC taken from the same older copy. It can bring back a revoked identity or a removed rule. Nothing on the volume can prove freshness, which is why ADR 0015 accepts rollbacks too. A rollback shows up in two places outside the volume:
 - runners whose newer certificates the server no longer knows;
 - a generation lower than the last one in the container log, where serafd logs it at every unseal and change.
+
+A running server that notices a complete older copy refuses it, and `serafd access verify` reports it as not the data verified last. The refusal does not survive a restart.
 
 After restoring a backup, revoke again whatever was revoked since the backup was taken.
 

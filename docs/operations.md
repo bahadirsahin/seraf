@@ -318,7 +318,7 @@ It prints a summary and the next steps. Then:
 
 1. Start serafd on the new volume: `SERAF_VOLUME=serafd-data-restored bash run.sh deploy --server-name NAME`, or your own `docker run ... -v serafd-data-restored:/data`. `SERAF_VOLUME` must be set on **every** later `deploy` too: without it `run.sh` uses `serafd-data` and starts an empty server there.
 2. Unseal with the passphrase that was valid **when the backup was taken**, or with `unseal --recovery` and the recovery key whose ID the summary names. If the passphrase was changed since, the old one still works for this backup.
-3. Review the access data. A restore deliberately fails the access check once: the server unseals, the admin UI works, but the runner API stays closed and enrollment is refused until you accept the data. Run `serafd identity ls` and `serafd rule ls`, and **revoke again** whatever was revoked after the backup and remove what was added: a restore brings back identities, rules and tokens as they were then. Then `serafd access verify` and `serafd access accept --generation N --fingerprint FINGERPRINT` (section 12). If you did not run a restore and see this, someone changed the database: prefer `serafd access reset`.
+3. Review the access data. A restore deliberately fails the access check once: the server unseals, the admin UI works, but the runner API stays closed and enrollment is refused until you accept the data. Run `serafd identity ls` and `serafd rule ls`: a restore brings back identities, rules and tokens as they were then, also the ones you revoked or removed since. Nothing can be revoked before the data is accepted, and accepting opens the runner API at once. So if something was revoked or removed after the backup, first block the runners' access to the port (section 12, "Blocking the runners for a moment"). Then run `serafd access verify` and `serafd access accept --generation N --fingerprint FINGERPRINT` (section 12), **revoke and remove again** what was revoked or removed after the backup, and open the port. If you did not run a restore and see this, someone changed the database: prefer `serafd access reset`.
 4. Remove the old volume when you are satisfied: `docker volume rm serafd-data`.
 
 The restore does not migrate the database, so a backup taken before an upgrade can be restored with the older image, and `serve` migrates it later when a newer image opens it. That is how you roll back (see [release.md](release.md)): migrations only go forward.
@@ -338,7 +338,9 @@ docker exec serafd /serafd status
 docker logs serafd 2>&1 | grep -o 'generation [0-9]*' | awk '{print $2}' | sort -n | tail -n1
 ```
 
-A lower generation in `status` than the highest logged one means the database is older than the one serafd last ran with: revoke again what was revoked since. A deliberate `serafd restore` lowers the generation on purpose, so after one you expect that difference; use it to see how much the restore lost. A container's log is lost when the container is re-created (`run.sh deploy` does that), so send the log to journald or syslog if this check matters to you. The backup summary shows the generation too, so you can tell which backup is newer.
+A lower generation in `status` than the highest logged one means the database is older than the one serafd last ran with: revoke again what was revoked since. If somebody runs `serafd access accept` on older data while the server still knows the newer generation, the new generation is above both, so this comparison no longer shows it. The audit log does (section 10), but it is in the same database and not protected against someone who can write to the volume, so look at a copy of the container log that is kept elsewhere.
+
+If the server notices older data while it runs, it refuses the data and `serafd access verify` says so. Do not restart, seal or unseal it then: after the next unseal it would use the older data (section 12). A deliberate `serafd restore` lowers the generation on purpose, so after one you expect that difference; use it to see how much the restore lost. A container's log is lost when the container is re-created (`run.sh deploy` does that), so send the log to journald or syslog if this check matters to you. The backup summary shows the generation too, so you can tell which backup is newer.
 
 ## 10. Audit
 
@@ -590,7 +592,7 @@ docker exec serafd /serafd identity revoke ci-1            # stops its certifica
 docker exec serafd /serafd identity rm ci-1                # deletes it, its rules and its tokens
 ```
 
-Names are 1 to 64 characters: letters, digits, `.`, `_` and `-`, starting with a letter or a digit. A new identity has no rules, so it can read nothing. `identity ls` shows the name, kind, status (`pending`, `active` or `revoked`), when it enrolled and expires, and when its certificate ends and it was last seen. A row marked `(unverified)` failed the integrity check (below). When a list is empty, the hint (for example "no identities: create one with ...") goes to standard error and standard output stays empty, so scripts can read the output as is. A revoked identity comes back by enrolling again with a new token; its rules are kept.
+Names are 1 to 64 characters: letters, digits, `.`, `_` and `-`, starting with a letter or a digit. A new identity has no rules, so it can read nothing. `identity ls` shows the name, kind, status (`pending`, `active` or `revoked`), when it enrolled and expires, and when its certificate ends and it was last seen. A row marked `(unverified)` failed the integrity check, or is not the data the server verified last (below). After a restore every row is marked until you accept the data. When a list is empty, the hint (for example "no identities: create one with ...") goes to standard error and standard output stays empty, so scripts can read the output as is. A revoked identity comes back by enrolling again with a new token; its rules are kept.
 
 ### Rules
 
@@ -644,13 +646,47 @@ docker exec serafd /serafd access verify
 docker exec serafd /serafd access accept --generation N --fingerprint FINGERPRINT
 ```
 
+If the server still holds the data it verified last, `verify` also lists every difference from it, with the old and the new state of the row.
+
+**An older copy of the data.** Someone who can write to the volume can put back a complete older copy of the access data. It verifies on its own, so the rows and the set match, but a running server that notices the change refuses it. `verify` then fails and says that this is not the data the server verified last. In that case:
+
+1. Do not restart, seal or unseal the server: after the next unseal it would use the older data.
+2. Stop whoever can write to the volume, and read the differences that `verify` lists.
+3. Run `serafd access reset`; every machine must then enroll again. Run `accept` only if you can explain the differences. It makes the older data valid at once, so first block the runners' access to the port (see below), and afterwards revoke and remove again what was revoked or removed since.
+
+`serafd backup` is refused while the server refuses the access data, so that no backup of such data looks verified.
+
+**Blocking the runners for a moment.** Take the container off its Docker network. First look which one it uses:
+
+```sh
+docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' serafd
+```
+
+`bridge` is the one that `run.sh` and the `docker run` line in [container.md](container.md) use. If it shows other names, use those below, and disconnect all of them. If it shows `host`, this does not work: block the port in the firewall instead.
+
+Then disconnect it. The server keeps running and stays unsealed, and `docker exec` still works, but nothing reaches the port and the server reaches nothing outside:
+
+```sh
+docker network disconnect bridge serafd
+```
+
+The admin UI works too, because it uses a Unix socket. Runner connections that are already open are not cut: they pause, and may continue after you connect again. That is safe once you have revoked the machine, because the server checks the certificate again for every request.
+
+Do what you have to do, for example `serafd access accept` and then `serafd identity revoke`. Finish all of it before you connect the container again; the published port then comes back by itself:
+
+```sh
+docker network connect bridge serafd
+```
+
+In a network of your own, give `connect` the same `--alias` and `--ip` as before, if you set any.
+
 `accept` takes the numbers from `verify`, so it only accepts what you reviewed: if the data changed since, it refuses (exit 1) and you run `verify` again. If you cannot trust the data:
 
 ```sh
 docker exec -it serafd /serafd access reset
 ```
 
-`reset` deletes all identities, rules, protected environments, certificates and tokens, keeps the variables and the CA, and starts a new generation; every machine must enroll again. It asks first (`--yes` skips the question; without a terminal and without `--yes` it does nothing). The reset is sent for the generation that `status` showed, so a reset that races with another change is refused: run it again. Copying an older database file back by hand passes the check, so revoke again whatever was revoked since it was taken (section 9 shows how to compare generations). `serafd restore` is different on purpose: it clears the set MAC, so the first unseal after a restore fails the check, `verify` says the data was restored from a backup, and you review it and `accept` it before the runner API opens.
+`reset` deletes all identities, rules, protected environments, certificates and tokens, keeps the variables and the CA, and starts a new generation; every machine must enroll again. It asks first (`--yes` skips the question; without a terminal and without `--yes` it does nothing). The reset is sent for the generation that `status` showed, so a reset that races with another change is refused: run it again. Copying an older database file back by hand while serafd is stopped passes the check at the next unseal, so revoke again whatever was revoked since it was taken (section 9 shows how to compare generations). `serafd restore` is different on purpose: it clears the set MAC, so the first unseal after a restore fails the check, `verify` says the data was restored from a backup, and you review it and `accept` it before the runner API opens.
 
 ### Status
 

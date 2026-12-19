@@ -294,6 +294,15 @@ fn a_backup_restores_into_a_new_directory_and_serves_again() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(stdout.contains("next steps:"), "{stdout}");
     assert!(
+        stdout.contains("if something was revoked or removed after the backup, first block the runners' access to the port"),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .contains("then revoke and remove again what was revoked or removed after the backup"),
+        "{stdout}"
+    );
+    assert!(
         stdout.contains("serafd access accept --generation "),
         "{stdout}"
     );

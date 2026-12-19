@@ -147,9 +147,9 @@ pub enum StoreError {
         .0.display()
     )]
     RestoreTargetNotEmpty(PathBuf),
-    /// The live access data is not verified, so a backup cannot vouch for it.
+    /// The server does not trust its live access data, so a backup cannot vouch for it.
     #[error(
-        "the live access data is not verified, so the backup would not be consistent with it: review it with `serafd access verify` and run `serafd access accept`, or back up while sealed"
+        "the server does not trust its access data now, so it makes no backup that would look verified: run `serafd access verify` and do what it says; do not seal the server if it warns against that"
     )]
     BackupAccessUnverified,
     /// The data directory of a restore target is missing or not a directory.

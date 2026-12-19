@@ -492,6 +492,21 @@ pub(crate) fn token_create<'a>(
     .with_secret_body(body))
 }
 
+/// `text` on one line for a terminal: control characters, and the marks that reorder or hide
+/// text, are written as escapes. Backslashes stay, because some keys are escaped already.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => c.escape_unicode().to_string(),
+            c if c.is_control() => c.escape_default().to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // The access data
 // ---------------------------------------------------------------------------
@@ -522,9 +537,9 @@ fn report_text(report: &IntegrityReport) -> String {
     if !report.failed_rows.is_empty() {
         let _ = writeln!(out, "rows that failed their check:");
         for (i, (table, row_id)) in report.failed_rows.iter().enumerate().take(MAX_REPORT_ROWS) {
-            let _ = writeln!(out, "  {} {row_id}", table.name());
+            let _ = writeln!(out, "  {} {}", table.name(), one_line(row_id));
             if let Some(detail) = report.failed_details.get(i) {
-                let _ = writeln!(out, "    {detail}");
+                let _ = writeln!(out, "    {}", one_line(detail));
             }
         }
         if report.failed_rows.len() > MAX_REPORT_ROWS {
@@ -542,7 +557,10 @@ fn report_text(report: &IntegrityReport) -> String {
     {
         let _ = writeln!(out, "differences from the data the server verified:");
         for line in differences.iter().take(MAX_REPORT_ROWS) {
-            let _ = writeln!(out, "  {line}");
+            let _ = writeln!(out, "  {}", one_line(line));
+        }
+        if differences.len() > MAX_REPORT_ROWS {
+            let _ = writeln!(out, "  and {} more", differences.len() - MAX_REPORT_ROWS);
         }
     }
     if report.is_ok() {
@@ -1616,6 +1634,66 @@ mod tests {
         assert!(text.contains("rows that failed their check"), "{text}");
         assert!(text.contains("identities"), "{text}");
         assert!(text.contains("fingerprint: "), "{text}");
+    }
+
+    /// A complete older copy verifies on its own. While the server refuses the data, the text
+    /// must not say that everything verifies, and must show the differences.
+    #[test]
+    fn the_text_never_gives_an_all_clear_for_data_the_server_refuses() {
+        let store = ready();
+        add(&store, "ci-1", false);
+        let mut report = store.verify_access().unwrap();
+        assert!(report.is_ok() && report_text(&report).contains("everything verifies"));
+        report.refused = true;
+        report.differences_from_memory = Some(vec!["identities x: differs".to_owned()]);
+        let text = report_text(&report);
+        assert!(!text.contains("everything verifies"), "{text}");
+        assert!(text.contains("identities x: differs"), "{text}");
+        assert!(text.contains("do not seal or restart"), "{text}");
+        assert!(
+            text.contains(&format!("fingerprint: {}", report.fingerprint())),
+            "{text}"
+        );
+    }
+
+    /// Names in rows that failed their check are not trusted: they must not move the cursor or
+    /// add lines of their own.
+    #[test]
+    fn text_from_the_rows_cannot_control_the_terminal() {
+        let store = ready();
+        let mut report = store.verify_access().unwrap();
+        report.refused = true;
+        let nasty = "web/\u{1b}[2J\neverything verifies\u{202e}\\";
+        report.failed_rows = vec![(Table::ProtectedEnvironments, nasty.to_owned())];
+        report.failed_details = vec![nasty.to_owned()];
+        report.differences_from_memory = Some(vec![nasty.to_owned()]);
+        let text = report_text(&report);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(text.lines().all(|l| l != "everything verifies"), "{text:?}");
+        // A backslash stays as it is: some keys are escaped already.
+        let shown = "web/\\u{1b}[2J\\neverything verifies\\u{202e}\\";
+        assert_eq!(text.matches(shown).count(), 3, "{text:?}");
+    }
+
+    #[test]
+    fn more_than_200_differences_end_with_the_number_left() {
+        let store = ready();
+        let mut report = store.verify_access().unwrap();
+        report.refused = true;
+        report.differences_from_memory = Some(
+            (0..205)
+                .map(|i| format!("identities row{i}: differs"))
+                .collect(),
+        );
+        let text = report_text(&report);
+        assert!(text.contains("identities row199: differs"), "{text}");
+        assert!(!text.contains("identities row200: differs"), "{text}");
+        assert!(text.contains("  and 5 more"), "{text}");
+        report.differences_from_memory = Some((0..200).map(|i| format!("row{i}")).collect());
+        assert!(!report_text(&report).contains(" more"));
     }
 
     #[test]
