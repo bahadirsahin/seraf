@@ -386,7 +386,7 @@ seraf is pre-1.0.
 | M5 · v0.3.0 | Variable expiry and reminders, the signed webhook, planned CA rotation | done |
 | v0.4.0 | Multiline and file variables | planned |
 | v0.5.0 | Fuzzing, per-identity request limits, transparency-log monitoring, reproducible builds, a documentation site | planned |
-| M6 · **v1.0.0** | Stable API and storage format, generic OIDC job tokens for Bitbucket Pipelines and GitHub Actions, outside security review | planned |
+| M6 · **v1.0.0** | Stable API and storage format, OIDC job tokens for GitHub Actions (other CI systems follow), outside security review | planned |
 
 
 -----
