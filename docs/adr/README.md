@@ -30,3 +30,4 @@ Each file records one decision: the context, what was decided and what follows f
 | [0024](0024-variable-expiry-disable-and-notifications.md) | Variable expiry, enable/disable and expiry notifications | Accepted (amends 0015, 0016, 0019, 0020, 0022 and 0025) |
 | [0025](0025-merge-editor-and-viewer-into-one-user-role.md) | Merge the editor and viewer roles into one user role | Accepted (supersedes the role table of 0020) |
 | [0026](0026-multiline-and-file-variables.md) | Multiline and file variables | Accepted (amends 0010, 0015, 0019 and 0020) |
+| [0028](0028-a-note-on-each-variable.md) | A note on each variable | Accepted (amends 0015 and 0022) |

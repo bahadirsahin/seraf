@@ -149,7 +149,7 @@ impl std::error::Error for FileNameError {}
 /// Invisible, blank and text-direction characters that could make a name look like another
 /// (the list of ADR 0026). Stored names are checked again when read, so this list may shrink
 /// after a release but never grow. U+FE0F stays allowed, because common emoji contain it.
-const fn is_hidden_char(c: char) -> bool {
+pub(crate) const fn is_hidden_char(c: char) -> bool {
     matches!(
         c,
         '\u{AD}'

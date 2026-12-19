@@ -14,12 +14,14 @@ use seraf_auth::service::{AuthConfig, Authenticator, LoginForm, RequestContext};
 use seraf_auth::session::MemorySessionStore;
 use seraf_auth::{Role, Username};
 use seraf_core::{EnvironmentName, RepositorySlug, ValueFormat, VariableName};
-use seraf_store::{AuthStore, KdfParams, RecoveryKey, SealState, SecuredChoice, Store, Target};
+use seraf_store::{
+    AuthStore, KdfParams, RecoveryKey, SealState, SecuredChoice, Store, Target, TargetName,
+};
 use serafd::ca::{self, CaState};
 use serafd::control::records::{RekeyOutcomeRecord, RekeyPlanRecord};
 use serafd::control::{
-    ControlServer, Request, Response, Selector, Status, TempPasswordReply, UserAdmin, WireRecovery,
-    WireState, call,
+    ControlServer, NoteAction, NoteBody, Request, Response, Selector, Status, TempPasswordReply,
+    UserAdmin, WireRecovery, WireState, call,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -372,4 +374,116 @@ fn corrupt_a_value(db: &Path) {
         rusqlite::params![blob, id, version],
     )
     .unwrap();
+}
+
+fn note_request(target: Selector, name: &str, action: NoteAction) -> Request {
+    Request::VarNote {
+        target,
+        name: VariableName::new(name).unwrap(),
+        action,
+    }
+}
+
+#[test]
+fn notes_are_counted_reencrypted_and_a_damaged_one_blocks_with_its_command() {
+    let key = RecoveryKey::generate().unwrap();
+    let web = Selector::Repository(RepositorySlug::new("web").unwrap());
+    let rig = Rig::with_db(|db| {
+        let store = Store::open(db).unwrap();
+        store
+            .initialize(
+                &seraf_store::Passphrase::from_bytes(PW).unwrap(),
+                &key,
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        let repo = Target::Repository(
+            store
+                .ensure_repository(&RepositorySlug::new("web").unwrap())
+                .unwrap(),
+        );
+        for (target, name) in [(&Target::Global, "G"), (&repo, "R"), (&Target::Global, "S")] {
+            let name = VariableName::new(name).unwrap();
+            store
+                .set_variable(
+                    target,
+                    &name,
+                    &seraf_core::SecretValue::new("v".to_owned()).unwrap(),
+                    false,
+                )
+                .unwrap();
+        }
+        let note = seraf_core::Note::new("where it comes from")
+            .unwrap()
+            .unwrap();
+        for (target, name) in [
+            (TargetName::Global, "G"),
+            (
+                TargetName::Repository(RepositorySlug::new("web").unwrap()),
+                "R",
+            ),
+            (TargetName::Global, "S"),
+        ] {
+            store
+                .set_variable_note_as(
+                    &seraf_auth::audit::Actor::Container,
+                    &target,
+                    &VariableName::new(name).unwrap(),
+                    &note,
+                    None,
+                )
+                .unwrap();
+        }
+        drop(store);
+        // The note of R no longer authenticates, as after a write to the volume.
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE variable_notes SET note_blob = x'00010203' WHERE variable_id = \
+                 (SELECT id FROM variables WHERE name = 'R')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    });
+    assert_eq!(rig.send(&Request::Unseal(secret(PW))).status, Status::Ok);
+
+    // The plan counts the notes it can re-seal and names the command that removes the other.
+    let plan = RekeyPlanRecord::decode(&rig.send(&Request::RekeyPlan).body).unwrap();
+    assert_eq!((plan.values, plan.notes), (3, 2));
+    assert_eq!(
+        plan.blockers,
+        [
+            "the note of R (repository web) does not decrypt, so nothing was changed: remove it with `serafd var note clear --repo web R`, then run `serafd rekey` again"
+        ]
+    );
+    // The rekey is refused with the same words, and nothing changes.
+    let new_key = RecoveryKey::generate().unwrap();
+    let r = rig.rekey(PW, NEW_PW, &new_key);
+    assert_eq!(
+        (r.status, r.message.as_str()),
+        (Status::Error, plan.blockers[0].as_str())
+    );
+    assert_eq!(rig.send(&Request::Status).recovery, recovery_of(&key));
+    assert_eq!(rig.read(&Target::Global, "G"), "v");
+
+    // After the clear the rekey goes through and counts the notes it re-sealed.
+    let r = rig.send(&note_request(web.clone(), "R", NoteAction::Clear));
+    assert_eq!(
+        (r.status, r.message.as_str()),
+        (Status::Ok, "note of R in repository web removed")
+    );
+    let r = rig.rekey(PW, NEW_PW, &new_key);
+    assert_eq!(r.status, Status::Ok, "{}", r.message);
+    let done = RekeyOutcomeRecord::decode(&r.body).unwrap();
+    assert_eq!((done.values, done.notes), (3, 2));
+    // The notes that were re-sealed still read, and the cleared one stays cleared.
+    let shown = |target, name| {
+        let r = rig.send(&note_request(target, name, NoteAction::Show));
+        NoteBody::decode(&r.body).unwrap()
+    };
+    let text = NoteBody::Text("where it comes from".into());
+    assert_eq!(shown(Selector::Global, "G"), text);
+    assert_eq!(shown(Selector::Global, "S"), text);
+    assert_eq!(shown(web, "R"), NoteBody::None);
 }

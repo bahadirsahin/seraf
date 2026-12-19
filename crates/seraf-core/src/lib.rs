@@ -8,7 +8,10 @@ use std::str::FromStr;
 
 use zeroize::Zeroizing;
 
+mod note;
 mod value_format;
+
+pub use note::{MAX_NOTE_CHARS, Note, NoteError, StoredNote, escape_for_terminal};
 
 pub use value_format::{
     Checked, FileName, FileNameError, FormatChangeError, MAX_FILE_BYTES, MAX_FILE_NAME_LEN,

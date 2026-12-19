@@ -2689,3 +2689,6 @@ mod formats;
 
 // v0.5.0: the limit on requests in progress per identity, and the retry hint.
 mod limits;
+
+// The note of a variable never reaches a runner (ADR 0028).
+mod notes;

@@ -18,7 +18,8 @@ use seraf_auth::{
     AuthError, Authed, Issued, LoginForm, RecoveryLoginForm, Role, SessionEnd, Stage,
 };
 use seraf_core::{
-    EnvironmentName, IdentityName, RepositorySlug, ValueFormat, VariableName, Warning, Warnings,
+    EnvironmentName, IdentityName, Note, NoteError, RepositorySlug, ValueFormat, VariableName,
+    Warning, Warnings,
 };
 use serde::{Deserialize, Deserializer};
 use std::fmt::Write as _;
@@ -36,14 +37,14 @@ use crate::state::AppState;
 use crate::time::{expires_in, fmt_minute, fmt_ts, parse_date, parse_time};
 use crate::valuefield::{self, FormatState, ValueInput, ValuePlan};
 use crate::vars::{
-    ExpiryChoice, LifecycleEdit, LifecycleView, NoticeDelivery, NoticeOutcome, NoticeView,
-    REMINDER_DAYS, SaveWhen, SecuredChoice, SeenLifetime, SeenVariable, StoreStatus, TargetRef,
-    ValueEdit, VarStoreError, VariableRow, WithheldNow,
+    ExpiryChoice, LifecycleEdit, LifecycleView, NoteEdit, NoteState, NoticeDelivery, NoticeOutcome,
+    NoticeView, REMINDER_DAYS, SaveWhen, SecuredChoice, SeenLifetime, SeenVariable, StoreStatus,
+    TargetRef, ValueEdit, VarStoreError, VariableNote, VariableRow, WithheldNow,
 };
 use crate::views::{
     Account, AccountCodes, Audit, AuditRow, Badge, Base, Chrome, Confirmation, DeleteConfirm,
     DeliveryView, DisableConfirm, ErrorPage, Errors, ExpiryNotice, FailedBanner, FieldError, Flash,
-    HistoryRow, LastDelivery, Link, Login, LoginRecovery, NameOpt, Notice, Opened, Opt,
+    HistoryRow, LastDelivery, Link, Login, LoginRecovery, NameOpt, NoteField, Notice, Opened, Opt,
     ReminderLine, ReminderOpt, RunnerRevokeConfirm, RunnerTokenForm, RunnerTokenShown, RunnerView,
     Runners, ScopeOpt, Sealed, SeenFields, SettingsPage, SetupCodes, SetupPassword, SetupTotp,
     Stamp, StateLink, Tab, UserBar, VarRow, VariableDetail, VariableEdit, Variables, WasFields,
@@ -1204,6 +1205,9 @@ struct VarsQuery {
     name: Option<String>,
     /// The codes of the warnings about what was saved, separated by commas (`done=saved`).
     warn: Option<String>,
+    /// `note` for a save that changed the note and wrote no new version of the value: the
+    /// confirmation then says nothing about what runners get.
+    kind: Option<String>,
 }
 
 /// The confirmation panel after a change. The name is checked, never shown raw. `withheld`
@@ -1224,7 +1228,14 @@ fn var_confirmation(
         "saved" => (
             "saved",
             withheld.map_or_else(
-                || "Runners get it on their next request.".to_owned(),
+                || {
+                    // Only the note changed: runners get nothing new.
+                    if q.kind.as_deref() == Some("note") {
+                        String::new()
+                    } else {
+                        "Runners get it on their next request.".to_owned()
+                    }
+                },
                 |w| withheld_note(n, w),
             ),
             Some("Add another variable"),
@@ -1779,6 +1790,74 @@ fn reminder_opts(checked: &[u32]) -> Vec<ReminderOpt> {
     .collect()
 }
 
+/// The note of an existing variable as it is stored now. A variable that is gone has none.
+async fn note_now(
+    st: &AppState,
+    cx: &ErrCtx,
+    t: &TargetRef,
+    name: &str,
+) -> Result<Option<VariableNote>, Response> {
+    let Ok(name) = VariableName::new(name) else {
+        return Ok(None);
+    };
+    let (vars, t) = (st.vars.clone(), t.clone());
+    blocking(move || vars.note(&t, &name))
+        .await?
+        .map_err(|e| store_error(e, cx))
+}
+
+/// The note as it is stored: a leading byte order mark removed, CRLF and CR as LF, and spaces,
+/// tabs and line breaks (only these) cut off at both ends. The rules of `Note::new`, but
+/// without refusing anything, to count and to compare what was typed.
+pub(crate) fn note_normalized(raw: &str) -> String {
+    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim_matches(|c| matches!(c, ' ' | '\t' | '\n'))
+        .to_owned()
+}
+
+/// What a refused note says: the facts, never the text.
+fn note_message(e: NoteError) -> String {
+    match e {
+        NoteError::TooLong { chars } => {
+            format!("The note must be 500 characters or shorter. It has {chars}.")
+        }
+        NoteError::Hidden { ch, line } => format!(
+            "The note contains a hidden character ({}, line {line}). Type that line again and save.",
+            NoteError::code_point(ch)
+        ),
+    }
+}
+
+/// The note part of the edit form. `typed` is what a refused form held, and `was` the revision
+/// it was opened at: if the note was changed since, the field shows the stored note and the
+/// typed one below it; else a typed note stays in the field.
+fn note_field(typed: Option<&str>, was: Option<u32>, stored: Option<&VariableNote>) -> NoteField {
+    let text = stored.and_then(|n| match &n.state {
+        NoteState::Text(t) => Some(t.as_str()),
+        _ => None,
+    });
+    let damaged = stored.is_some_and(|n| n.state == NoteState::Damaged);
+    let now = stored.map(|n| n.revision);
+    let (shown, below) = match typed {
+        None => (text.unwrap_or("").to_owned(), None),
+        Some(t) if stored.is_some() && was != now => {
+            let typed = note_normalized(t);
+            let different = !typed.is_empty() && Some(typed.as_str()) != text;
+            (text.unwrap_or("").to_owned(), different.then_some(typed))
+        }
+        Some(t) => (t.to_owned(), None),
+    };
+    NoteField {
+        count: note_normalized(&shown).chars().count(),
+        text: shown,
+        damaged,
+        typed: below,
+        was: now,
+    }
+}
+
 /// What the edit form is shown for.
 struct EditShown<'a> {
     errors: Errors,
@@ -1794,6 +1873,11 @@ struct EditShown<'a> {
     name: Option<&'a str>,
     /// An Add that was refused: shown as that, also if there is a variable of this name.
     adding: bool,
+    /// The note as it was typed, for a form shown again after a refusal; `None` for a form
+    /// that is opened.
+    note: Option<&'a str>,
+    /// The revision of the note the refused form was opened at.
+    note_was: Option<u32>,
 }
 
 /// What the form was loaded with, as its hidden fields.
@@ -1829,6 +1913,8 @@ async fn edit_view(
         opened,
         name,
         adding,
+        note: typed_note,
+        note_was,
     } = shown;
     let target = parse_target(scope, repo, env).ok();
     let mut secured = secured_default.unwrap_or(false);
@@ -1852,6 +1938,11 @@ async fn edit_view(
         }
     }
     let existing = row.is_some();
+    let stored_note = match (&target, name, existing) {
+        (Some(t), Some(n), true) => note_now(st, cx, t, n).await?,
+        _ => None,
+    };
+    let note = note_field(typed_note, note_was, stored_note.as_ref());
     secured |= secured_default.is_none() && !existing;
     let vf = valuefield::build(
         name.unwrap_or(""),
@@ -1910,6 +2001,7 @@ async fn edit_view(
             .as_ref()
             .filter(|r| r.no_intact_version)
             .map(|_| valuefield::NO_INTACT_VERSION),
+        note,
         vf,
         secured,
         enabled: life.enabled,
@@ -1958,6 +2050,8 @@ async fn variable_edit_get(
             opened: None,
             name: q.name.as_deref(),
             adding: false,
+            note: None,
+            note_was: None,
         },
     )
     .await?;
@@ -1982,6 +2076,10 @@ struct SetBody {
     version_was: Option<String>,
     created_was: Option<String>,
     variable_was: Option<String>,
+    /// The note as typed (a browser sends CRLF); absent when the request has no note section.
+    note: Option<String>,
+    /// The revision of the note the form was opened at.
+    note_was: Option<String>,
     /// A chosen file as standard base64, written by the form's script.
     #[serde(default, deserialize_with = "zs")]
     file_b64: Zeroizing<String>,
@@ -2026,6 +2124,7 @@ impl SetBody {
             &self.variable_was,
             &self.version_was,
             &self.created_was,
+            &self.note_was,
             &self.format_was,
             &self.enabled_was,
             &self.expiry_was,
@@ -2053,6 +2152,28 @@ impl SetBody {
             version: self.version_was.as_deref()?.parse().ok()?,
             created: self.created_was.as_deref()?.parse().ok()?,
             variable: self.variable_was.clone()?,
+        })
+    }
+
+    /// The revision of the note the form was opened at, if it says so, well formed.
+    fn note_opened(&self) -> Option<u32> {
+        self.note_was.as_deref()?.parse().ok()
+    }
+
+    /// The change of the note that this form asks for, given the note stored now. A form
+    /// without a note section leaves it alone; the same text again too.
+    fn note_edit(&self, stored: Option<&VariableNote>) -> Result<NoteEdit, NoteError> {
+        let Some(raw) = self.note.as_deref() else {
+            return Ok(NoteEdit::Keep);
+        };
+        let has = stored.is_some_and(|n| n.state != NoteState::None);
+        Ok(match Note::new(raw)? {
+            Some(n) => match stored.map(|s| &s.state) {
+                Some(NoteState::Text(t)) if t.as_str() == n.as_str() => NoteEdit::Keep,
+                _ => NoteEdit::Set(n),
+            },
+            None if has => NoteEdit::Clear,
+            None => NoteEdit::Keep,
         })
     }
 
@@ -2184,6 +2305,7 @@ fn lifecycle_edit(
         },
         expiry,
         reminders,
+        note: NoteEdit::Keep,
     })
 }
 
@@ -2223,6 +2345,8 @@ async fn set_again(
             name: Some(&f.key),
             // After "was deleted" the form adds: one created since is then not replaced.
             adding: !f.is_edit() || deleted,
+            note: f.note.as_deref(),
+            note_was: f.note_opened(),
         },
     )
     .await?;
@@ -2274,14 +2398,15 @@ struct SavePlan {
 
 /// What a save does with the value. A form opened at an older version than the stored one
 /// keeps the newer value, and is refused if its admin changed the value or the format. One
-/// opened at another lifetime, or that does not say at what it was opened, is always refused.
+/// opened at another lifetime or another note, or that does not say at what it was opened, is
+/// always refused. `note_changed` says that the note is not the one the form was opened at.
 async fn plan_save(
     st: &AppState,
     cx: &ErrCtx,
     f: &SetBody,
-    target: &TargetRef,
-    name: &VariableName,
+    (target, name): (&TargetRef, &VariableName),
     stored: Option<&VariableRow>,
+    note_changed: bool,
 ) -> Result<Result<SavePlan, SaveRefusal>, Response> {
     let input = ValueInput {
         format: f.format.as_deref(),
@@ -2305,6 +2430,14 @@ async fn plan_save(
         (Some(r), None) => return Ok(Err(outdated(outdated_text(r)))),
         (Some(r), _) if f.lifetime_outdated(&r.lifecycle) => {
             return Ok(Err(outdated(valuefield::LIFETIME_OUTDATED)));
+        }
+        // The field of the note says what happened to it, and what to do.
+        (Some(_), _) if note_changed => {
+            return Ok(Err(SaveRefusal {
+                field: "nt",
+                message: NOTE_OUTDATED.to_owned(),
+                outdated: true,
+            }));
         }
         (Some(r), Some(o)) if (o.version, o.created) != (r.version, r.created_at) => (r, o),
         _ => {
@@ -2348,6 +2481,9 @@ async fn plan_save(
     )
 }
 
+/// The refusal of a save of a form opened at another note than the stored one.
+const NOTE_OUTDATED: &str = "The note of this variable was changed after you opened this form, and nothing was saved. The field now shows the current note. Make your change again, and enter any new value again.";
+
 /// An Add for a name there is already, disabled and expired variables included. The form adds a
 /// link to that variable.
 const KEY_TAKEN: &str =
@@ -2388,11 +2524,12 @@ async fn stored_now(
     Ok(rows.into_iter().find(|r| r.name.as_str() == name))
 }
 
-fn seen(r: &VariableRow) -> SeenVariable {
+fn seen(r: &VariableRow, note_revision: u32) -> SeenVariable {
     SeenVariable {
         version: r.version,
         created_at: r.created_at,
         lifetime: SeenLifetime::of(&r.lifecycle),
+        note_revision,
     }
 }
 
@@ -2410,8 +2547,9 @@ enum SaveKind {
     Add,
     /// A new version, and the lifetime, of the variable the handler saw.
     Edit(SeenVariable),
-    /// Only the lifetime, without a new version: the value and the flag are as they were.
-    Lifetime(SeenVariable),
+    /// The lifetime and the note, without a new version: the value and the flag are as they
+    /// were.
+    Details(SeenVariable),
 }
 
 fn save(
@@ -2429,8 +2567,10 @@ fn save(
     let when = match kind {
         SaveKind::Add => SaveWhen::New,
         SaveKind::Edit(seen) => SaveWhen::Same(seen),
-        SaveKind::Lifetime(_) if edit.is_empty() => return Ok(Warnings::NONE),
-        SaveKind::Lifetime(seen) => {
+        SaveKind::Details(_) if edit.is_empty() && edit.note == NoteEdit::Keep => {
+            return Ok(Warnings::NONE);
+        }
+        SaveKind::Details(seen) => {
             vars.set_lifecycle_seen(who, t, n, edit, Some(seen))?;
             return Ok(Warnings::NONE);
         }
@@ -2498,6 +2638,15 @@ async fn variable_set(
     if adding && stored.is_some() {
         return show_again("k", KEY_TAKEN, f.value_again(), false).await;
     }
+    let stored_note = match &stored {
+        Some(_) => note_now(&st, &cx, &target, name.as_str()).await?,
+        None => None,
+    };
+    let note_rev = stored_note.as_ref().map_or(0, |n| n.revision);
+    // A form that does not say which note it was opened at counts as outdated too.
+    let note_changed = f.is_edit()
+        && stored.is_some()
+        && f.note_opened() != stored_note.as_ref().map(|n| n.revision);
     // Also with a new value: the damaged version stays, and securing writes every version again.
     let blocked = secured && stored.as_ref().is_some_and(|r| r.damaged && !r.secured);
     // Nothing but the lifetime can change, and the form has no control for anything else.
@@ -2506,7 +2655,16 @@ async fn variable_set(
         value: plan,
         at_value,
         outdated,
-    } = match plan_save(&st, &cx, &f, &target, &name, stored.as_ref()).await? {
+    } = match plan_save(
+        &st,
+        &cx,
+        &f,
+        (&target, &name),
+        stored.as_ref(),
+        note_changed,
+    )
+    .await?
+    {
         Err(r) if dead && !r.outdated => {
             return show_again("v", valuefield::NO_INTACT_VERSION, None, false).await;
         }
@@ -2523,6 +2681,12 @@ async fn variable_set(
     if blocked {
         return again("s", valuefield::DAMAGED_SECURED).await;
     }
+    // The note comes before the lifetime on the page, so its refusal does too. The typed note
+    // stays in the field.
+    let note = match f.note_edit(stored_note.as_ref()) {
+        Ok(n) => n,
+        Err(e) => return again("nt", &note_message(e)).await,
+    };
     let edit = if f.lifecycle == "1" {
         match lifecycle_edit(&f, stored.as_ref().map(|r| &r.lifecycle)) {
             Ok(e) => e,
@@ -2531,18 +2695,25 @@ async fn variable_set(
     } else {
         LifecycleEdit::default()
     };
+    let edit = LifecycleEdit { note, ..edit };
     let choice = if secured {
         SecuredChoice::Secured
     } else {
         SecuredChoice::Plain
     };
-    let kind = match stored.as_ref().map(|r| (r.secured == secured, seen(r))) {
+    let kind = match stored
+        .as_ref()
+        .map(|r| (r.secured == secured, seen(r, note_rev)))
+    {
         None => SaveKind::Add,
         Some((true, at)) if matches!(plan, ValuePlan::Keep { switch: None }) => {
-            SaveKind::Lifetime(at)
+            SaveKind::Details(at)
         }
         Some((_, at)) => SaveKind::Edit(at),
     };
+    // A change of the note alone must not say that runners get something new.
+    let note_only =
+        matches!(kind, SaveKind::Details(_)) && edit.is_empty() && edit.note != NoteEdit::Keep;
     let actor = ui_actor(&a, &info);
     let vars = st.vars.clone();
     let t2 = target.clone();
@@ -2561,17 +2732,27 @@ async fn variable_set(
     })
     .await?;
     match r {
-        Ok(warnings) => Ok(redirect(true, &saved_url(&target, &saved, warnings))),
+        Ok(warnings) => Ok(redirect(
+            true,
+            &saved_url(&target, &saved, warnings, note_only),
+        )),
         // As for a form that was outdated when it came: the form shows what is stored now.
         Err(VarStoreError::Changed | VarStoreError::NotFound) if stored.is_some() => {
             let now = stored_now(&st, &cx, &target, &saved).await?;
             let was = stored.as_ref().and_then(|r| SeenLifetime::of(&r.lifecycle));
-            let message = match &now {
-                None => valuefield::DELETED,
-                Some(r) if was != SeenLifetime::of(&r.lifecycle) => valuefield::LIFETIME_OUTDATED,
-                Some(r) => outdated_text(r),
+            let now_note = match &now {
+                Some(_) => note_now(&st, &cx, &target, &saved).await?,
+                None => None,
             };
-            show_again("v", message, None, true).await
+            let (field, message) = match &now {
+                None => ("v", valuefield::DELETED),
+                Some(r) if was != SeenLifetime::of(&r.lifecycle) => {
+                    ("v", valuefield::LIFETIME_OUTDATED)
+                }
+                Some(_) if now_note.map(|n| n.revision) != Some(note_rev) => ("nt", NOTE_OUTDATED),
+                Some(r) => ("v", outdated_text(r)),
+            };
+            show_again(field, message, None, true).await
         }
         Err(e) => match store_refusal(&e, &saved) {
             Some((field, m)) => again(field, &m).await,
@@ -2728,10 +2909,28 @@ pub(crate) fn history_text(action: &str, detail: &str, at: i64) -> (String, Stri
         "variable.expired" => expired_text(&plain),
         "webhook.delivery" => ("Webhook".to_owned(), webhook_phrase(&plain)),
         "variable.set" => ("Value changed".to_owned(), plain),
+        "variable.note" => note_event(&plain),
         "variable.delete" => ("Deleted".to_owned(), String::new()),
         "variable.withheld" => withheld_text(&plain),
         other => (other.to_owned(), plain),
     }
+}
+
+/// `variable.note`: `<target> <name>; note=added|changed|removed[; was=damaged]`. Never the text.
+fn note_event(detail: &str) -> (String, String) {
+    let kv = kv_of(detail);
+    let event = match kv.get("note").copied() {
+        Some("added") => "Note added",
+        Some("changed") => "Note changed",
+        Some("removed") => "Note removed",
+        _ => return ("variable.note".to_owned(), detail.to_owned()),
+    };
+    let was = if kv.get("was").copied() == Some("damaged") {
+        "The old note was damaged"
+    } else {
+        ""
+    };
+    (event.to_owned(), was.to_owned())
 }
 
 /// The `key=value` words of an audit detail (the first word, such as `enabled`, has none).
@@ -3000,6 +3199,35 @@ fn damaged_notice(r: &VariableRow, withheld: bool, can_write: bool) -> String {
     s
 }
 
+/// The note for the page of a variable, which every signed-in user may read: its text, or the
+/// notice for a damaged one.
+async fn note_parts(
+    st: &AppState,
+    cx: &ErrCtx,
+    target: &TargetRef,
+    name: &VariableName,
+    can_write: bool,
+) -> Result<(Option<String>, Option<String>), Response> {
+    let note = note_now(st, cx, target, name.as_str()).await?;
+    Ok(match note.map(|n| n.state) {
+        Some(NoteState::Text(t)) => (Some(t.as_str().to_owned()), None),
+        Some(NoteState::Damaged) => (None, Some(damaged_note_notice(can_write))),
+        _ => (None, None),
+    })
+}
+
+/// What the page of a variable with a damaged note says.
+fn damaged_note_notice(can_write: bool) -> String {
+    format!(
+        "The note is damaged or was changed outside serafd, so it is not shown. Runners are not affected. {}",
+        if can_write {
+            "Select Edit to replace or remove it."
+        } else {
+            "Ask an admin to replace it."
+        }
+    )
+}
+
 /// What runners get for the variable, for its page.
 fn runners_see(r: &VariableRow, withheld: bool) -> &'static str {
     if !r.lifecycle.known {
@@ -3026,8 +3254,11 @@ fn shown_value(row: &VariableRow) -> Option<String> {
 }
 
 /// The URL a saved variable redirects to, with the warning codes when there are any.
-fn saved_url(target: &TargetRef, saved: &str, warnings: Warnings) -> String {
+fn saved_url(target: &TargetRef, saved: &str, warnings: Warnings, note_only: bool) -> String {
     let mut to = format!("/variables?{}&done=saved&name={saved}", target_qs(target));
+    if note_only {
+        to.push_str("&kind=note");
+    }
     if !warnings.is_empty() {
         to.push_str("&warn=");
         to.push_str(&warnings.codes());
@@ -3035,6 +3266,7 @@ fn saved_url(target: &TargetRef, saved: &str, warnings: Warnings) -> String {
     to
 }
 
+#[allow(clippy::too_many_lines)] // fills the page once
 async fn variable_view_get(
     State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
@@ -3097,6 +3329,7 @@ async fn variable_view_get(
     let state = vstate(l, now);
     let withheld = matches!(state, VState::Disabled | VState::Expired);
     let can_write = allows(a.user.role, Permission::VariablesWrite);
+    let (note_text, note_damaged) = note_parts(&st, &cx, &target, &name, can_write).await?;
     let (repo, env) = target_parts(&target);
     let qs = target_qs(&target);
     let view = VariableDetail {
@@ -3132,6 +3365,8 @@ async fn variable_view_get(
         expires: l.expires_at.map(fmt_minute),
         reminders: reminder_lines(l, &notices, now),
         runners_see: runners_see(&row, withheld),
+        note: note_text,
+        note_damaged,
         history,
     };
     Ok(page(
@@ -3308,6 +3543,7 @@ fn delete_view(
             Some(SeenFields {
                 version: s.version,
                 created: s.created_at,
+                note: s.note_revision,
                 was: was_fields(&Was {
                     enabled: l.enabled,
                     expiry: l.expires_at,
@@ -3374,6 +3610,7 @@ struct DeleteBody {
     /// What the page was opened at; absent if there was no such variable.
     version_was: Option<u32>,
     created_was: Option<i64>,
+    note_was: Option<u32>,
     enabled_was: Option<String>,
     expiry_was: Option<String>,
     reminders_was: Option<String>,
@@ -3395,6 +3632,7 @@ impl DeleteBody {
                 expires_at: was.expiry,
                 reminders: was.reminders,
             }),
+            note_revision: self.note_was?,
         })
     }
 }

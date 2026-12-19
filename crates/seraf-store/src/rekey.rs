@@ -30,6 +30,14 @@ pub enum RekeyBlocker {
         /// in which case the row cannot be addressed and only a backup helps.
         remove: Option<String>,
     },
+    /// The note of a variable does not decrypt.
+    Note {
+        /// The variable in words: `NAME (environment E of repository R)`.
+        description: String,
+        /// The command that removes the note; `None` when the stored names are not valid, in
+        /// which case the row cannot be addressed and only a backup helps.
+        clear: Option<String>,
+    },
     /// An operator account's credentials do not decrypt.
     Credential {
         /// The account, escaped if the stored name is not a valid username.
@@ -82,6 +90,20 @@ impl fmt::Display for RekeyBlocker {
                 f,
                 "the value of {description} does not decrypt and its stored names are not valid, so nothing was changed: restore the database from a backup, then run `serafd rekey` again"
             ),
+            Self::Note {
+                description,
+                clear: Some(clear),
+            } => write!(
+                f,
+                "the note of {description} does not decrypt, so nothing was changed: remove it with `{clear}`, then run `serafd rekey` again"
+            ),
+            Self::Note {
+                description,
+                clear: None,
+            } => write!(
+                f,
+                "the note of {description} does not decrypt and its stored names are not valid, so nothing was changed: restore the database from a backup, then run `serafd rekey` again"
+            ),
             Self::Credential {
                 username,
                 resettable: true,
@@ -130,6 +152,8 @@ pub struct RekeyPlan {
     pub master_key_id: u32,
     /// Stored value versions that will be re-encrypted.
     pub values: u32,
+    /// Notes of variables that will be re-encrypted.
+    pub notes: u32,
     /// Encrypted credential blobs of UI users (passwords and TOTP keys).
     pub credentials: u32,
     /// CA keys that will be re-sealed.
@@ -173,6 +197,8 @@ pub struct RekeyOutcome {
     pub passphrase_kept: bool,
     /// Value versions re-encrypted.
     pub values: u32,
+    /// Notes re-encrypted.
+    pub notes: u32,
     /// Credential blobs re-encrypted.
     pub credentials: u32,
     /// CA keys re-sealed.
@@ -194,6 +220,8 @@ pub(crate) enum Stage {
     Access,
     /// After this many value versions were re-encrypted (0 is before the first).
     Values(u32),
+    /// After the notes of variables were re-encrypted.
+    Notes,
     /// After the operator credentials were rewritten.
     Credentials,
     /// After the keystore and recovery rows were rewritten.
@@ -210,6 +238,8 @@ pub enum RekeyFault {
     AfterAccess,
     /// After this many value versions were re-encrypted.
     AfterValues(u32),
+    /// After the notes of variables were re-encrypted.
+    AfterNotes,
     /// After the operator credentials were rewritten.
     AfterCredentials,
     /// After the keystore and recovery rows were rewritten.
@@ -223,6 +253,7 @@ impl RekeyFault {
     pub(crate) fn hits(self, stage: Stage) -> bool {
         match (self, stage) {
             (Self::AfterAccess, Stage::Access)
+            | (Self::AfterNotes, Stage::Notes)
             | (Self::AfterCredentials, Stage::Credentials)
             | (Self::AfterKeystore, Stage::Keystore)
             | (Self::BeforeCommit, Stage::Commit) => true,
@@ -280,7 +311,7 @@ fn value_keys(conn: &Connection) -> Result<Vec<(i64, u32)>, StoreError> {
     Ok(out)
 }
 
-fn scope_of(tag: i64) -> Option<Scope> {
+pub(crate) fn scope_of(tag: i64) -> Option<Scope> {
     match tag {
         1 => Some(Scope::Global),
         2 => Some(Scope::Repository),
@@ -527,6 +558,14 @@ mod tests {
                 description: "\"X\\n\" (scope 9, version 1)".to_owned(),
                 remove: None,
             },
+            RekeyBlocker::Note {
+                description: "X (repository web-app)".to_owned(),
+                clear: Some("serafd var note clear --repo web-app X".to_owned()),
+            },
+            RekeyBlocker::Note {
+                description: "\"X\\n\" (scope 9)".to_owned(),
+                clear: None,
+            },
             RekeyBlocker::RecoveryKeyReused,
             RekeyBlocker::Credential {
                 username: "alice".to_owned(),
@@ -550,6 +589,7 @@ mod tests {
             match b {
                 RekeyBlocker::AccessNotVerified
                 | RekeyBlocker::Value { .. }
+                | RekeyBlocker::Note { .. }
                 | RekeyBlocker::Credential { .. }
                 | RekeyBlocker::CaKey { .. }
                 | RekeyBlocker::CaSet

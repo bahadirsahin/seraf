@@ -18,6 +18,7 @@ pub mod fuzzing;
 mod kdf;
 mod keystore;
 mod lifecycle;
+mod notes;
 mod notices;
 mod passphrase;
 #[cfg(any(test, feature = "test-util"))]
@@ -50,6 +51,7 @@ pub use lifecycle::{
     EXPIRY_PRESET_DAYS, ExpirySpec, Lifecycle, LifecycleChange, LifecycleEntry, LifecycleError,
     LifecycleOutcome, MAX_EXPIRY_SECS, REMINDER_DAYS, Reminders, Withheld,
 };
+pub use notes::{NoteChange, NoteDone, NoteOutcome, NoteState, VariableNote};
 pub use notices::{Delivery, EXPIRY_NOTICE_DAYS, Notice, NoticePlan, NoticeState, SkipReason};
 pub use passphrase::{Passphrase, PassphraseError};
 pub use recovery::{RecoveryKey, RecoveryKeyError, RecoveryKeyId, RecoveryKeyText};

@@ -458,7 +458,7 @@ fn restore_into_an_empty_directory_round_trips() {
     let target = private_dir();
     let db = target.path().join("seraf.db");
     let summary = restore_bytes(&bytes, &db).unwrap();
-    assert_eq!(summary.schema_version, 7);
+    assert_eq!(summary.schema_version, 8);
     assert_eq!(summary.generation, Some(live_generation));
     assert_eq!(summary.counts.variables, 2);
     assert_eq!(summary.recovery_key, Some(live.recovery.id()));
@@ -697,7 +697,7 @@ fn restore_refuses_bad_inputs_without_leaving_files() {
         assert_refused_cleanly(&newer),
         StoreError::BackupTooNew {
             found: 99,
-            supported: 7
+            supported: 8
         }
     ));
     // Another application id.
@@ -868,7 +868,7 @@ fn old_schema_versions_restore_without_migration_and_migrate_on_open() {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(migrated, 7, "v{version}");
+        assert_eq!(migrated, 8, "v{version}");
     }
 }
 

@@ -292,6 +292,21 @@ pub struct Opened {
     pub variable: String,
 }
 
+/// The note section of the edit form.
+pub struct NoteField {
+    /// What the field holds.
+    pub text: String,
+    /// The count shown with it: as the script counts, and the server decides.
+    pub count: usize,
+    /// The stored note is damaged: a notice, and the field is empty.
+    pub damaged: bool,
+    /// What was typed, below the stored note: the note was changed after the form was opened.
+    pub typed: Option<String>,
+    /// The revision of the note the form was opened at; `None` for a variable that is not
+    /// stored.
+    pub was: Option<u32>,
+}
+
 #[derive(Template)]
 #[template(path = "variable_edit.html")]
 #[allow(clippy::struct_excessive_bools)] // what the template shows or hides
@@ -308,6 +323,7 @@ pub struct VariableEdit {
     pub key: String,
     /// The value cannot be replaced: this text instead of Format, Value and Secured.
     pub no_value: Option<&'static str>,
+    pub note: NoteField,
     /// The Format radio buttons and the value control.
     pub vf: ValueField,
     pub secured: bool,
@@ -404,6 +420,10 @@ pub struct VariableDetail {
     pub expires: Option<String>,
     pub reminders: Vec<ReminderLine>,
     pub runners_see: &'static str,
+    /// The note, if the variable has one that can be read.
+    pub note: Option<String>,
+    /// The notice for a damaged note; its presence is the state.
+    pub note_damaged: Option<String>,
     /// `None` for a role without access to the audit log.
     pub history: Option<Vec<HistoryRow>>,
 }
@@ -423,6 +443,8 @@ pub struct DisableConfirm {
 pub struct SeenFields {
     pub version: u32,
     pub created: i64,
+    /// The revision of the note.
+    pub note: u32,
     pub was: WasFields,
 }
 

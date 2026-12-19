@@ -11,15 +11,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use seraf_core::{FileName, Scope, ValueFormat, VariableName};
 use seraf_store::{
-    AccessError, Delivery, ExpirySpec, Lifecycle, LifecycleChange, NoticeState, ReadVariable,
-    Reminders, SealState, SkipReason, Store, StoreError, Target, TargetName, ValueChange,
-    WriteWhen, variable_audit_subject,
+    AccessError, Delivery, ExpirySpec, Lifecycle, LifecycleChange, NoteChange, NoticeState,
+    ReadVariable, Reminders, SealState, SkipReason, Store, StoreError, Target, TargetName,
+    ValueChange, WriteWhen, variable_audit_subject,
 };
 use seraf_web::{
-    ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeDelivery,
-    NoticeOutcome, NoticeView, OverviewItem, RepositoryEntry, SaveWhen, SecuredChoice,
-    SeenLifetime, SeenVariable, SetResult, StoreStatus, TargetRef, UiActor, ValueEdit,
-    VarStoreError, VariableRow, VariableStore, WithheldNow,
+    ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoteEdit, NoteState,
+    NoticeDelivery, NoticeOutcome, NoticeView, OverviewItem, RepositoryEntry, SaveWhen,
+    SecuredChoice, SeenLifetime, SeenVariable, SetResult, StoreStatus, TargetRef, UiActor,
+    ValueEdit, VarStoreError, VariableNote, VariableRow, VariableStore, WithheldNow,
 };
 use tracing::{error, warn};
 
@@ -76,6 +76,7 @@ fn seen_of(s: &SeenVariable) -> Result<seraf_store::SeenVariable, VarStoreError>
         version: s.version,
         created_at: s.created_at,
         lifecycle: lifecycle.transpose()?,
+        note_revision: s.note_revision,
     })
 }
 
@@ -188,6 +189,15 @@ fn change_of(edit: &LifecycleEdit) -> Result<Option<LifecycleChange>, VarStoreEr
         },
         reminders,
     }))
+}
+
+/// The store's change of the note for what the UI asks.
+fn note_of(edit: &NoteEdit) -> NoteChange<'_> {
+    match edit {
+        NoteEdit::Keep => NoteChange::Keep,
+        NoteEdit::Set(n) => NoteChange::Set(n),
+        NoteEdit::Clear => NoteChange::Clear,
+    }
 }
 
 /// The store's actor with the session detail; a detail that cannot be built fails the
@@ -385,6 +395,26 @@ impl VariableStore for StoreVariables {
                 expires_at: l.expires_at,
                 reminders: l.reminders.days(),
             }),
+            note_revision: s.note_revision,
+        }))
+    }
+
+    fn note(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Option<VariableNote>, VarStoreError> {
+        let note = self
+            .store
+            .variable_note(&name_of(t), name)
+            .map_err(|e| map_err(&e))?;
+        Ok(note.map(|n| VariableNote {
+            revision: n.revision,
+            state: match n.state {
+                seraf_store::NoteState::None => NoteState::None,
+                seraf_store::NoteState::Text(t) => NoteState::Text(t),
+                seraf_store::NoteState::Damaged => NoteState::Damaged,
+            },
         }))
     }
 
@@ -471,7 +501,14 @@ impl VariableStore for StoreVariables {
         let value = (value, choice);
         let (out, lifecycle) = self
             .store
-            .put_variable_when_as(who, &target, name, value, change, when)
+            .put_variable_when_as(
+                who,
+                &target,
+                name,
+                value,
+                (change, note_of(&edit.note)),
+                when,
+            )
             .map_err(access_err)?;
         // Without a change the lifecycle is not consulted and the store reports the default:
         // ask for the real state. If that cannot be read, the state is unknown, not "served".
@@ -499,8 +536,11 @@ impl VariableStore for StoreVariables {
         edit: &LifecycleEdit,
         seen: Option<SeenVariable>,
     ) -> Result<LifecycleResult, VarStoreError> {
-        let Some(change) = change_of(edit)? else {
-            return Ok(LifecycleResult { withheld: None });
+        let change = match (change_of(edit)?, &edit.note) {
+            (Some(change), _) => change,
+            (None, NoteEdit::Keep) => return Ok(LifecycleResult { withheld: None }),
+            // A change of the note alone.
+            (None, _) => LifecycleChange::default(),
         };
         let out = self
             .store
@@ -509,12 +549,19 @@ impl VariableStore for StoreVariables {
                 &name_of(t),
                 name,
                 &change,
+                note_of(&edit.note),
                 seen.as_ref().map(seen_of).transpose()?,
             )
             .map_err(access_err)?;
-        Ok(LifecycleResult {
-            withheld: withheld_of(&out.after),
-        })
+        // As in `save`: without a lifetime change the store reports the default, so ask.
+        let withheld = if change.is_empty() {
+            self.store
+                .variable_lifecycle(&name_of(t), name)
+                .map_or(Some(WithheldNow::Unknown), |l| withheld_of(&l))
+        } else {
+            withheld_of(&out.after)
+        };
+        Ok(LifecycleResult { withheld })
     }
 
     fn delete_seen(

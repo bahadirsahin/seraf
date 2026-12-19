@@ -24,6 +24,7 @@ use crate::audit::{self, ACTOR_CONTAINER, Acting, AuditOutcome, action};
 use crate::crypto::{MasterKey, VALUE_OVERHEAD, open_value, seal_value};
 use crate::error::StoreError;
 use crate::lifecycle::{Lifecycle, LifecycleChange, Withheld};
+use crate::notes::{self, NoteChange};
 use crate::store::{Store, checkpoint};
 
 /// A repository, as returned by [`Store::ensure_repository`]: its internal id
@@ -80,7 +81,7 @@ pub enum Target {
 }
 
 impl Target {
-    fn scope(&self) -> Scope {
+    pub(crate) fn scope(&self) -> Scope {
         match self {
             Self::Global => Scope::Global,
             Self::Repository(_) => Scope::Repository,
@@ -88,7 +89,7 @@ impl Target {
         }
     }
 
-    fn repository_id(&self) -> Option<i64> {
+    pub(crate) fn repository_id(&self) -> Option<i64> {
         match self {
             Self::Global => None,
             Self::Repository(r) => Some(r.id),
@@ -97,7 +98,7 @@ impl Target {
     }
 
     /// The names the caller addressed this target by; bound into the context.
-    fn names(&self) -> Names {
+    pub(crate) fn names(&self) -> Names {
         match self {
             Self::Global => Names::none(),
             Self::Repository(r) => Names {
@@ -111,7 +112,7 @@ impl Target {
         }
     }
 
-    fn environment_id(&self) -> Option<i64> {
+    pub(crate) fn environment_id(&self) -> Option<i64> {
         match self {
             Self::Environment(e) => Some(e.id),
             _ => None,
@@ -216,7 +217,8 @@ pub struct SetOutcome {
 }
 
 /// The state of a variable a change was made for: its version, when it was created, which
-/// tells it from one deleted and created again, and its lifecycle, which has no version.
+/// tells it from one deleted and created again, its lifecycle, which has no version, and the
+/// revision of its note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SeenVariable {
     /// The current version.
@@ -226,6 +228,9 @@ pub struct SeenVariable {
     /// Its lifecycle; `None` if that could not be read (the access data had failed its check).
     /// Once it can be read again, that counts as a change.
     pub lifecycle: Option<Lifecycle>,
+    /// The revision of its note: 0 if it never had one. Any other revision is a change, even
+    /// to the same text; the text itself is never compared.
+    pub note_revision: u32,
 }
 
 /// What must hold for a write to happen. Checked in one step with the write.
@@ -504,7 +509,7 @@ fn version_from(value: i64) -> Result<u32, StoreError> {
     u32::try_from(value).map_err(|_| StoreError::Integrity)
 }
 
-fn id_for_context(id: Option<i64>) -> Result<u64, StoreError> {
+pub(crate) fn id_for_context(id: Option<i64>) -> Result<u64, StoreError> {
     u64::try_from(id.unwrap_or(0)).map_err(|_| StoreError::Integrity)
 }
 
@@ -582,9 +587,9 @@ fn context(
 /// The repository slug and environment name bound into a value's context;
 /// empty where the scope has none.
 #[derive(PartialEq, Eq)]
-struct Names {
-    repository: String,
-    environment: String,
+pub(crate) struct Names {
+    pub(crate) repository: String,
+    pub(crate) environment: String,
 }
 
 impl Names {
@@ -643,7 +648,10 @@ pub fn variable_audit_subject(
 /// and [`StoreError::Integrity`] if the database holds different names for
 /// the ids: it was edited, and the caller's names must not be trusted to
 /// address those ids.
-fn verified_names(conn: &Connection, target: &Target) -> Result<Option<Names>, StoreError> {
+pub(crate) fn verified_names(
+    conn: &Connection,
+    target: &Target,
+) -> Result<Option<Names>, StoreError> {
     let slug = |repo: &RepositoryId| -> Result<Option<String>, StoreError> {
         Ok(conn
             .query_row(
@@ -746,7 +754,7 @@ impl RawRow {
     }
 }
 
-const IDENTITY: &str = "scope = ?1 AND ifnull(repository_id, 0) = ?2 \
+pub(crate) const IDENTITY: &str = "scope = ?1 AND ifnull(repository_id, 0) = ?2 \
                         AND ifnull(environment_id, 0) = ?3 AND name = ?4";
 
 fn find_repository_id(conn: &Connection, slug: &RepositorySlug) -> Result<Option<i64>, StoreError> {
@@ -1044,7 +1052,7 @@ impl Store {
             target,
             name,
             (&Change::of_value(value), choice),
-            change,
+            (change, NoteChange::Keep),
             WriteWhen::Always,
         )
     }
@@ -1082,7 +1090,8 @@ impl Store {
         lifecycle: Option<&LifecycleChange>,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let value = (&value.into(), choice);
-        self.put_variable_lifecycle_in(actor, target, name, value, lifecycle, WriteWhen::Always)
+        let change = (lifecycle, NoteChange::Keep);
+        self.put_variable_lifecycle_in(actor, target, name, value, change, WriteWhen::Always)
     }
 
     /// [`Store::put_variable_change_as`] for a variable that must not exist yet: this is what
@@ -1108,14 +1117,17 @@ impl Store {
             target,
             name,
             (value, choice),
-            lifecycle,
+            (lifecycle, NoteChange::Keep),
             WriteWhen::New,
         )
     }
 
-    /// [`Store::put_variable_change_as`] that happens only `when` its condition holds. The
-    /// condition of [`WriteWhen::Same`] is checked in the transaction of the write. Such a
-    /// write keeps a variable plain only if an intact version shows that it was plain.
+    /// [`Store::put_variable_change_as`] that happens only `when` its condition holds, and that
+    /// also changes the note (ADR 0028): `lifecycle` and `note` are given as a pair. The
+    /// condition of [`WriteWhen::Same`] is checked in the transaction of the write, and covers
+    /// the revision of the note. Such a write keeps a variable plain only if an intact version
+    /// shows that it was plain. The note is changed in the same transaction as the new version,
+    /// audited as `variable.note`; the same text writes nothing.
     ///
     /// # Errors
     ///
@@ -1128,11 +1140,11 @@ impl Store {
         target: &TargetName,
         name: &VariableName,
         (value, choice): (ValueChange<'_>, SecuredChoice),
-        lifecycle: Option<&LifecycleChange>,
+        change: (Option<&LifecycleChange>, NoteChange<'_>),
         when: WriteWhen,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let value = (&value.into(), choice);
-        self.put_variable_lifecycle_in(actor, target, name, value, lifecycle, when)
+        self.put_variable_lifecycle_in(actor, target, name, value, change, when)
     }
 
     fn put_variable_lifecycle_in<'a>(
@@ -1141,7 +1153,7 @@ impl Store {
         target: &TargetName,
         name: &VariableName,
         (value, choice): (&Change<'_>, SecuredChoice),
-        change: Option<&LifecycleChange>,
+        (change, note): (Option<&LifecycleChange>, NoteChange<'_>),
         when: WriteWhen,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let actor: Acting<'_> = actor.into();
@@ -1157,7 +1169,7 @@ impl Store {
             let mode = if exists { Mode::Update } else { Mode::Create };
             let key = target.lifecycle_key(name);
             let current = self.current_lifecycle(&key);
-            let (outcome, _, after) =
+            let ((outcome, noted), _, after) =
                 self.with_lifecycle(mk, conn, (&actor, &suffix), &key, mode, change, |tx| {
                     if let WriteWhen::Same(seen) = when {
                         still_as_seen(tx, target, name, seen, current)?;
@@ -1175,9 +1187,12 @@ impl Store {
                             WriteWhen::New => {}
                         }
                     }
-                    write_in_tx(tx, mk, (&actor, &suffix), &resolved, name, value, choice)
+                    let outcome =
+                        write_in_tx(tx, mk, (&actor, &suffix), &resolved, name, value, choice)?;
+                    let noted = notes::apply(tx, mk, (&actor, &suffix), &resolved, name, note)?;
+                    Ok((outcome, noted))
                 })?;
-            if outcome.newly_secured {
+            if outcome.newly_secured || noted.replaced() {
                 checkpoint(conn);
             }
             Ok((outcome, after))
@@ -1425,8 +1440,8 @@ impl Store {
     }
 
     /// The state of the variable `name` as a later change can name it, or `None` if there is no
-    /// such variable. It reads no value and no other variable, so a damaged value does not
-    /// matter.
+    /// such variable. It reads no value, no note text and no other variable, so a damaged value
+    /// or note does not matter.
     ///
     /// # Errors
     ///
@@ -1438,13 +1453,15 @@ impl Store {
         name: &VariableName,
     ) -> Result<Option<SeenVariable>, StoreError> {
         self.with_unsealed(|_, conn| {
-            let Some((version, created_at)) = stored_state(conn, target, name)? else {
+            let Some((version, created_at, note_revision)) = stored_state(conn, target, name)?
+            else {
                 return Ok(None);
             };
             Ok(Some(SeenVariable {
                 version: version_from(version)?,
                 created_at,
                 lifecycle: self.current_lifecycle(&target.lifecycle_key(name)),
+                note_revision,
             }))
         })
     }
@@ -2212,27 +2229,30 @@ pub(crate) fn stored_variable_exists(
         .is_some())
 }
 
-/// The current version of the variable `name` and when it was created, if it is stored.
+/// The current version of the variable `name`, when it was created and the revision of its
+/// note, if it is stored.
 fn stored_state(
     conn: &Connection,
     spec: &TargetName,
     name: &VariableName,
-) -> Result<Option<(i64, i64)>, StoreError> {
+) -> Result<Option<(i64, i64, u32)>, StoreError> {
     let Some(target) = find_target(conn, spec)? else {
         return Ok(None);
     };
-    Ok(conn
+    let row: Option<(i64, i64, i64)> = conn
         .query_row(
-            &format!("SELECT current_version, created_at FROM variables WHERE {IDENTITY}"),
+            &format!("SELECT id, current_version, created_at FROM variables WHERE {IDENTITY}"),
             params![
                 scope_tag(target.scope()),
                 target.repository_id().unwrap_or(0),
                 target.environment_id().unwrap_or(0),
                 name.as_str()
             ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .optional()?)
+        .optional()?;
+    row.map(|(id, version, created_at)| Ok((version, created_at, notes::revision(conn, id)?)))
+        .transpose()
 }
 
 /// Fails unless the variable `name` at the target `spec` names is as `seen`. `current` is its
@@ -2247,7 +2267,11 @@ pub(crate) fn still_as_seen(
     current: Option<Lifecycle>,
 ) -> Result<(), StoreError> {
     let now = stored_state(conn, spec, name)?.ok_or(StoreError::VariableNotFound)?;
-    if seen.lifecycle == current && (i64::from(seen.version), seen.created_at) == now {
+    let (version, created_at, note_revision) = now;
+    if seen.lifecycle == current
+        && (i64::from(seen.version), seen.created_at, seen.note_revision)
+            == (version, created_at, note_revision)
+    {
         Ok(())
     } else {
         Err(StoreError::VariableChanged)
@@ -2453,7 +2477,7 @@ fn is_damage(e: &StoreError) -> bool {
 }
 
 /// The opened value, or `None` if it does not authenticate under `ctx`.
-fn open_or_damaged(
+pub(crate) fn open_or_damaged(
     mk: &MasterKey,
     ctx: &[u8],
     blob: &[u8],
@@ -2466,7 +2490,7 @@ fn open_or_damaged(
 }
 
 /// The id, secured flag and current version of a variable.
-fn flag_and_version(
+pub(crate) fn flag_and_version(
     conn: &Connection,
     target: &Target,
     name: &VariableName,

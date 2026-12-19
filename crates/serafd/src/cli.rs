@@ -656,15 +656,59 @@ pub enum VarCommand {
     /// List variables (names and metadata, never values).
     #[command(visible_alias = "list")]
     Ls(VarLsArgs),
-    /// Delete a variable with all its versions.
+    /// Delete a variable with all its versions and its note.
     #[command(visible_alias = "delete")]
     Rm(VarRmArgs),
+    /// Show, set or clear the note of a variable. Runners never get it.
+    Note {
+        /// What to do with the note.
+        #[command(subcommand)]
+        command: VarNoteCommand,
+    },
     /// Change when a variable expires, and its reminders, without a new value (ADR 0024).
     Expire(VarExpireArgs),
     /// Switch a variable on again: runners get it as before, unless it has expired.
     Enable(VarSwitchArgs),
     /// Switch a variable off without deleting it: runners get "not found" until it is enabled.
     Disable(VarSwitchArgs),
+}
+
+/// The `var note` subcommands (ADR 0028).
+#[derive(Debug, Subcommand)]
+pub enum VarNoteCommand {
+    /// Print the note on standard output.
+    Show(VarNoteArgs),
+    /// Set the note from standard input: up to 500 characters, several lines allowed. It
+    /// replaces the current note. Not for secrets: every signed-in user of the admin UI can
+    /// read it.
+    Set(VarNoteSetArgs),
+    /// Remove the note.
+    Clear(VarNoteArgs),
+}
+
+/// Options of `var note show` and `var note clear`.
+#[derive(Debug, Args)]
+pub struct VarNoteArgs {
+    /// Where the variable lives.
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The variable's name.
+    #[arg(value_name = "NAME")]
+    pub name: OsString,
+}
+
+/// Options of `var note set`.
+#[derive(Debug, Args)]
+pub struct VarNoteSetArgs {
+    /// The variable and the socket.
+    #[command(flatten)]
+    pub variable: VarNoteArgs,
+    /// Never a note: anything here is refused without being shown.
+    #[arg(hide = true, num_args = 0..)]
+    pub extra: Vec<OsString>,
 }
 
 /// Where a variable lives: exactly one of `--global` and `--repo`, and `--env` with `--repo`.
@@ -1390,6 +1434,65 @@ mod tests {
     }
 
     #[test]
+    fn the_note_commands_take_a_scope_and_a_name() {
+        let note = |args: &[&str]| {
+            let mut all = vec!["note"];
+            all.extend_from_slice(args);
+            match var_command(&all) {
+                VarCommand::Note { command } => command,
+                _ => panic!("not note"),
+            }
+        };
+        assert!(matches!(
+            note(&["show", "--global", "K"]),
+            VarNoteCommand::Show(a) if a.scope.selector() == Selector::Global
+        ));
+        assert!(matches!(
+            note(&["clear", "--repo", "r", "--env", "e", "K", "--socket", "/x"]),
+            VarNoteCommand::Clear(a) if matches!(a.scope.selector(), Selector::Environment(..))
+                && a.socket.as_os_str() == "/x"
+        ));
+        assert!(matches!(
+            note(&["set", "--repo", "r", "K"]),
+            VarNoteCommand::Set(a) if a.extra.is_empty() && a.variable.name == "K"
+        ));
+        // Words after the name are kept, for a refusal that does not repeat them.
+        assert!(matches!(
+            note(&["set", "--repo", "r", "K", "some", "words"]),
+            VarNoteCommand::Set(a) if a.extra.len() == 2
+        ));
+    }
+
+    #[test]
+    fn the_note_commands_have_the_approved_help() {
+        let var = Cli::command().find_subcommand("var").unwrap().clone();
+        // Clap drops the final full stop of a one-line summary.
+        let help = |cmd: &clap::Command| format!("{}.", cmd.get_about().unwrap());
+        let rm = var.find_subcommand("rm").unwrap();
+        assert_eq!(
+            help(rm),
+            "Delete a variable with all its versions and its note."
+        );
+        let note = var.find_subcommand("note").unwrap();
+        assert_eq!(
+            help(note),
+            "Show, set or clear the note of a variable. Runners never get it."
+        );
+        assert_eq!(
+            help(note.find_subcommand("show").unwrap()),
+            "Print the note on standard output."
+        );
+        assert_eq!(
+            help(note.find_subcommand("set").unwrap()),
+            "Set the note from standard input: up to 500 characters, several lines allowed. It replaces the current note. Not for secrets: every signed-in user of the admin UI can read it."
+        );
+        assert_eq!(
+            help(note.find_subcommand("clear").unwrap()),
+            "Remove the note."
+        );
+    }
+
+    #[test]
     fn var_usage_errors_exit_2() {
         for args in [
             &["set", "NAME"][..],
@@ -1404,6 +1507,12 @@ mod tests {
             &["rm", "NAME"],
             &["rm", "--env", "e", "NAME"],
             &["rm", "--global"],
+            &["note"],
+            &["note", "show", "NAME"],
+            &["note", "show", "--global"],
+            &["note", "set", "--env", "e", "NAME"],
+            &["note", "clear", "--repo", "r", "--global", "NAME"],
+            &["note", "bogus", "--global", "NAME"],
             &["ls", "--env", "e"],
             &["ls", "--global", "--repo", "r"],
             &["bogus"],

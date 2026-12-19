@@ -318,6 +318,12 @@ textarea.mono{display:block;font-family:var(--font-mono);font-size:var(--text-14
 .field-notice.damaged{margin-bottom:var(--space-8)}
 .field-notice p{margin:var(--space-0)}
 .field-notice p:not([hidden]) ~ p:not([hidden]){margin-top:var(--space-4)}
+/* the note of a variable (ADR 0028) */
+#nt{display:block;resize:vertical;min-height:calc(var(--space-64) * 1.5)}
+.note-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.sec h2 label{font:inherit;margin:var(--space-0);color:inherit}
+#nt-warn{margin:calc(-1 * var(--space-8)) var(--space-0) var(--space-8)}
+.note-typed{margin-top:var(--space-12)}
 .filepick{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-12)}
 .filepick input[type=file]{position:absolute;width:var(--border-width);height:var(--border-width);overflow:hidden;clip:rect(0 0 0 0)}
 .filepick input[type=file]:focus-visible + label.btn{outline:var(--focus-width) solid var(--focus);outline-offset:var(--focus-offset)}
