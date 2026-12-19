@@ -185,6 +185,11 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$asset.tar.gz" -C "$RUNNER_TEMP/bin" --strip-components=1 "$asset/cargo-deny"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check
+      # The fuzz harness is its own workspace (fuzz/, own Cargo.lock). libfuzzer-sys is
+      # "(MIT OR Apache-2.0) AND NCSA": dependency-review.yml skips its licence check by name, and this
+      # step is what still checks it, on every pull request. fuzz.yml repeats it every night for new
+      # advisories. --locked and --config are options of cargo-deny itself, so they precede `check`.
+      - run: cargo-deny --log-level warn --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
 
   machete:
     name: Unused dependencies
