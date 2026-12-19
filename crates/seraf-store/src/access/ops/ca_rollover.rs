@@ -18,13 +18,9 @@ use crate::store::checkpoint;
 
 use super::super::ca::{
     CaActivateOutcome, CaActivatePins, CaActivatePlan, CaBlocker, CaInvariant, CaNextView,
-    CaReplacePins, CaRetiredView, CaRolloverView, CaRotateOutcome, CaRotatePlan,
+    CaReplacePins, CaRetiredView, CaRolloverView, CaRotateOutcome, CaRotatePlan, READY_MARGIN_SECS,
+    next_ca_ready_by,
 };
-
-/// An activation waits until every certificate that the server would still accept was
-/// issued at least this long after the rotate committed: the time that requests on the old
-/// listener cycle may still need (ADR 0023).
-pub(super) const READY_MARGIN_SECS: i64 = 3600;
 
 fn records_of(data: &AccessData) -> Vec<CaRecord> {
     data.cas
@@ -156,6 +152,12 @@ fn readiness(data: &AccessData, next: &CaRow, now: i64) -> Readiness {
             .or_insert(cert.not_after);
     }
     let ready_by = by_name.values().copied().max();
+    // While nothing is ready, the first hour after the rotate can still add old certificates.
+    let ready_by = if by_name.is_empty() {
+        ready_by
+    } else {
+        next_ca_ready_by(next.created_at, now, ready_by)
+    };
     Readiness {
         blocking: by_name
             .into_iter()
@@ -871,5 +873,66 @@ mod tests {
                 "issued at {issued}"
             );
         }
+    }
+
+    #[test]
+    fn the_longest_certificate_lifetime_covers_every_kind_of_certificate() {
+        use seraf_pki::{PERSONAL_CERT_LIFETIME, RUNNER_CERT_LIFETIME};
+        let longest = i64::try_from(
+            PERSONAL_CERT_LIFETIME
+                .as_secs()
+                .max(RUNNER_CERT_LIFETIME.as_secs()),
+        )
+        .unwrap();
+        assert_eq!(longest, 30 * DAY);
+        // The time of the first hour is built from that lifetime.
+        assert_eq!(
+            next_ca_ready_by(0, 0, None),
+            Some(READY_MARGIN_SECS + longest)
+        );
+    }
+
+    #[test]
+    fn the_ready_time_is_the_later_one_during_the_first_hour_and_only_ready_by_after() {
+        let (rotated, late, early) = (1_000_000_i64, 1_000_000 + 40 * 86_400, 1_000_000 + 86_400);
+        let latest = rotated + READY_MARGIN_SECS + 30 * 86_400;
+        // Before the hour is over: the later of `ready_by` and the end of a certificate
+        // issued in the hour, whatever `ready_by` is.
+        for now in [rotated, rotated + READY_MARGIN_SECS - 1] {
+            assert_eq!(next_ca_ready_by(rotated, now, Some(early)), Some(latest));
+            assert_eq!(next_ca_ready_by(rotated, now, Some(late)), Some(late));
+            assert_eq!(next_ca_ready_by(rotated, now, None), Some(latest));
+        }
+        // At the end of the hour and after, `ready_by` alone.
+        for now in [rotated + READY_MARGIN_SECS, rotated + READY_MARGIN_SECS + 1] {
+            assert_eq!(next_ca_ready_by(rotated, now, Some(early)), Some(early));
+            assert_eq!(next_ca_ready_by(rotated, now, None), None);
+        }
+    }
+
+    #[test]
+    fn plan_and_view_show_the_same_time_in_the_first_hour_and_ready_by_after_it() {
+        let store = open_new(None);
+        world(&store);
+        let snap = store.ready().unwrap();
+        let next = snap.data.cas.get(&2).unwrap();
+        let created = next.created_at;
+        let latest = created + READY_MARGIN_SECS + 30 * 86_400;
+        let end_of_old = readiness(&snap.data, next, created).blocking[0].not_after;
+        assert!(
+            end_of_old < latest,
+            "the test needs a certificate that ends earlier"
+        );
+        let seen = |at: i64| {
+            let plan = store.ca_activate_plan(at).unwrap();
+            let view = store.ca_rollover_view(at).unwrap().next.unwrap();
+            assert!(!plan.ready && !view.ready, "at {at}");
+            assert_eq!(plan.ready_by, view.ready_by, "at {at}");
+            plan.ready_by
+        };
+        assert_eq!(seen(created), Some(latest));
+        assert_eq!(seen(created + READY_MARGIN_SECS - 1), Some(latest));
+        assert_eq!(seen(created + READY_MARGIN_SECS), Some(end_of_old));
+        assert_eq!(seen(created + READY_MARGIN_SECS + 1), Some(end_of_old));
     }
 }

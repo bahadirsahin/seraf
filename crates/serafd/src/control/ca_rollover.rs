@@ -6,17 +6,12 @@
 //! activation. Nothing here puts key material in an answer, a message or the log: the answers
 //! carry pins, numbers, counts and times.
 
-use seraf_pki::RUNNER_CERT_LIFETIME;
 use seraf_store::{AccessError, CaActivatePins, CaReplacePins, CaState, Store, StoreError};
 use tracing::error;
 
 use super::cas::{CaActivateRecord, CaPlanRecord, CaRotateRecord, UNREADABLE, texts};
 use super::protocol::{CaAction, MAX_CA_IDS, Response, Status, WireState};
 use crate::ca;
-
-/// An activation waits this long after the rotate for requests on the old listener cycle
-/// (the store's own margin, ADR 0023).
-const READY_MARGIN_SECS: i64 = 3600;
 
 /// Which command a refusal belongs to: its name is in the next step.
 #[derive(Clone, Copy)]
@@ -115,15 +110,10 @@ pub(super) fn plan(store: &Store, action: CaAction) -> Response {
     }
 }
 
-/// When an activation is possible at the latest after a rotate at `rotated_at`: every
-/// certificate issued before the margin ends within one certificate lifetime, and the
-/// identities that block now stop by `ready_by`.
+/// When an activation is possible at the latest after a rotate at `rotated_at`: the same
+/// time `status` shows (the store's rule), taken at the rotate itself.
 fn activate_by(rotated_at: i64, ready_by: Option<i64>) -> i64 {
-    let lifetime = i64::try_from(RUNNER_CERT_LIFETIME.as_secs()).unwrap_or(i64::MAX);
-    rotated_at
-        .saturating_add(READY_MARGIN_SECS)
-        .saturating_add(lifetime)
-        .max(ready_by.unwrap_or(0))
+    seraf_store::next_ca_ready_by(rotated_at, rotated_at, ready_by).unwrap_or(rotated_at)
 }
 
 /// `CA_ROTATE`: creates the next CA.
@@ -172,7 +162,7 @@ pub(super) fn rotate(store: &Store, planned_ids: &[u32]) -> Response {
         plan.retired_to_delete,
     );
     let message = format!(
-        "CA rotated: the next CA is ca {} (pin {}); runners pick it up at their next renewal, and activation is possible from {} UTC at the latest",
+        "CA rotated: the next CA is ca {} (pin {}); runners pick it up at their next renewal, and activation is possible once every machine has renewed, by {} UTC at the latest",
         record.ca_id,
         record.pin,
         seraf_core::format_utc(record.activate_by)
@@ -392,7 +382,10 @@ mod tests {
         assert_eq!(done.ca_id, 2);
         assert_eq!(done.pin, pin_of_id(&store, 2));
         assert_ne!(done.pin, pin_a);
-        assert!(done.activate_by >= done.rotated_at + 3600);
+        // A certificate issued in the first hour still counts as old: margin plus a runner
+        // certificate lifetime, later than the end of the one certificate that exists.
+        assert_eq!(done.activate_by, done.rotated_at + 3600 + 30 * 86_400);
+        assert!(done.activate_by > old.not_after);
         assert_eq!(done.retired_deleted, 0);
         let records = store.ca_records().unwrap();
         assert_eq!(
@@ -413,13 +406,22 @@ mod tests {
         let info = StatusInfo::decode(&status.body).unwrap();
         let lines = info.lines(ca::now_secs());
         let next = lines.iter().find(|l| l.starts_with("ca: next")).unwrap();
+        // The same time as `rotate` said, during the first hour.
+        let by = seraf_core::format_utc(done.activate_by);
         assert!(
-            next.contains("ready by") && next.contains("1 identity"),
+            next.contains(&format!(
+                "ready once every machine has renewed, by {by} UTC at the latest (1 identity"
+            )),
             "{next}"
         );
         assert!(lines.iter().any(|l| l.starts_with("ca: active   ca 1")));
         let shown = dispatch(&store, kdf(), Request::CaShow);
         assert!(shown.message.contains(&pin_a) && shown.message.contains(&done.pin));
+        assert!(
+            shown
+                .message
+                .contains(&format!("by {by} UTC at the latest"))
+        );
         no_key_material(&shown.message);
 
         // The activation plan lists the identity that blocks it, and the activation is
@@ -429,7 +431,7 @@ mod tests {
         assert_eq!(plan.blocking_count, 1);
         assert_eq!(plan.blocking[0].identity, "ci-1");
         assert_eq!(plan.blocking[0].not_after, old.not_after);
-        assert_eq!(plan.ready_by, Some(old.not_after));
+        assert_eq!(plan.ready_by, Some(done.activate_by));
         assert_eq!((plan.activate_ca_id, plan.retire_ca_id), (2, 1));
         assert_eq!(plan.token_identities, vec!["ci-2".to_owned()]);
         assert!(matches!(
@@ -444,6 +446,7 @@ mod tests {
         assert_eq!(refused.status, Status::Conflict, "{}", refused.message);
         assert!(refused.message.contains("`serafd identity revoke NAME`"));
         assert!(refused.message.contains("wait until"));
+        assert!(refused.message.contains(&by), "{}", refused.message);
         assert_eq!(store.ca_records().unwrap()[0].state, CaState::Active);
         assert!(store.authenticate(&old, ca::now_secs() + 1, peer()).is_ok());
 

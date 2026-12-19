@@ -37,7 +37,7 @@ pub use access::{
     CertificateState, DenyReason, IdentityInfo, IdentityStatus, IntegrityReport, NewCertificate,
     PERSONAL_LIFETIME_SECS, Pattern, PresentedCertificate, Principal, PrincipalStatus,
     ProtectedEnvironmentInfo, ResetOutcome, Rule, RuleChange, RuleInfo, StoredTokenRecord, Table,
-    TokenKey, TokenRefusal, TokenVerifier, ca_certificate_fingerprint,
+    TokenKey, TokenRefusal, TokenVerifier, ca_certificate_fingerprint, next_ca_ready_by,
 };
 pub use audit::{Acting, AuditDetail, AuditDetailError, AuditEvent, AuditOutcome};
 pub use auth::AuthStore;

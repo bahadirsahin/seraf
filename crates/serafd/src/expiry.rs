@@ -322,7 +322,8 @@ pub fn describe_reminders(reminders: Reminders) -> String {
         return "none".to_owned();
     }
     let days: Vec<String> = reminders.days().iter().map(ToString::to_string).collect();
-    format!("{} days before", days.join(", "))
+    let unit = if days == ["1"] { "day" } else { "days" };
+    format!("{} {unit} before", days.join(", "))
 }
 
 /// The words of the lifecycle commands. Each says what to do next, and every `serafd`
@@ -427,6 +428,15 @@ pub mod texts {
     pub fn enabled_but_expired(name: &str, expired_at: i64) -> String {
         format!(
             "{name} is enabled, but it expired on {} UTC, so runners still get \"not found\": set a new expiry with `serafd var expire`",
+            format_utc(expired_at)
+        )
+    }
+
+    /// A variable asked to be switched on that already is, but whose expiry has passed.
+    #[must_use]
+    pub fn already_enabled_but_expired(name: &str, target: &str, expired_at: i64) -> String {
+        format!(
+            "{name} in {target} is already enabled, but it expired on {} UTC, so runners still get \"not found\": set a new expiry with `serafd var expire`",
             format_utc(expired_at)
         )
     }
@@ -594,6 +604,14 @@ mod tests {
             "30, 7, 1 days before"
         );
         assert_eq!(describe_reminders(Reminders::NONE), "none");
+        assert_eq!(
+            describe_reminders(Reminders::from_days(&[1]).unwrap()),
+            "1 day before"
+        );
+        assert_eq!(
+            describe_reminders(Reminders::from_days(&[3]).unwrap()),
+            "3 days before"
+        );
     }
 
     #[test]

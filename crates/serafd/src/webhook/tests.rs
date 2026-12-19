@@ -547,7 +547,7 @@ fn a_test_outcome_carries_the_structured_reason_and_status() {
 }
 
 #[test]
-fn the_underscore_codes_match_the_hyphen_codes() {
+fn every_reason_code_is_written_with_underscores() {
     use super::client::Reason::*;
     for r in [
         Blocked,
@@ -561,7 +561,14 @@ fn the_underscore_codes_match_the_hyphen_codes() {
         UrlInvalid,
         Internal,
     ] {
-        assert_eq!(r.audit_code(), r.code().replace('-', "_"));
+        assert!(!r.code().contains('-'), "{}", r.code());
+        assert!(
+            r.code()
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "{}",
+            r.code()
+        );
     }
 }
 
@@ -755,7 +762,7 @@ fn a_name_that_resolves_to_a_private_address_is_refused_before_any_connection() 
     let h = history(&w.store);
     assert_eq!(
         (h[0].outcome, h[0].error.as_deref(), h[0].http_status),
-        (AttemptOutcome::Blocked, Some("blocked-address"), None)
+        (AttemptOutcome::Blocked, Some("blocked_address"), None)
     );
 }
 
@@ -992,7 +999,7 @@ fn ten_mebibytes_of_headers_are_refused_and_a_ten_mebibyte_body_is_not_read() {
         panic!()
     };
     assert!(!delivered, "{message}");
-    assert_eq!(history(&w.store)[0].error.as_deref(), Some("bad-response"));
+    assert_eq!(history(&w.store)[0].error.as_deref(), Some("bad_response"));
     assert!(started.elapsed() < Duration::from_secs(5));
 
     // A huge body after a good status: delivered, and only a little of it is read.
@@ -1012,7 +1019,7 @@ fn ten_mebibytes_of_headers_are_refused_and_a_ten_mebibyte_body_is_not_read() {
         panic!()
     };
     assert!(!delivered);
-    assert_eq!(history(&w.store)[0].error.as_deref(), Some("bad-response"));
+    assert_eq!(history(&w.store)[0].error.as_deref(), Some("bad_response"));
 }
 
 #[test]
@@ -1038,7 +1045,7 @@ fn a_certificate_that_does_not_verify_is_a_tls_failure() {
         message.contains("TLS handshake") && message.contains("public CA"),
         "{message}"
     );
-    assert_eq!(history(&w.store)[0].error.as_deref(), Some("tls-failed"));
+    assert_eq!(history(&w.store)[0].error.as_deref(), Some("tls_failed"));
     // The client trusts the CA, but the certificate is for another name.
     let pki_b = pki("other.test");
     let receiver_b = spawn_receiver(Behavior::Status(200), Some(Arc::clone(&pki_b.server)));
@@ -1053,7 +1060,7 @@ fn a_certificate_that_does_not_verify_is_a_tls_failure() {
         panic!()
     };
     assert!(!delivered);
-    assert_eq!(history(&w.store)[0].error.as_deref(), Some("tls-failed"));
+    assert_eq!(history(&w.store)[0].error.as_deref(), Some("tls_failed"));
     assert!(w.receiver.seen().is_empty());
 }
 
@@ -1433,7 +1440,7 @@ fn the_secret_the_path_and_the_values_are_in_no_log_line_audit_entry_or_history_
     }
     // The log does name the host and the reason.
     assert!(everything.contains("https://hooks.test"), "{everything}");
-    assert!(everything.contains("http-status") || everything.contains("answered HTTP 500"));
+    assert!(everything.contains("http_status") || everything.contains("answered HTTP 500"));
 }
 
 // ---- no proxy, no redirect library ----

@@ -27,7 +27,7 @@ pub(crate) use rekey::{AccessPlan, plan_access, rekey_access};
 pub use ca::{
     CaActivateOutcome, CaActivatePins, CaActivatePlan, CaBlocker, CaInvariant, CaNextView,
     CaReplaceOutcome, CaReplacePins, CaReplacePlan, CaRetiredView, CaRolloverView, CaRotateOutcome,
-    CaRotatePlan, ca_certificate_fingerprint,
+    CaRotatePlan, ca_certificate_fingerprint, next_ca_ready_by,
 };
 pub use integrity::Table;
 pub use policy::{DenyReason, Pattern, Rule};

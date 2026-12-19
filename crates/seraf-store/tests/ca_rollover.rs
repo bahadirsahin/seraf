@@ -597,14 +597,19 @@ fn the_plan_lists_the_blockers_and_the_latest_ready_date() {
     assert_eq!(plan.blocking.len(), 1);
     assert_eq!(plan.blocking[0].identity, iname("r1"));
     assert_eq!(plan.blocking[0].not_after, w.s1_not_after);
-    assert_eq!(plan.ready_by, Some(w.s1_not_after));
+    // In the first hour a certificate issued meanwhile still counts as old: the later time.
+    assert!(w.s1_not_after < w.r + HOUR + 30 * DAY);
+    assert_eq!(plan.ready_by, Some(w.r + HOUR + 30 * DAY));
+    // After that hour the end of the blocking certificate alone.
+    let later = w.store.ca_activate_plan(w.r + HOUR).unwrap();
+    assert_eq!(later.ready_by, Some(w.s1_not_after));
     assert_eq!((plan.activate_ca_id, plan.retire_ca_id), (2, 1));
     assert_eq!(plan.generation, generation(&w.store));
     // The unused token of `p1` is listed: it is kept, its holder needs the new pin.
     assert_eq!(plan.unused_tokens, [(iname("p1"), "42".repeat(10))]);
     match w.store.ca_activate_at(&[1, 2], &ap(&[1, 2]), w.r + 100) {
         Err(e @ AccessError::CaNotReady { blocking, ready_by }) => {
-            assert_eq!((blocking, ready_by), (1, Some(w.s1_not_after)));
+            assert_eq!((blocking, ready_by), (1, Some(w.r + HOUR + 30 * DAY)));
             assert!(e.to_string().contains("serafd identity revoke"));
         }
         other => panic!("{other:?}"),
@@ -676,8 +681,8 @@ fn revoked_replaced_and_expired_certificates_do_not_block() {
     assert!(plan.blocking.iter().any(|b| b.identity == iname("r2")));
     let plan = w.store.ca_activate_plan(w.r + 1000).unwrap();
     assert!(plan.blocking.iter().all(|b| b.identity != iname("r2")));
-    // r1 still blocks, and `ready_by` is its end.
-    assert_eq!(plan.ready_by, Some(w.s1_not_after));
+    // r1 still blocks, and `ready_by` is the first-hour time (later than its end).
+    assert_eq!(plan.ready_by, Some(w.r + HOUR + 30 * DAY));
 }
 
 #[test]

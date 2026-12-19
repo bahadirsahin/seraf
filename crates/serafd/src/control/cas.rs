@@ -281,8 +281,8 @@ impl CaListEntry {
                     blocking,
                 },
             ) => format!(
-                "ca: next     ca {id} {pin}, ready by {} at the latest ({})",
-                ready_by.map_or_else(|| "their next renewal".to_owned(), utc),
+                "ca: next     ca {id} {pin}, ready once every machine has renewed{} ({})",
+                ready_by.map_or_else(String::new, |t| format!(", by {} at the latest", utc(t))),
                 if blocking == 1 {
                     "1 identity uses an older certificate".to_owned()
                 } else {
@@ -1241,10 +1241,26 @@ mod tests {
             blocking: 3,
         })
         .line(now);
-        assert!(waiting.contains("ready by"), "{waiting}");
+        assert!(
+            waiting.contains("ready once every machine has renewed, by "),
+            "{waiting}"
+        );
         assert!(
             waiting.contains("at the latest (3 identities use older certificates)"),
             "{waiting}"
+        );
+        // Without a time, the sentence has no "by".
+        let none = next_entry(CaDetail::Next {
+            ready: false,
+            ready_by: None,
+            blocking: 2,
+        })
+        .line(now);
+        assert!(
+            none.ends_with(
+                ", ready once every machine has renewed (2 identities use older certificates)"
+            ),
+            "{none}"
         );
         let one = next_entry(CaDetail::Next {
             ready: false,
