@@ -507,7 +507,7 @@ fn an_m1_database_migrates_and_gets_its_first_recovery_key_by_rotation() {
         .execute_batch(V1_FIXTURE)
         .unwrap();
     drop(Store::open(&path).unwrap());
-    assert_eq!(query_i64(&path, "PRAGMA user_version"), 6);
+    assert_eq!(query_i64(&path, "PRAGMA user_version"), 7);
     let store = Store::open(&path).unwrap();
     assert_eq!(store.recovery_status().unwrap(), RecoveryStatus::Missing);
     assert_eq!(store.audit_events(10).unwrap().len(), 0);

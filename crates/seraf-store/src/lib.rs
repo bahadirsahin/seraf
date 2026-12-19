@@ -25,6 +25,8 @@ mod rekey;
 mod restore;
 mod role_merge;
 mod store;
+#[cfg(test)]
+mod v6_upgrade_tests;
 mod variables;
 mod webhook;
 
@@ -57,7 +59,7 @@ pub use role_merge::{FormerRole, RoleMergeReport};
 pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
 pub use variables::{
     EnvironmentId, ListedVariable, RepositoryId, RepositoryListing, SecuredChoice, SetOutcome,
-    Target, TargetName, Variable, VariableInfo, variable_audit_subject,
+    Target, TargetName, ValueChange, Variable, VariableInfo, variable_audit_subject,
 };
 pub use webhook::{
     Attempt, AttemptOutcome, DeliveryRecord, DeliveryState, HISTORY_LEN, MAX_ATTEMPTS, MAX_URL_LEN,

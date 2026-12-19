@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use rusqlite::ErrorCode;
+use seraf_core::{FileNameError, FormatChangeError, ValueRuleError};
 
 use crate::passphrase::PassphraseError;
 use crate::recovery::RecoveryKeyError;
@@ -84,6 +85,15 @@ pub enum StoreError {
     /// There is no such variable (a write that keeps the current value needs one).
     #[error("no such variable: check its name and scope, or set it with a value first")]
     VariableNotFound,
+    /// A new value does not fit its format (ADR 0026); the text says what to change.
+    #[error("{0}")]
+    ValueRule(#[from] ValueRuleError),
+    /// A file name is not acceptable (ADR 0026); the text says what to change.
+    #[error("{0}")]
+    FileName(#[from] FileNameError),
+    /// The format cannot change this way without a new value (ADR 0026).
+    #[error("{0}")]
+    FormatChange(#[from] FormatChangeError),
     /// The database was written by a newer version of Seraf.
     #[error(
         "the database schema (version {found}) is newer than this build supports (version {supported}): upgrade serafd, or restore a database backup made by this version"
@@ -231,6 +241,9 @@ mod tests {
             | StoreError::UnknownMasterKey(_)
             | StoreError::CannotUnsecure
             | StoreError::VariableNotFound
+            | StoreError::ValueRule(_)
+            | StoreError::FileName(_)
+            | StoreError::FormatChange(_)
             | StoreError::SchemaTooNew { .. }
             | StoreError::SchemaMismatch
             | StoreError::MigrationBrokeForeignKeys { .. }
@@ -276,6 +289,26 @@ mod tests {
             StoreError::UnknownMasterKey(2),
             StoreError::CannotUnsecure,
             StoreError::VariableNotFound,
+            ValueRuleError::TextLineBreak.into(),
+            ValueRuleError::TooLong { len: 65_537 }.into(),
+            ValueRuleError::ContainsNul.into(),
+            ValueRuleError::FileTooLarge {
+                len: 49_153,
+                name: None,
+            }
+            .into(),
+            ValueRuleError::FileEmpty.into(),
+            ValueRuleError::FileNotBase64.into(),
+            ValueRuleError::FileNameWithoutFile.into(),
+            FileNameError::Empty.into(),
+            FileNameError::TooLong { len: 129 }.into(),
+            FileNameError::ControlCharacter.into(),
+            FileNameError::HiddenCharacter.into(),
+            FileNameError::Dots.into(),
+            FileNameError::NotCanonical.into(),
+            FormatChangeError::ToFileNeedsValue.into(),
+            FormatChangeError::FromFileNeedsValue.into(),
+            FormatChangeError::LineBreakInText.into(),
             StoreError::SchemaTooNew {
                 found: 9,
                 supported: 1,
@@ -327,7 +360,7 @@ mod tests {
     #[test]
     fn every_error_says_what_to_do_next() {
         // "name: what happened, then what to do" and a verb of the next step.
-        const STEPS: [&str; 12] = [
+        const STEPS: [&str; 17] = [
             "run `serafd",
             "try again",
             "start again",
@@ -340,6 +373,11 @@ mod tests {
             "see `serafd",
             "delete it",
             "use at most",
+            "Choose ",
+            "Enter a",
+            "Remove ",
+            "Give ",
+            "or smaller",
         ];
         for err in every_error() {
             let text = err.to_string();

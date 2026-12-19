@@ -2,21 +2,26 @@
 //!
 //! Every value is encrypted under a context that binds its scope, repository
 //! and environment ids, repository slug, environment name, name, version and
-//! `secured` flag (ADR 0015). Names,
-//! scopes and flags read back from the database are validated; anything that
-//! fails validation or authentication is [`StoreError::Integrity`].
+//! `secured` flag (ADR 0015) and, for Multiline and File values, their format and file name
+//! (ADR 0026). Names, scopes, flags and formats read back from the database are validated;
+//! anything that fails validation or authentication is [`StoreError::Integrity`].
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
-use seraf_core::{EnvironmentName, RepositorySlug, Scope, SecretValue, VariableName};
+use seraf_core::{
+    Checked, EnvironmentName, FileName, FormatChangeError, Normalized, RepositorySlug, Scope,
+    SecretValue, ValueFormat, VariableName, Warnings, check_new_value, count_lines, has_line_break,
+    inspect_kept,
+};
 use zeroize::Zeroizing;
 
-use crate::aad::{VariableContext, scope_tag, variable_context};
+use crate::aad::{VariableContext, scope_tag, variable_context_for};
 use crate::access::{AccessError, LifecycleKey, LifecycleRow, Mode};
 use crate::audit::{self, ACTOR_CONTAINER, Acting, AuditOutcome, action};
-use crate::crypto::{MasterKey, open_value, seal_value};
+use crate::crypto::{MasterKey, VALUE_OVERHEAD, open_value, seal_value};
 use crate::error::StoreError;
 use crate::lifecycle::{Lifecycle, LifecycleChange, Withheld};
 use crate::store::{Store, checkpoint};
@@ -196,6 +201,82 @@ pub struct SetOutcome {
     pub created: bool,
     /// Whether an existing plain variable was made secured by this write.
     pub newly_secured: bool,
+    /// The format of the version just written.
+    pub format: ValueFormat,
+    /// The format the content was switched from, if this write was a switch (ADR 0026).
+    pub switched_from: Option<ValueFormat>,
+    /// What normalization of a new Multiline value changed.
+    pub normalized: Normalized,
+    /// The warnings of the checks on the content just written (Multiline only). Never content.
+    pub warnings: Warnings,
+    /// The number of lines of the version just written; `None` for a file that is not text.
+    pub line_count: Option<u32>,
+    /// The size of the content in bytes: the text, or the decoded file.
+    pub size_bytes: u64,
+}
+
+/// What a write does with the value (ADR 0026).
+#[derive(Clone, Copy, Debug)]
+pub enum ValueChange<'a> {
+    /// Write the current value again as a new version, in its own format and file name. The
+    /// variable must exist.
+    Keep,
+    /// Write the current content again, byte for byte, as a new version in this format. Only
+    /// between Text and Multiline: to or from File needs a new value, and Multiline to Text
+    /// is refused if the content has a line break. The variable must exist.
+    Switch(ValueFormat),
+    /// A new value. The rules of its format are enforced here, whoever the caller is.
+    New {
+        /// The value as entered. Multiline values are normalized by the store.
+        value: &'a SecretValue,
+        /// The format to store it in.
+        format: ValueFormat,
+        /// The file name of a File; refused for the other formats.
+        file_name: Option<&'a FileName>,
+    },
+}
+
+/// [`ValueChange`] plus the callers that predate formats.
+enum Change<'a> {
+    Keep,
+    Switch(ValueFormat),
+    New {
+        value: &'a SecretValue,
+        format: ValueFormat,
+        file_name: Option<&'a FileName>,
+    },
+    /// A value from a caller that does not name a format: Text, as in 0.3.0. Line breaks stay
+    /// allowed, so such callers keep working until they pass a format.
+    Legacy(&'a SecretValue),
+}
+
+impl<'a> From<ValueChange<'a>> for Change<'a> {
+    fn from(change: ValueChange<'a>) -> Self {
+        match change {
+            ValueChange::Keep => Self::Keep,
+            ValueChange::Switch(to) => Self::Switch(to),
+            ValueChange::New {
+                value,
+                format,
+                file_name,
+            } => Self::New {
+                value,
+                format,
+                file_name,
+            },
+        }
+    }
+}
+
+impl<'a> Change<'a> {
+    fn of_value(value: Option<&'a SecretValue>) -> Self {
+        value.map_or(Self::Keep, Self::Legacy)
+    }
+
+    /// Whether the change brings its own value (and so may create the variable).
+    fn has_value(&self) -> bool {
+        matches!(self, Self::New { .. } | Self::Legacy(_))
+    }
 }
 
 /// A variable's metadata with the repository and environment it lives in.
@@ -222,6 +303,10 @@ pub struct Variable {
     pub scope: Scope,
     /// The version of the value.
     pub version: u32,
+    /// The format of this version. For a File, `value` is the stored base64 text.
+    pub format: ValueFormat,
+    /// The file name of a File value, if it has one.
+    pub file_name: Option<FileName>,
 }
 
 /// A variable's metadata, without its value.
@@ -237,7 +322,92 @@ pub struct VariableInfo {
     pub current_version: u32,
     /// When the newest version was written, in Unix seconds (UTC).
     pub updated_at: i64,
+    /// When the variable was first written at its scope, in Unix seconds (UTC).
+    pub created_at: i64,
+    /// The format of the newest version.
+    pub format: ValueFormat,
+    /// The file name of the newest version, if it is a File with one.
+    pub file_name: Option<FileName>,
+    /// The size of the newest version in bytes, from the stored blob's length: nothing is
+    /// decrypted. For a File it is three quarters of the base64, so it can be up to 2 bytes
+    /// above the file's size.
+    pub size_bytes: u64,
+    /// The number of lines of the newest version. `None` for a file that is not text, and
+    /// for a version written before formats existed.
+    pub line_count: Option<u32>,
 }
+
+/// What a listing shows of the newest version of a variable, read without opening it.
+struct Shown {
+    fmt: StoredFormat,
+    size_bytes: u64,
+    line_count: Option<u32>,
+}
+
+/// The size shown for a value of `stored_len` plaintext bytes: the text itself, or three
+/// quarters of a File's base64.
+fn shown_size(format: ValueFormat, stored_len: u64) -> u64 {
+    if format == ValueFormat::File {
+        stored_len * 3 / 4
+    } else {
+        stored_len
+    }
+}
+
+impl Shown {
+    /// From the columns `format, file_name, line_count, length(value_blob)` of the version
+    /// row; all `None` when the row is missing, which is tampering.
+    fn from_columns(
+        format: Option<i64>,
+        file_name: Option<String>,
+        line_count: Option<i64>,
+        blob_len: Option<i64>,
+    ) -> Result<Self, StoreError> {
+        let format = format.ok_or(StoreError::Integrity)?;
+        let fmt = StoredFormat::from_columns(format, file_name)?;
+        let blob_len = u64::try_from(blob_len.ok_or(StoreError::Integrity)?)
+            .map_err(|_| StoreError::Integrity)?;
+        let overhead = u64::try_from(VALUE_OVERHEAD).map_err(|_| StoreError::Integrity)?;
+        let stored = blob_len
+            .checked_sub(overhead)
+            .ok_or(StoreError::Integrity)?;
+        // Display data that nothing authenticates: out of range is shown as unknown.
+        let line_count = line_count.and_then(|n| u32::try_from(n).ok());
+        Ok(Self {
+            size_bytes: shown_size(fmt.format, stored),
+            fmt,
+            line_count,
+        })
+    }
+
+    fn info(
+        self,
+        name: VariableName,
+        secured: bool,
+        scope: Scope,
+        current_version: u32,
+        updated_at: i64,
+        created_at: i64,
+    ) -> VariableInfo {
+        VariableInfo {
+            name,
+            secured,
+            scope,
+            current_version,
+            updated_at,
+            created_at,
+            format: self.fmt.format,
+            file_name: self.fmt.file_name,
+            size_bytes: self.size_bytes,
+            line_count: self.line_count,
+        }
+    }
+}
+
+/// The columns of [`Shown`] of the newest version, joined onto `variables v`.
+const SHOWN_COLUMNS: &str = "cv.format, cv.file_name, cv.line_count, length(cv.value_blob)";
+const SHOWN_JOIN: &str = "LEFT JOIN variable_versions cv \
+                          ON cv.variable_id = v.id AND cv.version = v.current_version";
 
 fn now() -> Result<i64, StoreError> {
     let secs = SystemTime::now()
@@ -282,7 +452,40 @@ fn secret_from(bytes: &Zeroizing<Vec<u8>>) -> Result<SecretValue, StoreError> {
     SecretValue::new(text.to_owned()).map_err(|_| StoreError::Integrity)
 }
 
+/// The format and file name of one stored version: what its encryption context is built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoredFormat {
+    format: ValueFormat,
+    file_name: Option<FileName>,
+}
+
+impl StoredFormat {
+    const TEXT: Self = Self {
+        format: ValueFormat::Text,
+        file_name: None,
+    };
+
+    /// From the `format` and `file_name` columns; anything invalid is tampering.
+    fn from_columns(format: i64, file_name: Option<String>) -> Result<Self, StoreError> {
+        let code = u8::try_from(format).map_err(|_| StoreError::Integrity)?;
+        let format = ValueFormat::from_code(code).ok_or(StoreError::Integrity)?;
+        let file_name = file_name
+            .map(|n| FileName::from_stored(&n))
+            .transpose()
+            .map_err(|_| StoreError::Integrity)?;
+        if format != ValueFormat::File && file_name.is_some() {
+            return Err(StoreError::Integrity);
+        }
+        Ok(Self { format, file_name })
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.file_name.as_ref().map(FileName::as_str)
+    }
+}
+
 /// Builds the encryption context of one stored value.
+#[allow(clippy::too_many_arguments)] // every field of the context, once
 fn context(
     scope: Scope,
     repository_id: Option<i64>,
@@ -291,17 +494,22 @@ fn context(
     name: &VariableName,
     secured: bool,
     version: u32,
+    fmt: &StoredFormat,
 ) -> Result<Vec<u8>, StoreError> {
-    variable_context(&VariableContext {
-        scope,
-        repository_id: id_for_context(repository_id)?,
-        environment_id: id_for_context(environment_id)?,
-        repository_slug: &names.repository,
-        environment_name: &names.environment,
-        secured,
-        version,
-        name,
-    })
+    variable_context_for(
+        &VariableContext {
+            scope,
+            repository_id: id_for_context(repository_id)?,
+            environment_id: id_for_context(environment_id)?,
+            repository_slug: &names.repository,
+            environment_name: &names.environment,
+            secured,
+            version,
+            name,
+        },
+        fmt.format,
+        fmt.name(),
+    )
 }
 
 /// The repository slug and environment name bound into a value's context;
@@ -417,18 +625,21 @@ struct RawRow {
     secured: i64,
     version: i64,
     blob: Option<Vec<u8>>,
+    /// The format and file name stored with that version.
+    fmt: StoredFormat,
 }
 
 impl RawRow {
-    /// The row of a winner's metadata, with the value that was read for `version`.
-    fn from_meta(meta: &Meta, version: i64, blob: Vec<u8>) -> Self {
+    /// The row of a winner's metadata, with the value and format that were read for `version`.
+    fn from_meta(meta: &Meta, version: i64, stored: StoredVersion) -> Self {
         Self {
             scope: meta.scope,
             repository_id: meta.repository_id,
             environment_id: meta.environment_id,
             secured: meta.secured,
             version,
-            blob: Some(blob),
+            blob: Some(stored.blob),
+            fmt: stored.fmt,
         }
     }
 
@@ -451,6 +662,7 @@ impl RawRow {
             &name,
             secured,
             version,
+            &self.fmt,
         )?;
         #[cfg(any(test, feature = "test-util"))]
         crate::probe::count_decryption();
@@ -461,6 +673,8 @@ impl RawRow {
             secured,
             scope,
             version,
+            format: self.fmt.format,
+            file_name: self.fmt.file_name,
         })
     }
 }
@@ -640,6 +854,37 @@ impl Store {
         value: &SecretValue,
         choice: SecuredChoice,
     ) -> Result<SetOutcome, StoreError> {
+        self.put_variable_in(target, name, &Change::Legacy(value), choice)
+    }
+
+    /// [`Store::put_variable`] with a [`ValueChange`]: a new value in a format (Text,
+    /// Multiline or File, with its file name), the same value again, or a switch between
+    /// Text and Multiline (ADR 0026). The rules of the format are enforced here on every new
+    /// value, and the audit entry says what was done (never the content).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_variable`], [`StoreError::ValueRule`] if the value does not fit its
+    /// format, [`StoreError::FormatChange`] if a switch is not allowed, and
+    /// [`StoreError::VariableNotFound`] for [`ValueChange::Keep`] or [`ValueChange::Switch`]
+    /// on a variable that does not exist.
+    pub fn put_variable_change(
+        &self,
+        target: &Target,
+        name: &VariableName,
+        change: ValueChange<'_>,
+        choice: SecuredChoice,
+    ) -> Result<SetOutcome, StoreError> {
+        self.put_variable_in(target, name, &change.into(), choice)
+    }
+
+    fn put_variable_in(
+        &self,
+        target: &Target,
+        name: &VariableName,
+        change: &Change<'_>,
+        choice: SecuredChoice,
+    ) -> Result<SetOutcome, StoreError> {
         self.with_unsealed(|mk, conn| {
             let mode = if stored_variable_exists(conn, target, name)? {
                 Mode::Update
@@ -649,15 +894,7 @@ impl Store {
             let key = target.lifecycle_key(name);
             let (outcome, ..) = self
                 .with_lifecycle(mk, conn, (ACTOR_CONTAINER, ""), &key, mode, None, |tx| {
-                    write_in_tx(
-                        tx,
-                        mk,
-                        (ACTOR_CONTAINER, ""),
-                        target,
-                        name,
-                        Some(value),
-                        choice,
-                    )
+                    write_in_tx(tx, mk, (ACTOR_CONTAINER, ""), target, name, change, choice)
                 })
                 .map_err(AccessError::into_store)?;
             if outcome.newly_secured {
@@ -719,6 +956,47 @@ impl Store {
         choice: SecuredChoice,
         change: Option<&LifecycleChange>,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
+        self.put_variable_lifecycle_in(
+            actor,
+            target,
+            name,
+            &Change::of_value(value),
+            choice,
+            change,
+        )
+    }
+
+    /// [`Store::put_variable_lifecycle_as`] with a [`ValueChange`] in place of the optional
+    /// value (ADR 0026): this is what the admin UI and `serafd var set` call. A new value
+    /// creates the variable and a missing repository or environment, as there; a
+    /// [`ValueChange::Keep`] or [`ValueChange::Switch`] needs the variable to exist and
+    /// creates nothing. If any step fails, nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_variable_lifecycle_as`], and as [`Store::put_variable_change`] (inside
+    /// [`AccessError::Store`]).
+    pub fn put_variable_change_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        value: ValueChange<'_>,
+        choice: SecuredChoice,
+        lifecycle: Option<&LifecycleChange>,
+    ) -> Result<(SetOutcome, Lifecycle), AccessError> {
+        self.put_variable_lifecycle_in(actor, target, name, &value.into(), choice, lifecycle)
+    }
+
+    fn put_variable_lifecycle_in<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        value: &Change<'_>,
+        choice: SecuredChoice,
+        change: Option<&LifecycleChange>,
+    ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed_as(|mk, conn| {
@@ -730,7 +1008,7 @@ impl Store {
             let key = target.lifecycle_key(name);
             let (outcome, _, after) =
                 self.with_lifecycle(mk, conn, (&actor, &suffix), &key, mode, change, |tx| {
-                    let resolved = if value.is_some() {
+                    let resolved = if value.has_value() {
                         Some(ensure_target(tx, &actor, &suffix, target)?)
                     } else {
                         find_target(tx, target)?
@@ -789,15 +1067,8 @@ impl Store {
                 Some(v) => v,
                 None => version_from(current)?,
             };
-            let blob: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT value_blob FROM variable_versions \
-                     WHERE variable_id = ?1 AND version = ?2",
-                    params![id, wanted],
-                    |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()),
-                )
-                .optional()?;
-            let Some(blob) = blob else {
+            // Version N is read with the format and file name version N was written with.
+            let Some(stored) = stored_version(conn, id, i64::from(wanted))? else {
                 return Ok(None);
             };
             RawRow {
@@ -806,7 +1077,8 @@ impl Store {
                 environment_id: env,
                 secured,
                 version: i64::from(wanted),
-                blob: Some(blob),
+                blob: Some(stored.blob),
+                fmt: stored.fmt,
             }
             .decrypt(mk, &names, name.clone())
             .map(Some)
@@ -934,11 +1206,13 @@ impl Store {
     /// unsealed, and [`StoreError::Integrity`] for a malformed stored row.
     pub fn list_variables(&self, target: &Target) -> Result<Vec<VariableInfo>, StoreError> {
         self.with_unsealed(|_, conn| {
-            let mut stmt = conn.prepare(
-                "SELECT name, secured, scope, current_version, updated_at FROM variables \
-                 WHERE scope = ?1 AND ifnull(repository_id, 0) = ?2 \
-                 AND ifnull(environment_id, 0) = ?3 ORDER BY name",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT v.name, v.secured, v.scope, v.current_version, v.updated_at, v.created_at, \
+                        {SHOWN_COLUMNS} \
+                 FROM variables v {SHOWN_JOIN} \
+                 WHERE v.scope = ?1 AND ifnull(v.repository_id, 0) = ?2 \
+                 AND ifnull(v.environment_id, 0) = ?3 ORDER BY v.name"
+            ))?;
             let mut rows = stmt.query(params![
                 scope_tag(target.scope()),
                 target.repository_id().unwrap_or(0),
@@ -946,13 +1220,16 @@ impl Store {
             ])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
-                out.push(VariableInfo {
-                    name: parse_name(&row.get::<_, String>(0)?)?,
-                    secured: flag(row.get(1)?)?,
-                    scope: scope_from_tag(row.get(2)?)?,
-                    current_version: version_from(row.get(3)?)?,
-                    updated_at: row.get(4)?,
-                });
+                let shown =
+                    Shown::from_columns(row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?)?;
+                out.push(shown.info(
+                    parse_name(&row.get::<_, String>(0)?)?,
+                    flag(row.get(1)?)?,
+                    scope_from_tag(row.get(2)?)?,
+                    version_from(row.get(3)?)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ));
             }
             Ok(out)
         })
@@ -971,15 +1248,16 @@ impl Store {
     /// unsealed, and [`StoreError::Integrity`] for a malformed stored row.
     pub fn list_all_variables(&self) -> Result<Vec<ListedVariable>, StoreError> {
         self.with_unsealed(|_, conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT v.scope, r.slug, e.name, v.name, v.secured, v.current_version, \
-                        v.updated_at, v.repository_id, v.environment_id \
-                 FROM variables v \
+                        v.updated_at, v.repository_id, v.environment_id, v.created_at, \
+                        {SHOWN_COLUMNS} \
+                 FROM variables v {SHOWN_JOIN} \
                  LEFT JOIN repositories r ON r.id = v.repository_id \
                  LEFT JOIN environments e \
                    ON e.id = v.environment_id AND e.repository_id = v.repository_id \
-                 ORDER BY v.scope = 1 DESC, r.slug, v.scope, e.name, v.name",
-            )?;
+                 ORDER BY v.scope = 1 DESC, r.slug, v.scope, e.name, v.name"
+            ))?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
@@ -1006,16 +1284,19 @@ impl Store {
                 if !shape_ok {
                     return Err(StoreError::Integrity);
                 }
+                let shown =
+                    Shown::from_columns(row.get(10)?, row.get(11)?, row.get(12)?, row.get(13)?)?;
                 out.push(ListedVariable {
                     repository,
                     environment,
-                    info: VariableInfo {
-                        name: parse_name(&row.get::<_, String>(3)?)?,
-                        secured: flag(row.get(4)?)?,
+                    info: shown.info(
+                        parse_name(&row.get::<_, String>(3)?)?,
+                        flag(row.get(4)?)?,
                         scope,
-                        current_version: version_from(row.get(5)?)?,
-                        updated_at: row.get(6)?,
-                    },
+                        version_from(row.get(5)?)?,
+                        row.get(6)?,
+                        row.get(9)?,
+                    ),
                 });
             }
             Ok(out)
@@ -1078,26 +1359,206 @@ impl Store {
     }
 }
 
+/// What a write puts in the new version row, besides the secured flag and the version.
+struct Plan<'a> {
+    fmt: StoredFormat,
+    content: &'a [u8],
+    line_count: Option<u32>,
+    size_bytes: u64,
+    warnings: Warnings,
+    normalized: Normalized,
+    switched_from: Option<ValueFormat>,
+    /// The audit words about the value (never the value).
+    audit: String,
+}
+
+/// The audit words of a new value: `format=`, for a File `file_name=` and `bytes=`, then
+/// `normalized=` and `warnings=` where they apply.
+fn new_value_audit(
+    fmt: &StoredFormat,
+    bytes: usize,
+    normalized: Normalized,
+    warnings: Warnings,
+) -> String {
+    // Writing to a `String` cannot fail.
+    let mut out = format!("; format={}", fmt.format);
+    if fmt.format == ValueFormat::File {
+        if let Some(name) = fmt.name() {
+            let _ = write!(out, "; file_name={name:?}");
+        }
+        let _ = write!(out, "; bytes={bytes}");
+    }
+    if !normalized.is_empty() {
+        let _ = write!(out, "; normalized={}", normalized.codes());
+    }
+    if !warnings.is_empty() {
+        let _ = write!(out, "; warnings={}", warnings.codes());
+    }
+    out
+}
+
+fn text_of(content: &[u8]) -> Result<&str, StoreError> {
+    std::str::from_utf8(content).map_err(|_| StoreError::Integrity)
+}
+
+/// The plan of a keep or a switch: `kept` is the current content, `cur` and `cur_lines` its
+/// format, file name and line count. Only Text and Multiline switch, and the content is kept
+/// byte for byte; the checks run on it as it is.
+fn plan_kept<'a>(
+    change: &Change<'_>,
+    kept: &'a Zeroizing<Vec<u8>>,
+    cur: &StoredFormat,
+    cur_lines: Option<u32>,
+) -> Result<Plan<'a>, StoreError> {
+    let switch_to = match change {
+        Change::Switch(to) if *to != cur.format => Some(*to),
+        _ => None,
+    };
+    let fmt = match switch_to {
+        Some(to) => {
+            if to == ValueFormat::File {
+                return Err(FormatChangeError::ToFileNeedsValue.into());
+            }
+            if cur.format == ValueFormat::File {
+                return Err(FormatChangeError::FromFileNeedsValue.into());
+            }
+            StoredFormat {
+                format: to,
+                file_name: None,
+            }
+        }
+        None => cur.clone(),
+    };
+    // The content is kept byte for byte; the checks run on it as it is.
+    let (line_count, warnings) = if fmt.format == ValueFormat::File {
+        (cur_lines, Warnings::NONE)
+    } else {
+        let text = text_of(kept)?;
+        if switch_to == Some(ValueFormat::Text) && has_line_break(text) {
+            return Err(FormatChangeError::LineBreakInText.into());
+        }
+        let (lines, warnings) = inspect_kept(fmt.format, text);
+        (Some(lines), warnings)
+    };
+    let switched_from = switch_to.map(|_| cur.format);
+    let mut audit = String::new();
+    if let Some(from) = switched_from {
+        audit = format!("; format={} from={from} value=kept", fmt.format);
+        if !warnings.is_empty() {
+            let _ = write!(audit, "; warnings={}", warnings.codes());
+        }
+    }
+    Ok(Plan {
+        size_bytes: shown_size(
+            fmt.format,
+            u64::try_from(kept.len()).map_err(|_| StoreError::Integrity)?,
+        ),
+        fmt,
+        content: kept.as_slice(),
+        line_count,
+        warnings,
+        normalized: Normalized::default(),
+        switched_from,
+        audit,
+    })
+}
+
+/// What goes into the new version for `change`: the format rules for a new value, or the
+/// current content kept (and switched, if asked) byte for byte.
+fn plan_change<'a>(
+    change: &'a Change<'_>,
+    checked: Option<&'a Checked>,
+    kept: Option<&'a Zeroizing<Vec<u8>>>,
+    current: Option<(StoredFormat, Option<u32>)>,
+) -> Result<Plan<'a>, StoreError> {
+    match (change, checked, kept, current) {
+        (
+            Change::New {
+                value,
+                format,
+                file_name,
+            },
+            Some(checked),
+            _,
+            _,
+        ) => {
+            let fmt = StoredFormat {
+                format: *format,
+                file_name: (*file_name).cloned(),
+            };
+            let content = checked.content(value.expose_secret()).as_bytes();
+            Ok(Plan {
+                audit: new_value_audit(
+                    &fmt,
+                    checked.content_len(),
+                    checked.normalized(),
+                    checked.warnings(),
+                ),
+                fmt,
+                content,
+                line_count: checked.line_count(),
+                size_bytes: u64::try_from(checked.content_len())
+                    .map_err(|_| StoreError::Integrity)?,
+                warnings: checked.warnings(),
+                normalized: checked.normalized(),
+                switched_from: None,
+            })
+        }
+        (Change::Legacy(value), _, _, _) => {
+            let content = value.expose_secret().as_bytes();
+            let fmt = StoredFormat::TEXT;
+            Ok(Plan {
+                audit: new_value_audit(&fmt, content.len(), Normalized::default(), Warnings::NONE),
+                fmt,
+                content,
+                line_count: Some(count_lines(content)),
+                size_bytes: u64::try_from(content.len()).map_err(|_| StoreError::Integrity)?,
+                warnings: Warnings::NONE,
+                normalized: Normalized::default(),
+                switched_from: None,
+            })
+        }
+        (Change::Keep | Change::Switch(_), _, Some(kept), Some((cur, cur_lines))) => {
+            plan_kept(change, kept, &cur, cur_lines)
+        }
+        _ => Err(StoreError::Integrity),
+    }
+}
+
 /// Writes a new version inside `tx` and audits it as `actor`. The caller commits.
 ///
-/// A `value` of `None` keeps the current value: the variable must exist, and its current
-/// value is written again as the new version (under the flag the write ends with).
+/// With [`Change::Keep`] or [`Change::Switch`] the variable must exist, and its current value
+/// is written again as the new version (under the flag the write ends with): in its own
+/// format for a keep, in the new one for a switch. With a new value, its format's rules are
+/// enforced before anything is written.
 fn write_in_tx(
     tx: &rusqlite::Transaction<'_>,
     mk: &MasterKey,
     (actor, suffix): (&str, &str),
     target: &Target,
     name: &VariableName,
-    value: Option<&SecretValue>,
+    change: &Change<'_>,
     choice: SecuredChoice,
 ) -> Result<SetOutcome, StoreError> {
     let scope = target.scope();
     let (repo, env) = (target.repository_id(), target.environment_id());
     let ts = now()?;
 
+    // The rules of the format come first: a refused value changes nothing.
+    let checked = match change {
+        Change::New {
+            value,
+            format,
+            file_name,
+        } => Some(check_new_value(*format, value.expose_secret(), *file_name)?),
+        _ => None,
+    };
+
     let names = verified_names(tx, target)?
         .ok_or(StoreError::Database(rusqlite::Error::QueryReturnedNoRows))?;
-    let ctx = |secured, version| context(scope, repo, env, &names, name, secured, version);
+    let ctx = |secured, version, fmt: &StoredFormat| {
+        context(scope, repo, env, &names, name, secured, version, fmt)
+    };
     let existing: Option<(i64, i64, i64)> = tx
         .query_row(
             &format!("SELECT id, secured, current_version FROM variables WHERE {IDENTITY}"),
@@ -1111,12 +1572,13 @@ fn write_in_tx(
         )
         .optional()?;
 
-    // The value to keep, read under the flag and version it has now.
+    // The value to keep, read under the flag, version and format it has now.
     let mut kept: Option<Zeroizing<Vec<u8>>> = None;
+    let mut current: Option<(StoredFormat, Option<u32>)> = None;
     let (id, version, secured, created, newly_secured) =
-        if let Some((id, was_secured, current)) = existing {
+        if let Some((id, was_secured, current_version)) = existing {
             let was_secured = flag(was_secured)?;
-            let current = version_from(current)?;
+            let current_version = version_from(current_version)?;
             let secured = match choice {
                 SecuredChoice::Keep => was_secured,
                 SecuredChoice::Secured => true,
@@ -1125,24 +1587,30 @@ fn write_in_tx(
             if was_secured && !secured {
                 return Err(StoreError::CannotUnsecure);
             }
-            if value.is_none() {
+            // A new value replaces the current one without reading it, so a damaged row
+            // of the current version does not block it.
+            if !change.has_value() {
+                let row = current_row(tx, id, current_version)?;
                 kept = Some(current_plain(
                     tx,
                     mk,
                     id,
-                    current,
-                    &ctx(was_secured, current)?,
+                    current_version,
+                    &ctx(was_secured, current_version, &row.0)?,
                 )?);
+                current = Some(row);
             }
             let newly_secured = !was_secured && secured;
             if newly_secured {
                 reencrypt_all(tx, mk, id, &ctx)?;
                 tx.execute("UPDATE variables SET secured = 1 WHERE id = ?1", [id])?;
             }
-            let version = current.checked_add(1).ok_or(StoreError::Integrity)?;
+            let version = current_version
+                .checked_add(1)
+                .ok_or(StoreError::Integrity)?;
             (id, version, secured, false, newly_secured)
         } else {
-            if value.is_none() {
+            if !change.has_value() {
                 return Err(StoreError::VariableNotFound);
             }
             let secured = choice != SecuredChoice::Plain;
@@ -1161,16 +1629,70 @@ fn write_in_tx(
             (tx.last_insert_rowid(), 1, secured, true, false)
         };
 
-    let plain: &[u8] = match (value, &kept) {
-        (Some(v), _) => v.expose_secret().as_bytes(),
-        (None, Some(k)) => k.as_slice(),
-        (None, None) => return Err(StoreError::Integrity),
-    };
-    let blob = seal_value(mk, &ctx(secured, version)?, plain)?;
+    let plan = plan_change(change, checked.as_ref(), kept.as_ref(), current)?;
+
+    let blob = seal_value(mk, &ctx(secured, version, &plan.fmt)?, plan.content)?;
+    insert_version(
+        tx,
+        (actor, suffix),
+        target,
+        name,
+        NewVersion {
+            id,
+            version,
+            secured,
+            created,
+            newly_secured,
+        },
+        &plan,
+        &blob,
+        ts,
+    )
+}
+
+/// Which version of which variable [`insert_version`] writes, and what this write did to it.
+#[derive(Clone, Copy)]
+struct NewVersion {
+    id: i64,
+    version: u32,
+    secured: bool,
+    created: bool,
+    newly_secured: bool,
+}
+
+/// Inserts the sealed version, moves the variable's current version and `updated_at`, and
+/// audits the write.
+#[allow(clippy::too_many_arguments)] // one write, once
+fn insert_version(
+    tx: &rusqlite::Transaction<'_>,
+    (actor, suffix): (&str, &str),
+    target: &Target,
+    name: &VariableName,
+    row: NewVersion,
+    plan: &Plan<'_>,
+    blob: &[u8],
+    ts: i64,
+) -> Result<SetOutcome, StoreError> {
+    let NewVersion {
+        id,
+        version,
+        secured,
+        created,
+        newly_secured,
+    } = row;
     tx.execute(
-        "INSERT INTO variable_versions (variable_id, version, value_blob, created_at) \
-         VALUES (?1, ?2, ?3, ?4)",
-        params![id, version, blob, ts],
+        "INSERT INTO variable_versions \
+         (variable_id, version, value_blob, created_at, format, file_name, line_count) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id,
+            version,
+            blob,
+            ts,
+            i64::from(plan.fmt.format.code()),
+            plan.fmt.name(),
+            plan.line_count
+        ],
     )?;
     tx.execute(
         "UPDATE variables SET current_version = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1182,7 +1704,7 @@ fn write_in_tx(
         actor,
         action::VARIABLE_SET,
         AuditOutcome::Success,
-        &format!("{detail}{suffix}"),
+        &format!("{detail}{}{suffix}", plan.audit),
         &target.lifecycle_key(name).subject(),
     )?;
     Ok(SetOutcome {
@@ -1190,7 +1712,34 @@ fn write_in_tx(
         secured,
         created,
         newly_secured,
+        format: plan.fmt.format,
+        switched_from: plan.switched_from,
+        normalized: plan.normalized,
+        warnings: plan.warnings,
+        line_count: plan.line_count,
+        size_bytes: plan.size_bytes,
     })
+}
+
+/// The format, file name and line count stored with version `version` of variable `id`.
+fn current_row(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    version: u32,
+) -> Result<(StoredFormat, Option<u32>), StoreError> {
+    let (format, file_name, lines): (i64, Option<String>, Option<i64>) = tx
+        .query_row(
+            "SELECT format, file_name, line_count FROM variable_versions \
+             WHERE variable_id = ?1 AND version = ?2",
+            params![id, version],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::Integrity)?;
+    Ok((
+        StoredFormat::from_columns(format, file_name)?,
+        lines.and_then(|n| u32::try_from(n).ok()),
+    ))
 }
 
 /// The audit detail of a write: scope, names, version and flags; never the value.
@@ -1421,10 +1970,11 @@ struct Meta {
     version: i64,
     id: i64,
     updated_at: i64,
+    created_at: i64,
 }
 
 impl Meta {
-    /// Reads columns 1 to 7 of the candidate query (column 0 is the name).
+    /// Reads columns 1 to 8 of the candidate query (column 0 is the name).
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             scope: row.get(1)?,
@@ -1434,6 +1984,7 @@ impl Meta {
             version: row.get(5)?,
             id: row.get(6)?,
             updated_at: row.get(7)?,
+            created_at: row.get(8)?,
         })
     }
 }
@@ -1441,7 +1992,7 @@ impl Meta {
 /// The candidates of a context: every definition that could be seen from it, most specific
 /// scope first within a name. No value column is read.
 const CANDIDATES: &str = "SELECT v.name, v.scope, v.repository_id, v.environment_id, v.secured, \
-                                 v.current_version, v.id, v.updated_at \
+                                 v.current_version, v.id, v.updated_at, v.created_at \
                           FROM variables v \
                           WHERE ((v.scope = 1 AND ?3 = 1) \
                              OR (v.scope = 2 AND v.repository_id = ?1) \
@@ -1490,17 +2041,49 @@ fn walk(
     Walked::Missing
 }
 
-/// Reads the value of one version of variable `id`.
-fn read_blob(conn: &Connection, id: i64, version: i64) -> Result<Option<Vec<u8>>, StoreError> {
+/// One stored version's value with its format and file name.
+struct StoredVersion {
+    blob: Vec<u8>,
+    fmt: StoredFormat,
+}
+
+/// Reads the value, format and file name of one version of variable `id`, without counting
+/// the read for the work probes (see [`read_blob`]).
+fn stored_version(
+    conn: &Connection,
+    id: i64,
+    version: i64,
+) -> Result<Option<StoredVersion>, StoreError> {
+    #[cfg(any(test, feature = "test-util"))]
+    crate::probe::count_format_read();
+    let row: Option<(Vec<u8>, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT value_blob, format, file_name FROM variable_versions \
+             WHERE variable_id = ?1 AND version = ?2",
+            params![id, version],
+            |r| Ok((r.get_ref(0)?.as_blob()?.to_vec(), r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(blob, format, file_name)| {
+        Ok(StoredVersion {
+            blob,
+            fmt: StoredFormat::from_columns(format, file_name)?,
+        })
+    })
+    .transpose()
+}
+
+/// Reads the value of one version of variable `id`, with the format and file name that go
+/// with it. This is the only read of the value and of the new columns on the fetch path, and
+/// it happens only for a name that is served (ADR 0024, ADR 0026).
+fn read_blob(
+    conn: &Connection,
+    id: i64,
+    version: i64,
+) -> Result<Option<StoredVersion>, StoreError> {
     #[cfg(any(test, feature = "test-util"))]
     crate::probe::count_value_read();
-    Ok(conn
-        .query_row(
-            "SELECT value_blob FROM variable_versions WHERE variable_id = ?1 AND version = ?2",
-            params![id, version],
-            |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()),
-        )
-        .optional()?)
+    stored_version(conn, id, version)
 }
 
 fn has_scope(metas: &[Meta], scope: Scope) -> bool {
@@ -1556,10 +2139,10 @@ pub(crate) fn resolve_in(
         .iter()
         .find(|m| m.scope == i64::from(scope_tag(scope)))
         .ok_or(StoreError::Integrity)?;
-    let (blob, version) = match version {
+    let (stored, version) = match version {
         Some(wanted) if i64::from(wanted) != meta.version => {
             match read_blob(conn, meta.id, i64::from(wanted))? {
-                Some(blob) => (blob, i64::from(wanted)),
+                Some(stored) => (stored, i64::from(wanted)),
                 None => return Ok(None),
             }
         }
@@ -1570,7 +2153,7 @@ pub(crate) fn resolve_in(
         ),
     };
     let names = Names::for_lookup(scope_from_tag(meta.scope)?, repo, env);
-    RawRow::from_meta(meta, version, blob)
+    RawRow::from_meta(meta, version, stored)
         .decrypt(mk, &names, name.clone())
         .map(Some)
 }
@@ -1654,9 +2237,9 @@ pub(crate) fn resolve_all_in(
         if !include_secured && flag(meta.secured)? {
             continue; // hidden winner: no fallback
         }
-        let blob = read_blob(conn, meta.id, meta.version)?.ok_or(StoreError::Integrity)?;
+        let stored = read_blob(conn, meta.id, meta.version)?.ok_or(StoreError::Integrity)?;
         let names = Names::for_lookup(scope_from_tag(meta.scope)?, repo, env);
-        out.push(RawRow::from_meta(meta, meta.version, blob).decrypt(mk, &names, name)?);
+        out.push(RawRow::from_meta(meta, meta.version, stored).decrypt(mk, &names, name)?);
     }
     Ok(out)
 }
@@ -1689,14 +2272,29 @@ pub(crate) fn resolve_info_in(
         let expires_at = gate
             .and_then(|g| g.row_at(scope, repo, env, raw_name))
             .and_then(|l| l.expires_at);
+        // Only for a served name, after the lifecycle decision: the new columns are never read
+        // for a withheld or missing one (ADR 0026). The value itself is not opened.
+        #[cfg(any(test, feature = "test-util"))]
+        crate::probe::count_format_read();
+        let shown = conn
+            .query_row(
+                "SELECT format, file_name, line_count, length(value_blob) \
+                 FROM variable_versions WHERE variable_id = ?1 AND version = ?2",
+                params![meta.id, meta.version],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None, None, None));
+        let shown = Shown::from_columns(shown.0, shown.1, shown.2, shown.3)?;
         out.push((
-            VariableInfo {
+            shown.info(
                 name,
-                secured: flag(meta.secured)?,
-                scope: scope_from_tag(meta.scope)?,
-                current_version: version_from(meta.version)?,
-                updated_at: meta.updated_at,
-            },
+                flag(meta.secured)?,
+                scope_from_tag(meta.scope)?,
+                version_from(meta.version)?,
+                meta.updated_at,
+                meta.created_at,
+            ),
             expires_at,
         ));
     }
@@ -1717,35 +2315,59 @@ fn resolve_ids(
     Ok((repo_id, env_id))
 }
 
+/// Builds the context of a variable's version from its flag, number and format.
+type ContextFn<'a> = dyn Fn(bool, u32, &StoredFormat) -> Result<Vec<u8>, StoreError> + 'a;
+
 /// Re-encrypts every stored version of a variable from plain to secured,
-/// each under a fresh data key.
+/// each under a fresh data key, and under the context of that version's own format and file
+/// name (ADR 0026): a history can mix formats.
 fn reencrypt_all(
     tx: &rusqlite::Transaction<'_>,
     mk: &MasterKey,
     variable_id: i64,
-    ctx: &dyn Fn(bool, u32) -> Result<Vec<u8>, StoreError>,
+    ctx: &ContextFn<'_>,
 ) -> Result<(), StoreError> {
     let mut stmt = tx.prepare(
-        "SELECT version, value_blob FROM variable_versions \
+        "SELECT version, value_blob, format, file_name FROM variable_versions \
          WHERE variable_id = ?1 ORDER BY version",
     )?;
     let mut rows = stmt.query([variable_id])?;
-    let mut versions: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut versions: Vec<(u32, Vec<u8>, StoredFormat)> = Vec::new();
     while let Some(row) = rows.next()? {
         versions.push((
             version_from(row.get(0)?)?,
             row.get_ref(1)?.as_blob()?.to_vec(),
+            StoredFormat::from_columns(row.get(2)?, row.get(3)?)?,
         ));
     }
     drop(rows);
     drop(stmt);
-    for (version, blob) in versions {
-        let plain = open_value(mk, &ctx(false, version)?, &blob)?;
-        let fresh = seal_value(mk, &ctx(true, version)?, &plain)?;
+    for (version, blob, fmt) in versions {
+        let plain = open_value(mk, &ctx(false, version, &fmt)?, &blob)?;
+        let fresh = seal_value(mk, &ctx(true, version, &fmt)?, &plain)?;
         tx.execute(
             "UPDATE variable_versions SET value_blob = ?1 WHERE variable_id = ?2 AND version = ?3",
             params![fresh, variable_id, version],
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_candidate_query_never_reads_versions_or_the_format_columns() {
+        // ADR 0026: a withheld or missing name costs what it did before formats, so the
+        // query that finds the candidates must not touch a version row or its new columns.
+        let sql = super::CANDIDATES.to_ascii_lowercase();
+        for word in [
+            "variable_versions",
+            "format",
+            "file_name",
+            "line_count",
+            "value_blob",
+        ] {
+            assert!(!sql.contains(word), "CANDIDATES reads {word}");
+        }
+    }
 }
