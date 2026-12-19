@@ -181,7 +181,7 @@ The change is additive. The API revision stays 1.
   - **The mode and the owner are read back** before anything is written. If the file system gives group or others access anyway, or gives the file to another user (some network shares do), the command refuses.
   - **On a Mac shared with other users, these checks cannot prove that the directory is private.** Access control lists are not checked there: one can let other users read new files whatever their mode, or replace them. Nor is who mounted a disk image: another user's image can report you as the owner of everything on it.
   - **On Linux, a FUSE file system that another user mounted with `allow_other`** can misreport owners in the same way. This works only where the administrator set `user_allow_other` in `/etc/fuse.conf`, which is off by default. Refusing every FUSE file system would break rootless containers.
-  - **An interrupted write** (SIGINT, SIGTERM, SIGKILL, a power cut) can leave the temporary file behind, with mode 0600. Step B3's signal handling covers SIGINT and SIGTERM for `get` too.
+  - **An interrupted write.** SIGINT, SIGTERM and SIGHUP are held back until the short write has finished or failed; then `seraf` exits with 128 + the signal number. PATH has its old state or the whole new file. SIGKILL or a power cut can leave the temporary file behind, with mode 0600.
   - Secured values need no `--reveal`: a file is not a terminal.
   - PATH always comes from the command line, never from the server.
 
@@ -216,20 +216,31 @@ Process substitution (`<(seraf get NAME)`) fails with tools that read twice, che
    - on Linux, `/dev/shm` (in memory);
    - `$TMPDIR`, then `/tmp`.
 
-   A base directory that others can write must be sticky, or it is refused.
+   The base directory is judged by the same whole-path check as `--to-file`: a directory that others can write must be sticky, or it is refused. An automatic place that cannot be used is skipped, also when writing there fails. `--files-dir` has no fallback. If a file cannot be written and the directory cannot be removed either, the run stops with an error instead of trying the next place.
 2. **Files.** Each File value becomes `<NAME><.ext>` there, mode 0600.
    - It is created relative to the directory's descriptor, with `O_EXCL`, without following symlinks.
    - `.ext` is the stored file name's extension if it has 1 to 16 ASCII letters or digits, so that `security import` and similar tools recognize the type. Otherwise there is none.
+   - Two File values whose file names differ only in upper and lower case are refused, because some file systems treat them as one file.
 3. **Variables.** `PREFIX + NAME + "_FILE"` holds the file's absolute path. `NAME` itself is not set.
    - The derived name must pass the refused-name check (`GIT_CONFIG_FILE` is refused, for example).
    - It must not collide with another variable being set.
    - Either problem stops the run before anything is written.
 4. **Command.** `seraf` starts the command as its child, in the same process group, with the caller's umask, and waits.
-   - **Signals.** `seraf` catches SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGUSR1 and SIGUSR2, so it is not killed before it cleans up, and forwards them to the child. In the foreground of a terminal, SIGINT and SIGQUIT come from the terminal and already reach the child, so they are not sent twice.
+   - **Signals.** `seraf` catches SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGUSR1 and SIGUSR2, so it is not killed before it cleans up, and forwards them to the child. In the foreground of a terminal, SIGINT and SIGQUIT come from the terminal and already reach the child, so they are not sent twice. The limits:
+     - SIGINT or SIGQUIT sent only to `seraf` in the foreground of a terminal does not reach the child, since `seraf` cannot tell it from Ctrl-C. Example: a container with a terminal and `STOPSIGNAL SIGINT`. SIGTERM, the default, is always forwarded.
+     - A signal sent to the whole process group reaches the child twice, once directly and once forwarded. Some tools treat a second signal as "quit at once" and skip their clean shutdown, so a supervisor should signal `seraf` only.
+     - Signals that were ignored at the start (`nohup`) stay ignored on Linux. On macOS, `seraf` cannot ask which ones are ignored without `unsafe` code, so there the child gets the default action.
    - **Exit.** After the child exits, `seraf` removes the files and the directory, then exits with the child's code. If a signal killed the child, it exits with 128 + the signal number, which is what a shell reports.
    - **Memory.** The values are dropped once the child has started. The copy the standard library made for the child's environment is freed, not wiped. The memory of a running process is out of scope (SECURITY.md).
 5. **Leftovers.** SIGKILL, a crash or a power cut leaves the directory behind.
-   - Every `seraf run` that writes files first removes this user's `seraf-run-<pid>-*` directories in the same base directory whose process is gone.
+   - Every `seraf run` that writes files first removes this user's leftovers in the same base directory, without a message.
+   - A process id does not prove that a run is over: containers that share a `/tmp` or `/dev/shm` have separate process ids, and ids are reused. So each run holds an exclusive `flock` on its directory until it ends, and the child does not inherit it.
+   - A directory is removed only if its name matches exactly, it is a real directory of this user with mode 0700, it is at least 60 seconds old (a time in the future counts as young), and its lock can be taken at once.
+   - **Only where the lock protects everyone who can see the directory.** A lock on a directory works only within one machine's kernel. On NFS, SMB, FUSE, 9p or a folder shared with a virtual machine, another machine's live files could be deleted.
+     - The run that cleans up leaves everything on a file system that is not known to be local.
+     - The run that writes checks too, since a folder can be local for one side and shared for the other. If it is not known to be local, the directory is named `seraf-run-shared-<pid>-<16 random hex>`, which no later run removes. After a crash it must be deleted by hand.
+   - `seraf` deletes its own files first, then the directory with everything the command added. It never deletes into a file system mounted inside the directory: then the directory stays. At the end of a run `seraf` says so; a run that removes leftovers stays silent.
+   - **The limit:** the lock belongs to `seraf`, not to the command. If `seraf` is killed with SIGKILL while its command keeps running, a later run may remove the files that the command still uses, once the directory is 60 seconds old.
    - Memory-backed places also empty at reboot.
    - On macOS, `$TMPDIR` is on disk, on the encrypted system volume.
 
@@ -330,7 +341,7 @@ Every change shares a transaction with its entry (ADR 0016). Never content.
 | An admin or a stolen admin session | Runner hosts | Choosing where a file is written or its name (`seraf` picks the path and keeps only a checked extension); writing an executable file (mode 0600); any path coming from the server; a shell command through a file name in the runner hint (quoted) | Delivering any content up to 48 KiB into a job's private directory: any variable can influence a job (ADR 0019, 2026-12-17) |
 | Another local user on a runner | Files `seraf` writes | Reading them (0700 directory, 0600 files); swapping them (private directory; `--to-file` checks every directory and symlink on the path); planting names or symlinks (random names, `O_EXCL`, no symlink followed) | Root on the host; on macOS, users whom an access control list lets in, or who mounted the disk image (not checked); on Linux, a FUSE mount of another user where `user_allow_other` is set |
 | A job on the runner | Files | — | Reading them, as it reads values and the runner's key (ADR 0019) |
-| SIGKILL, a crash, a power cut | Files left behind | Leftovers are removed by the next `seraf run`; memory-backed places come first | A file stays until then, or until reboot |
+| SIGKILL, a crash, a power cut | Files left behind | Leftovers are removed by the next `seraf run`; memory-backed places come first | A file stays until then, or until reboot. On a network or shared file system it stays until someone deletes `seraf-run-shared-*` |
 | Hostile upload content | serafd | Parser bugs: no multipart parser, no DER or JSON parsing, only line and base64 checks on bounded input | — |
 | Binary output | The user's terminal | File content written to a terminal | Control characters in a plain text value printed by `get` (unchanged) |
 | Readers of logs, job logs and the audit | Values | Content in any log line or audit entry | File names, formats, sizes and warning codes |
@@ -391,7 +402,7 @@ The work is split into these steps. An Opus security review is required where ma
 |---|---|---|
 | B1 | `seraf-core` formats, rules, line counting and checks; migration 0007; per-version format and line count; context suffix; switches; `reencrypt_all`, rekey, backup and restore tests; audit detail; `created_at` in the read model | Yes |
 | B2 | Proto fields; `seraf get` (decode, terminal refusal, `--base64`, `--to-file`); `ls` FORMAT; `export` | Yes |
-| B3 | `seraf run` files, parent mode, signals, leftover sweep; `seraf get --to-file` removes its temporary file on SIGINT and SIGTERM | Yes |
+| B3 | `seraf run` files, parent mode, signals, leftover sweep; `seraf get --to-file` finishes its write before it reacts to SIGINT, SIGTERM and SIGHUP | Yes |
 | B4 | Control protocol 9, `serafd var set --format/--file-name`, warnings, `var ls` | No |
 | D1 | UI list, variable page, form, hiding, switches, `value-field.js` with live checks and shared fixtures | Yes |
 | Docs | Docs, release notes, amendment lines in ADRs 0010, 0015, 0019 and 0020 | No |
