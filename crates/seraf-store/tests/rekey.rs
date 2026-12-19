@@ -1752,9 +1752,10 @@ fn every_use_of_the_master_key_is_known_to_rekey() {
             "access/ops/ca_replace.rs",  // the new CA key of a replace: the same
             "access/ops/ca_rollover.rs", // the next CA key of a rotate: the same
             "auth.rs",                   // credentials: auth_rekey::rekey_credentials
-            "role_merge.rs",             // ADR 0025: same key, new role in the context, at unseal
-            "variables.rs",              // values: rekey::reencrypt_values
-            "webhook.rs", // the webhook's URL and secret: webhook::rekey_webhook (ADR 0024)
+            "fuzzing.rs",    // only under cfg(fuzzing): a fixed test key, nothing stored
+            "role_merge.rs", // ADR 0025: same key, new role in the context, at unseal
+            "variables.rs",  // values: rekey::reencrypt_values
+            "webhook.rs",    // the webhook's URL and secret: webhook::rekey_webhook (ADR 0024)
         ]
     );
     // Functions of `crypto.rs` that take a master key: each is a way to use it.

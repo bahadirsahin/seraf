@@ -21,6 +21,9 @@ use super::errors::ApiError;
 use super::identity::principal_of;
 use super::listener::PeerInfo;
 
+#[cfg(fuzzing)]
+pub mod fuzzing;
+
 const REPOSITORY_RULE: &str =
     "use 1 to 128 characters from a-z, A-Z, 0-9, '.', '_' and '-', starting with a letter or digit";
 const ENVIRONMENT_RULE: &str = "use 1 to 64 characters from a-z, A-Z, 0-9, '.', '_' and '-', starting with a letter or digit, or leave it out for no environment";

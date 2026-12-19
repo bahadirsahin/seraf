@@ -13,6 +13,8 @@ mod backup;
 mod crypto;
 mod db;
 mod error;
+#[cfg(fuzzing)]
+pub mod fuzzing;
 mod kdf;
 mod keystore;
 mod lifecycle;

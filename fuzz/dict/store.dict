@@ -1,0 +1,6 @@
+# Store byte formats: format version 1, a key id of 1, and recovery key text.
+format_v1="\x01"
+master_key_id_1="\x00\x00\x00\x01"
+label_variable="\x08variable"
+recovery_alphabet="0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+separator="-"

@@ -13,6 +13,8 @@
 mod assets;
 #[cfg(feature = "ui")]
 mod cookie;
+#[cfg(all(fuzzing, feature = "ui"))]
+pub mod fuzzing;
 #[cfg(feature = "ui")]
 mod guard;
 #[cfg(feature = "ui")]

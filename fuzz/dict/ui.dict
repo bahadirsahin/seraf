@@ -1,0 +1,10 @@
+# Cookie, Host and password hash text of the admin UI.
+cookie_name="seraf_session="
+cookie_attrs="; Path=/; HttpOnly; SameSite=Strict"
+host_localhost="localhost"
+host_loopback="127.0.0.1"
+host_ipv6="[::1]"
+host_subdomain=".localhost"
+port=":8080"
+scheme="http://"
+argon2id="$argon2id$v=19$m=65536,t=3,p=1$"
