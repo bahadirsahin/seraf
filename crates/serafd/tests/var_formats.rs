@@ -23,7 +23,9 @@ use base64ct::{Base64, Encoding};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use seraf_core::{ValueFormat, VariableName};
-use seraf_store::{KdfParams, Passphrase, RecoveryKey, SecuredChoice, Store, Target};
+use seraf_store::{
+    KdfParams, Passphrase, RecoveryKey, RecoveryStatus, SecuredChoice, Store, Target,
+};
 use serafd::control::{Request, Selector, Status, call};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -84,6 +86,8 @@ struct Daemon {
     dir: TempDir,
     socket: PathBuf,
     log: PathBuf,
+    /// The id of the store's recovery key, which the daemon logs at the start.
+    recovery_id: String,
     /// Everything the client commands printed.
     printed: String,
 }
@@ -92,7 +96,7 @@ impl Daemon {
     fn start() -> Self {
         let dir = short_dir();
         let db = dir.path().join("seraf.db");
-        {
+        let recovery_id = {
             let store = Store::open(&db).unwrap();
             store
                 .initialize(
@@ -101,7 +105,11 @@ impl Daemon {
                     KdfParams::insecure_for_tests(),
                 )
                 .unwrap();
-        }
+            let RecoveryStatus::Present(id) = store.recovery_status().unwrap() else {
+                panic!("the new store has no recovery key");
+            };
+            id.to_string()
+        };
         let socket = dir.path().join("c.sock");
         let log = dir.path().join("daemon.log");
         let child = Command::new(BIN)
@@ -127,6 +135,7 @@ impl Daemon {
             dir,
             socket,
             log,
+            recovery_id,
             printed: String::new(),
         };
         let r = call(
@@ -808,8 +817,15 @@ fn no_size_of_a_secured_text_value_is_shown_sent_or_logged() {
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].file_size, None);
     assert!(!has_number(&r.message, &size));
+    // The log names the recovery key by its random id, whose hex digits can hold the size by
+    // chance: only that id is taken out before the search.
+    let id = d.recovery_id.clone();
     let (log, printed, _dir) = d.stop();
-    assert!(!has_number(&log, &size) && !log.contains(MARKER), "{log}");
+    assert!(!log.contains(MARKER), "{log}");
+    let logged_id = format!("recovery_key={id}");
+    assert_eq!(log.matches(&logged_id).count(), 1, "{log}");
+    let log = log.replace(&logged_id, "");
+    assert!(!has_number(&log, &size), "{log}");
     assert!(!printed.contains(MARKER));
 }
 
