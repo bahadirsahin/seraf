@@ -57,7 +57,7 @@ You need a Linux host with Docker, [cosign](https://github.com/sigstore/cosign/r
 **1. Download and verify the release.** Pick the version, then fetch three files from its [release page](https://github.com/bahadirsahin/seraf/releases):
 
 ```bash
-VERSION=0.1.0   # the version you want to install
+VERSION=0.3.0   # the version you want to install
 BASE=https://github.com/bahadirsahin/seraf/releases/download/v$VERSION
 curl -fLO "$BASE/SHA256SUMS"
 curl -fLO "$BASE/SHA256SUMS.sigstore.json"
@@ -111,10 +111,10 @@ docker exec serafd /serafd token create runner-01
 **5. Install the CLI and enroll the runner** (on the runner). Copy the `seraf enroll` line that `token create` printed. The token is asked for at a prompt (or read with `--token-stdin`), never passed as an argument:
 
 ```bash
-bash run.sh install-cli --dest /usr/local/bin
+sudo bash run.sh install-cli --dest /usr/local/bin
 sudo seraf enroll --server ci.example.org:8443 --ca-pin sha256:<pin> --owner <ci-user>
 seraf status
-seraf ls
+seraf ls --repo myapp --env production
 ```
 
 Secured values are not printed to a terminal. In a job, use `seraf run -- <command>` or pipe `seraf get NAME` into the tool that needs it.
@@ -379,7 +379,7 @@ seraf is pre-1.0.
 | M2 | Internal CA, identities, rules and enrollment tokens, mTLS server, the `seraf` CLI | done |
 | M3 · **v0.1.0** | First signed release, backup and restore, command-line management of variables | done |
 | M4 · v0.2.0 | Admin UI | done |
-| M5 · v0.3.0 | Variable expiry and reminders, the signed webhook, planned CA rotation | release candidate |
+| M5 · v0.3.0 | Variable expiry and reminders, the signed webhook, planned CA rotation | done |
 | v0.4.0 | Multiline and file variables | planned |
 | v0.5.0 | Fuzzing, per-identity request limits, transparency-log monitoring, reproducible builds, a documentation site | planned |
 | M6 · **v1.0.0** | Stable API and storage format, generic OIDC job tokens for Bitbucket Pipelines and GitHub Actions, outside security review | planned |

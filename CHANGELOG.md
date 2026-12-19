@@ -8,6 +8,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/bahadirsahin/seraf/releases/tag/v0.3.0) - 2026-12-19
+
+### Upgrade notes
+
+- **Back up first.** Take `docker exec serafd /serafd backup > seraf-before-upgrade.db` before you switch images (see `docs/release.md`, "Upgrading and rolling back"). This release adds database migration 0006 (variable expiry and the webhook), and migrations only go forward.
+- **Variables can expire and be disabled.** A runner gets "not found" for an expired or disabled variable. The answer is the same in every context where that name is withheld: it does not fall back to the repository or global value of the same name. A job that needs the variable fails until you set a new expiry or enable it (`serafd var expire`, `serafd var enable`; `docs/operations.md`, section 11). Existing variables are enabled and never expire. `serafd var ls --expiring` and `seraf ls --expiring` list what is due.
+- **Expiry webhook (opt-in).** Nothing is sent until you set a URL with `serafd webhook set -` (reads the URL from standard input). It is the first outbound network use of the container: allow TCP 443, or the port of the URL, out of it. Receivers verify each message as described in `docs/operations.md`, section 11. `serafd webhook set --allow-internal` is needed for an internal receiver.
+- **Control protocol v8.** The `serafd` CLI and the daemon must be the same version. This matters only inside the one container, where both come from the same image. A `serafd` v7 client is refused by a v8 daemon and the other way round. A restore or a rollback to an older image must change both.
+- **Planned CA rotation.** `serafd ca rotate` and `serafd ca activate` move to a new CA before the old one expires, without a leak and without runners enrolling again (`docs/operations.md`, section 7, "Plan a CA rollover"). **The enrollment pin changes at activation.** Update provisioning and any script that hard-codes the pin. Unused enrollment tokens are kept: give their holders the new pin. After a leak, still run `serafd rekey`, then `serafd ca replace`.
+- **Fixed audit detail formats.** `variable.enable`, `variable.disable`, `variable.reminder`, `variable.expired` and `webhook.delivery` now have machine-readable details that tools may parse (`docs/adr/0024-variable-expiry-disable-and-notifications.md`, "Audit" and its 2026-12-18 amendment). The other new entries are text for people and may change.
+
+### Added
+
+- *(web)* show each reminder's status on the variable page ([#113](https://github.com/bahadirsahin/seraf/pull/113))
+- *(seraf)* tell a runner that a pin mismatch may mean a rotated CA, and test the rollover bundles ([#111](https://github.com/bahadirsahin/seraf/pull/111))
+- *(web)* manage the webhook from a Settings page ([#109](https://github.com/bahadirsahin/seraf/pull/109))
+- *(serafd)* rotate and activate the CA with serafd ca rotate/activate ([#104](https://github.com/bahadirsahin/seraf/pull/104))
+- *(store)* rotate and activate the CA (planned rollover) ([#103](https://github.com/bahadirsahin/seraf/pull/103))
+- *(serafd)* expose the webhook display URL, delivery state and test outcome for the admin UI ([#102](https://github.com/bahadirsahin/seraf/pull/102))
+- *(serafd)* send expiry notices to a signed webhook ([#100](https://github.com/bahadirsahin/seraf/pull/100))
+- *(serafd)* schedule expiry reminders and the expired notice ([#97](https://github.com/bahadirsahin/seraf/pull/97))
+- *(ui)* show and change variable expiry, enable and disable ([#101](https://github.com/bahadirsahin/seraf/pull/101))
+- *(serafd)* manage variable expiry and enable/disable with serafd var ([#92](https://github.com/bahadirsahin/seraf/pull/92))
+- *(api)* give runners expiry dates and seraf ls --expiring ([#90](https://github.com/bahadirsahin/seraf/pull/90))
+- *(store)* query a variable's audit history by subject ([#99](https://github.com/bahadirsahin/seraf/pull/99))
+- *(store)* add the variable lifecycle (enable, expiry, masking) ([#89](https://github.com/bahadirsahin/seraf/pull/89))
+
+### Fixed
+
+- *(web)* save an expiry-only change without a new version ([#116](https://github.com/bahadirsahin/seraf/pull/116))
+- *(ui)* cache the cargo registry in the UI check image ([#106](https://github.com/bahadirsahin/seraf/pull/106))
+
+### Other
+
+- *(docs)* update the README roadmap ([#121](https://github.com/bahadirsahin/seraf/pull/121))
+- *(serafd)* connect the slow client before the server accepts ([#122](https://github.com/bahadirsahin/seraf/pull/122))
+- *(serafd)* ignore the date header when comparing refusals ([#118](https://github.com/bahadirsahin/seraf/pull/118))
+- *(docs)* add the planned CA rollover runbook, ADR amendments and the v0.3.0 upgrade notes ([#110](https://github.com/bahadirsahin/seraf/pull/110))
+- *(serafd)* give the notify test's expiry a margin of a few seconds ([#108](https://github.com/bahadirsahin/seraf/pull/108))
+- *(docs)* document variable expiry, scope masking and the expiry webhook ([#107](https://github.com/bahadirsahin/seraf/pull/107))
+- *(serafd)* tolerate a broken pipe when a command exits before reading its input ([#105](https://github.com/bahadirsahin/seraf/pull/105))
+
 ## [0.3.0-rc.2](https://github.com/bahadirsahin/seraf/releases/tag/v0.3.0-rc.2) - 2026-12-19
 
 ### Fixed
