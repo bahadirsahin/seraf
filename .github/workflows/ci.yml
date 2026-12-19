@@ -270,7 +270,7 @@ jobs:
           echo "${HADOLINT_SHA256}  $RUNNER_TEMP/hadolint" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/hadolint"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-      - run: hadolint --config .hadolint.yaml docker/Dockerfile crates/seraf-web/tests/ui/Dockerfile
+      - run: hadolint --config .hadolint.yaml docker/Dockerfile docker/clippy.Dockerfile crates/seraf-web/tests/ui/Dockerfile
 
   image:
     name: Container image (${{ matrix.os }})
