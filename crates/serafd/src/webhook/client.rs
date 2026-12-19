@@ -1,74 +1,29 @@
-//! The webhook's HTTP client (ADR 0024, "Delivery").
+//! The webhook's HTTP client (ADR 0024, "Delivery"): [`crate::outbound::client`] with the
+//! webhook's fixed choices on top.
 //!
-//! Its own HTTP/1.1 client on hyper's connection API and `tokio-rustls`, one request per
-//! connection, and nothing else: no client library that reads proxy variables or follows
-//! redirects by default.
+//! The connection, the TLS, the address checks, the redirect, proxy and cookie rules and the
+//! timeouts are the shared client's (see its module comment). What is the webhook's own:
 //!
-//! - **TLS** 1.2 or 1.3 with rustls (aws-lc-rs), verified against the public web roots compiled
-//!   in with `webpki-roots` and the URL's host name. No client certificate, cookies,
-//!   compression or session resumption.
-//! - **Addresses.** The name is resolved once; every address is checked
-//!   ([`super::address`]); the connection goes to those addresses only, so there is no second
-//!   resolution to rebind.
-//! - **Timeouts.** Resolving 5 s; connecting 5 s per address and 10 s in all; the TLS
-//!   handshake, the request and the answer 15 s in all.
-//! - **Answer limits.** The status line and headers may take 16 KiB; at most 4 KiB of the body
-//!   is read, then the connection is closed. The body is never stored, logged or shown.
-//! - **Redirects** are not followed. A `Location` header is never read.
-//! - **Proxies.** No proxy setting is read, in any case: an environment variable must not be
-//!   able to send signed requests elsewhere, or around the address checks.
+//! - **Method and body.** Always `POST`. At most 4 KiB of the answer's body is read, then the
+//!   connection is closed. The body is never stored, logged or shown.
+//! - **Reasons.** [`Reason`] and its codes are what the history and the notice rows keep.
+//! - **`Retry-After`**, read from the answer as a number of seconds.
 
-use std::net::{IpAddr, SocketAddr};
+#[cfg(test)]
 use std::sync::Arc;
-use std::time::Duration;
 
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::Bytes;
-use hyper::client::conn::http1;
-use hyper::header::{HeaderName, HeaderValue, RETRY_AFTER};
-use hyper::{Method, Request};
-use hyper_util::rt::TokioIo;
-use rustls::ClientConfig;
-use rustls::RootCertStore;
-use rustls::client::Resumption;
-use rustls::crypto::aws_lc_rs::default_provider;
-use rustls::version::{TLS12, TLS13};
-use rustls_pki_types::ServerName;
-use tokio::net::TcpStream;
-use tokio::time::{Instant, timeout, timeout_at};
-use tokio_rustls::TlsConnector;
+use hyper::header::RETRY_AFTER;
 
-use super::address::{
-    Blocked, Host, Policy, Resolver, Scheme, SystemResolver, Target, check_all, check_all_http,
-};
+#[cfg(test)]
+use super::address::Resolver;
+use super::address::{Blocked, Target};
+use crate::outbound::client as shared;
+use shared::{BodyHandling, Method};
 
-/// The most a status line and the headers may take.
-pub const HEAD_LIMIT: usize = 16 * 1024;
+pub use shared::{HEAD_LIMIT, Limits};
+
 /// The most of the answer's body that is read.
 pub const BODY_LIMIT: usize = 4 * 1024;
-
-/// The timeouts of one request.
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    /// Name resolution.
-    pub resolve: Duration,
-    /// One connection attempt.
-    pub connect_each: Duration,
-    /// All connection attempts.
-    pub connect_total: Duration,
-    /// The TLS handshake, the request and the answer.
-    pub exchange: Duration,
-}
-
-impl Limits {
-    /// The timeouts of ADR 0024.
-    pub const DEFAULT: Self = Self {
-        resolve: Duration::from_secs(5),
-        connect_each: Duration::from_secs(5),
-        connect_total: Duration::from_secs(10),
-        exchange: Duration::from_secs(15),
-    };
-}
 
 /// Why a send failed. The code is what the history and the notice rows keep: a fixed word,
 /// never a response body or an address.
@@ -116,6 +71,22 @@ impl Reason {
     }
 }
 
+impl From<shared::Reason> for Reason {
+    fn from(reason: shared::Reason) -> Self {
+        match reason {
+            shared::Reason::Blocked => Self::Blocked,
+            shared::Reason::DnsFailed => Self::DnsFailed,
+            shared::Reason::ConnectFailed => Self::ConnectFailed,
+            shared::Reason::Timeout => Self::Timeout,
+            shared::Reason::TlsFailed => Self::TlsFailed,
+            // The webhook discards the body, so it never sees "too large": if it did, the
+            // answer is not one it can use, which is what `BadResponse` says.
+            shared::Reason::BadResponse | shared::Reason::BodyTooLarge => Self::BadResponse,
+            shared::Reason::Internal => Self::Internal,
+        }
+    }
+}
+
 /// A failed send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SendError {
@@ -130,6 +101,15 @@ impl From<Reason> for SendError {
         Self {
             reason,
             blocked: None,
+        }
+    }
+}
+
+impl From<shared::Error> for SendError {
+    fn from(e: shared::Error) -> Self {
+        Self {
+            reason: e.reason.into(),
+            blocked: e.blocked.map(Blocked),
         }
     }
 }
@@ -174,36 +154,13 @@ pub struct Prepared {
 /// The webhook client. Cheap to share: it holds the TLS configuration and the resolver.
 #[derive(Clone)]
 pub struct Client {
-    tls: Arc<ClientConfig>,
-    resolver: Arc<dyn Resolver>,
-    limits: Limits,
-    #[cfg(test)]
-    allow_loopback: bool,
+    inner: shared::Client,
 }
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Client")
     }
-}
-
-/// The TLS configuration: TLS 1.2 and 1.3, the public web roots and `extra` roots (tests only),
-/// ALPN `http/1.1`, no client certificate, no resumption.
-fn tls_config(
-    extra: Vec<rustls_pki_types::CertificateDer<'static>>,
-) -> Result<Arc<ClientConfig>, rustls::Error> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for cert in extra {
-        roots.add(cert)?;
-    }
-    let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_protocol_versions(&[&TLS13, &TLS12])?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    config.resumption = Resumption::disabled();
-    Ok(Arc::new(config))
 }
 
 impl Client {
@@ -215,11 +172,7 @@ impl Client {
     /// If rustls refuses its configuration.
     pub fn new() -> Result<Self, rustls::Error> {
         Ok(Self {
-            tls: tls_config(Vec::new())?,
-            resolver: Arc::new(SystemResolver),
-            limits: Limits::DEFAULT,
-            #[cfg(test)]
-            allow_loopback: false,
+            inner: shared::Client::new()?,
         })
     }
 
@@ -233,24 +186,8 @@ impl Client {
         extra_root: Option<rustls_pki_types::CertificateDer<'static>>,
     ) -> Result<Self, rustls::Error> {
         Ok(Self {
-            tls: tls_config(extra_root.into_iter().collect())?,
-            resolver,
-            limits,
-            allow_loopback: true,
+            inner: shared::Client::for_tests(resolver, limits, extra_root)?,
         })
-    }
-
-    #[cfg(not(test))]
-    #[allow(clippy::unused_self)]
-    fn policy(&self, allow_internal: bool) -> Policy {
-        Policy::new(allow_internal)
-    }
-
-    #[cfg(test)]
-    fn policy(&self, allow_internal: bool) -> Policy {
-        let mut policy = Policy::new(allow_internal);
-        policy.allow_loopback = self.allow_loopback;
-        policy
     }
 
     /// Sends one request and returns what the receiver answered, or why nothing was
@@ -259,157 +196,23 @@ impl Client {
     /// # Errors
     ///
     /// [`SendError`], with a fixed reason.
-    pub async fn send(&self, prepared: &Prepared) -> Result<Reply, SendError> {
-        let target = &prepared.target;
-        let addrs = self
-            .addresses(target, self.policy(prepared.allow_internal))
-            .await?;
-        let tcp = self.connect(&addrs, target.port).await?;
-        let request = request(prepared)?;
-        let deadline = Instant::now() + self.limits.exchange;
-        let run = async {
-            match target.scheme {
-                Scheme::Http => exchange(tcp, request, deadline).await,
-                Scheme::Https => {
-                    let name = match &target.host {
-                        Host::Name(n) => {
-                            ServerName::try_from(n.clone()).map_err(|_| Reason::Internal)?
-                        }
-                        Host::Ip(ip) => ServerName::IpAddress((*ip).into()),
-                    };
-                    let tls = TlsConnector::from(Arc::clone(&self.tls))
-                        .connect(name, tcp)
-                        .await
-                        .map_err(|_| Reason::TlsFailed)?;
-                    exchange(tls, request, deadline).await
-                }
-            }
+    pub async fn send(&self, prepared: Prepared) -> Result<Reply, SendError> {
+        let request = shared::Request {
+            target: prepared.target,
+            allow_internal: prepared.allow_internal,
+            method: Method::Post,
+            headers: prepared.headers,
+            body: prepared.body,
+            answer_body: BodyHandling::Discard { limit: BODY_LIMIT },
         };
-        match timeout_at(deadline, run).await {
-            Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(reason)) => Err(reason.into()),
-            Err(_) => Err(Reason::Timeout.into()),
-        }
-    }
-
-    /// Resolves the name once and checks every address: if any one is blocked, nothing is
-    /// sent.
-    async fn addresses(&self, target: &Target, policy: Policy) -> Result<Vec<IpAddr>, SendError> {
-        let addrs = match &target.host {
-            Host::Ip(ip) => vec![*ip],
-            Host::Name(name) => {
-                match timeout(
-                    self.limits.resolve,
-                    self.resolver.resolve(name, target.port),
-                )
-                .await
-                {
-                    Ok(Ok(addrs)) if !addrs.is_empty() => addrs,
-                    Ok(_) => return Err(Reason::DnsFailed.into()),
-                    Err(_) => return Err(Reason::Timeout.into()),
-                }
-            }
-        };
-        let checked = match target.scheme {
-            Scheme::Https => check_all(&addrs, policy),
-            Scheme::Http => check_all_http(&addrs, policy),
-        };
-        checked.map_err(|blocked| SendError {
-            reason: Reason::Blocked,
-            blocked: Some(blocked),
-        })?;
-        Ok(addrs)
-    }
-
-    /// Connects to the checked addresses, in order, and to nothing else.
-    async fn connect(&self, addrs: &[IpAddr], port: u16) -> Result<TcpStream, SendError> {
-        let end = Instant::now() + self.limits.connect_total;
-        let mut timed_out = false;
-        for ip in addrs {
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                timed_out = true;
-                break;
-            }
-            let each = self.limits.connect_each.min(left);
-            match timeout(each, TcpStream::connect(SocketAddr::new(*ip, port))).await {
-                Ok(Ok(stream)) => {
-                    // A failure to set it only costs a little latency.
-                    let _ = stream.set_nodelay(true);
-                    return Ok(stream);
-                }
-                Ok(Err(_)) => {}
-                Err(_) => timed_out = true,
-            }
-        }
-        Err(if timed_out {
-            Reason::Timeout.into()
-        } else {
-            Reason::ConnectFailed.into()
-        })
-    }
-}
-
-/// The request: `POST`, the fixed headers, `Connection: close`.
-///
-/// Residual risk: hyper keeps the path and query in its `Uri`, a plain allocation that is
-/// freed without being wiped. It lives for one request.
-fn request(prepared: &Prepared) -> Result<Request<Full<Bytes>>, Reason> {
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(prepared.target.path_and_query.as_str())
-        .header(hyper::header::HOST, prepared.target.host_header());
-    for (name, value) in &prepared.headers {
-        let value = HeaderValue::from_str(value).map_err(|_| Reason::Internal)?;
-        builder = builder.header(HeaderName::from_static(name), value);
-    }
-    builder
-        .body(Full::new(Bytes::from(prepared.body.clone())))
-        .map_err(|_| Reason::Internal)
-}
-
-/// One request and its answer over an established connection.
-async fn exchange<I>(
-    io: I,
-    request: Request<Full<Bytes>>,
-    deadline: Instant,
-) -> Result<Reply, Reason>
-where
-    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, connection) = http1::Builder::new()
-        .max_buf_size(HEAD_LIMIT)
-        .handshake(TokioIo::new(io))
-        .await
-        .map_err(|_| Reason::BadResponse)?;
-    let driver = tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let result = async {
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| Reason::BadResponse)?;
-        let reply = Reply {
-            status: response.status().as_u16(),
+        let response = self.inner.send(&request).await?;
+        Ok(Reply {
+            status: response.status,
             retry_after: response
-                .headers()
+                .headers
                 .get(RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<u64>().ok()),
-        };
-        // Read a little of the body, then close: it is never stored, logged or shown.
-        let mut body = response.into_body();
-        let mut read = 0_usize;
-        while read < BODY_LIMIT {
-            match timeout_at(deadline, body.frame()).await {
-                Ok(Some(Ok(frame))) => read += frame.data_ref().map_or(0, Bytes::len),
-                _ => break,
-            }
-        }
-        Ok(reply)
+        })
     }
-    .await;
-    driver.abort();
-    result
 }
