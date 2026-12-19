@@ -27,3 +27,4 @@ rustc-ice-*.txt
 node_modules/
 test-results/
 report/
+.tools/
