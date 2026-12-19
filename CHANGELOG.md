@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0-rc.2](https://github.com/bahadirsahin/seraf/releases/tag/v0.3.0-rc.2) - 2026-12-19
+
+### Fixed
+
+- *(web)* save an expiry-only change without a new version ([#116](https://github.com/bahadirsahin/seraf/pull/116))
+
+### Other
+
+- *(serafd)* ignore the date header when comparing refusals ([#118](https://github.com/bahadirsahin/seraf/pull/118))
+
 ## [0.3.0-rc.1](https://github.com/bahadirsahin/seraf/releases/tag/v0.3.0-rc.1) - 2026-12-19
 
 ### Upgrade notes

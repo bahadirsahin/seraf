@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "seraf"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "clap",
  "hyper-util",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "seraf-auth"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "argon2",
  "base64ct",
@@ -1717,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "seraf-core"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "getrandom 0.4.4",
  "zeroize",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "seraf-pki"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "aws-lc-rs",
  "blake2",
@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "seraf-proto"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "prost",
  "prost-build",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "seraf-store"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "seraf-web"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "askama",
  "axum",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "serafd"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "aws-lc-rs",
  "base64ct",
