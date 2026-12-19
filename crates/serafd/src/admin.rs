@@ -138,11 +138,7 @@ pub(crate) fn render_identities(entries: &[IdentityEntry]) -> String {
         }
         rows.push(vec![
             e.name.to_string(),
-            match e.kind {
-                IdentityKind::Runner => "runner",
-                IdentityKind::Personal => "personal",
-            }
-            .to_owned(),
+            e.kind.as_str().to_owned(),
             status,
             time_or_dash(e.enrolled_at),
             time_or_dash(e.expires_at),

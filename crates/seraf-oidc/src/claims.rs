@@ -25,11 +25,15 @@ pub enum Field {
     Step,
     /// What triggered the run.
     Trigger,
+    /// A name for people to read, such as `owner/repository`. It can change, and it is
+    /// chosen by the issuer or the repository owner. It is never used for matching:
+    /// only show it, after [`sanitize_claim`](crate::sanitize_claim).
+    DisplayName,
 }
 
 impl Field {
     /// Every field, repository first.
-    pub const ALL: [Field; 7] = [
+    pub const ALL: [Field; 8] = [
         Field::Repository,
         Field::Owner,
         Field::Ref,
@@ -37,6 +41,7 @@ impl Field {
         Field::Pipeline,
         Field::Step,
         Field::Trigger,
+        Field::DisplayName,
     ];
 
     /// The generic name of the field, for logs and messages.
@@ -50,6 +55,7 @@ impl Field {
             Field::Pipeline => "pipeline",
             Field::Step => "step",
             Field::Trigger => "trigger",
+            Field::DisplayName => "display name",
         }
     }
 
@@ -62,6 +68,7 @@ impl Field {
             Field::Pipeline => 4,
             Field::Step => 5,
             Field::Trigger => 6,
+            Field::DisplayName => 7,
         }
     }
 }
@@ -88,7 +95,7 @@ struct Spec {
 /// missing claim never turns into a wildcard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimMap {
-    specs: [Option<Spec>; 7],
+    specs: [Option<Spec>; 8],
 }
 
 fn check_name(name: &str) -> Result<(), RulesError> {
@@ -106,7 +113,7 @@ impl ClaimMap {
     /// [`RulesError::BadClaimName`] if the name is empty or too long.
     pub fn new(repository_claim: &str) -> Result<Self, RulesError> {
         check_name(repository_claim)?;
-        let mut specs: [Option<Spec>; 7] = Default::default();
+        let mut specs: [Option<Spec>; 8] = Default::default();
         specs[Field::Repository.index()] = Some(Spec {
             claim: repository_claim.to_owned(),
             presence: Presence::Required,
@@ -146,8 +153,8 @@ impl ClaimMap {
     }
 
     /// Reads every mapped field from the (verified) payload.
-    pub(crate) fn extract(&self, payload: &Object) -> Result<[Option<String>; 7], TokenError> {
-        let mut out: [Option<String>; 7] = Default::default();
+    pub(crate) fn extract(&self, payload: &Object) -> Result<[Option<String>; 8], TokenError> {
+        let mut out: [Option<String>; 8] = Default::default();
         for field in Field::ALL {
             let Some(spec) = &self.specs[field.index()] else {
                 continue;
@@ -281,5 +288,8 @@ mod tests {
             assert_eq!(f.index(), i);
         }
         assert_eq!(Field::Ref.name(), "ref");
+        assert_eq!(Field::ALL.len(), 8);
+        assert_eq!(Field::ALL[7], Field::DisplayName);
+        assert_eq!(Field::DisplayName.name(), "display name");
     }
 }

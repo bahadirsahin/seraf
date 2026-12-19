@@ -49,6 +49,8 @@ pub(super) const fn wire_kind(kind: IdentityKind) -> v1::IdentityKind {
     match kind {
         IdentityKind::Runner => v1::IdentityKind::Runner,
         IdentityKind::Personal => v1::IdentityKind::Personal,
+        // The wire format has no job kind until the API revision.
+        IdentityKind::Job => v1::IdentityKind::Unspecified,
     }
 }
 

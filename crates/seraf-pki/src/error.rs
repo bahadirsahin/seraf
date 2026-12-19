@@ -90,6 +90,9 @@ pub enum PkiError {
     /// The requested validity period is empty or negative.
     #[error("requested validity period is empty: use an expiry in the future")]
     Lifetime,
+    /// The identity kind never holds a client certificate.
+    #[error("a job identity has no client certificate: use a runner or personal identity")]
+    KindWithoutCertificate,
 }
 
 impl From<seraf_core::RandomUnavailable> for PkiError {
@@ -125,6 +128,7 @@ mod tests {
             PkiError::InvalidCertificate,
             PkiError::Pem,
             PkiError::Lifetime,
+            PkiError::KindWithoutCertificate,
         ];
         for e in all {
             let text = e.to_string();

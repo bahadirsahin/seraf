@@ -239,7 +239,8 @@ pub(crate) fn decide(
     }
     Err(match (matched, kind) {
         (false, _) => DenyReason::NoRule,
-        (true, IdentityKind::Runner) => DenyReason::ProtectedNeedsAllow,
+        // A job is not a runner: it never takes the exact-rule shortcut until its own rules exist.
+        (true, IdentityKind::Runner | IdentityKind::Job) => DenyReason::ProtectedNeedsAllow,
         (true, IdentityKind::Personal) => DenyReason::PersonalNeedsAllow,
     })
 }
@@ -463,6 +464,22 @@ mod tests {
             let got = decide(kind, &rules, &ctx, &prod_protected).map(|_| ());
             assert_eq!(got, expected, "{what}");
         }
+    }
+
+    #[test]
+    fn a_job_does_not_get_the_exact_rule_shortcut_to_a_protected_environment() {
+        let exact = [Rule::Environment {
+            repository: Pattern::Exact(r("web")),
+            environment: Pattern::Exact(e("prod")),
+            allow_protected: false,
+        }];
+        let c = ctx("web", Some("prod"));
+        assert!(decide(IdentityKind::Runner, &exact, &c, &prod_protected).is_ok());
+        assert_eq!(
+            decide(IdentityKind::Job, &exact, &c, &prod_protected).map(|_| ()),
+            Err(DenyReason::ProtectedNeedsAllow)
+        );
+        assert!(decide(IdentityKind::Job, &exact, &c, &none_protected).is_ok());
     }
 
     #[test]

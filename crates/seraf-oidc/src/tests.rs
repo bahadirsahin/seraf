@@ -1297,6 +1297,23 @@ fn optional_claims_may_be_absent_and_are_never_wildcards() {
 }
 
 #[test]
+fn the_display_name_is_read_when_mapped_and_absent_otherwise() {
+    let t = check_claims(&Claims::base(), NOW).unwrap();
+    assert_eq!(t.display_name(), None);
+    assert_eq!(t.field(Field::DisplayName), None);
+    let map = claim_map()
+        .with(Field::DisplayName, "repository", Presence::Optional)
+        .unwrap();
+    let rules = IssuerRules::new(ISSUER, AUDIENCE, &[Algorithm::Rs256], map).unwrap();
+    let token = rs_token(&Claims::base().set("repository", "\"octo/web\""));
+    let t = check_with(&token, &rules, NOW).unwrap();
+    assert_eq!(t.display_name(), Some("octo/web"));
+    // The other fields are not shifted by the new one.
+    assert_eq!(t.repository(), "repo-1");
+    assert_eq!(t.trigger(), Some("push"));
+}
+
+#[test]
 fn claim_value_size_limit_is_1024_bytes() {
     let ok = "r".repeat(1024);
     let long = "r".repeat(1025);

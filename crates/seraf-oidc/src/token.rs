@@ -195,6 +195,7 @@ impl UnverifiedToken {
                 fields[Field::Pipeline.index()].take(),
                 fields[Field::Step.index()].take(),
                 fields[Field::Trigger.index()].take(),
+                fields[Field::DisplayName.index()].take(),
             ],
             subject: string_claim("sub"),
             jti: string_claim("jti"),
@@ -270,7 +271,7 @@ fn check_times(payload: &Object, rules: &IssuerRules, now: u64) -> Result<(u64, 
 pub struct VerifiedToken {
     issuer: String,
     repository: String,
-    optional: [Option<String>; 6],
+    optional: [Option<String>; 7],
     subject: Option<String>,
     jti: Option<String>,
     exp: u64,
@@ -342,6 +343,13 @@ impl VerifiedToken {
     #[must_use]
     pub fn trigger(&self) -> Option<&str> {
         self.field(Field::Trigger)
+    }
+
+    /// The display name, if mapped and present. For people to read only, never for
+    /// matching; pass it through [`sanitize_claim`](crate::sanitize_claim) first.
+    #[must_use]
+    pub fn display_name(&self) -> Option<&str> {
+        self.field(Field::DisplayName)
     }
 
     /// The `sub` claim, if it is a string.

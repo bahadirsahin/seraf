@@ -323,12 +323,36 @@ identifier! {
     EnvironmentName, MAX_ENVIRONMENT_LEN
 }
 
+/// Longest OIDC issuer name, preset name or trigger.
+pub const MAX_OIDC_NAME_LEN: usize = 64;
+
+identifier! {
+    /// The name an operator gives an OIDC issuer, such as `github`.
+    ///
+    /// Same character rules as [`RepositorySlug`], at most [`MAX_OIDC_NAME_LEN`] bytes.
+    OidcIssuerName, MAX_OIDC_NAME_LEN
+}
+
+identifier! {
+    /// The name of a built-in issuer preset, such as `github-actions`.
+    ///
+    /// Same character rules as [`RepositorySlug`], at most [`MAX_OIDC_NAME_LEN`] bytes.
+    OidcPresetName, MAX_OIDC_NAME_LEN
+}
+
+identifier! {
+    /// The name of an event that started a job, such as `push` or `workflow_dispatch`.
+    ///
+    /// Same character rules as [`RepositorySlug`], at most [`MAX_OIDC_NAME_LEN`] bytes.
+    OidcTrigger, MAX_OIDC_NAME_LEN
+}
+
 /// Why an identity value was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityError {
     /// Not a lowercase UUID version 4.
     InvalidId,
-    /// Not `runner` or `personal`.
+    /// Not `runner`, `personal` or `job`.
     InvalidKind,
     /// Not 1 to 64 characters of `[A-Za-z0-9][A-Za-z0-9._-]*`.
     InvalidName,
@@ -468,6 +492,8 @@ pub enum IdentityKind {
     Runner,
     /// A person using the CLI.
     Personal,
+    /// A CI job that proves itself with a signed identity token, not a certificate.
+    Job,
 }
 
 impl IdentityKind {
@@ -477,15 +503,26 @@ impl IdentityKind {
         match self {
             Self::Runner => "runner",
             Self::Personal => "personal",
+            Self::Job => "job",
         }
     }
 
-    /// The code stored in the database and bound into MACs: 1 or 2.
+    /// Whether identities of this kind hold a client certificate. A job never does.
+    #[must_use]
+    pub const fn has_certificate(self) -> bool {
+        match self {
+            Self::Runner | Self::Personal => true,
+            Self::Job => false,
+        }
+    }
+
+    /// The code stored in the database and bound into MACs: 1, 2 or 3.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
             Self::Runner => 1,
             Self::Personal => 2,
+            Self::Job => 3,
         }
     }
 
@@ -495,6 +532,7 @@ impl IdentityKind {
         match code {
             1 => Some(Self::Runner),
             2 => Some(Self::Personal),
+            3 => Some(Self::Job),
             _ => None,
         }
     }
@@ -513,6 +551,7 @@ impl FromStr for IdentityKind {
         match s {
             "runner" => Ok(Self::Runner),
             "personal" => Ok(Self::Personal),
+            "job" => Ok(Self::Job),
             _ => Err(IdentityError::InvalidKind),
         }
     }
@@ -742,8 +781,29 @@ mod tests {
         assert_eq!(IdentityKind::Runner.code(), 1);
         assert_eq!(IdentityKind::Personal.code(), 2);
         assert_eq!(IdentityKind::from_code(2), Some(IdentityKind::Personal));
-        assert_eq!(IdentityKind::from_code(3), None);
+        assert_eq!(IdentityKind::from_code(3), Some(IdentityKind::Job));
+        assert_eq!(IdentityKind::from_code(0), None);
+        assert_eq!(IdentityKind::from_code(4), None);
+        assert_eq!("job".parse(), Ok(IdentityKind::Job));
+        assert_eq!(IdentityKind::Job.code(), 3);
+        assert_eq!(IdentityKind::Job.as_str(), "job");
         assert_eq!(IdentityKind::Personal.to_string(), "personal");
+        assert!(IdentityKind::Runner.has_certificate());
+        assert!(IdentityKind::Personal.has_certificate());
+        assert!(!IdentityKind::Job.has_certificate());
+    }
+
+    #[test]
+    fn oidc_names() {
+        assert!(OidcIssuerName::new("github").is_ok());
+        assert!(OidcPresetName::new("github-actions").is_ok());
+        assert!(OidcTrigger::new("workflow_dispatch").is_ok());
+        for bad in ["", "-a", "a b", "a/b", "\u{e9}", &"x".repeat(65)] {
+            assert!(OidcIssuerName::new(bad).is_err(), "{bad}");
+            assert!(OidcPresetName::new(bad).is_err(), "{bad}");
+            assert!(OidcTrigger::new(bad).is_err(), "{bad}");
+        }
+        assert!(OidcTrigger::new("x".repeat(64)).is_ok());
     }
 
     #[test]

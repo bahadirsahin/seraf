@@ -34,7 +34,7 @@ fn plan_of(data: &AccessData, generation: u64) -> Result<CaReplacePlan, AccessEr
     let mut identities: Vec<_> = data
         .identities
         .values()
-        .filter(|i| i.status == IdentityStatus::Active)
+        .filter(|i| i.status == IdentityStatus::Active && i.kind.has_certificate())
         .map(|i| i.name.clone())
         .collect();
     identities.sort();
@@ -88,7 +88,7 @@ impl Store {
 
     /// Replaces every CA with `new` (ADR 0023, section 2). In one change: all CA rows and
     /// all certificate records are deleted, active identities become pending (revoked and
-    /// pending ones stay, and so do all rules), unused enrollment tokens are deleted (used
+    /// pending ones stay, and so do jobs and all rules), unused enrollment tokens are deleted (used
     /// ones stay), the new CA is stored as the active one, the generation goes up by one,
     /// and the audit log gets one `ca.replace` entry with the old numbers and pins, the new
     /// number and pin, and the counts. After the commit the write-ahead log is truncated,
@@ -165,7 +165,9 @@ impl Store {
             data.cas.clear();
             let mut identities_reset = 0_u32;
             for identity in data.identities.values_mut() {
-                if identity.status == IdentityStatus::Active {
+                // A job has no certificate, so a new CA changes nothing for it, and it could not
+                // enroll again.
+                if identity.status == IdentityStatus::Active && identity.kind.has_certificate() {
                     identity.status = IdentityStatus::Pending;
                     identities_reset = identities_reset.saturating_add(1);
                 }

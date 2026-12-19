@@ -94,12 +94,14 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn row_of(i: &IdentityInfo, scopes: Vec<RunnerScope>) -> RunnerRow {
-    RunnerRow {
+/// `None` for a job identity: the page lists runners and personal identities only.
+fn row_of(i: &IdentityInfo, scopes: Vec<RunnerScope>) -> Option<RunnerRow> {
+    Some(RunnerRow {
         name: i.name.to_string(),
         kind: match i.kind {
             IdentityKind::Runner => RunnerKind::Runner,
             IdentityKind::Personal => RunnerKind::Personal,
+            IdentityKind::Job => return None,
         },
         status: match i.status {
             IdentityStatus::Pending => RunnerStatus::Pending,
@@ -111,7 +113,7 @@ fn row_of(i: &IdentityInfo, scopes: Vec<RunnerScope>) -> RunnerRow {
         last_seen_at: i.last_seen_at,
         verified: i.verified,
         scopes,
-    }
+    })
 }
 
 /// Maps a refusal of [`token_create`] (its message is for the CLI and goes to the log).
@@ -248,7 +250,7 @@ impl RunnerStore for StoreRunners {
         identities.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         Ok(identities
             .into_iter()
-            .map(|i| {
+            .filter_map(|i| {
                 let scopes = by_name.remove(&i.name).unwrap_or_default();
                 row_of(&i, scopes)
             })

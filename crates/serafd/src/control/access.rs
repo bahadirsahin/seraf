@@ -147,7 +147,7 @@ fn refuse(store: &Store, err: &AccessError, identity: Option<&IdentityName>) -> 
                 None => err.to_string(),
             },
         ),
-        AccessError::InvalidFingerprint => {
+        AccessError::InvalidFingerprint | AccessError::JobIdentity => {
             Response::new(Status::BadRequest, state, err.to_string())
         }
         AccessError::FingerprintMismatch
@@ -431,6 +431,12 @@ pub(crate) fn token_create<'a>(
         return Err(Response::new(Status::BadRequest, state, TTL_MESSAGE));
     }
     let identity = find_identity(store, name)?;
+    // A job identity has no enrollment token: refuse before anything is made. "Not found",
+    // because the admin UI, which also comes here, does not list job identities.
+    if !identity.kind.has_certificate() {
+        let text = AccessError::JobIdentity.to_string();
+        return Err(Response::new(Status::NotFound, state, text));
+    }
     // The pin is what the machine checks the server against: no CA, no enrollment.
     let ca_state = ca::cached(store).unwrap_or_else(|| ca::refresh(store));
     let pin = match ca_state {
@@ -1436,6 +1442,45 @@ mod tests {
             store.read_variables(&principal, &ctx, true, &[], peer()),
             Err(AccessError::ContextDenied(DenyReason::PersonalNeedsAllow))
         ));
+    }
+
+    // ---- a job identity cannot be made yet ----
+
+    #[test]
+    fn a_raw_frame_with_the_job_kind_is_refused_before_any_write() {
+        use crate::control::protocol::{read_request, write_request};
+
+        let store = ready();
+        add(&store, "before", false);
+        let (generation_before, audits_before) =
+            (generation(&store), store.audit_events(1000).unwrap().len());
+        let mut frame = Vec::new();
+        write_request(
+            &mut frame,
+            &Request::IdentityAdd {
+                name: name("ci-job"),
+                kind: IdentityKind::Runner,
+            },
+        )
+        .unwrap();
+        // The kind is the last byte of the payload.
+        *frame.last_mut().unwrap() = IdentityKind::Job.code();
+        let request = read_request(&mut frame.as_slice()).unwrap();
+        assert!(matches!(
+            request,
+            Request::IdentityAdd {
+                kind: IdentityKind::Job,
+                ..
+            }
+        ));
+        let resp = send(&store, request);
+        assert!(resp.status == Status::BadRequest, "expected a bad request");
+        assert!(resp.message.contains("job identities"), "{}", resp.message);
+        assert_eq!(generation(&store), generation_before);
+        assert_eq!(store.audit_events(1000).unwrap().len(), audits_before);
+        let listed = send_ok(&store, Request::IdentityList);
+        let entries = decode_identities(&listed.body).unwrap();
+        assert!(entries.iter().all(|e| e.name != name("ci-job")));
     }
 
     // ---- test 38: audit entries carry the generation ----
