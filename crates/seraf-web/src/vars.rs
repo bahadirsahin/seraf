@@ -352,6 +352,15 @@ pub trait VariableStore: Send + Sync {
     fn targets(&self) -> Result<Vec<RepositoryEntry>, VarStoreError>;
     /// The variables of one target, sorted by name. Secured values are never included.
     fn list(&self, t: &TargetRef) -> Result<Vec<VariableRow>, VarStoreError>;
+    /// The value that version `version` of a plain Text or Multiline variable held, to tell
+    /// whether a form opened at that version changed it. `None` if the variable is secured now,
+    /// if that version was a File, and if there is no such variable or version.
+    fn plain_value_at(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+        version: u32,
+    ) -> Result<Option<SecretValue>, VarStoreError>;
     /// Every existing variable with its lifecycle (no values), for the state counts and
     /// filters. Sorted by target and name.
     fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError>;
@@ -426,6 +435,8 @@ mod memory {
         line_count: Option<u32>,
         secured: bool,
         version: u32,
+        /// The text and format of every version, the first one first.
+        versions: Vec<(String, ValueFormat)>,
         created_at: i64,
         updated_at: i64,
         lifecycle: LifecycleView,
@@ -841,6 +852,25 @@ mod memory {
             Ok(out)
         }
 
+        fn plain_value_at(
+            &self,
+            t: &TargetRef,
+            name: &VariableName,
+            version: u32,
+        ) -> Result<Option<SecretValue>, VarStoreError> {
+            let key = (target_key(t), name.as_str().to_owned());
+            let data = lock(&self.data);
+            let Some(s) = data.get(&key).filter(|s| !s.secured) else {
+                return Ok(None);
+            };
+            let at = usize::try_from(version).ok().and_then(|v| v.checked_sub(1));
+            at.and_then(|i| s.versions.get(i))
+                .filter(|(_, format)| *format != ValueFormat::File)
+                .map(|(v, _)| SecretValue::new(v.clone()))
+                .transpose()
+                .map_err(|_| VarStoreError::Unavailable)
+        }
+
         fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError> {
             let mut out = Vec::new();
             for ((_, name), s) in lock(&self.data).iter() {
@@ -886,6 +916,7 @@ mod memory {
                 s.line_count = content.line_count;
                 s.secured = want_secured;
                 s.version += 1;
+                s.versions.push((s.value.clone(), s.format));
                 s.updated_at = now;
                 let old = std::mem::replace(&mut s.lifecycle, new.clone());
                 (
@@ -906,11 +937,13 @@ mod memory {
                     return Err(VarStoreError::AccessCheck);
                 }
                 let new = apply(edit, &LifecycleView::new(), now)?;
+                let value = content.value.unwrap_or_default();
                 data.insert(
                     key.clone(),
                     Stored {
                         target: t.clone(),
-                        value: content.value.unwrap_or_default(),
+                        versions: vec![(value.clone(), content.format)],
+                        value,
                         format: content.format,
                         file_name: content.file_name,
                         size_bytes: content.size_bytes,

@@ -75,6 +75,16 @@ impl VariableStore for CountingVars {
         self.inner.list(t)
     }
 
+    fn plain_value_at(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+        version: u32,
+    ) -> Result<Option<SecretValue>, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.plain_value_at(t, name, version)
+    }
+
     fn overview(&self) -> Result<Vec<crate::vars::OverviewItem>, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.overview()
@@ -3312,8 +3322,11 @@ async fn variable_edit_errors_name_the_failing_field() {
     let page = c.get(&env, "/variables/edit?scope=global").await;
     assert_described_by_targets_exist(&page.body);
     assert!(!page.body.contains("There is a problem"));
-    let cases: [(&[(&str, &str)], &str); 5] = [
-        (&[("key", "1BAD"), ("value", "x")], "k"),
+    /// The fields posted, and the fields with an error.
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+    let cases: [Case<'_>; 5] = [
+        (&[("key", "1BAD"), ("value", "x")], &["k", "v"]),
+        // The value is never sent back, so it must be entered again as well.
         (
             &[
                 ("key", "NEW_ONE"),
@@ -3321,7 +3334,7 @@ async fn variable_edit_errors_name_the_failing_field() {
                 ("repo", "!!"),
                 ("value", "x"),
             ],
-            "r",
+            &["v", "r"],
         ),
         (
             &[
@@ -3331,18 +3344,18 @@ async fn variable_edit_errors_name_the_failing_field() {
                 ("env", "!!"),
                 ("value", "x"),
             ],
-            "e",
+            &["v", "e"],
         ),
         (
             &[("key", "NEW_ONE"), ("scope", "nowhere"), ("value", "x")],
-            "sc",
+            &["v", "sc"],
         ),
         // A new variable needs a value.
-        (&[("key", "NEW_ONE"), ("scope", "global")], "v"),
+        (&[("key", "NEW_ONE"), ("scope", "global")], &["v"]),
     ];
-    for (fields, id) in cases {
-        let r = c.post(&env, "/variables/set", fields).await;
-        assert_error_summary(&r.body, &[id]);
+    for (form, failing) in cases {
+        let r = c.post(&env, "/variables/set", form).await;
+        assert_error_summary(&r.body, failing);
     }
     // A secured variable cannot be made plain again.
     let r = c
@@ -3352,7 +3365,7 @@ async fn variable_edit_errors_name_the_failing_field() {
             &[("key", "SEALED_ONE"), ("value", "x"), ("scope", "global")],
         )
         .await;
-    assert_error_summary(&r.body, &["s"]);
+    assert_error_summary(&r.body, &["v", "s"]);
 }
 
 #[tokio::test]
@@ -5638,7 +5651,7 @@ async fn a_failed_last_delivery_shows_the_banner_and_the_next_attempt() {
     env.settings
         .set_deliveries(Some(blocked.clone()), None, vec![blocked]);
     let r = c.get(&env, "/settings").await;
-    assert!(r.body.contains("22:13 UTC, blocked-address."));
+    assert!(r.body.contains("22:13 UTC, the address is not allowed."));
     assert!(
         r.body
             .contains("<dt>Reason</dt><dd class=\"num\">blocked-address</dd>")
@@ -7039,6 +7052,278 @@ mod formats {
         assert_eq!(p.format, ValueFormat::File);
         assert_eq!(p.file_name.unwrap().as_str(), "x.p12");
         assert!(p.plain_value.is_none());
+    }
+
+    /// `K` at version 2, after a form was opened at version 1.
+    fn changed_since(env: &Env, secured: bool) {
+        store(env, "K", "first", ValueFormat::Text, secured, None);
+        store(env, "K", "second", ValueFormat::Text, secured, None);
+    }
+
+    /// The fields of a form for `K` opened at version 1.
+    fn opened_at_1<'a>(value: &'a str, more: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        let mut fields = vec![
+            ("key", "K"),
+            ("format", "text"),
+            ("format_was", "text"),
+            ("version_was", "1"),
+            ("created_was", "1700000000"),
+            ("variable_was", "scope=global&name=K"),
+            ("value", value),
+        ];
+        for (k, v) in more {
+            fields.retain(|(f, _)| f != k);
+            fields.push((k, v));
+        }
+        fields
+    }
+
+    #[tokio::test]
+    async fn an_outdated_form_with_an_untouched_value_keeps_the_newer_one() {
+        let (env, mut c) = admin().await;
+        changed_since(&env, false);
+        // As the form showed it, as it is now, and emptied.
+        for value in ["first", "second", ""] {
+            let form = opened_at_1(value, &[("lifecycle", "1"), ("expiry", "30")]);
+            let r = set(&env, &mut c, &form).await;
+            assert!(r.target().is_some(), "{value:?}: {}", r.body);
+            let k = row(&env, "K");
+            assert_eq!(k.version, 2, "{value:?}");
+            assert_eq!(k.plain_value.unwrap().expose_secret(), "second");
+            assert!(k.lifecycle.expires_at.is_some(), "the expiry was saved");
+        }
+        // Ticking Secured secures the newer value.
+        let r = set(&env, &mut c, &opened_at_1("first", &[("secured", "on")])).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        assert!(row(&env, "K").secured);
+    }
+
+    #[tokio::test]
+    async fn an_outdated_form_with_a_new_value_or_format_saves_nothing() {
+        let (env, mut c) = admin().await;
+        changed_since(&env, false);
+        for form in [
+            opened_at_1("typed-marker", &[]),
+            opened_at_1("first", &[("format", "multiline")]),
+            opened_at_1(
+                "",
+                &[
+                    ("format", "file"),
+                    ("format_was", "file"),
+                    ("file_b64", "Zm9v"),
+                    ("file_name", "x.bin"),
+                ],
+            ),
+        ] {
+            let r = set(&env, &mut c, &form).await;
+            assert!(r.target().is_none());
+            assert!(
+                r.body
+                    .contains("Check the current value on the variable&#39;s page, then make your change again."),
+                "{}",
+                r.body
+            );
+            assert!(!r.body.contains("typed-marker"), "never echoed");
+            // The form is up to date now: the same change goes through.
+            assert!(r.body.contains("name=\"version_was\" value=\"2\""));
+            assert!(r.body.contains("name=\"format_was\" value=\"text\""));
+            assert_eq!(row(&env, "K").version, 2);
+        }
+        let form = opened_at_1("typed", &[("version_was", "2")]);
+        assert!(set(&env, &mut c, &form).await.target().is_some());
+        assert_eq!(row(&env, "K").version, 3);
+    }
+
+    #[tokio::test]
+    async fn an_outdated_form_of_a_secured_variable_confirms_no_guess() {
+        let (env, mut c) = admin().await;
+        changed_since(&env, true);
+        let mut bodies = Vec::new();
+        for value in ["first", "second", "wrong"] {
+            let r = set(&env, &mut c, &opened_at_1(value, &[("secured", "on")])).await;
+            assert!(r.target().is_none());
+            assert!(
+                r.body
+                    .contains("To replace the newer value, enter your value again.")
+            );
+            bodies.push(r.body);
+        }
+        assert!(bodies.iter().all(|b| *b == bodies[0]), "the same answer");
+        assert_eq!(row(&env, "K").version, 2);
+        // Secured since the form was opened: the value the form still holds is not compared.
+        store(&env, "L", "first", ValueFormat::Text, false, None);
+        store(&env, "L", "first", ValueFormat::Text, true, None);
+        for value in ["first", "wrong"] {
+            let form = opened_at_1(
+                value,
+                &[("key", "L"), ("variable_was", "scope=global&name=L")],
+            );
+            let r = set(&env, &mut c, &form).await;
+            assert!(r.body.contains("To replace the newer value"), "{value}");
+        }
+        assert_eq!(row(&env, "L").version, 2);
+    }
+
+    /// An expiry the server refuses.
+    const PAST: [(&str, &str); 4] = [
+        ("lifecycle", "1"),
+        ("expiry", "custom"),
+        ("expiry_date", "2020-01-01"),
+        ("expiry_time", "00:00"),
+    ];
+    const VALUE_AGAIN: &str = "Your new value was not saved. Enter it again.";
+
+    #[tokio::test]
+    async fn an_outdated_form_refused_for_another_field_says_the_value_changed() {
+        let (env, mut c) = admin().await;
+        changed_since(&env, false);
+        // The form comes back with the current value, so it must say so and carry its version:
+        // else typing the old value back would pass for no change.
+        let r = set(&env, &mut c, &opened_at_1("first", &PAST)).await;
+        assert!(r.target().is_none());
+        assert!(r.body.contains("id=\"xd-error\""), "{}", r.body);
+        assert!(r.body.contains("was changed after you opened this form"));
+        assert!(r.body.contains("name=\"version_was\" value=\"2\""));
+        let r = set(&env, &mut c, &opened_at_1("first", &[("version_was", "2")])).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        let k = row(&env, "K");
+        assert_eq!(k.version, 3);
+        assert_eq!(k.plain_value.unwrap().expose_secret(), "first");
+        // Another variable's version is not compared.
+        let form = opened_at_1("typed", &[("variable_was", "scope=global&name=L")]);
+        assert!(set(&env, &mut c, &form).await.target().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_new_value_lost_to_another_error_is_asked_for_again() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, true, None);
+        let mut form = opened_at_1("typed-marker", &PAST);
+        form.push(("secured", "on"));
+        let r = set(&env, &mut c, &form).await;
+        assert!(r.body.contains("id=\"xd-error\""), "{}", r.body);
+        assert!(r.body.contains(VALUE_AGAIN), "{}", r.body);
+        assert!(!r.body.contains("typed-marker"));
+        // Nothing typed: nothing to enter again.
+        let mut form = opened_at_1("", &PAST);
+        form.push(("secured", "on"));
+        assert!(!set(&env, &mut c, &form).await.body.contains(VALUE_AGAIN));
+        // The same for a plain value that was edited, and not for one that was not.
+        store(&env, "P", "first", ValueFormat::Text, false, None);
+        for (value, again) in [("edited", true), ("first", false)] {
+            let mut form = opened_at_1(value, &PAST);
+            form.retain(|(k, _)| !matches!(*k, "key" | "variable_was"));
+            form.extend([("key", "P"), ("variable_was", "scope=global&name=P")]);
+            let r = set(&env, &mut c, &form).await;
+            assert_eq!(r.body.contains(VALUE_AGAIN), again, "{value}");
+        }
+        // And for a file.
+        store(&env, "F", "Zm9v", ValueFormat::File, true, Some("x.bin"));
+        let mut form = vec![
+            ("key", "F"),
+            ("secured", "on"),
+            ("format", "file"),
+            ("format_was", "file"),
+            ("file_b64", "YmFy"),
+            ("file_name", "y.bin"),
+        ];
+        form.extend(PAST);
+        let r = set(&env, &mut c, &form).await;
+        assert!(
+            attrs(&r.body, "v-error").contains("error-message")
+                && r.body
+                    .contains("<a href=\"#v\">No file chosen. Choose the file again.</a>"),
+            "{}",
+            r.body
+        );
+    }
+
+    #[tokio::test]
+    async fn a_form_of_a_deleted_variable_does_not_bring_it_back() {
+        let (env, mut c) = admin().await;
+        let delete = || {
+            env.vars
+                .delete(&who(), &TargetRef::Global, &name("K"))
+                .unwrap()
+        };
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        delete();
+        for value in ["first", "typed", ""] {
+            let form = opened_at_1(value, &[("lifecycle", "1"), ("expiry", "30")]);
+            let r = set(&env, &mut c, &form).await;
+            assert!(
+                r.body
+                    .contains("This variable was deleted after you opened this form"),
+                "{}",
+                r.body
+            );
+            assert!(!r.body.contains("version_was"), "a new variable now");
+            assert!(env.vars.list(&TargetRef::Global).unwrap().is_empty());
+        }
+        // Created again, at the same version: still not the one the form was opened for.
+        env.vars.set_now(1_700_000_100);
+        store(&env, "K", "fresh", ValueFormat::Text, false, None);
+        let r = set(&env, &mut c, &opened_at_1("first", &[])).await;
+        assert!(r.body.contains("was changed after you opened this form"));
+        let k = row(&env, "K");
+        assert_eq!(k.version, 1);
+        assert_eq!(k.plain_value.unwrap().expose_secret(), "fresh");
+    }
+
+    #[tokio::test]
+    async fn a_variable_created_again_gets_the_lifetime_the_form_shows() {
+        let (env, mut c) = admin().await;
+        // The form was opened when `K` was off with an expiry; `K` is gone now.
+        let at: i64 = 1_700_000_000 + 40 * 86_400;
+        let expiry = at.to_string();
+        let shown = [
+            ("lifecycle", "1"),
+            ("expiry", "custom"),
+            ("expiry_date", "2023-12-24"),
+            ("expiry_time", "22:13"),
+            ("remind_7", "on"),
+            ("enabled_was", "off"),
+            ("expiry_was", expiry.as_str()),
+            ("reminders_was", "7"),
+        ];
+        let r = set(&env, &mut c, &opened_at_1("typed", &shown)).await;
+        assert!(r.body.contains("This variable was deleted"), "{}", r.body);
+        assert!(!r.body.contains("enabled_was"), "nothing is stored to keep");
+        // Also if the old state is still sent.
+        let mut form = opened_at_1("typed", &shown);
+        form.retain(|(k, _)| !matches!(*k, "version_was" | "created_was" | "variable_was"));
+        let r = set(&env, &mut c, &form).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        let l = row(&env, "K").lifecycle;
+        assert!(!l.enabled);
+        assert_eq!(l.expires_at.unwrap().div_euclid(60), at.div_euclid(60));
+        assert_eq!(l.reminders, [7]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_form_keeps_the_secured_tick() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        let ticked = |body: &str| attrs(body, "s").contains(" checked");
+        let mut form = opened_at_1("typed", &PAST);
+        assert!(!ticked(&set(&env, &mut c, &form).await.body));
+        form.push(("secured", "on"));
+        assert!(ticked(&set(&env, &mut c, &form).await.body));
+        // The same when the form is outdated.
+        store(&env, "K", "second", ValueFormat::Text, false, None);
+        let r = set(&env, &mut c, &opened_at_1("typed", &[("secured", "on")])).await;
+        assert!(r.body.contains("was changed after you opened this form"));
+        assert!(ticked(&r.body));
+    }
+
+    #[tokio::test]
+    async fn a_value_like_a_flattened_newer_one_is_still_a_new_value() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "x", ValueFormat::Text, false, None);
+        store(&env, "K", "a\nb", ValueFormat::Multiline, false, None);
+        let r = set(&env, &mut c, &opened_at_1("ab", &[])).await;
+        assert!(r.body.contains("was changed after you opened this form"));
+        assert_eq!(row(&env, "K").version, 2);
     }
 
     #[tokio::test]

@@ -204,6 +204,18 @@ export const screens: Screen[] = [
       await submitBad(p, 'form[action="/variables/set"]');
     },
   },
+  {
+    id: 'fv-10-edit-value-again',
+    errors: true,
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=global&name=REGISTRY_TOKEN')(p);
+      await p.fill('#v', 'changed');
+      await p.check('#x-custom');
+      await p.fill('#xd', '2020-12-10');
+      await p.fill('#xt', '09:00');
+      await submitBad(p, 'form[action="/variables/set"]');
+    },
+  },
   { id: 'disable-confirm', prepare: as('admin', '/variables/disable?scope=global&name=LOG_LEVEL') },
   { id: 'delete-confirm', prepare: as('admin', '/variables/delete?scope=global&name=LOG_LEVEL') },
   {
@@ -338,6 +350,31 @@ export const screens: Screen[] = [
     prepare: async (p) => {
       await as('admin', '/variables/edit?scope=global&name=KEYSTORE')(p);
       await p.check('#f-multiline');
+    },
+  },
+  // A form opened at another version than the stored one; version 999 stands for it.
+  ...(
+    [
+      ['plain', 'LOG_LEVEL'],
+      ['secured', 'REGISTRY_TOKEN'],
+    ] as const
+  ).map(([kind, key]) => ({
+    id: `fv-10-edit-outdated-${kind}`,
+    errors: true,
+    prepare: async (p: Page) => {
+      await as('admin', `/variables/edit?scope=global&name=${key}`)(p);
+      await p.fill('#v', 'changed');
+      await p.locator('[name=version_was]').evaluate((e) => ((e as HTMLInputElement).value = '999'));
+      await submitBad(p, 'form[action="/variables/set"]');
+    },
+  })),
+  // The variable is gone: the form was opened for one that is not stored.
+  {
+    id: 'fv-10-edit-deleted',
+    errors: true,
+    prepare: async (p) => {
+      await addForm(p);
+      await serverAnswers(p, { key: 'GONE', version_was: '1', created_was: '1', variable_was: 'scope=global&name=GONE' });
     },
   },
   {
