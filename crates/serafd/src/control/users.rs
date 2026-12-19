@@ -493,16 +493,25 @@ pub fn decode_users(body: &[u8]) -> Result<Vec<UserEntry>, ProtocolError> {
         if flags & !FLAG_MASK != 0 {
             return Err(ProtocolError::BadBody);
         }
-        let last = get_i64(&mut cursor)?;
-        let temp = get_i64(&mut cursor)?;
+        // A time without its flag must be 0, as it is written.
+        let mut time = |flag: u8| -> Result<Option<i64>, ProtocolError> {
+            let value = get_i64(&mut cursor)?;
+            match (flags & flag != 0, value) {
+                (true, v) => Ok(Some(v)),
+                (false, 0) => Ok(None),
+                (false, _) => Err(ProtocolError::BadBody),
+            }
+        };
+        let last_login_at = time(FLAG_LAST_LOGIN)?;
+        let temp_expires_at = time(FLAG_TEMP_EXPIRES)?;
         out.push(UserEntry {
             name,
             role,
             state,
             disabled: flags & FLAG_DISABLED != 0,
             temp_used: flags & FLAG_TEMP_USED != 0,
-            last_login_at: (flags & FLAG_LAST_LOGIN != 0).then_some(last),
-            temp_expires_at: (flags & FLAG_TEMP_EXPIRES != 0).then_some(temp),
+            last_login_at,
+            temp_expires_at,
         });
     }
     bad(cursor.finish())?;
@@ -553,6 +562,24 @@ mod tests {
             let mut bad = body.clone();
             bad[at] = 0x80;
             assert!(decode_users(&bad).is_err(), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_time_without_its_flag_must_be_zero() {
+        let none = UserEntry {
+            last_login_at: None,
+            temp_expires_at: None,
+            ..entry("alice")
+        };
+        let body = encode_users(std::slice::from_ref(&none)).unwrap();
+        assert_eq!(decode_users(&body).unwrap(), [none]);
+        // The two times are the last 16 bytes: the sign-in, then the expiry.
+        for from_end in [9, 1] {
+            let mut bad = body.clone();
+            let at = bad.len() - from_end;
+            bad[at] = 1;
+            assert!(decode_users(&bad).is_err(), "{from_end} from the end");
         }
     }
 
