@@ -185,6 +185,18 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$asset.tar.gz" -C "$RUNNER_TEMP/bin" --strip-components=1 "$asset/cargo-deny"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check
+      # The fuzz harness is its own workspace (fuzz/, own Cargo.lock). libfuzzer-sys is
+      # "(MIT OR Apache-2.0) AND NCSA": dependency-review.yml skips its licence check by name, and this
+      # step is what still checks it, on every pull request. fuzz.yml repeats it every night for new
+      # advisories. --locked and --config are options of cargo-deny itself, so they precede `check`.
+      # RUSTUP_TOOLCHAIN: the repository's own toolchain. Without it, fuzz/rust-toolchain.toml would make
+      # rustup download the nightly here, without the checksum check of scripts/fuzz-ci.sh.
+      - name: Check the fuzz crates
+        run: |
+          RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)"
+          [ -n "$RUSTUP_TOOLCHAIN" ] || exit 1
+          export RUSTUP_TOOLCHAIN
+          cargo-deny --log-level warn --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
 
   machete:
     name: Unused dependencies
@@ -258,7 +270,7 @@ jobs:
           echo "${HADOLINT_SHA256}  $RUNNER_TEMP/hadolint" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/hadolint"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-      - run: hadolint --config .hadolint.yaml docker/Dockerfile crates/seraf-web/tests/ui/Dockerfile
+      - run: hadolint --config .hadolint.yaml docker/Dockerfile docker/clippy.Dockerfile crates/seraf-web/tests/ui/Dockerfile
 
   image:
     name: Container image (${{ matrix.os }})

@@ -218,7 +218,11 @@ when release-plz writes no new changelog section. To prepare it by hand, with th
 1. On `main`, clean and equal to `origin/main`, with "CI OK" green on that commit:
    `git switch -c release/vVERSION`.
 2. Set `version` under `[workspace.package]` in `Cargo.toml`, then `cargo update --workspace` and
-   `cargo check --workspace --locked`.
+   `cargo check --workspace --locked`. The fuzz harness has its own `Cargo.lock` that lists our
+   crates with their version: run `cargo update --workspace --manifest-path fuzz/Cargo.toml` and
+   check with `git diff fuzz/Cargo.lock` that only the versions of our own crates (`seraf-*`,
+   `serafd`) changed, then `cargo metadata --locked --manifest-path fuzz/Cargo.toml >/dev/null`.
+   Commit `fuzz/Cargo.lock` with the release. (`just release-prep` does this when `fuzz/` exists.)
 3. Add a `## [VERSION](https://github.com/OWNER/REPO/releases/tag/vVERSION) - YYYY-MM-DD` section
    above the previous one in `CHANGELOG.md`, with the `feat`/`fix` pull requests since the last tag
    (`git log vLAST..HEAD`) under Added, Fixed and Other, in the same format. Keep older sections
