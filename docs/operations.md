@@ -440,7 +440,7 @@ variables: 3 expiring within 30 days, 1 expired, 1 disabled
 
 If the system clock jumped, `status` also prints a `clock:` line that says by how many seconds and tells you to check time synchronisation on the host. The check compares the clock with a monotonic timer every minute and warns when they differ by more than 2 minutes. After an unseal, a clock more than 5 minutes behind the newest audit entry gives the same kind of warning. The line stays until the next unseal. serafd does not correct the clock: after a jump back, expired values can be served again, and after a jump forward, values are withheld early.
 
-**The runner side.** `seraf ls` has an `EXPIRES (UTC)` column (`-` means no expiry) and, with `--json`, the key `expires_at` (Unix seconds or `null`). `seraf ls --expiring` shows only the variables the machine can read that expire within a window, soonest first:
+**The runner side.** Outside a CI job, `seraf ls` needs a default repository in `client.toml` (`seraf enroll --default-repo`) or `--repo NAME`. `seraf ls` has an `EXPIRES (UTC)` column (`-` means no expiry) and, with `--json`, the key `expires_at` (Unix seconds or `null`). `seraf ls --expiring` shows only the variables the machine can read that expire within a window, soonest first:
 
 ```sh
 seraf ls --expiring                # expiring within 30 days

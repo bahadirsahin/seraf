@@ -155,7 +155,7 @@ Passphrases, recovery keys and values are read from the terminal or stdin only, 
 | read one value (plain values print as stored; a secured value is refused on a terminal unless `--reveal`) | `seraf get DB_PASSWORD` |
 | read an older version | `seraf get DB_PASSWORD --version 2` |
 | pipe a secret into another tool | `seraf get REGISTRY_TOKEN \| docker login -u ci --password-stdin registry.example.com` |
-| list the names, scopes and versions this runner can read (never the values) | `seraf ls` (`--json` for scripts) |
+| list the names, scopes and versions this runner can read (never the values) | `seraf ls` (`--json` for scripts); outside a CI job it needs `--repo NAME` or a default repository from `seraf enroll --default-repo` |
 | show the server, this runner's identity and certificate, and the context | `seraf status` |
 | run a command with the variables as env vars | `seraf run -- ./deploy.sh` |
 | run with only some variables | `seraf run --only DB_USER,DB_PASSWORD -- ./deploy.sh` |
@@ -301,7 +301,7 @@ Every flag is explained in [docs/container.md](docs/container.md).
 | macOS Apple silicon | `seraf-X.Y.Z-aarch64-macos.tar.gz` |
 | macOS Intel | `seraf-X.Y.Z-x86_64-macos.tar.gz` |
 
-They are on the [GitHub Releases](https://github.com/bahadirsahin/seraf/releases) page with `SHA256SUMS`, its signature, SBOMs and build provenance. The simplest safe way is `bash run.sh install-cli`, which checks the archive against a hash fixed in the verified script. There is no install script to pipe into a shell, and no self-update.
+They are on the [GitHub Releases](https://github.com/bahadirsahin/seraf/releases) page with `SHA256SUMS`, its signature, SBOMs and build provenance. The simplest safe way is `bash run.sh install-cli`, which checks the archive against a hash fixed in the verified script. It installs to `/usr/local/bin` by default, which usually needs `sudo`; use `--dest DIR` for a directory you own. There is no install script to pipe into a shell, and no self-update.
 
 <details>
 <summary><b>Verify and install by hand, and the macOS quarantine step</b></summary>
