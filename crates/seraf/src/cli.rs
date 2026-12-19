@@ -80,6 +80,11 @@ pub enum Command {
     /// process with CMD (`exec`: same process id, no copy of the values is kept here).
     /// The exit code is CMD's; 126 means CMD could not be executed and 127 that it was
     /// not found. Names that change how programs start (`PATH`, `LD_*`, ...) are refused.
+    ///
+    /// A file variable is written to a private file (mode 0600, in a private directory) and
+    /// `NAME_FILE` holds its path; `NAME` itself is not set. Then this process stays as CMD's
+    /// parent, forwards signals to it, removes the files when CMD ends and exits with its code
+    /// (128 plus the number if a signal ended it).
     Run(RunArgs),
     /// Write variables to standard output as shell `export` lines or as JSON.
     ///
@@ -208,6 +213,14 @@ pub struct RunArgs {
     /// Put PREFIX before every name: letters, digits and `_`, not starting with a digit.
     #[arg(long, value_name = "PREFIX")]
     pub prefix: Option<String>,
+
+    /// Where to put the files of file variables: a private directory of yours, such as one
+    /// from `mktemp -d`. Without it: `$XDG_RUNTIME_DIR` if it is yours with mode 0700, then
+    /// `/dev/shm` on Linux, `$TMPDIR` and `/tmp`, the first that is private enough. On a
+    /// network or shared file system, a directory that a crash left behind
+    /// (`seraf-run-shared-*`) must be deleted by hand.
+    #[arg(long, value_name = "DIR")]
+    pub files_dir: Option<PathBuf>,
 
     /// The command and its arguments, after `--`.
     #[arg(
@@ -403,6 +416,29 @@ mod tests {
             panic!("expected run");
         };
         assert!(run.only.is_empty() && run.command == ["env", "--only"]);
+    }
+
+    #[test]
+    fn run_takes_a_directory_for_its_files() {
+        let Command::Run(run) = parse(&["run", "--files-dir", "/srv/x", "--", "make"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected run");
+        };
+        assert!(run.files_dir.as_deref() == Some(std::path::Path::new("/srv/x")));
+        let Command::Run(run) = parse(&["run", "--", "make"]).unwrap().command else {
+            panic!("expected run");
+        };
+        assert!(run.files_dir.is_none());
+        // Belongs to the command after the dashes.
+        let Command::Run(run) = parse(&["run", "--", "make", "--files-dir", "x"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected run");
+        };
+        assert!(run.files_dir.is_none() && run.command == ["make", "--files-dir", "x"]);
     }
 
     #[test]

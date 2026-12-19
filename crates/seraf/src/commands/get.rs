@@ -21,6 +21,14 @@
 //! * **Formats.** A server that predates formats sends none, which is Text. A format number
 //!   this build does not know is an error (C59, exit 5), whatever the destination.
 //!
+//! * **Interrupts.** For `--to-file`, handlers for SIGINT, SIGTERM and SIGHUP are installed just
+//!   before the write, after the fetch (so that Ctrl-C while waiting for the server works as it
+//!   always did), except for a signal that was ignored when `seraf` started (see
+//!   [`crate::interrupt`]). A signal that arrives before the write ends the command without
+//!   writing. A signal during the write is held back until the write has finished or failed, so
+//!   the temporary file never stays behind and PATH has its old state or the whole new file; then
+//!   the exit code is 128 plus the signal's number.
+//!
 //! The value lives in a zeroizing buffer and is written straight to the file descriptor.
 
 use std::io::Write;
@@ -32,6 +40,7 @@ use zeroize::Zeroizing;
 use super::{Ctx, prepare};
 use crate::cli::GetArgs;
 use crate::exit::Failure;
+use crate::interrupt::{self, HELD_BY_GET};
 use crate::messages;
 use crate::output::Output;
 use crate::tofile;
@@ -53,7 +62,19 @@ pub async fn run(ctx: &mut Ctx<'_>, args: &GetArgs) -> Result<(), Failure> {
     let variable = session
         .get_variable(&context, name.as_str(), args.version)
         .await?;
-    emit(variable, args, ctx.out, ctx.err)
+    if args.to_file.is_none() {
+        return emit(variable, args, ctx.out, ctx.err);
+    }
+    emit_held(variable, args, ctx).await
+}
+
+/// [`emit`] for `--to-file`, with SIGINT, SIGTERM and SIGHUP held back until it is done.
+async fn emit_held(variable: Variable, args: &GetArgs, ctx: &mut Ctx<'_>) -> Result<(), Failure> {
+    let out = &mut *ctx.out;
+    interrupt::held_during(&HELD_BY_GET, &mut *ctx.err, |err| {
+        emit(variable, args, out, err)
+    })
+    .await
 }
 
 /// The flag combinations that make no sense, before anything is fetched.
@@ -575,7 +596,8 @@ mod tests {
                 !err.contains("bytes"),
                 "no size for a secured Text value: {err}"
             );
-            assert!(!err.contains("hunter2-fixture") && !err.contains("15"));
+            // (The path in the notice is random and may hold the digits, so look for the size.)
+            assert!(!err.contains("hunter2-fixture") && !err.contains("15 bytes"));
             // A plain Text value shows its size.
             std::fs::remove_file(&target).unwrap();
             let (result, _, err) = go(variable("plain", false), &to(&target), false);

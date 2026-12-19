@@ -236,6 +236,7 @@ mod tests {
             secured,
             format: ValueKind::Text,
             source: name.to_owned(),
+            file_name: None,
         }
     }
 

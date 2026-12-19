@@ -1284,7 +1284,7 @@ fn run_and_export_refuse_the_names_that_change_how_programs_start() {
 
     // With --only they are found before any connection is made.
     for name in ["PATH", "LD_PRELOAD"] {
-        let r = spawn_seraf(dir, &[], &["run", "--only", name, "--", "/bin/true"]);
+        let r = spawn_seraf(dir, &[], &["run", "--only", name, "--", "/usr/bin/true"]);
         assert!(r.code() == Some(1) && r.out.is_empty());
         assert!(r.err.contains(&format!("`{name}` cannot be set by seraf")));
     }
@@ -1317,7 +1317,7 @@ fn run_and_export_refuse_the_names_that_change_how_programs_start() {
             "--prefix",
             "LD_",
             "--",
-            "/bin/true",
+            "/usr/bin/true",
         ],
     );
     assert!(r.code() == Some(1));
@@ -1990,23 +1990,1214 @@ fn export_leaves_files_out_in_both_formats_with_one_notice() {
     assert!(parsed.len() == 2);
 }
 
+// ---------------------------------------------------------------------------
+// `seraf run` with File values and signals (ADR 0026, step B3).
+//
+// The real binary runs against the in-process server. For the signal tests the command is
+// this very test binary, started with `SERAF_E2E_HELPER` set: the "test" `signal_helper`
+// then reports each signal it receives, one line each, and the test reads those lines.
+// ---------------------------------------------------------------------------
+
+use std::sync::mpsc;
+
+use nix::sys::signal::{Signal, kill, killpg};
+use nix::unistd::Pid;
+
+/// The helper that the signal tests run as the command. A normal run of the test suite
+/// returns at once.
 #[test]
-fn run_still_delivers_every_value_as_before() {
-    // B3 changes `run`. Until then it behaves as it did: a file value is its stored text.
+fn signal_helper() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    if std::env::var_os("SERAF_E2E_HELPER").is_none() {
+        return;
+    }
+    // Which signals were ignored when it started (Linux only), before a handler changes it.
+    let ignored = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("SigIgn:").map(|m| m.trim().to_owned()))
+        })
+        .and_then(|m| u64::from_str_radix(&m, 16).ok());
+    let hup_ignored = ignored.map(|mask| mask & 1 != 0);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let kinds = [
+            ("term", SignalKind::terminate()),
+            ("hup", SignalKind::hangup()),
+            ("int", SignalKind::interrupt()),
+            ("quit", SignalKind::quit()),
+            ("usr1", SignalKind::user_defined1()),
+            ("usr2", SignalKind::user_defined2()),
+        ];
+        let mut streams = Vec::new();
+        for (name, kind) in kinds {
+            // A signal that is ignored stays ignored: a handler would change that.
+            if name == "hup" && hup_ignored == Some(true) {
+                continue;
+            }
+            streams.push((name, signal(kind).unwrap(), 0_u32));
+        }
+        let path = std::env::var("HELPER_PATH_VAR")
+            .ok()
+            .and_then(|var| std::env::var(var).ok())
+            .unwrap_or_default();
+        println!(
+            "H:ready {} {} hup_ignored={}",
+            std::process::id(),
+            path,
+            hup_ignored.map_or("unknown".to_owned(), |b| b.to_string())
+        );
+        let exit_on_term = std::env::var_os("HELPER_EXIT_ON_TERM").is_some();
+        loop {
+            let name = std::future::poll_fn(|cx| {
+                for (name, stream, count) in &mut streams {
+                    if stream.poll_recv(cx).is_ready() {
+                        *count += 1;
+                        return std::task::Poll::Ready((*name, *count));
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            println!("H:{} {}", name.0, name.1);
+            if exit_on_term && name.0 == "term" {
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
+/// A running `seraf`, in its own process group, with its output read on threads. Dropping it
+/// kills the whole group, so that a failed test leaves nothing behind.
+struct Live {
+    child: std::process::Child,
+    lines: mpsc::Receiver<String>,
+    stderr: mpsc::Receiver<String>,
+    pid: u32,
+}
+
+impl Live {
+    fn start(mut command: Command) -> Self {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let mut child = command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (tx, lines) = mpsc::channel();
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let (tx, stderr) = mpsc::channel();
+        let err = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            stderr,
+            pid,
+        }
+    }
+
+    /// The next line that the helper printed, without its marker.
+    fn helper_line(&self) -> String {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the command printed nothing for a minute");
+            if let Some(rest) = line.trim().strip_prefix("H:") {
+                return rest.to_owned();
+            }
+        }
+    }
+
+    fn signal(&self, sig: Signal) {
+        kill(Pid::from_raw(i32::try_from(self.pid).unwrap()), sig).unwrap();
+    }
+
+    /// Waits for `seraf` to end.
+    fn finish(&mut self) -> std::process::ExitStatus {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < end, "seraf did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Everything that was printed on standard error, until it closes.
+    fn stderr_lines(&self) -> Vec<String> {
+        self.stderr.try_iter().collect()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = killpg(
+            Pid::from_raw(i32::try_from(self.pid).unwrap()),
+            Signal::SIGKILL,
+        );
+        let _ = self.child.wait();
+    }
+}
+
+/// A `seraf run` of the helper with `files`, in the repository `web`.
+fn helper_run(dir: &Path, files: &Path, only: &str, env: &[(&str, &str)]) -> Command {
+    let helper = std::env::current_exe().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_seraf"));
+    command
+        .env_clear()
+        .env("SERAF_E2E_HELPER", "1")
+        .env("HELPER_PATH_VAR", "F_FILE_FILE")
+        .envs(env.iter().copied())
+        .arg("--config-dir")
+        .arg(dir)
+        .args(["--repo", "web", "--no-env", "run", "--only", only])
+        .arg("--files-dir")
+        .arg(files)
+        .arg("--")
+        .arg(helper)
+        .args(["--exact", "signal_helper", "--nocapture"]);
+    command
+}
+
+fn private_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn lines_of(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn run_writes_each_file_to_a_private_file_and_sets_name_file_and_not_name() {
     let (_server, guard) = formats_server();
     let dir = guard.path();
+    let files = private_tempdir();
+    let probe = private_tempdir();
+    std::fs::write(probe.path().join("orig.bin"), BINARY).unwrap();
+    std::fs::write(probe.path().join("conf.ini"), TEXT_FILE).unwrap();
+    let script = r#"
+echo "path=$F_FILE_FILE"
+echo "secret=$F_FILE_SECRET_FILE"
+echo "mode=$(ls -l "$F_FILE_FILE" | cut -c1-10)"
+echo "dirmode=$(ls -ld "$(dirname "$F_FILE_FILE")" | cut -c1-10)"
+echo "unset=${F_FILE-unset}${F_FILE_SECRET-unset}"
+cmp "$F_FILE_FILE" "$1" && echo same1
+cmp "$F_FILE_SECRET_FILE" "$2" && echo same2
+echo "text=$F_TEXT"
+"#;
+    let orig = probe.path().join("orig.bin");
+    let conf = probe.path().join("conf.ini");
     let r = spawn_seraf(
         dir,
         &[],
-        &["run", "--only", "F_MULTI,F_FILE", "--"]
-            .into_iter()
-            .chain(["/bin/sh", "-c", "printf '%s|%s' \"$F_MULTI\" \"$F_FILE\""])
-            .collect::<Vec<_>>(),
+        &[
+            "run",
+            "--only",
+            "F_FILE,F_FILE_SECRET,F_TEXT",
+            "--files-dir",
+            files.path().to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+            "sh",
+            orig.to_str().unwrap(),
+            conf.to_str().unwrap(),
+        ],
     );
     assert!(r.code() == Some(0), "{}", r.err);
-    let stored = {
-        use base64ct::{Base64, Encoding};
-        Base64::encode_string(&BINARY)
+    assert!(r.err.is_empty(), "{}", r.err);
+    let out = lines_of(&r.out);
+    let base = files.path().canonicalize().unwrap();
+    let get = |key: &str| {
+        out.iter()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("no {key} line"))
+            .to_owned()
     };
-    assert!(r.out == format!("line one\nline two\n\tindented\n|{stored}").as_bytes());
+    let path = PathBuf::from(get("path"));
+    assert!(path.is_absolute());
+    assert!(path.starts_with(&base));
+    assert!(
+        path.file_name().unwrap() == "F_FILE.jks",
+        "the extension of the stored name"
+    );
+    let run_dir = path
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let rest = run_dir.strip_prefix("seraf-run-").unwrap();
+    let (pid, hex) = rest.split_once('-').unwrap();
+    assert!(pid.parse::<u32>().is_ok());
+    assert!(hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(Path::new(&get("secret")).file_name().unwrap() == "F_FILE_SECRET.ini");
+    assert!(get("mode") == "-rw-------");
+    assert!(get("dirmode") == "drwx------");
+    assert!(
+        get("unset") == "unsetunset",
+        "NAME is not set, only NAME_FILE"
+    );
+    assert!(
+        out.iter().any(|l| l == "same1"),
+        "the file is byte for byte"
+    );
+    assert!(
+        out.iter().any(|l| l == "same2"),
+        "also a text file with CRLF and no final newline"
+    );
+    assert!(get("text") == "just text", "text values are set as before");
+    assert!(entries(files.path()).is_empty(), "everything is removed");
+
+    // Prefix and --only: the names are prefixed, and only the selected ones are set.
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "F_FILE,F_TEXT",
+            "--prefix",
+            "CI_",
+            "--files-dir",
+            files.path().to_str().unwrap(),
+            "--",
+            "/usr/bin/env",
+        ],
+    );
+    assert!(r.code() == Some(0), "{}", r.err);
+    assert!(env_names(&r.out) == set(&["CI_F_TEXT", "CI_F_FILE_FILE"]));
+    let line = lines_of(&r.out)
+        .into_iter()
+        .find(|l| l.starts_with("CI_F_FILE_FILE="))
+        .unwrap();
+    assert!(
+        line.ends_with("/F_FILE.jks"),
+        "the file is named after the variable, without the prefix"
+    );
+    assert!(entries(files.path()).is_empty());
+}
+
+#[test]
+fn a_refused_derived_name_and_a_collision_stop_the_run_before_anything_is_written() {
+    let (server, guard) = formats_server();
+    put_format(
+        &server,
+        "GIT_CONFIG",
+        b"x",
+        ValueFormat::File,
+        Some("a.cfg"),
+        false,
+    );
+    put_format(
+        &server,
+        "COL",
+        b"x",
+        ValueFormat::File,
+        Some("a.cfg"),
+        false,
+    );
+    add_repo_var(&server, "COL_FILE", "text");
+    let dir = guard.path();
+    let files = private_tempdir();
+    let marker = private_tempdir();
+    let marker_file = marker.path().join("ran");
+    let touch = format!("touch {}", marker_file.display());
+    let run = |only: Option<&str>, prefix: Option<&str>| {
+        let mut args = vec!["run", "--files-dir", files.path().to_str().unwrap()];
+        if let Some(only) = only {
+            args.extend(["--only", only]);
+        }
+        if let Some(prefix) = prefix {
+            args.extend(["--prefix", prefix]);
+        }
+        args.extend(["--", "/bin/sh", "-c", &touch]);
+        spawn_seraf(dir, &[], &args)
+    };
+    // Every variable is selected: the file `GIT_CONFIG` would be told to the command as
+    // `GIT_CONFIG_FILE`, which git reads. (`--only GIT_CONFIG` is refused before the fetch, as
+    // any name that starts with `GIT_CONFIG` is.)
+    let r = run(None, None);
+    assert!(r.code() == Some(1));
+    assert!(
+        r.err.contains("`GIT_CONFIG_FILE` cannot be set by seraf"),
+        "{}",
+        r.err
+    );
+    let r = run(Some("COL,COL_FILE"), None);
+    assert!(r.code() == Some(1));
+    assert!(r.err.contains("`COL_FILE` would be set twice"), "{}", r.err);
+    assert!(r.err.contains("nothing was run"));
+    assert!(!marker_file.exists(), "the command must not run");
+    assert!(entries(files.path()).is_empty(), "nothing is written");
+    // A prefix moves the derived name out of the refused ones.
+    let r = run(Some("GIT_CONFIG"), Some("X_"));
+    assert!(r.code() == Some(0), "{}", r.err);
+    assert!(marker_file.exists());
+}
+
+#[test]
+fn the_runtime_directory_comes_first_and_an_unusable_place_is_skipped_silently() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let print = ["/bin/sh", "-c", "printf %s \"$F_FILE_FILE\""];
+    let run = |env: &[(&str, &str)]| {
+        let mut args = vec!["run", "--only", "F_FILE", "--"];
+        args.extend(print);
+        spawn_seraf(dir, env, &args)
+    };
+    // $XDG_RUNTIME_DIR, if it is the user's own with mode 0700.
+    let xdg = private_tempdir();
+    let r = run(&[("XDG_RUNTIME_DIR", xdg.path().to_str().unwrap())]);
+    assert!(r.code() == Some(0) && r.err.is_empty(), "{}", r.err);
+    let path = PathBuf::from(String::from_utf8(r.out).unwrap());
+    assert!(path.starts_with(xdg.path().canonicalize().unwrap()));
+    assert!(entries(xdg.path()).is_empty());
+    // With mode 0750 it is skipped, with no word, and the next place is used.
+    let loose = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(loose.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+    let tmp = private_tempdir();
+    let r = run(&[
+        ("XDG_RUNTIME_DIR", loose.path().to_str().unwrap()),
+        ("TMPDIR", tmp.path().to_str().unwrap()),
+    ]);
+    assert!(r.code() == Some(0) && r.err.is_empty(), "{}", r.err);
+    let path = PathBuf::from(String::from_utf8(r.out).unwrap());
+    // /dev/shm comes before $TMPDIR on Linux; it may be unusable (or absent) in a sandbox.
+    assert!(
+        path.starts_with("/dev/shm") || path.starts_with(tmp.path().canonicalize().unwrap()),
+        "the next place that works"
+    );
+    assert!(entries(loose.path()).is_empty() && entries(tmp.path()).is_empty());
+    // Everything unusable but /tmp (an unset or missing TMPDIR is skipped too).
+    let r = run(&[("TMPDIR", "/nonexistent/seraf-test-tmp")]);
+    assert!(r.code() == Some(0) && r.err.is_empty(), "{}", r.err);
+}
+
+#[test]
+fn an_unusable_files_dir_is_an_error_with_no_fallback() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let xdg = private_tempdir();
+    let work = private_tempdir();
+    let marker = work.path().join("ran");
+    let touch = format!("touch {}", marker.display());
+    let missing = work.path().join("missing");
+    let r = spawn_seraf(
+        dir,
+        &[("XDG_RUNTIME_DIR", xdg.path().to_str().unwrap())],
+        &[
+            "run",
+            "--only",
+            "F_FILE",
+            "--files-dir",
+            missing.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            &touch,
+        ],
+    );
+    assert!(r.code() == Some(1), "{}", r.err);
+    assert!(r.err.contains("cannot put the files"), "{}", r.err);
+    assert!(r.err.contains(missing.to_str().unwrap()));
+    assert!(
+        r.err
+            .contains("give --files-dir a private directory, such as one from `mktemp -d`")
+    );
+    assert!(!marker.exists());
+    assert!(
+        entries(xdg.path()).is_empty(),
+        "no fallback to the runtime directory"
+    );
+    // A directory that others can write and that is not sticky.
+    let shared = work.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "F_FILE",
+            "--files-dir",
+            shared.to_str().unwrap(),
+            "--",
+            "/usr/bin/true",
+        ],
+    );
+    assert!(
+        r.code() == Some(1) && r.err.contains("is not sticky"),
+        "{}",
+        r.err
+    );
+    assert!(entries(&shared).is_empty());
+}
+
+#[test]
+fn without_a_file_value_run_still_replaces_itself_and_makes_no_directory() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let xdg = private_tempdir();
+    let r = spawn_seraf(
+        dir,
+        &[("XDG_RUNTIME_DIR", xdg.path().to_str().unwrap())],
+        &[
+            "run",
+            "--only",
+            "F_TEXT,F_MULTI",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo $$; ls -A \"$XDG_RUNTIME_DIR\" | wc -l",
+        ],
+    );
+    assert!(r.code() == Some(0), "{}", r.err);
+    let out = lines_of(&r.out);
+    assert!(
+        out[0] == r.pid.to_string(),
+        "the command is the process that was started"
+    );
+    assert!(out[1].trim() == "0", "no directory was made");
+    // With a File the command is a child.
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &["run", "--only", "F_FILE", "--", "/bin/sh", "-c", "echo $$"],
+    );
+    assert!(r.code() == Some(0));
+    assert!(String::from_utf8_lossy(&r.out).trim() != r.pid.to_string());
+}
+
+#[test]
+fn the_exit_code_of_the_command_and_of_a_signal_that_ended_it_pass_through_with_files() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let files = private_tempdir();
+    let run = |script: &str| {
+        spawn_seraf(
+            dir,
+            &[],
+            &[
+                "run",
+                "--only",
+                "F_FILE",
+                "--files-dir",
+                files.path().to_str().unwrap(),
+                "--",
+                "/bin/sh",
+                "-c",
+                script,
+            ],
+        )
+    };
+    for code in [0, 1, 7, 42, 255] {
+        let r = run(&format!("exit {code}"));
+        assert!(r.code() == Some(code), "the exit code passes through");
+        assert!(r.err.is_empty());
+    }
+    // A signal that ended the command is 128 plus its number, as a shell reports it.
+    let r = run("kill -TERM $$");
+    assert!(r.code() == Some(143), "{:?}", r.code());
+    let r = run("kill -KILL $$");
+    assert!(r.code() == Some(137));
+    let r = run("kill -HUP $$");
+    assert!(r.code() == Some(129));
+    assert!(entries(files.path()).is_empty());
+    // 127 and 126, with nothing left behind.
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "F_FILE",
+            "--files-dir",
+            files.path().to_str().unwrap(),
+            "--",
+            "/nonexistent/seraf-test",
+        ],
+    );
+    assert!(r.code() == Some(127));
+    assert!(
+        r.err
+            .contains("cannot run `/nonexistent/seraf-test`: not found")
+    );
+    assert!(r.err.contains("check the command name and PATH"));
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "F_FILE",
+            "--files-dir",
+            files.path().to_str().unwrap(),
+            "--",
+            "/etc",
+        ],
+    );
+    assert!(r.code() == Some(126));
+    assert!(r.err.contains("check that it is executable"));
+    assert!(
+        entries(files.path()).is_empty(),
+        "nothing is left after a command that cannot start"
+    );
+}
+
+#[test]
+fn the_command_gets_the_callers_umask_and_the_files_stay_private() {
+    let (_server, guard) = formats_server();
+    let files = private_tempdir();
+    let output = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 027; exec \"$0\" \"$@\"",
+            env!("CARGO_BIN_EXE_seraf"),
+        ])
+        .env_clear()
+        .arg("--config-dir")
+        .arg(guard.path())
+        .args(["--repo", "web", "--no-env", "run", "--only", "F_FILE"])
+        .arg("--files-dir")
+        .arg(files.path())
+        .args(["--", "/bin/sh", "-c"])
+        .arg(
+            "umask; ls -l \"$F_FILE_FILE\" | cut -c1-10; \
+             ls -ld \"$(dirname \"$F_FILE_FILE\")\" | cut -c1-10; \
+             touch \"$(dirname \"$F_FILE_FILE\")/mine\"; \
+             ls -l \"$(dirname \"$F_FILE_FILE\")/mine\" | cut -c1-10; ulimit -c",
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.code() == Some(0));
+    let out = lines_of(&output.stdout);
+    assert!(
+        u32::from_str_radix(&out[0], 8).unwrap() == 0o027,
+        "the caller's umask"
+    );
+    assert!(
+        out[1] == "-rw-------",
+        "the file is 0600 whatever the umask"
+    );
+    assert!(
+        out[2] == "drwx------",
+        "the directory is 0700 whatever the umask"
+    );
+    assert!(
+        out[3] == "-rw-r-----",
+        "what the command makes follows its umask"
+    );
+    assert!(out[4] == "0", "core dumps stay off");
+    assert!(entries(files.path()).is_empty());
+}
+
+#[test]
+fn files_the_command_added_are_removed_and_a_failed_cleanup_is_one_line() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let files = private_tempdir();
+    let run = |script: &str| {
+        spawn_seraf(
+            dir,
+            &[],
+            &[
+                "run",
+                "--only",
+                "F_FILE",
+                "--files-dir",
+                files.path().to_str().unwrap(),
+                "--",
+                "/bin/sh",
+                "-c",
+                script,
+            ],
+        )
+    };
+    let r = run(
+        "d=$(dirname \"$F_FILE_FILE\"); echo x > \"$d/extra\"; mkdir \"$d/sub\"; echo y > \"$d/sub/deep\"",
+    );
+    assert!(r.code() == Some(0) && r.err.is_empty());
+    assert!(
+        entries(files.path()).is_empty(),
+        "the command's own files go too"
+    );
+
+    // The command swaps the directory: seraf does not delete what it did not make, and the
+    // line says to check it; it never says that the values are gone.
+    let r = run("d=$(dirname \"$F_FILE_FILE\"); mv \"$d\" \"$d.moved\"; mkdir \"$d\"; exit 3");
+    assert!(r.code() == Some(3), "the exit code stays the command's");
+    let lines: Vec<&str> = r.err.lines().collect();
+    assert!(lines.len() == 1, "{}", r.err);
+    assert!(lines[0].starts_with("seraf: something else is now at "));
+    assert!(lines[0].contains(&files.path().canonicalize().unwrap().display().to_string()));
+    assert!(lines[0].contains("so it was not removed; the files of the file variables may have been moved elsewhere: check it before you delete it"));
+    assert!(!lines[0].contains("gone"));
+    for name in entries(files.path()) {
+        assert!(!files.path().join(&name).join("F_FILE.jks").exists());
+        std::fs::remove_dir_all(files.path().join(name)).unwrap();
+    }
+}
+
+#[test]
+fn a_leftover_of_a_dead_run_is_swept_and_everything_else_is_kept() {
+    use nix::fcntl::{Flock, FlockArg};
+
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let files = private_tempdir();
+    let dead = {
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    };
+    let make = |name: String, mode: u32| {
+        let path = files.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("KEY"), b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+    let swept = make(format!("seraf-run-{dead}-0123456789abcdef"), 0o700);
+    let young = make(format!("seraf-run-{dead}-5123456789abcdef"), 0o700);
+    let other_mode = make(format!("seraf-run-{dead}-1123456789abcdef"), 0o755);
+    let locked = make(format!("seraf-run-{dead}-2123456789abcdef"), 0o700);
+    // A run that ended is told by its age and its lock, not by its process id.
+    for old in [&swept, &other_mode, &locked] {
+        let long_ago = nix::sys::time::TimeSpec::new(
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .unwrap()
+                - 3600,
+            0,
+        );
+        nix::sys::stat::utimensat(
+            nix::fcntl::AT_FDCWD,
+            old,
+            &long_ago,
+            &long_ago,
+            nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+        )
+        .unwrap();
+    }
+    let unrelated = make("seraf-run-notes".to_owned(), 0o700);
+    let too_long = make(format!("seraf-run-{dead}-3123456789abcdef0"), 0o700);
+    let target = private_tempdir();
+    std::fs::write(target.path().join("inside"), b"i").unwrap();
+    let link = files
+        .path()
+        .join(format!("seraf-run-{dead}-4123456789abcdef"));
+    std::os::unix::fs::symlink(target.path(), &link).unwrap();
+    // Another run holds this one's lock, as one in another container would.
+    let held = std::fs::File::open(&locked).unwrap();
+    let _lock = Flock::lock(held, FlockArg::LockExclusiveNonblock)
+        .unwrap_or_else(|_| panic!("the lock should be free"));
+
+    let r = spawn_seraf(
+        dir,
+        &[],
+        &[
+            "run",
+            "--only",
+            "F_FILE",
+            "--files-dir",
+            files.path().to_str().unwrap(),
+            "--",
+            "/usr/bin/true",
+        ],
+    );
+    assert!(r.code() == Some(0) && r.err.is_empty(), "{}", r.err);
+    assert!(!swept.exists(), "the old directory is removed");
+    assert!(
+        young.join("KEY").exists(),
+        "a young one is kept, even with a dead process id"
+    );
+    assert!(
+        other_mode.join("KEY").exists(),
+        "a directory of another mode is kept"
+    );
+    assert!(locked.join("KEY").exists(), "a locked directory is kept");
+    assert!(unrelated.join("KEY").exists(), "an unrelated name is kept");
+    assert!(
+        too_long.join("KEY").exists(),
+        "a name that does not match exactly is kept"
+    );
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(
+        target.path().join("inside").exists(),
+        "a symlink is not followed"
+    );
+    assert!(entries(files.path()).len() == 6);
+}
+
+/// The lines that the helper printed up to and including the one that starts with `last`.
+#[cfg(target_os = "linux")]
+fn helper_until(live: &Live, last: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    loop {
+        let line = live.helper_line();
+        let done = line.starts_with(last);
+        seen.push(line);
+        if done {
+            return seen;
+        }
+    }
+}
+
+/// Starts the helper under `seraf run` and waits until it is ready: returns it, the helper's
+/// own process id and the path of the file it was given.
+fn start_helper(dir: &Path, files: &Path, env: &[(&str, &str)]) -> (Live, Pid, PathBuf, String) {
+    let live = Live::start(helper_run(dir, files, "F_FILE", env));
+    let ready = live.helper_line();
+    let mut words = ready.split_whitespace();
+    assert!(words.next() == Some("ready"), "{ready}");
+    let pid = Pid::from_raw(words.next().unwrap().parse().unwrap());
+    let path = PathBuf::from(words.next().unwrap());
+    let rest = words.collect::<Vec<_>>().join(" ");
+    (live, pid, path, rest)
+}
+
+#[test]
+fn every_forwarded_signal_reaches_the_command_once_and_the_files_are_gone_after() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let files = private_tempdir();
+    for sig in [
+        Signal::SIGHUP,
+        Signal::SIGINT,
+        Signal::SIGQUIT,
+        Signal::SIGUSR1,
+        Signal::SIGUSR2,
+    ] {
+        let name = format!("{sig:?}").trim_start_matches("SIG").to_lowercase();
+        let (mut live, helper, path, _) = start_helper(dir, files.path(), &[]);
+        assert!(path.is_file(), "the file exists while the command runs");
+        live.signal(sig);
+        assert!(
+            live.helper_line() == format!("{name} 1"),
+            "{name} arrives once"
+        );
+        // The command ends by itself, and seraf follows with 128 plus the number.
+        kill(helper, Signal::SIGKILL).unwrap();
+        assert!(live.finish().code() == Some(137));
+        assert!(
+            live.lines.try_iter().all(|l| !l.starts_with("H:")),
+            "no second {name}"
+        );
+        assert!(
+            !path.exists() && entries(files.path()).is_empty(),
+            "the files are gone"
+        );
+        assert!(live.stderr_lines().is_empty());
+    }
+    // SIGTERM too, and the command's own exit code is passed on.
+    let (mut live, _helper, path, _) =
+        start_helper(dir, files.path(), &[("HELPER_EXIT_ON_TERM", "1")]);
+    live.signal(Signal::SIGTERM);
+    assert!(live.helper_line() == "term 1");
+    assert!(live.finish().code() == Some(0));
+    assert!(!path.exists() && entries(files.path()).is_empty());
+}
+
+#[test]
+fn a_command_that_a_signal_ends_gives_128_plus_the_number_and_the_files_are_gone() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let files = private_tempdir();
+    // The command has no handler for SIGTERM, so the forwarded signal ends it.
+    let mut live = Live::start({
+        let mut c = Command::new(env!("CARGO_BIN_EXE_seraf"));
+        c.env_clear()
+            .arg("--config-dir")
+            .arg(dir)
+            .args([
+                "--repo",
+                "web",
+                "--no-env",
+                "run",
+                "--only",
+                "F_FILE",
+                "--files-dir",
+            ])
+            .arg(files.path())
+            .args([
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo \"H:ready $$ $F_FILE_FILE\"; sleep 300",
+            ]);
+        c
+    });
+    let ready = live.helper_line();
+    let path = PathBuf::from(ready.split_whitespace().nth(2).unwrap());
+    assert!(path.is_file());
+    live.signal(Signal::SIGTERM);
+    assert!(live.finish().code() == Some(143));
+    assert!(!path.exists() && entries(files.path()).is_empty());
+}
+
+#[test]
+fn a_stopped_command_has_not_ended() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let files = private_tempdir();
+    let (mut live, helper, path, _) = start_helper(dir, files.path(), &[]);
+    kill(helper, Signal::SIGSTOP).unwrap();
+    // Wait until it is really stopped, then let seraf see that.
+    loop {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &helper.to_string()])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&out.stdout).trim().starts_with('T') {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    live.signal(Signal::SIGUSR1);
+    kill(helper, Signal::SIGCONT).unwrap();
+    // seraf is still there: it forwarded the signal to the command, which is running again.
+    assert!(live.helper_line() == "usr1 1");
+    assert!(
+        path.is_file(),
+        "a stop is not the end: the files are still there"
+    );
+    assert!(live.child.try_wait().unwrap().is_none());
+    kill(helper, Signal::SIGKILL).unwrap();
+    assert!(live.finish().code() == Some(137));
+    assert!(!path.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signal_that_was_ignored_at_start_stays_ignored_for_the_command_too() {
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    let files = private_tempdir();
+    let helper = std::env::current_exe().unwrap();
+    // As `nohup` or a job started with `&` leaves it: SIGHUP ignored.
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "trap '' HUP; exec \"$0\" \"$@\"",
+            env!("CARGO_BIN_EXE_seraf"),
+        ])
+        .env_clear()
+        .env("SERAF_E2E_HELPER", "1")
+        .env("HELPER_PATH_VAR", "F_FILE_FILE")
+        .arg("--config-dir")
+        .arg(dir)
+        .args([
+            "--repo",
+            "web",
+            "--no-env",
+            "run",
+            "--only",
+            "F_FILE",
+            "--files-dir",
+        ])
+        .arg(files.path())
+        .arg("--")
+        .arg(helper)
+        .args(["--exact", "signal_helper", "--nocapture"]);
+    let mut live = Live::start(command);
+    let ready = live.helper_line();
+    assert!(
+        ready.ends_with("hup_ignored=true"),
+        "the command inherits the ignored SIGHUP: {ready}"
+    );
+    let helper_pid = Pid::from_raw(ready.split_whitespace().nth(1).unwrap().parse().unwrap());
+    // seraf ignores it too: it is neither killed nor forwarded.
+    live.signal(Signal::SIGHUP);
+    live.signal(Signal::SIGUSR1);
+    let seen = helper_until(&live, "usr1");
+    assert!(seen == ["usr1 1"], "{seen:?}");
+    kill(helper_pid, Signal::SIGKILL).unwrap();
+    assert!(live.finish().code() == Some(137));
+}
+
+#[test]
+fn ctrl_c_during_the_fetch_still_ends_seraf_as_before() {
+    use std::net::TcpListener;
+
+    let (_server, guard) = formats_server();
+    let dir = guard.path();
+    // A server that accepts the connection and says nothing.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(
+        dir.join("client.toml"),
+        format!("server = \"127.0.0.1:{port}\"\n"),
+    )
+    .unwrap();
+    let files = private_tempdir();
+    for args in [
+        vec![
+            "run",
+            "--only",
+            "F_FILE",
+            "--files-dir",
+            files.path().to_str().unwrap(),
+            "--",
+            "/usr/bin/true",
+        ],
+        vec![
+            "get",
+            "F_FILE",
+            "--to-file",
+            files.path().join("out").to_str().unwrap(),
+        ],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_seraf"));
+        command
+            .env_clear()
+            .arg("--config-dir")
+            .arg(dir)
+            .args(["--repo", "web", "--no-env"])
+            .args(&args);
+        let mut live = Live::start(command);
+        // seraf is waiting for the answer: no handler is installed yet.
+        let _connection = accept_within(&listener, &live);
+        live.signal(Signal::SIGTERM);
+        let status = live.finish();
+        assert!(
+            status.signal() == Some(15),
+            "the default action ends it, as it always did: {status:?}"
+        );
+        assert!(entries(files.path()).is_empty());
+    }
+}
+
+/// The connection that `seraf` makes, or a failure that shows what it said instead of a hang.
+fn accept_within(listener: &std::net::TcpListener, live: &Live) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < end,
+                    "seraf did not connect; it said: {:?}",
+                    live.stderr_lines()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    }
+}
+
+// The lock is on a descriptor that is close-on-exec: the command, and a process that it leaves
+// behind, does not hold it. `seraf` is killed (no cleanup runs; the kernel closes its
+// descriptors), the command goes on, and the directory it left must not look locked. A
+// descriptor that the command had inherited would keep the lock for as long as it lives.
+#[test]
+fn a_process_the_command_leaves_behind_does_not_keep_the_lock() {
+    use nix::fcntl::{Flock, FlockArg};
+
+    let (_server, guard) = formats_server();
+    let files = private_tempdir();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_seraf"));
+    command
+        .env_clear()
+        .arg("--config-dir")
+        .arg(guard.path())
+        .args(["--repo", "web", "--no-env", "run", "--only", "F_FILE"])
+        .arg("--files-dir")
+        .arg(files.path())
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo \"H:ready $$ $F_FILE_FILE\"; exec sleep 60",
+        ]);
+    let live = Live::start(command);
+    let ready = live.helper_line();
+    let path = PathBuf::from(ready.split_whitespace().nth(2).unwrap());
+    let run_dir = path.parent().unwrap().to_owned();
+    assert!(run_dir.exists());
+    // Only `seraf` is killed. Its command stays, as a process left behind would.
+    live.signal(Signal::SIGKILL);
+    let mut live = live;
+    live.finish();
+    let probe = std::fs::File::open(&run_dir).unwrap();
+    let free = Flock::lock(probe, FlockArg::LockExclusiveNonblock).is_ok();
+    // Now the command goes too, and what `seraf` could not remove is removed.
+    drop(live);
+    std::fs::remove_dir_all(&run_dir).unwrap();
+    assert!(
+        free,
+        "a process that the command left behind holds the lock"
+    );
+}
+
+/// The process that owns the terminal in the Ctrl-C test: a run of this test binary, started
+/// with the terminal as its standard streams. It becomes a session leader, takes the terminal
+/// as its controlling terminal (a session leader that opens a terminal without `O_NOCTTY`
+/// does), runs `seraf` in its own process group, which is then the foreground group, and
+/// ends with its code. That is what a shell does, without `unsafe` code and without the
+/// `script` program. A normal run of the test suite returns at once.
+#[test]
+fn tty_leader() {
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::Mode;
+    use tokio::signal::unix::{SignalKind, signal};
+
+    if std::env::var_os("SERAF_E2E_TTY_LEADER").is_none() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let code = runtime.block_on(async {
+        // The terminal's Ctrl-C reaches this process too, as it is in the foreground group
+        // when the terminal is taken: it must not end it.
+        let _interrupt = signal(SignalKind::interrupt()).unwrap();
+        nix::unistd::setsid().unwrap();
+        let tty = nix::unistd::ttyname(std::io::stdin()).unwrap();
+        let _controlling = open(&tty, OFlag::O_RDWR, Mode::empty()).unwrap();
+        let args = std::env::var("SERAF_E2E_TTY_ARGS").unwrap();
+        let status = Command::new(std::env::var("SERAF_E2E_TTY_BIN").unwrap())
+            .args(args.split('\n'))
+            .status()
+            .unwrap();
+        status.code().unwrap_or(255)
+    });
+    std::process::exit(code);
+}
+
+// In the foreground of a terminal, the terminal sends Ctrl-C to the whole process group, the
+// command included: seraf must not send it again. The terminal is a pseudo-terminal that the
+// test makes itself, so that this runs wherever the tests run, on Linux and on macOS.
+#[test]
+fn ctrl_c_in_the_foreground_of_a_terminal_reaches_the_command_once() {
+    let (_server, guard) = formats_server();
+    let files = private_tempdir();
+    let helper = std::env::current_exe().unwrap();
+    let bin = env!("CARGO_BIN_EXE_seraf");
+    let args = [
+        "--config-dir",
+        guard.path().to_str().unwrap(),
+        "--repo",
+        "web",
+        "--no-env",
+        "run",
+        "--only",
+        "F_FILE",
+        "--files-dir",
+        files.path().to_str().unwrap(),
+        "--",
+        helper.to_str().unwrap(),
+        "--exact",
+        "signal_helper",
+        "--nocapture",
+    ]
+    .join("\n");
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let slave = |fd: &std::os::fd::OwnedFd| Stdio::from(fd.try_clone().unwrap());
+    let mut leader = Command::new(&helper);
+    leader
+        .args(["--exact", "tty_leader", "--nocapture"])
+        .env_clear()
+        .env("SERAF_E2E_TTY_LEADER", "1")
+        .env("SERAF_E2E_TTY_BIN", bin)
+        .env("SERAF_E2E_TTY_ARGS", args)
+        .env("SERAF_E2E_HELPER", "1")
+        .env("HELPER_PATH_VAR", "F_FILE_FILE")
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .stdin(slave(&pty.slave))
+        .stdout(slave(&pty.slave))
+        .stderr(slave(&pty.slave));
+    let mut child = leader.spawn().unwrap();
+    drop(pty.slave);
+    let mut typing = std::fs::File::from(pty.master.try_clone().unwrap());
+    let (tx, lines) = mpsc::channel::<String>();
+    let out = std::fs::File::from(pty.master);
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        // The terminal ends with an error when the last process on it is gone.
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next_helper = || loop {
+        let line = lines
+            .recv_timeout(Duration::from_secs(60))
+            .expect("nothing was printed for a minute");
+        // The terminal echoes the typed Ctrl-C ("^C") in front of the line.
+        if let Some(at) = line.find("H:") {
+            return line[at + 2..].trim().to_owned();
+        }
+    };
+    let ready = next_helper();
+    let helper_pid = Pid::from_raw(ready.split_whitespace().nth(1).unwrap().parse().unwrap());
+    // Let `seraf` finish its start: a signal in its first moments is looked at once more, and
+    // forwarded as it is (see `commands::run`), which is not what this test is about.
+    std::thread::sleep(Duration::from_millis(300));
+    // Ctrl-C, typed on the terminal.
+    typing.write_all(&[0x03]).unwrap();
+    typing.flush().unwrap();
+    assert!(next_helper() == "int 1", "Ctrl-C reaches the command");
+    // A second signal, if seraf sent one, would be there long before this.
+    std::thread::sleep(Duration::from_millis(500));
+    let rest: Vec<String> = lines
+        .try_iter()
+        .filter_map(|l| l.find("H:").map(|at| l[at + 2..].trim().to_owned()))
+        .collect();
+    kill(helper_pid, Signal::SIGKILL).unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "seraf did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        rest.is_empty(),
+        "the terminal's Ctrl-C was not sent a second time: {rest:?}"
+    );
+    assert!(entries(files.path()).is_empty(), "the files are gone");
 }

@@ -35,8 +35,9 @@
 //! The temporary file is removed explicitly on every error. If that fails, the error names
 //! the file and its directory and says that it may hold the value; "nothing was left
 //! behind" is said only when the removal worked. A process that is killed (SIGKILL, a power
-//! cut) can leave a `.seraf-*.tmp` file with mode 0600 behind, and so can SIGINT and
-//! SIGTERM until step B3 of ADR 0026 adds signal handling.
+//! cut) can leave a `.seraf-*.tmp` file with mode 0600 behind. SIGINT, SIGTERM and SIGHUP do
+//! not: `seraf get` holds them back while the write runs (see [`crate::interrupt`]), so the
+//! write ends, or fails and removes its temporary file, before the process exits.
 //!
 //! Limits:
 //! - On a Mac shared with other users, these checks cannot prove that the directory is
@@ -178,7 +179,7 @@ pub fn write_file(path: &Path, bytes: &[u8], force: bool) -> Result<Outcome, Fai
 
 /// [`write_file`], calling `before_move` after the temporary file is complete and before it
 /// is moved into place: the moment at which a file can appear at PATH. For tests.
-fn write_with(
+pub(crate) fn write_with(
     path: &Path,
     bytes: &[u8],
     force: bool,
@@ -447,6 +448,72 @@ fn parts(path: &Path) -> VecDeque<OsString> {
         .collect()
 }
 
+/// A directory that passed the whole-path check of `--to-file`, open as a descriptor.
+#[derive(Debug)]
+pub struct TrustedDir {
+    /// The directory, open without following a symlink.
+    pub fd: OwnedFd,
+    /// Where it is, with every symlink on the way resolved.
+    pub path: PathBuf,
+    /// The owner and the permission bits (without the file type) that it had when it was opened.
+    pub uid: u32,
+    /// See `uid`.
+    pub mode: u32,
+}
+
+/// Why a directory is not usable as a place for files.
+#[derive(Debug)]
+pub enum DirProblem {
+    /// A directory or symlink on the way that is not trusted.
+    Untrusted {
+        /// The exact directory or symlink.
+        at: PathBuf,
+        /// Why.
+        fault: DirectoryFault,
+    },
+    /// A component that is missing or not a directory, too many symlinks, or no access.
+    Io(io::Error),
+    /// The directory that was opened is not the one that was checked.
+    Changed,
+}
+
+/// The whole-path check of `--to-file`, for any other place where `seraf` puts files: the same
+/// walk with the same rule (`trusted_owner` and `directory_fault`, nowhere else), then the final
+/// directory opened once and compared with what the walk saw. `dir` is made absolute from the
+/// current directory.
+///
+/// # Errors
+///
+/// A [`DirProblem`] for a directory or symlink that is not trusted, that cannot be opened, or
+/// that was swapped between the walk and the open.
+pub fn open_trusted_directory(dir: &Path) -> Result<TrustedDir, DirProblem> {
+    let env = Env {
+        fs: &Real,
+        euid: geteuid().as_raw(),
+        cwd: std::env::current_dir().ok(),
+    };
+    let walked = walk(&env, dir).map_err(|stop| match stop {
+        Stop::Fault { at, fault } => DirProblem::Untrusted { at, fault },
+        Stop::Io(e) => DirProblem::Io(io::Error::from(e)),
+    })?;
+    let fd = open(
+        &walked.path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| DirProblem::Io(io::Error::from(e)))?;
+    let st = fstat(&fd).map_err(|e| DirProblem::Io(io::Error::from(e)))?;
+    if identity(&st) != walked.facts.id {
+        return Err(DirProblem::Changed);
+    }
+    Ok(TrustedDir {
+        fd,
+        path: walked.path,
+        uid: st.st_uid,
+        mode: mode_bits(&st) & 0o7777,
+    })
+}
+
 /// Opens the directory that was walked and checks that it is the same directory (device and
 /// inode) that the walk saw. Everything after this is relative to the descriptor.
 fn open_walked(walked: &Walked, path: &Path, shown: &Path) -> Result<OwnedFd, Failure> {
@@ -467,12 +534,12 @@ fn open_walked(walked: &Walked, path: &Path, shown: &Path) -> Result<OwnedFd, Fa
     clippy::useless_conversion,
     reason = "st_mode is u16 on macOS and u32 on Linux"
 )]
-fn mode_bits(st: &FileStat) -> u32 {
+pub(crate) fn mode_bits(st: &FileStat) -> u32 {
     u32::from(st.st_mode)
 }
 
 /// Device and inode; the types differ between systems.
-fn identity(st: &FileStat) -> (i128, i128) {
+pub(crate) fn identity(st: &FileStat) -> (i128, i128) {
     (i128::from(st.st_dev), i128::from(st.st_ino))
 }
 
@@ -487,7 +554,7 @@ fn kind_of(st: &FileStat) -> Kind {
     }
 }
 
-fn is_directory(st: &FileStat) -> bool {
+pub(crate) fn is_directory(st: &FileStat) -> bool {
     kind_of(st) == Kind::Directory
 }
 
@@ -503,7 +570,7 @@ fn check_target(dir: &OwnedFd, path: &Path, name: &OsStr, force: bool) -> Result
 }
 
 /// Random bytes as hex, from the system's generator.
-fn random_hex() -> io::Result<String> {
+pub(crate) fn random_hex() -> io::Result<String> {
     let mut bytes = [0_u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let mut hex = String::with_capacity(32);

@@ -15,6 +15,8 @@
 //!   with it. [`output`]: where values go.
 //! * [`ui`]: `seraf ui`, the ssh tunnel to the admin UI (ADR 0020). It needs no credentials.
 //! * [`harden`]: no core dumps and no ptrace, before anything else happens.
+//! * [`runfiles`] and [`interrupt`]: the private directory for the files of `seraf run` with
+//!   File values, and the signal handling of `run` and `get --to-file` (ADR 0026).
 //!
 //! Values never go in an argument. They are written to standard output, from zeroizing
 //! buffers, or, with `get --to-file`, to one file that [`tofile`] creates with mode 0600
@@ -36,8 +38,10 @@ pub mod exit;
 pub mod files;
 pub mod harden;
 pub mod input;
+pub mod interrupt;
 pub mod messages;
 pub mod output;
+pub mod runfiles;
 pub mod session;
 pub mod tls;
 pub mod tofile;
@@ -185,8 +189,11 @@ where
     match runtime.block_on(commands::dispatch(&mut ctx)) {
         Ok(()) => exit::OK,
         Err(failure) => {
-            // Nothing to do if standard error is gone.
-            let _ = writeln!(ctx.err, "seraf: {}", failure.message);
+            // Nothing to do if standard error is gone. An empty message is an exit code that
+            // has said everything already (a command's, or a signal's).
+            if !failure.message.is_empty() {
+                let _ = writeln!(ctx.err, "seraf: {}", failure.message);
+            }
             failure.code
         }
     }
