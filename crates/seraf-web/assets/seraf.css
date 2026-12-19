@@ -156,7 +156,6 @@ fieldset .field,fieldset .row{margin-left:var(--space-24)}
 .switch input:checked ~ div .sw-off,.switch input:not(:checked) ~ div .sw-on{display:none}
 input[type=date],input[type=time]{width:100%;font:inherit;color:var(--text);background:var(--surface);border:var(--border-width) solid var(--muted);border-radius:var(--radius-sm);padding:calc(var(--space-8) - var(--border-width)) var(--space-12)}
 input[type=date][aria-invalid=true]{border-color:var(--danger);border-width:var(--border-width-thick)}
-.result{margin:var(--space-0) var(--space-0) var(--space-24);padding:var(--space-8) var(--space-16);background:var(--subtle);border-radius:var(--radius-sm)}
 .presets{display:flex;flex-wrap:wrap;gap:var(--space-0) var(--space-24)}
 fieldset .presets .check{margin-bottom:var(--space-8)}
 .detail{display:grid;grid-template-columns:var(--detail-label) 1fr;gap:var(--space-12) var(--space-24);margin:var(--space-0) var(--space-0) var(--space-32)}
@@ -343,4 +342,34 @@ pre.value{font-size:var(--text-14)}
 #vars th{white-space:normal}
 td[data-label] .tag{justify-self:start}
 .valuebox .tools{width:100%}
+}
+
+/* the variable form: three sections, formats side by side, a folded lifetime. Fields are shown by what is chosen, without
+   the script; a browser without :has() shows them all. */
+.sec{border-top:var(--border-width) solid var(--border);padding-top:var(--space-24);margin:var(--space-0) var(--space-0) var(--space-24)}
+.sec h2{margin:var(--space-0) var(--space-0) var(--space-16)}
+.where{color:var(--muted);margin:var(--space-4) var(--space-0) var(--space-0)}
+.sec .row select{min-height:var(--space-40)}
+.form-narrow:has(#sc option[value=global]:checked) #f-repo,.form-narrow:has(#sc option:not([value=environment]):checked) #f-env{display:none}
+fieldset.fmt{margin-bottom:var(--space-16)}
+.formats{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--space-8);margin-bottom:var(--space-8)}
+.formats label{display:flex;gap:var(--space-8);align-items:center;margin:var(--space-0);padding:var(--space-8) var(--space-12);border:var(--border-width) solid var(--muted);border-radius:var(--radius-sm);font-size:var(--text-15);line-height:var(--leading-15);background:var(--surface);cursor:pointer}
+.formats input{flex:none;margin:var(--space-0);width:var(--check-size);height:var(--check-size);accent-color:var(--text)}
+.formats label:has(:checked){border-color:var(--text);outline:var(--border-width) solid var(--text);background:var(--subtle)}
+.formats label:has([aria-invalid=true]){border-color:var(--danger)}
+.fmt .hint{margin:var(--space-0)}
+.fmt:has(#f-text:checked) .hint span:not(.h-text),.fmt:has(#f-multiline:checked) .hint span:not(.h-multiline),.fmt:has(#f-file:checked) .hint span:not(.h-file){display:none}
+.fold>summary{display:grid;grid-template-columns:1fr auto;align-items:center;list-style:none;font-size:var(--text-15);line-height:var(--leading-15)}
+.fold>summary::-webkit-details-marker{display:none}
+.fold>summary h2{margin:var(--space-0)}
+.fold>summary .sum{grid-row:2;grid-column:1}
+.fold>summary .btn{grid-row:1 / span 2;grid-column:2}
+.fold[open]>summary{margin-bottom:var(--space-16)}
+.fold[open]>summary .sum,.fold[open]>summary .btn{display:none}
+.days{display:flex;flex-wrap:wrap;gap:var(--space-0) var(--space-24)}
+.fold:not(:has(#x-custom:checked)) #x-date,.fold:has(#x-none:checked) #x-remind{display:none}
+@media (max-width:640px){
+.sec .row select{min-height:var(--tap-min)}
+.formats label{flex-direction:column;align-items:flex-start;gap:var(--space-4);padding:var(--space-8);font-size:var(--text-14)}
+.formats input{width:var(--space-24);height:var(--space-24)}
 }

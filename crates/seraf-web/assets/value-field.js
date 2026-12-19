@@ -263,7 +263,7 @@
 
   function setUp(root) {
     var form = root.closest('form');
-    var keyEl = form && form.querySelector('#k');
+    var keyEl = form && form.querySelector('[name="key"]');
     var secured = form && form.querySelector('#s');
     var radios = form ? Array.prototype.slice.call(form.querySelectorAll('input[name="format"]')) : [];
     if (!form || !keyEl || !secured || radios.length !== 3) return null;
@@ -894,3 +894,44 @@
   });
   init(document);
 }());
+
+/* The Lifetime section of the same form: its one line follows the controls, and a field the
+ * browser refuses to send opens it. Folding itself is a <details>, without this script. */
+(function () {
+  'use strict';
+
+  function line(life) {
+    var on = life.querySelector('#en').checked;
+    var picked = life.querySelector('[name="expiry"]:checked');
+    var expiry = picked ? picked.value : 'none';
+    var text = 'Expires in ' + expiry + ' days';
+    if (expiry === 'none') text = 'No expiry';
+    if (expiry === 'custom') {
+      text = 'Expires ' + life.querySelector('#xd').value + ' ' + life.querySelector('#xt').value + ' UTC';
+    }
+    life.querySelector('#life-sum').textContent = (on ? 'Enabled' : 'Disabled') + ' \u00b7 ' + text;
+  }
+
+  // A date typed in part blocks the form, and cannot say so while it is not shown.
+  function dates(life) {
+    var custom = life.querySelector('#x-custom').checked;
+    life.querySelector('#xd').disabled = !custom;
+    life.querySelector('#xt').disabled = !custom;
+  }
+
+  function lifeOf(e) {
+    return e.target.closest && e.target.closest('#life');
+  }
+  ['change', 'input'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      var life = lifeOf(e);
+      if (!life) return;
+      line(life);
+      dates(life);
+    });
+  });
+  document.addEventListener('invalid', function (e) {
+    var life = lifeOf(e);
+    if (life) life.open = true;
+  }, true);
+})();

@@ -10,6 +10,7 @@ import {
   fakePem,
   keystore,
   loadChecks,
+  openLifetime,
   removeVariable,
   sentFields,
   serverAnswers,
@@ -262,7 +263,7 @@ test('an existing secured value: Replace, the hints, and back to the stored valu
   await expect(page.locator('#v')).toHaveValue('');
   await expect(page.locator('#v')).toBeFocused();
   const hints = await page.locator('#vh-multiline [data-hint]:not([hidden])').evaluateAll((l) => l.map((e) => e.getAttribute('data-hint')));
-  expect(hints).toEqual(['default', 'secured', 'existing']);
+  expect(hints).toEqual(['secured', 'existing']);
   expect(await sentFields(page)).toContain('value');
   // Typed: the "keeps" hint goes. Cleared and away and back: the stored value is shown again.
   await page.fill('#v', 'new');
@@ -507,6 +508,7 @@ for (const key of ['LOG_LEVEL', 'REGISTRY_TOKEN', 'SIGNING_KEY']) {
 test('a new value lost to an error of another field stops the next save', async ({ page }) => {
   await editForm(page, 'REGISTRY_TOKEN');
   await page.fill('#v', 'rotated');
+  await openLifetime(page);
   await page.check('#x-custom');
   await page.fill('#xd', '2020-12-10');
   await page.fill('#xt', '09:00');
@@ -758,7 +760,7 @@ test('the Tab key walks through the box in each state, and leaving it hides a se
       return a.getAttribute('data-action') ?? a.id;
     });
   // Open (typed, not left yet): the box, then Hide is not there, Load and Secured follow.
-  await page.locator('#k').focus();
+  await page.locator('#sc').focus();
   expect(await stateOf(page, 'multiline')).toBe('hidden');
   await page.keyboard.press('Tab');
   expect(await who()).toBe('f-multiline');

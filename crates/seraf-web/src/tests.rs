@@ -3628,6 +3628,10 @@ fn life_fields<'a>(key: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, 
             None => f.push((k, v)),
         }
     }
+    // As the form does, an edit says which variable it is for.
+    if extra.iter().any(|(k, _)| *k == "enabled_was") {
+        f.push(("variable_was", format!("scope=global&name={key}").leak()));
+    }
     f
 }
 
@@ -3911,14 +3915,21 @@ async fn the_enable_and_disable_redirects_validate_names_and_targets() {
 #[tokio::test]
 async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
     let (env, mut c, now) = lifecycle_env(Role::Admin).await;
-    // 30 days from now, counted from saving, with the default reminders.
+    // 30 days from now, counted from saving, with the reminders the form has ticked.
     let r = c
         .post(
             &env,
             "/variables/set",
             &life_fields(
                 "TOKEN",
-                &[("value", "v"), ("enabled", "on"), ("expiry", "30")],
+                &[
+                    ("value", "v"),
+                    ("enabled", "on"),
+                    ("expiry", "30"),
+                    ("remind_30", "on"),
+                    ("remind_7", "on"),
+                    ("remind_1", "on"),
+                ],
             ),
         )
         .await;
@@ -4041,7 +4052,7 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
     assert!(
         tag_of(&r.body, "r7").contains(" checked") && !tag_of(&r.body, "r30").contains(" checked")
     );
-    assert!(r.body.contains("No expiry set yet. Fix the date above."));
+    assert!(tag_of(&r.body, "life").contains(" open"));
     assert_eq!(env.vars.log().len(), before, "nothing was written");
     // More than ten years ahead.
     let r = c
@@ -4157,19 +4168,18 @@ async fn the_edit_form_has_the_lifetime_section_in_every_state() {
     let (env, mut c, now) = lifecycle_env(Role::Admin).await;
     let new = c.get(&env, "/variables/edit?scope=global").await;
     for want in [
-        "<h2 class=\"gap\">Lifetime</h2>",
+        "<h2>Lifetime</h2><span class=\"sum\" id=\"life-sum\">Enabled \u{b7} No expiry</span>",
         "role=\"switch\"",
         "<legend>Expiry</legend>",
-        "Custom date and time (UTC)",
+        "Custom date",
         "<legend>Remind before expiry</legend>",
-        "30 days before",
-        "1 day before",
-        "No expiry. The value is served until you disable or delete it.",
-        "Reminders need an expiry. Choose one above first.",
+        "Shown in this UI, and sent to the webhook if one is set up.",
         "name=\"lifecycle\"",
     ] {
         assert!(new.body.contains(want), "{want}");
     }
+    // Folded until there is an expiry.
+    assert!(!tag_of(&new.body, "life").contains(" open"));
     // A new variable starts enabled with no expiry; nothing is disabled by script-less markup.
     assert!(tag_of(&new.body, "en").contains(" checked"));
     assert!(tag_of(&new.body, "x-none").contains(" checked"));
@@ -4186,11 +4196,6 @@ async fn the_edit_form_has_the_lifetime_section_in_every_state() {
     assert!(tag_of(&page.body, "x-custom").contains(" checked"));
     assert!(tag_of(&page.body, "r30").contains(" checked"));
     assert!(!tag_of(&page.body, "r14").contains(" checked"));
-    assert!(
-        page.body
-            .contains("An unchanged date is kept, even if it has passed.")
-    );
-    assert!(tag_of(&page.body, "xd").contains("aria-describedby=\"dh\""));
 }
 
 #[tokio::test]
@@ -4541,9 +4546,10 @@ async fn lifecycle_pages_use_the_mockups_texts_and_the_users_bare_changes_are_at
     let page = c.get(&env, "/variables").await;
     assert!(page.body.contains("Runners get &ldquo;not found&rdquo; for a disabled or expired variable, and it also hides broader-scope variables of the same name: runners do not fall back to them. Expiring soon means enabled, not expired, and expiring within 30 days. Secured values can be replaced, never read back."));
     let edit = c.get(&env, "/variables/edit?scope=global&name=A").await;
-    assert!(edit.body.contains("Runners get &ldquo;not found&rdquo; for a disabled or expired variable, also where a broader scope defines the same name: a disabled or expired variable hides the broader ones and runners do not fall back to them. Only this UI shows the real state."));
-    assert!(edit.body.contains("30, 90 and 365 days are counted from when you save. Runners can read the value until the expiry, then get &ldquo;not found&rdquo;."));
-    assert!(edit.body.contains("Each reminder is shown as an &ldquo;Expiring soon&rdquo; banner in this UI and sent to the webhook if one is set up in Settings. In the container: <code>serafd var ls --expiring</code>. Runners: <code>seraf ls --expiring</code>."));
+    assert!(
+        edit.body
+            .contains("Runners get &ldquo;not found&rdquo; for a disabled or expired variable.")
+    );
     // Every change by a user is attributed to the user with the peer and session.
     c.post(
         &env,
@@ -4572,7 +4578,7 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
     for want in [
         "name=\"enabled_was\" value=\"on\"",
         "name=\"expiry_was\" value=\"\"",
-        "name=\"reminders_was\" value=\"\"",
+        "name=\"reminders_was\" value=\"30,7,1\"",
     ] {
         assert!(form.body.contains(want), "{want}");
     }
@@ -4598,7 +4604,10 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
                     ("expiry", "none"),
                     ("enabled_was", "on"),
                     ("expiry_was", ""),
-                    ("reminders_was", ""),
+                    ("reminders_was", "30,7,1"),
+                    ("remind_30", "on"),
+                    ("remind_7", "on"),
+                    ("remind_1", "on"),
                 ],
             ),
         )
@@ -4623,7 +4632,10 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
                 ("expiry", "none"),
                 ("enabled_was", "off"),
                 ("expiry_was", ""),
-                ("reminders_was", ""),
+                ("reminders_was", "30,7,1"),
+                ("remind_30", "on"),
+                ("remind_7", "on"),
+                ("remind_1", "on"),
             ],
         ),
     )
@@ -4665,7 +4677,10 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
                 ("expiry", "none"),
                 ("enabled_was", "on"),
                 ("expiry_was", ""),
-                ("reminders_was", ""),
+                ("reminders_was", "30,7,1"),
+                ("remind_30", "on"),
+                ("remind_7", "on"),
+                ("remind_1", "on"),
             ],
         ),
     )
@@ -4693,6 +4708,48 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
     assert!(r.body.contains("name=\"enabled_was\" value=\"off\""));
     assert!(r.body.contains("name=\"expiry_was\" value=\"123\""));
     assert!(r.body.contains("name=\"reminders_was\" value=\"7,1\""));
+}
+
+#[tokio::test]
+async fn a_first_expiry_gets_the_reminders_the_form_shows() {
+    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    let loaded = [
+        ("enabled", "on"),
+        ("expiry", "90"),
+        ("enabled_was", "on"),
+        ("expiry_was", ""),
+        ("reminders_was", "30,7,1"),
+    ];
+    let default = [("remind_30", "on"), ("remind_7", "on"), ("remind_1", "on")];
+    let edit = |ticks: &[(&'static str, &'static str)]| [&loaded[..], ticks].concat();
+    // An Add for a name that exists, so without what was loaded.
+    let add = vec![("value", "w"), ("enabled", "on"), ("expiry", "90")];
+    // Loaded with an expiry and one reminder, which somebody removed since.
+    let at = (now + 20 * DAY).to_string();
+    let mut removed = edit(&[("remind_14", "on")]);
+    removed[3].1 = at.as_str();
+    removed[4].1 = "14";
+    let cases = [
+        ("A", edit(&default), vec![30, 7, 1]),
+        ("B", edit(&[]), vec![]),
+        ("C", add, vec![]),
+        ("D", removed, vec![14]),
+    ];
+    for (key, form, want) in cases {
+        put(&env, key, "v", false);
+        let r = c
+            .post(&env, "/variables/set", &life_fields(key, &form))
+            .await;
+        assert!(r.target().is_some(), "{key}: {}", r.body);
+        let rows = env.vars.list(&TargetRef::Global).unwrap();
+        let l = &rows
+            .iter()
+            .find(|r| r.name.as_str() == key)
+            .unwrap()
+            .lifecycle;
+        assert!(l.expires_at.is_some(), "{key}");
+        assert_eq!(l.reminders, want, "{key}");
+    }
 }
 
 #[tokio::test]
@@ -6006,6 +6063,13 @@ mod formats {
     async fn set(env: &Env, c: &mut Client, fields: &[(&str, &str)]) -> Resp {
         let mut all = vec![("scope", "global")];
         all.extend_from_slice(fields);
+        // As the form does, an edit says which variable it is for.
+        let has = |k: &str| fields.iter().any(|(f, _)| *f == k);
+        let key = fields.iter().find(|(f, _)| *f == "key").unwrap().1;
+        let variable = format!("scope=global&name={key}");
+        if (has("format_was") || has("enabled_was")) && !has("variable_was") {
+            all.push(("variable_was", &variable));
+        }
         c.post(env, "/variables/set", &all).await
     }
 
@@ -6015,16 +6079,12 @@ mod formats {
         let body = edit(&env, &mut c, "").await;
         for text in [
             "<legend>Format</legend>",
-            "Choose what kind of value this is.",
             "A single line, such as a host name or a token.",
             "Several lines, such as a private key or a certificate.",
             "A file of any type, up to 48 KiB, such as a keystore. Runners can save it as a file.",
             "Load from file…",
             "Choose file…",
-            "Required for a new variable.",
-            "Up to 64 KiB. Windows line endings (CRLF) are converted to Unix line endings (LF), and the final newline is kept.",
             "The value is hidden when you leave this field. Select Show to check it.",
-            "Up to 48 KiB, because a file is stored as base64 and the stored value is limited to 64 KiB.",
             "No file chosen.",
             "0 lines · 0 bytes",
         ] {
@@ -6191,9 +6251,6 @@ mod formats {
         let body = edit(&env, &mut c, "REGION").await;
         assert!(body.contains("value=\"eu-central-1\""));
         assert!(body.contains("placeholder=\"Leave empty to keep the current value.\""));
-        assert!(
-            body.contains("Leave empty to keep the current value. Secured values are never shown.")
-        );
         let body = edit(&env, &mut c, "TOKEN").await;
         assert!(!body.contains("hunter2-fixture"));
     }
@@ -6255,7 +6312,7 @@ mod formats {
             out
         };
         let body = edit(&env, &mut c, "TXT").await;
-        assert_eq!(shown(group(&body, "text")), ["default"]);
+        assert!(shown(group(&body, "text")).is_empty());
         // The other groups carry the hint that applies once they are chosen (8c, 8d).
         assert_eq!(shown(group(&body, "multiline")), ["switch"]);
         assert_eq!(shown(group(&body, "file")), ["to-file"]);
@@ -7189,9 +7246,37 @@ mod formats {
         let k = row(&env, "K");
         assert_eq!(k.version, 3);
         assert_eq!(k.plain_value.unwrap().expose_secret(), "first");
-        // Another variable's version is not compared.
-        let form = opened_at_1("typed", &[("variable_was", "scope=global&name=L")]);
-        assert!(set(&env, &mut c, &form).await.target().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_edit_cannot_write_another_variable() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        let renamed = opened_at_1("typed", &[("key", "L")]);
+        let moved = [("scope", "repository"), ("repo", "payments")];
+        let moved = opened_at_1("typed", &moved);
+        // An older form says that the variable exists, but not which one it is.
+        let mut unnamed = opened_at_1("typed", &[]);
+        unnamed.retain(|(k, _)| *k != "variable_was");
+        for (case, mut form) in [("key", renamed), ("scope", moved), ("older", unnamed)] {
+            if !form.iter().any(|(k, _)| *k == "scope") {
+                form.push(("scope", "global"));
+            }
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{case}");
+            assert!(r.body.contains("This form expired"), "{case}: {}", r.body);
+            assert!(!r.body.contains("typed"), "{case}");
+        }
+        assert_eq!(env.vars.overview().unwrap().len(), 1, "no second variable");
+        assert_eq!(row(&env, "K").version, 1);
+        // The page has no field for either.
+        let body = edit(&env, &mut c, "K").await;
+        for field in ["key", "scope", "repo", "env"] {
+            let hidden = format!("<input type=\"hidden\" name=\"{field}\"");
+            assert!(body.contains(&hidden), "{field}");
+            assert_eq!(body.matches(&format!(" name=\"{field}\"")).count(), 1);
+        }
+        assert!(body.contains("<span class=\"mono\">K</span> &middot; Global"));
     }
 
     #[tokio::test]
