@@ -9,7 +9,7 @@ This page is for the person who sets up a CI runner and for the jobs that run on
 
 ## 1. Install
 
-`bash run.sh install-cli` installs the right archive for the host after checking its hash against the verified script. To install by hand, see [release](release.md). `seraf --version` prints the version.
+`bash run.sh install-cli` installs the right archive for the host after checking its hash against the verified script. `install-cli` writes to `/usr/local/bin` by default, which usually needs root. Run it with `sudo`, or give `--dest` (or `SERAF_DEST`) a directory you own, such as `$HOME/.local/bin`, which must exist; it needs nothing else from root. To install by hand, see [release](release.md). `seraf --version` prints the version.
 
 ## 2. Enroll
 
@@ -53,7 +53,7 @@ The context is a **claim made by the job**, not proof. It only chooses among the
 
 | Command | What it does |
 |---|---|
-| `seraf ls` | The names, secured flag, scope (`global`, `repository` or `environment`), version and update time of the variables this machine can read. Never values. `--json` prints one array of objects |
+| `seraf ls` | Outside a CI job it needs `--repo NAME` or a default repository in `client.toml`. The names, secured flag, scope (`global`, `repository` or `environment`), version and update time of the variables this machine can read. Never values. `--json` prints one array of objects |
 | `seraf get NAME` | One value to standard output, exactly as stored: no newline is added (on a terminal a plain value gets one so the prompt starts on its own line). `--version N` reads an older version |
 | `seraf status` | The server and both versions, this machine's identity, its certificate (key type, expiry, renewal date), the CA pins, the rules, and the context with its sources. It needs no repository |
 

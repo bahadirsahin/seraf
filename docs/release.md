@@ -66,6 +66,8 @@ bash run.sh deploy --server-name ci.example.org
 bash run.sh install-cli --dest /usr/local/bin
 ```
 
+`install-cli` writes to `/usr/local/bin` by default, which usually needs root. Run it with `sudo`, or give `--dest` (or `SERAF_DEST`) a directory you own, such as `$HOME/.local/bin`, which must exist; it needs nothing else from root.
+
 | Command | What it does |
 |---|---|
 | `verify` | Checks the image signature (cosign), pulls the image by digest, checks its labels, downloads all four `seraf` archives and checks their hashes. Changes nothing on the host except the pulled image. |
