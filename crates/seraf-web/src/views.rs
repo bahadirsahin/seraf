@@ -412,6 +412,13 @@ pub struct DisableConfirm {
     pub back_href: String,
 }
 
+/// The state of a variable as hidden fields.
+pub struct SeenFields {
+    pub version: u32,
+    pub created: i64,
+    pub was: WasFields,
+}
+
 #[derive(Template)]
 #[template(path = "delete_confirm.html")]
 pub struct DeleteConfirm {
@@ -421,6 +428,10 @@ pub struct DeleteConfirm {
     pub repo: String,
     pub env: String,
     pub key: String,
+    /// What the page was opened at; `None` if there is no such variable.
+    pub seen: Option<SeenFields>,
+    /// The variable's page, next to the refusal that asks to check it.
+    pub view_href: Option<String>,
     pub back_href: String,
 }
 

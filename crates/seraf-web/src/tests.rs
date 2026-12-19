@@ -90,51 +90,49 @@ impl VariableStore for CountingVars {
         self.inner.overview()
     }
 
-    fn set(
+    fn look(
         &self,
-        who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
-        value: crate::vars::ValueEdit<'_>,
-        choice: SecuredChoice,
-        edit: &LifecycleEdit,
-    ) -> Result<crate::vars::SetResult, crate::vars::VarStoreError> {
+    ) -> Result<Option<crate::vars::SeenVariable>, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.set(who, t, name, value, choice, edit)
+        self.inner.look(t, name)
     }
 
-    fn create(
+    fn save(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
-        value: crate::vars::ValueEdit<'_>,
-        choice: SecuredChoice,
+        value: (crate::vars::ValueEdit<'_>, SecuredChoice),
         edit: &LifecycleEdit,
+        when: crate::vars::SaveWhen,
     ) -> Result<crate::vars::SetResult, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.create(who, t, name, value, choice, edit)
+        self.inner.save(who, t, name, value, edit, when)
     }
 
-    fn set_lifecycle(
+    fn set_lifecycle_seen(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
         edit: &LifecycleEdit,
+        seen: Option<crate::vars::SeenVariable>,
     ) -> Result<crate::vars::LifecycleResult, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.set_lifecycle(who, t, name, edit)
+        self.inner.set_lifecycle_seen(who, t, name, edit, seen)
     }
 
-    fn delete(
+    fn delete_seen(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
+        seen: Option<crate::vars::SeenVariable>,
     ) -> Result<bool, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.delete(who, t, name)
+        self.inner.delete_seen(who, t, name, seen)
     }
 
     fn history(
@@ -2036,6 +2034,11 @@ async fn delete_needs_the_typed_key() {
                 ("scope", "global"),
                 ("key", "OLD_KEY"),
                 ("confirm", "OLD_KEY"),
+                ("version_was", "1"),
+                ("created_was", "1700000000"),
+                ("enabled_was", "on"),
+                ("expiry_was", ""),
+                ("reminders_was", ""),
             ],
         )
         .await;
@@ -3375,12 +3378,7 @@ async fn variable_edit_errors_name_the_failing_field() {
         .post(
             &env,
             "/variables/set",
-            &[
-                ("key", "SEALED_ONE"),
-                ("variable_was", "scope=global&name=SEALED_ONE"),
-                ("value", "x"),
-                ("scope", "global"),
-            ],
+            &value_fields(&env, "SEALED_ONE", "x"),
         )
         .await;
     assert_error_summary(&r.body, &["v", "s"]);
@@ -3499,6 +3497,11 @@ async fn saving_and_deleting_a_variable_is_confirmed_with_the_next_step() {
                 ("scope", "global"),
                 ("key", "DB_PASSWORD"),
                 ("confirm", "DB_PASSWORD"),
+                ("version_was", "1"),
+                ("created_was", "1700000000"),
+                ("enabled_was", "on"),
+                ("expiry_was", ""),
+                ("reminders_was", ""),
             ],
         )
         .await;
@@ -3632,8 +3635,76 @@ fn switch(on: bool) -> LifecycleEdit {
     }
 }
 
+/// Adds the hidden fields of a form for the global variable `key` as it is stored now, where a
+/// test did not give them: as the served form does, an edit says what it was opened at.
+fn opened_now<'a>(env: &Env, key: &str, f: &mut Vec<(&'a str, &'a str)>) {
+    let rows = env.vars.list(&TargetRef::Global).unwrap();
+    let Some(row) = rows.iter().find(|r| r.name.as_str() == key) else {
+        return;
+    };
+    let l = &row.lifecycle;
+    let days: Vec<String> = match l.expires_at {
+        None => vec!["30".to_owned(), "7".to_owned(), "1".to_owned()],
+        Some(_) => l.reminders.iter().map(ToString::to_string).collect(),
+    };
+    let mut fields = vec![
+        ("variable_was", format!("scope=global&name={key}")),
+        ("version_was", row.version.to_string()),
+        ("created_was", row.created_at.to_string()),
+    ];
+    if l.known && f.contains(&("lifecycle", "1")) {
+        fields.extend([
+            (
+                "enabled_was",
+                if l.enabled { "on" } else { "off" }.to_owned(),
+            ),
+            (
+                "expiry_was",
+                l.expires_at.map_or_else(String::new, |t| t.to_string()),
+            ),
+            ("reminders_was", days.join(",")),
+        ]);
+    }
+    for (name, value) in fields {
+        if !f.iter().any(|(k, _)| *k == name) {
+            f.push((name, value.leak()));
+        }
+    }
+}
+
+/// The fields of the edit form for a global variable without its lifetime section.
+fn value_fields<'a>(env: &Env, key: &'a str, value: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut f = vec![("key", key), ("value", value), ("scope", "global")];
+    opened_now(env, key, &mut f);
+    f
+}
+
+/// Whether the Lifetime section of the form is shown open.
+fn lifetime_is_open(body: &str) -> bool {
+    let before = &body[..body.find("<summary><h2>Lifetime</h2>").unwrap()];
+    before[before.rfind("<details").unwrap()..].contains(" open")
+}
+
+/// The hidden fields of a page, as a browser sends them back.
+fn hidden(body: &str) -> Vec<(&'static str, &'static str)> {
+    let attr = |tag: &str, name: &str| -> &'static str {
+        let at = tag.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+        let v = &tag[at..at + tag[at..].find('"').unwrap()];
+        v.replace("&#38;", "&").leak()
+    };
+    let form = &body[body.find("<main").unwrap()..];
+    form.split("<input type=\"hidden\"")
+        .skip(1)
+        .map(|t| (attr(t, "name"), attr(t, "value")))
+        .collect()
+}
+
 /// The fields of the edit form for a global variable with a lifetime section.
-fn life_fields<'a>(key: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+fn life_fields<'a>(
+    env: &Env,
+    key: &'a str,
+    extra: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
     let mut f = vec![
         ("key", key),
         ("value", ""),
@@ -3646,10 +3717,8 @@ fn life_fields<'a>(key: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, 
             None => f.push((k, v)),
         }
     }
-    // As the form does, an edit says which variable it is for.
-    let has = |key: &str| extra.iter().any(|(k, _)| *k == key);
-    if has("enabled_was") && !has("variable_was") {
-        f.push(("variable_was", format!("scope=global&name={key}").leak()));
+    if extra.iter().any(|(k, _)| k.ends_with("_was")) {
+        opened_now(env, key, &mut f);
     }
     f
 }
@@ -3940,6 +4009,7 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "TOKEN",
                 &[
                     ("value", "v"),
@@ -3968,6 +4038,7 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "TOKEN",
             &[
                 ("variable_was", "scope=global&name=TOKEN"),
@@ -3995,6 +4066,7 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "TOKEN",
             &[
                 ("variable_was", "scope=global&name=TOKEN"),
@@ -4015,6 +4087,7 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "TOKEN",
             &[
                 ("variable_was", "scope=global&name=TOKEN"),
@@ -4038,17 +4111,8 @@ async fn a_request_without_the_lifetime_section_changes_the_value_only() {
     put(&env, "A", "old", false);
     set_life(&env, "A", &expiring_at(now + 5 * DAY));
     set_life(&env, "A", &switch(false));
-    c.post(
-        &env,
-        "/variables/set",
-        &[
-            ("key", "A"),
-            ("variable_was", "scope=global&name=A"),
-            ("value", "new"),
-            ("scope", "global"),
-        ],
-    )
-    .await;
+    c.post(&env, "/variables/set", &value_fields(&env, "A", "new"))
+        .await;
     let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
     assert_eq!(row.plain_value.as_ref().unwrap().expose_secret(), "new");
     assert!(!row.lifecycle.enabled);
@@ -4065,6 +4129,7 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
                     ("variable_was", "scope=global&name=A"),
@@ -4100,6 +4165,7 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
                     ("variable_was", "scope=global&name=A"),
@@ -4126,6 +4192,7 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
                 &env,
                 "/variables/set",
                 &life_fields(
+                    &env,
                     "A",
                     &[
                         ("variable_was", "scope=global&name=A"),
@@ -4165,6 +4232,7 @@ async fn an_unchanged_past_expiry_is_kept_when_the_value_is_saved() {
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
                     ("variable_was", "scope=global&name=A"),
@@ -4198,6 +4266,7 @@ async fn an_unchanged_past_expiry_is_kept_when_the_value_is_saved() {
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
                     ("variable_was", "scope=global&name=A"),
@@ -4559,7 +4628,16 @@ async fn while_the_access_data_fails_its_check_changes_say_what_to_run() {
         .post(
             &env,
             "/variables/delete",
-            &[("scope", "global"), ("key", "A"), ("confirm", "A")],
+            &[
+                ("scope", "global"),
+                ("key", "A"),
+                ("confirm", "A"),
+                ("version_was", "1"),
+                ("created_was", "1700000000"),
+                ("enabled_was", "on"),
+                ("expiry_was", ""),
+                ("reminders_was", ""),
+            ],
         )
         .await;
     assert!(r.body.contains(msg));
@@ -4567,7 +4645,7 @@ async fn while_the_access_data_fails_its_check_changes_say_what_to_run() {
         .post(
             &env,
             "/variables/set",
-            &life_fields("NEW", &[("value", "v"), ("expiry", "none")]),
+            &life_fields(&env, "NEW", &[("value", "v"), ("expiry", "none")]),
         )
         .await;
     assert!(
@@ -4575,16 +4653,7 @@ async fn while_the_access_data_fails_its_check_changes_say_what_to_run() {
             .contains("Cannot change NEW: the access data failed its integrity check.")
     );
     let r = c
-        .post(
-            &env,
-            "/variables/set",
-            &[
-                ("key", "A"),
-                ("variable_was", "scope=global&name=A"),
-                ("value", "again"),
-                ("scope", "global"),
-            ],
-        )
+        .post(&env, "/variables/set", &value_fields(&env, "A", "again"))
         .await;
     assert_eq!(
         r.target(),
@@ -4607,7 +4676,11 @@ async fn lifecycle_pages_use_the_mockups_texts_and_the_users_bare_changes_are_at
     c.post(
         &env,
         "/variables/set",
-        &life_fields("A", &[("value", "w"), ("enabled", "on"), ("expiry", "30")]),
+        &life_fields(
+            &env,
+            "A",
+            &[("value", "w"), ("enabled", "on"), ("expiry", "30")],
+        ),
     )
     .await;
     for (actor, _) in env.vars.log().iter().skip(1) {
@@ -4623,7 +4696,7 @@ async fn lifecycle_pages_use_the_mockups_texts_and_the_users_bare_changes_are_at
 }
 
 #[tokio::test]
-async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
+async fn a_stale_edit_form_is_refused_after_a_disable_or_an_expiry_set_since() {
     let (env, mut c, now) = lifecycle_env(Role::Admin).await;
     put(&env, "A", "v", false);
     // The form is loaded: enabled, no expiry, no reminders.
@@ -4644,41 +4717,52 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
         .unwrap()
         .remove(0)
         .lifecycle;
-    // The stale form is saved with a new value and nothing else changed.
-    let r = c
-        .post(
-            &env,
-            "/variables/set",
-            &life_fields(
-                "A",
-                &[
-                    ("value", "w"),
-                    ("enabled", "on"),
-                    ("expiry", "none"),
-                    ("enabled_was", "on"),
-                    ("expiry_was", ""),
-                    ("reminders_was", "30,7,1"),
-                    ("remind_30", "on"),
-                    ("remind_7", "on"),
-                    ("remind_1", "on"),
-                ],
-            ),
-        )
-        .await;
-    assert_eq!(
-        r.target(),
-        Some("/variables?scope=global&done=saved&name=A")
+    // The stale form is refused, whatever it changes: a value, the lifetime or nothing.
+    let stale = [
+        ("enabled", "on"),
+        ("expiry", "none"),
+        ("enabled_was", "on"),
+        ("expiry_was", ""),
+        ("reminders_was", "30,7,1"),
+        ("remind_30", "on"),
+        ("remind_7", "on"),
+        ("remind_1", "on"),
+    ];
+    for change in [("value", "w"), ("expiry", "90"), ("remind_14", "on")] {
+        let mut fields = life_fields(&env, "A", &stale);
+        fields.retain(|(k, _)| *k != change.0);
+        fields.push(change);
+        let r = c.post(&env, "/variables/set", &fields).await;
+        assert_eq!(r.target(), None, "{change:?}");
+        let text = crate::valuefield::LIFETIME_OUTDATED;
+        assert!(r.body.contains(text), "{change:?}: {}", r.body);
+        let row = env.vars.list(&TargetRef::Global).unwrap().remove(0);
+        assert_eq!(row.plain_value.as_ref().unwrap().expose_secret(), "v");
+        assert_eq!(row.lifecycle, before, "{change:?}");
+        // The form starts again from the lifetime stored now, so the next save goes through.
+        assert!(r.body.contains("name=\"enabled_was\" value=\"off\""));
+        let at = format!("name=\"expiry_was\" value=\"{}\"", now + 20 * DAY);
+        assert!(r.body.contains(&at), "{}", r.body);
+        assert!(!tag_of(&r.body, "en").contains(" checked"));
+        assert!(lifetime_is_open(&r.body), "{change:?}");
+        assert!(tag_of(&r.body, "x-custom").contains(" checked"));
+        assert!(!tag_of(&r.body, "r14").contains(" checked"));
+    }
+    // Without an expiry again.
+    set_life(
+        &env,
+        "A",
+        &LifecycleEdit {
+            expiry: crate::vars::ExpiryChoice::Never,
+            ..LifecycleEdit::default()
+        },
     );
-    let row = env.vars.list(&TargetRef::Global).unwrap().remove(0);
-    assert_eq!(row.plain_value.as_ref().unwrap().expose_secret(), "w");
-    assert!(!row.lifecycle.enabled, "still disabled");
-    assert_eq!(row.lifecycle.expires_at, before.expires_at, "expiry kept");
-    assert_eq!(row.lifecycle.reminders, before.reminders);
     // What the user did change is still sent: ticking the switch enables it.
     c.post(
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
                 ("enabled", "on"),
@@ -4696,10 +4780,12 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
     let row = env.vars.list(&TargetRef::Global).unwrap().remove(0);
     assert!(row.lifecycle.enabled);
     // ... and choosing No expiry on a form loaded with an expiry removes it.
+    set_life(&env, "A", &expiring_at(now + 20 * DAY));
     c.post(
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
                 ("enabled", "on"),
@@ -4723,6 +4809,7 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
                 ("value", "x"),
@@ -4740,11 +4827,15 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
     .await;
     assert_eq!(env.vars.log().len(), log + 1, "only the value");
     // A form shown again after a refusal keeps the state it was first loaded with.
+    set_life(&env, "A", &switch(false));
+    set_life(&env, "A", &expiring_at(now + 20 * DAY));
+    let at = (now + 20 * DAY).to_string();
     let r = c
         .post(
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
                     ("enabled", "on"),
@@ -4752,20 +4843,23 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
                     ("expiry_date", "2020-01-01"),
                     ("expiry_time", "09:00"),
                     ("enabled_was", "off"),
-                    ("expiry_was", "123"),
-                    ("reminders_was", "7,1"),
+                    ("expiry_was", &at),
+                    ("reminders_was", "30,7,1"),
                 ],
             ),
         )
         .await;
     assert!(r.body.contains("name=\"enabled_was\" value=\"off\""));
-    assert!(r.body.contains("name=\"expiry_was\" value=\"123\""));
-    assert!(r.body.contains("name=\"reminders_was\" value=\"7,1\""));
+    assert!(
+        r.body
+            .contains(&format!("name=\"expiry_was\" value=\"{at}\""))
+    );
+    assert!(r.body.contains("name=\"reminders_was\" value=\"30,7,1\""));
 }
 
 #[tokio::test]
 async fn a_first_expiry_gets_the_reminders_the_form_shows() {
-    let (env, mut c, now) = lifecycle_env(Role::Admin).await;
+    let (env, mut c, _) = lifecycle_env(Role::Admin).await;
     let loaded = [
         ("enabled", "on"),
         ("expiry", "90"),
@@ -4775,27 +4869,20 @@ async fn a_first_expiry_gets_the_reminders_the_form_shows() {
     ];
     let default = [("remind_30", "on"), ("remind_7", "on"), ("remind_1", "on")];
     let edit = |ticks: &[(&'static str, &'static str)]| [&loaded[..], ticks].concat();
-    // Without what was loaded.
-    let bare = vec![
-        ("variable_was", "scope=global&name=C"),
-        ("enabled", "on"),
-        ("expiry", "90"),
-    ];
-    // Loaded with an expiry and one reminder, which somebody removed since.
-    let at = (now + 20 * DAY).to_string();
-    let mut removed = edit(&[("remind_14", "on")]);
-    removed[3].1 = at.as_str();
-    removed[4].1 = "14";
+    // A new variable, with nothing loaded.
+    let bare = vec![("value", "v"), ("enabled", "on"), ("expiry", "90")];
     let cases = [
         ("A", edit(&default), vec![30, 7, 1]),
         ("B", edit(&[]), vec![]),
         ("C", bare, vec![]),
-        ("D", removed, vec![14]),
+        ("D", edit(&[("remind_14", "on")]), vec![14]),
     ];
     for (key, form, want) in cases {
-        put(&env, key, "v", false);
+        if key != "C" {
+            put(&env, key, "v", false);
+        }
         let r = c
-            .post(&env, "/variables/set", &life_fields(key, &form))
+            .post(&env, "/variables/set", &life_fields(&env, key, &form))
             .await;
         assert!(r.target().is_some(), "{key}: {}", r.body);
         let rows = env.vars.list(&TargetRef::Global).unwrap();
@@ -4810,26 +4897,25 @@ async fn a_first_expiry_gets_the_reminders_the_form_shows() {
 }
 
 #[tokio::test]
-async fn a_stale_form_that_changes_the_expiry_still_keeps_what_it_did_not_touch() {
+async fn a_form_that_changes_the_expiry_keeps_what_it_did_not_touch() {
     let (env, mut c, now) = lifecycle_env(Role::Admin).await;
     put(&env, "A", "v", false);
     let at = (now + 10 * DAY).div_euclid(60) * 60 + 11;
     set_life(&env, "A", &expiring_at(at));
     let minute = crate::time::fmt_minute(at);
-    // Loaded with this expiry; disabled since. The same expiry saved: still disabled, the
-    // expiry keeps its seconds.
+    // Loaded with this expiry, disabled. The same expiry saved keeps its seconds.
     set_life(&env, "A", &switch(false));
     c.post(
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
-                ("enabled", "on"),
                 ("expiry", "custom"),
                 ("expiry_date", &minute[..10]),
                 ("expiry_time", &minute[11..]),
-                ("enabled_was", "on"),
+                ("enabled_was", "off"),
                 ("expiry_was", &at.to_string()),
                 ("reminders_was", "30,7,1"),
                 ("remind_30", "on"),
@@ -4853,11 +4939,11 @@ async fn a_stale_form_that_changes_the_expiry_still_keeps_what_it_did_not_touch(
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
-                ("enabled", "on"),
                 ("expiry", "90"),
-                ("enabled_was", "on"),
+                ("enabled_was", "off"),
                 ("expiry_was", &at.to_string()),
                 ("reminders_was", "30,7,1"),
                 ("remind_30", "on"),
@@ -4924,16 +5010,7 @@ async fn while_the_access_data_fails_its_check_nothing_is_shown_as_enabled() {
     assert!(tag_of(&r.body, "x-30").contains(" disabled"));
     // Saving the value alone still works; a forged lifetime in it is refused.
     let r = c
-        .post(
-            &env,
-            "/variables/set",
-            &[
-                ("key", "A"),
-                ("variable_was", "scope=global&name=A"),
-                ("value", "n"),
-                ("scope", "global"),
-            ],
-        )
+        .post(&env, "/variables/set", &value_fields(&env, "A", "n"))
         .await;
     assert_eq!(
         r.target(),
@@ -6125,12 +6202,9 @@ mod formats {
     async fn set(env: &Env, c: &mut Client, fields: &[(&str, &str)]) -> Resp {
         let mut all = vec![("scope", "global")];
         all.extend_from_slice(fields);
-        // As the form does, an edit says which variable it is for.
-        let has = |k: &str| fields.iter().any(|(f, _)| *f == k);
         let key = fields.iter().find(|(f, _)| *f == "key").unwrap().1;
-        let variable = format!("scope=global&name={key}");
-        if (has("format_was") || has("enabled_was")) && !has("variable_was") {
-            all.push(("variable_was", &variable));
+        if fields.iter().any(|(k, _)| k.ends_with("_was")) {
+            super::opened_now(env, key, &mut all);
         }
         c.post(env, "/variables/set", &all).await
     }
@@ -7413,6 +7487,382 @@ mod formats {
         assert_eq!(row.version, 1);
     }
 
+    /// What somebody else may have done to `K`, which is still there.
+    const LATER: [&str; 4] = ["edited", "created again", "disabled", "given an expiry"];
+
+    /// What somebody else does to `K` between the look and the write of the request under test.
+    fn others(what: &str) -> Box<dyn FnOnce(&crate::MemoryVariables) + Send> {
+        let what = what.to_owned();
+        Box::new(move |vars| {
+            let (t, k) = (TargetRef::Global, name("K"));
+            let life = match what.as_str() {
+                "disabled" => Some(super::switch(false)),
+                "given an expiry" => Some(super::expiring_at(1_700_000_000 + 40 * 86_400)),
+                _ => None,
+            };
+            if let Some(life) = life {
+                vars.set_lifecycle(&who(), &t, &k, &life).unwrap();
+                return;
+            }
+            if what != "edited" {
+                assert!(vars.delete(&who(), &t, &k).unwrap());
+            }
+            if what == "created again" {
+                vars.set_now(1_700_000_009);
+            }
+            if what != "deleted" {
+                let theirs = SecretValue::new("theirs".to_owned()).unwrap();
+                vars.set(
+                    &who(),
+                    &t,
+                    &k,
+                    crate::vars::ValueEdit::text(&theirs),
+                    SecuredChoice::Plain,
+                    &LifecycleEdit::default(),
+                )
+                .unwrap();
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_change_between_the_look_and_the_write_is_never_overwritten() {
+        let value = opened_at_1("my-own-value", &[]);
+        let lifetime = [
+            ("lifecycle", "1"),
+            ("enabled", "on"),
+            ("expiry", "90"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        let lifetime = opened_at_1("", &lifetime);
+        for what in LATER.into_iter().chain(["deleted"]) {
+            for (case, form) in [("value", &value), ("lifetime", &lifetime)] {
+                let (env, mut c) = admin().await;
+                store(&env, "K", "first", ValueFormat::Text, false, None);
+                env.vars.before_next_write(others(what));
+                let r = set(&env, &mut c, form).await;
+                assert_eq!(r.target(), None, "{what}, {case}");
+                let text = if what == "deleted" {
+                    crate::valuefield::DELETED
+                } else {
+                    crate::valuefield::OUTDATED_PLAIN
+                };
+                let life = matches!(what, "disabled" | "given an expiry");
+                let text = if life {
+                    crate::valuefield::LIFETIME_OUTDATED
+                } else {
+                    text
+                };
+                assert!(!life || super::lifetime_is_open(&r.body), "{what}, {case}");
+                let text = text.replace('\'', "&#39;");
+                assert!(r.body.contains(&text), "{what}, {case}: {}", r.body);
+                assert!(!r.body.contains("my-own-value"), "{what}, {case}");
+                let rows = env.vars.list(&TargetRef::Global).unwrap();
+                let k = rows.iter().find(|r| r.name.as_str() == "K");
+                assert_eq!(k.is_none(), what == "deleted", "{what}, {case}");
+                if let Some(k) = k {
+                    let v = k.plain_value.as_ref().unwrap().expose_secret();
+                    assert_eq!(v, if life { "first" } else { "theirs" }, "{what}, {case}");
+                    assert_eq!(k.lifecycle.enabled, what != "disabled", "{what}, {case}");
+                    let theirs = (what == "given an expiry").then_some(1_700_000_000 + 40 * 86_400);
+                    assert_eq!(k.lifecycle.expires_at, theirs, "{what}, {case}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outdated_form_without_a_value_leaves_a_recreated_variable_alone() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        others("created again")(&env.vars);
+        let before = row(&env, "K");
+        // Nothing typed; Enabled switched off, an expiry chosen and Secured ticked.
+        let form = [
+            ("lifecycle", "1"),
+            ("expiry", "90"),
+            ("secured", "on"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        let r = set(&env, &mut c, &opened_at_1("", &form)).await;
+        assert_eq!(r.target(), None);
+        let text = crate::valuefield::OUTDATED_PLAIN.replace('\'', "&#39;");
+        assert!(r.body.contains(&text), "{}", r.body);
+        let now = row(&env, "K");
+        assert_eq!((now.version, now.secured), (before.version, false));
+        assert!(now.lifecycle.enabled);
+        assert_eq!(now.lifecycle.expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn only_the_version_the_delete_page_was_opened_for_is_deleted() {
+        const TEXT: &str = "This variable was changed after you opened this page, and nothing was deleted. Check it, then type the key again to delete it.";
+        let body = |opened: bool| {
+            let mut f = vec![("scope", "global"), ("key", "K"), ("confirm", "K")];
+            if opened {
+                f.extend([
+                    ("version_was", "1"),
+                    ("created_was", "1700000000"),
+                    ("enabled_was", "on"),
+                    ("expiry_was", ""),
+                    ("reminders_was", ""),
+                ]);
+            }
+            f
+        };
+        // Before the request and during it.
+        for what in LATER {
+            for during in [false, true] {
+                let (env, mut c) = admin().await;
+                store(&env, "K", "first", ValueFormat::Text, false, None);
+                let page = c.get(&env, "/variables/delete?scope=global&name=K").await;
+                assert!(page.body.contains("name=\"version_was\" value=\"1\""));
+                if during {
+                    env.vars.before_next_write(others(what));
+                } else {
+                    others(what)(&env.vars);
+                }
+                let r = c.post(&env, "/variables/delete", &body(true)).await;
+                assert!(r.body.contains(TEXT), "{what}: {}", r.body);
+                let k = row(&env, "K");
+                // The page names the version there is now, so typing the key again works.
+                let now = format!("name=\"version_was\" value=\"{}\"", k.version);
+                assert!(r.body.contains(&now), "{what}: {}", r.body);
+                // It links to the variable, and shows no value itself.
+                let link = "<a href=\"/variables/view?scope=global&#38;name=K\">View K</a>";
+                assert!(r.body.contains(link), "{what}: {}", r.body);
+                assert!(!r.body.contains("theirs"), "{what}");
+                // Typing the key again deletes the version the page names now.
+                let mut again = hidden(&r.body);
+                again.push(("confirm", "K"));
+                let r = c.post(&env, "/variables/delete", &again).await;
+                assert!(r.target().unwrap().contains("done=deleted"), "{what}");
+                assert!(env.vars.overview().unwrap().is_empty(), "{what}");
+            }
+        }
+        // A page that names no version deletes nothing; one for a variable that is gone is done.
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        let r = c.post(&env, "/variables/delete", &body(false)).await;
+        assert!(r.body.contains(TEXT));
+        env.vars.before_next_write(others("deleted"));
+        let r = c.post(&env, "/variables/delete", &body(true)).await;
+        assert!(r.target().unwrap().contains("done=deleted"));
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_names_no_version_or_lifetime_is_refused_as_outdated() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        let form = [
+            ("scope", "global"),
+            ("lifecycle", "1"),
+            ("enabled", "on"),
+            ("expiry", "90"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        let form = opened_at_1("my-own-value", &form);
+        let text = crate::valuefield::OUTDATED_PLAIN.replace('\'', "&#39;");
+        let fields = [
+            "version_was",
+            "created_was",
+            "enabled_was",
+            "expiry_was",
+            "reminders_was",
+        ];
+        for field in fields {
+            for bad in [None, Some("x")] {
+                let mut form = form.clone();
+                form.retain(|(k, _)| *k != field);
+                form.extend(bad.map(|b| (field, b)));
+                let text = if ["version_was", "created_was"].contains(&field) {
+                    text.as_str()
+                } else {
+                    crate::valuefield::LIFETIME_OUTDATED
+                };
+                let r = c.post(&env, "/variables/set", &form).await;
+                assert_eq!(r.target(), None, "{field} {bad:?}");
+                assert!(r.body.contains(text), "{field} {bad:?}: {}", r.body);
+                assert!(!r.body.contains("my-own-value"), "{field} {bad:?}");
+                let k = row(&env, "K");
+                assert_eq!((k.version, k.lifecycle.expires_at), (1, None));
+            }
+        }
+        // With all of them it is saved.
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(r.target().is_some(), "{}", r.body);
+    }
+
+    /// Secured and not expiring: its value is never shown and its Lifetime section is closed.
+    #[tokio::test]
+    async fn a_lifetime_changed_meanwhile_is_said_for_a_secured_variable_too() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, true, None);
+        let form = [
+            ("secured", "on"),
+            ("lifecycle", "1"),
+            ("expiry", "none"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        // A new value, and Enabled switched off. The reminders are somebody else's.
+        let form = opened_at_1("my-own-value", &form);
+        env.vars
+            .set_lifecycle(
+                &who(),
+                &TargetRef::Global,
+                &name("K"),
+                &super::switch(false),
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let r = set(&env, &mut c, &form).await;
+            assert_eq!(r.target(), None);
+            let text = crate::valuefield::LIFETIME_OUTDATED;
+            assert!(r.body.contains(text), "{}", r.body);
+            assert!(super::lifetime_is_open(&r.body));
+            assert!(!r.body.contains("my-own-value"));
+            assert_eq!(row(&env, "K").version, 1);
+            env.vars
+                .set_lifecycle(
+                    &who(),
+                    &TargetRef::Global,
+                    &name("K"),
+                    &super::expiring_at(1_800_000_000),
+                )
+                .unwrap();
+        }
+        // Only a newer value: the text and the section are as they were.
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, true, None);
+        store(&env, "K", "second", ValueFormat::Text, true, None);
+        let r = set(&env, &mut c, &form).await;
+        assert!(r.body.contains(crate::valuefield::OUTDATED_SECURED));
+        assert!(!super::lifetime_is_open(&r.body));
+    }
+
+    /// The access data is verified again between the look and the write: the admin never saw the
+    /// lifetime they would change.
+    #[tokio::test]
+    async fn a_lifetime_that_becomes_known_before_the_write_is_not_changed() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        let form = [
+            ("lifecycle", "1"),
+            ("enabled", "on"),
+            ("expiry", "90"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        let form = opened_at_1("", &form);
+        env.vars.set_access_failed(true);
+        env.vars.before_next_write(|vars| {
+            vars.set_access_failed(false);
+            others("disabled")(vars);
+        });
+        let r = set(&env, &mut c, &form).await;
+        assert_eq!(r.target(), None);
+        assert!(
+            r.body.contains(crate::valuefield::LIFETIME_OUTDATED),
+            "{}",
+            r.body
+        );
+        let l = row(&env, "K").lifecycle;
+        assert_eq!((l.enabled, l.expires_at), (false, None));
+        // Also if it is as it was when the form was opened: what was typed is not shown as the
+        // current state.
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        env.vars.set_access_failed(true);
+        env.vars
+            .before_next_write(|vars| vars.set_access_failed(false));
+        let r = set(&env, &mut c, &form).await;
+        assert!(r.body.contains(crate::valuefield::LIFETIME_OUTDATED));
+        assert!(!super::tag_of(&r.body, "x-90").contains(" checked"));
+        assert!(super::tag_of(&r.body, "x-none").contains(" checked"));
+    }
+
+    #[tokio::test]
+    async fn the_form_after_was_deleted_never_replaces_a_variable_created_since() {
+        let deleted = crate::valuefield::DELETED;
+        // Deleted before the request, and during it. Created again while the page is made.
+        for during in [false, true] {
+            let (env, mut c) = admin().await;
+            store(&env, "K", "first", ValueFormat::Text, false, None);
+            let again = |vars: &crate::MemoryVariables| {
+                vars.after_next_list(|vars| {
+                    let theirs = SecretValue::new("theirs".to_owned()).unwrap();
+                    vars.set_now(1_700_000_009);
+                    let value = crate::vars::ValueEdit::text(&theirs);
+                    let (t, k) = (TargetRef::Global, name("K"));
+                    let (plain, life) = (SecuredChoice::Plain, LifecycleEdit::default());
+                    vars.set(&who(), &t, &k, value, plain, &life).unwrap();
+                });
+            };
+            if during {
+                env.vars.before_next_write(move |vars| {
+                    others("deleted")(vars);
+                    again(vars);
+                });
+            } else {
+                others("deleted")(&env.vars);
+                again(&env.vars);
+            }
+            let form = opened_at_1("mine", &[("scope", "global")]);
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert!(r.body.contains(deleted), "{during}: {}", r.body);
+            assert_eq!(row(&env, "K").version, 1, "it is there again");
+            assert!(!r.body.contains("theirs"), "{during}");
+            // It is an Add: it names no variable it was opened for ...
+            let mut form = hidden(&r.body);
+            assert!(!form.iter().any(|(k, _)| k.ends_with("_was")), "{form:?}");
+            // ... so a value entered in it, as the page asks, does not replace the new one.
+            form.extend([("key", "K"), ("format", "text"), ("value", "mine")]);
+            if !form.iter().any(|(k, _)| *k == "scope") {
+                form.push(("scope", "global"));
+            }
+            let r = c.post(&env, "/variables/set", &form).await;
+            let taken =
+                "A variable with this name already exists in this scope. Nothing was saved.";
+            assert!(r.body.contains(taken), "{during}: {}", r.body);
+            let k = row(&env, "K");
+            assert_eq!(k.plain_value.unwrap().expose_secret(), "theirs");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_value_does_not_keep_the_delete_page_from_working() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        env.vars.set_damaged(true);
+        let page = c.get(&env, "/variables/delete?scope=global&name=K").await;
+        assert!(
+            page.body.contains("<h2 id=\"h\">Delete K?</h2>"),
+            "{}",
+            page.body
+        );
+        let mut form = hidden(&page.body);
+        form.push(("confirm", "K"));
+        // Also after a refusal, which looks at the variable again.
+        others("disabled")(&env.vars);
+        let r = c.post(&env, "/variables/delete", &form).await;
+        assert!(r.body.contains("nothing was deleted"), "{}", r.body);
+        let mut form = hidden(&r.body);
+        form.push(("confirm", "K"));
+        let r = c.post(&env, "/variables/delete", &form).await;
+        assert!(r.target().unwrap().contains("done=deleted"));
+        env.vars.set_damaged(false);
+        assert!(env.vars.list(&TargetRef::Global).unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn an_edit_cannot_write_another_variable() {
         let (env, mut c) = admin().await;
@@ -7539,9 +7989,13 @@ mod formats {
         let r = set(&env, &mut c, &opened_at_1("typed", &shown)).await;
         assert!(r.body.contains("This variable was deleted"), "{}", r.body);
         assert!(!r.body.contains("enabled_was"), "nothing is stored to keep");
-        // Also if the old state is still sent.
+        // Also if it does not say at what version it was opened.
         let mut form = opened_at_1("typed", &shown);
-        form.retain(|(k, _)| !matches!(*k, "version_was" | "created_was" | "variable_was"));
+        form.retain(|(k, _)| !matches!(*k, "version_was" | "created_was"));
+        let r = set(&env, &mut c, &form).await;
+        assert!(r.body.contains("This variable was deleted"), "{}", r.body);
+        // The page is an Add now, with that lifetime.
+        form.retain(|(k, _)| !k.ends_with("_was"));
         let r = set(&env, &mut c, &form).await;
         assert!(r.target().is_some(), "{}", r.body);
         let l = row(&env, "K").lifecycle;

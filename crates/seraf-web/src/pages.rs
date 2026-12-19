@@ -37,16 +37,16 @@ use crate::time::{expires_in, fmt_minute, fmt_ts, parse_date, parse_time};
 use crate::valuefield::{self, FormatState, ValueInput, ValuePlan};
 use crate::vars::{
     ExpiryChoice, LifecycleEdit, LifecycleView, NoticeDelivery, NoticeOutcome, NoticeView,
-    REMINDER_DAYS, SecuredChoice, StoreStatus, TargetRef, ValueEdit, VarStoreError, VariableRow,
-    WithheldNow,
+    REMINDER_DAYS, SaveWhen, SecuredChoice, SeenLifetime, SeenVariable, StoreStatus, TargetRef,
+    ValueEdit, VarStoreError, VariableRow, WithheldNow,
 };
 use crate::views::{
     Account, AccountCodes, Audit, AuditRow, Badge, Base, Chrome, Confirmation, DeleteConfirm,
     DeliveryView, DisableConfirm, ErrorPage, Errors, ExpiryNotice, FailedBanner, FieldError, Flash,
     HistoryRow, LastDelivery, Link, Login, LoginRecovery, NameOpt, Notice, Opened, Opt,
     ReminderLine, ReminderOpt, RunnerRevokeConfirm, RunnerTokenForm, RunnerTokenShown, RunnerView,
-    Runners, ScopeOpt, Sealed, SettingsPage, SetupCodes, SetupPassword, SetupTotp, Stamp,
-    StateLink, Tab, UserBar, VarRow, VariableDetail, VariableEdit, Variables, WasFields,
+    Runners, ScopeOpt, Sealed, SeenFields, SettingsPage, SetupCodes, SetupPassword, SetupTotp,
+    Stamp, StateLink, Tab, UserBar, VarRow, VariableDetail, VariableEdit, Variables, WasFields,
     WebhookSecretShown,
 };
 
@@ -1650,6 +1650,33 @@ struct Was {
     reminders: Vec<u32>,
 }
 
+impl Was {
+    /// The three hidden fields, as [`was_fields`] writes them.
+    fn parse(enabled: &str, expiry: &str, reminders: &str) -> Option<Self> {
+        let enabled = match enabled {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        };
+        let expiry = match expiry {
+            "" => None,
+            t => Some(t.parse::<i64>().ok()?),
+        };
+        let reminders = match reminders {
+            "" => Vec::new(),
+            r => r
+                .split(',')
+                .map(|d| d.parse::<u32>().ok().filter(|d| REMINDER_DAYS.contains(d)))
+                .collect::<Option<Vec<_>>>()?,
+        };
+        Some(Self {
+            enabled,
+            expiry,
+            reminders,
+        })
+    }
+}
+
 /// Ticked for a variable without an expiry, as the store sets them with a first one.
 const DEFAULT_REMINDERS: [u32; 3] = [30, 7, 1];
 
@@ -1715,9 +1742,12 @@ fn expiry_kind(s: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether the Lifetime section starts open: an expiry is set, or it holds an error.
+/// Whether the Lifetime section starts open: an expiry is set, it holds an error, or it no
+/// longer shows what was entered.
 fn life_opens(life: &LifeForm, errors: &Errors) -> bool {
-    life.expiry != "none" || ["x-none", "xd"].iter().any(|f| errors.message(f).is_some())
+    life.expiry != "none"
+        || lifetime_told(errors)
+        || ["x-none", "xd"].iter().any(|f| errors.message(f).is_some())
 }
 
 /// The lifetime in one line. The form's script writes the same when it changes.
@@ -1772,6 +1802,12 @@ fn was_fields(w: &Was) -> WasFields {
         expiry: w.expiry.map_or_else(String::new, |t| t.to_string()),
         reminders: days.join(","),
     }
+}
+
+/// Whether the form says that the lifetime was changed since it was opened. It then starts again
+/// from the one stored now: with the old one it would be refused for ever.
+fn lifetime_told(errors: &Errors) -> bool {
+    errors.message("v") == Some(valuefield::LIFETIME_OUTDATED)
 }
 
 /// The edit form. A plain variable's value is shown; a secured one never is, and a typed value
@@ -1833,6 +1869,7 @@ async fn edit_view(
     // once, here, and not taken from the request.
     let vars = st.vars.clone();
     let locked = !blocking(move || vars.access_verified()).await?;
+    let life = life.filter(|_| !lifetime_told(&errors));
     // A form shown again after a refusal keeps what it was first loaded with.
     // Not for a variable that is not stored: there is nothing to keep.
     let was = life
@@ -2036,27 +2073,18 @@ impl SetBody {
 
     /// What the form was loaded with, if it says so (all three fields, well formed).
     fn was(&self) -> Option<Was> {
-        let enabled = match self.enabled_was.as_deref()? {
-            "on" => true,
-            "off" => false,
-            _ => return None,
-        };
-        let expiry = match self.expiry_was.as_deref()? {
-            "" => None,
-            t => Some(t.parse::<i64>().ok()?),
-        };
-        let reminders = match self.reminders_was.as_deref()? {
-            "" => Vec::new(),
-            r => r
-                .split(',')
-                .map(|d| d.parse::<u32>().ok().filter(|d| REMINDER_DAYS.contains(d)))
-                .collect::<Option<Vec<_>>>()?,
-        };
-        Some(Was {
-            enabled,
-            expiry,
-            reminders,
-        })
+        Was::parse(
+            self.enabled_was.as_deref()?,
+            self.expiry_was.as_deref()?,
+            self.reminders_was.as_deref()?,
+        )
+    }
+
+    /// Whether this edit was made for another lifetime than `l`, the one stored now, or does
+    /// not say for which. Not asked while the stored one is not known: no change to it is
+    /// written then.
+    fn lifetime_outdated(&self, l: &LifecycleView) -> bool {
+        self.lifecycle == "1" && l.known && self.was() != LifeForm::of(l).was
     }
 
     /// The lifetime part as the form shows it again after a refusal.
@@ -2171,6 +2199,7 @@ async fn set_again(
             .and_then(|s| s.parse().ok())
             .filter(|_| !outdated),
     };
+    let deleted = errors.message("v") == Some(valuefield::DELETED);
     let mut v = edit_view(
         &st,
         &cx,
@@ -2182,7 +2211,8 @@ async fn set_again(
             format,
             opened: f.opened().filter(|_| !outdated),
             name: Some(&f.key),
-            adding: !f.is_edit(),
+            // After "was deleted" the form adds: one created since is then not replaced.
+            adding: !f.is_edit() || deleted,
         },
     )
     .await?;
@@ -2233,7 +2263,8 @@ struct SavePlan {
 }
 
 /// What a save does with the value. A form opened at an older version than the stored one
-/// keeps the newer value, and is refused if its admin changed the value or the format.
+/// keeps the newer value, and is refused if its admin changed the value or the format. One
+/// opened at another lifetime, or that does not say at what it was opened, is always refused.
 async fn plan_save(
     st: &AppState,
     cx: &ErrCtx,
@@ -2260,7 +2291,11 @@ async fn plan_save(
         outdated: true,
     };
     let (row, opened) = match (stored, f.opened()) {
-        (None, Some(_)) => return Ok(Err(outdated(valuefield::DELETED))),
+        (None, _) if f.is_edit() => return Ok(Err(outdated(valuefield::DELETED))),
+        (Some(r), None) => return Ok(Err(outdated(outdated_text(r)))),
+        (Some(r), _) if f.lifetime_outdated(&r.lifecycle) => {
+            return Ok(Err(outdated(valuefield::LIFETIME_OUTDATED)));
+        }
         (Some(r), Some(o)) if (o.version, o.created) != (r.version, r.created_at) => (r, o),
         _ => {
             // A plain variable's form carries its value: sent back as shown, it is not a new one.
@@ -2275,13 +2310,13 @@ async fn plan_save(
                 .map_err(refusal));
         }
     };
-    let changed = if row.secured {
-        valuefield::OUTDATED_SECURED
-    } else {
-        valuefield::OUTDATED_PLAIN
-    };
-    // Never asked for a secured variable. Created again, it has other versions.
-    let shown = if row.secured || opened.created != row.created_at {
+    let changed = outdated_text(row);
+    // Created again, it is another variable: nothing in the form was meant for it.
+    if opened.created != row.created_at {
+        return Ok(Err(outdated(changed)));
+    }
+    // Never asked for a secured variable.
+    let shown = if row.secured {
         None
     } else {
         let vars = st.vars.clone();
@@ -2328,16 +2363,43 @@ fn store_refusal(e: &VarStoreError, name: &str) -> Option<(&'static str, String)
     })
 }
 
+/// The variable as it is stored now, if it is.
+async fn stored_now(
+    st: &AppState,
+    cx: &ErrCtx,
+    t: &TargetRef,
+    name: &str,
+) -> Result<Option<VariableRow>, Response> {
+    let (vars, t) = (st.vars.clone(), t.clone());
+    let rows = blocking(move || vars.list(&t)).await?;
+    let rows = rows.map_err(|e| store_error(e, cx))?;
+    Ok(rows.into_iter().find(|r| r.name.as_str() == name))
+}
+
+fn seen(r: &VariableRow) -> SeenVariable {
+    SeenVariable {
+        version: r.version,
+        created_at: r.created_at,
+        lifetime: SeenLifetime::of(&r.lifecycle),
+    }
+}
+
+fn outdated_text(r: &VariableRow) -> &'static str {
+    if r.secured {
+        valuefield::OUTDATED_SECURED
+    } else {
+        valuefield::OUTDATED_PLAIN
+    }
+}
+
 /// What a save writes.
-#[derive(Clone, Copy)]
 enum SaveKind {
-    /// A variable that must not exist. The store checks that again with the write: somebody may
-    /// have added the name since the form's handler looked.
+    /// A variable that must not exist.
     Add,
-    /// A new version, and the lifetime.
-    Edit,
+    /// A new version, and the lifetime, of the variable the handler saw.
+    Edit(SeenVariable),
     /// Only the lifetime, without a new version: the value and the flag are as they were.
-    Lifetime,
+    Lifetime(SeenVariable),
 }
 
 fn save(
@@ -2349,13 +2411,19 @@ fn save(
     choice: SecuredChoice,
     edit: &LifecycleEdit,
 ) -> Result<Warnings, VarStoreError> {
-    let value = value_edit(plan);
-    match kind {
-        SaveKind::Add => Ok(vars.create(who, t, n, value, choice, edit)?.warnings),
-        SaveKind::Edit => Ok(vars.set(who, t, n, value, choice, edit)?.warnings),
-        SaveKind::Lifetime if edit.is_empty() => Ok(Warnings::NONE),
-        SaveKind::Lifetime => vars.set_lifecycle(who, t, n, edit).map(|_| Warnings::NONE),
-    }
+    let value = (value_edit(plan), choice);
+    // The store checks again with the write: somebody may have made a change since the handler
+    // looked.
+    let when = match kind {
+        SaveKind::Add => SaveWhen::New,
+        SaveKind::Edit(seen) => SaveWhen::Same(seen),
+        SaveKind::Lifetime(_) if edit.is_empty() => return Ok(Warnings::NONE),
+        SaveKind::Lifetime(seen) => {
+            vars.set_lifecycle_seen(who, t, n, edit, Some(seen))?;
+            return Ok(Warnings::NONE);
+        }
+    };
+    Ok(vars.save(who, t, n, value, edit, when)?.warnings)
 }
 
 /// The errors of a refused save: the refusal at `field`, and `at_value` if the value is lost.
@@ -2412,13 +2480,7 @@ async fn variable_set(
         // Which variable this is for is not known, so any value must be entered again.
         Err((field, m)) => return show_again(field, m, f.value_again(), false).await,
     };
-    let vars = st.vars.clone();
-    let (t2, n2) = (target.clone(), name.clone());
-    let stored = blocking(move || vars.list(&t2))
-        .await?
-        .map_err(|e| store_error(e, &cx))?
-        .into_iter()
-        .find(|r| r.name == n2);
+    let stored = stored_now(&st, &cx, &target, name.as_str()).await?;
     let adding = !f.is_edit();
     if adding && stored.is_some() {
         return show_again("k", KEY_TAKEN, f.value_again(), false).await;
@@ -2445,14 +2507,12 @@ async fn variable_set(
     } else {
         SecuredChoice::Plain
     };
-    let kind = if adding {
-        SaveKind::Add
-    } else if matches!(plan, ValuePlan::Keep { switch: None })
-        && stored.is_some_and(|r| r.secured == secured)
-    {
-        SaveKind::Lifetime
-    } else {
-        SaveKind::Edit
+    let kind = match stored.as_ref().map(|r| (r.secured == secured, seen(r))) {
+        None => SaveKind::Add,
+        Some((true, at)) if matches!(plan, ValuePlan::Keep { switch: None }) => {
+            SaveKind::Lifetime(at)
+        }
+        Some((_, at)) => SaveKind::Edit(at),
     };
     let actor = ui_actor(&a, &info);
     let vars = st.vars.clone();
@@ -2473,6 +2533,17 @@ async fn variable_set(
     .await?;
     match r {
         Ok(warnings) => Ok(redirect(true, &saved_url(&target, &saved, warnings))),
+        // As for a form that was outdated when it came: the form shows what is stored now.
+        Err(VarStoreError::Changed | VarStoreError::NotFound) if stored.is_some() => {
+            let now = stored_now(&st, &cx, &target, &saved).await?;
+            let was = stored.as_ref().and_then(|r| SeenLifetime::of(&r.lifecycle));
+            let message = match &now {
+                None => valuefield::DELETED,
+                Some(r) if was != SeenLifetime::of(&r.lifecycle) => valuefield::LIFETIME_OUTDATED,
+                Some(r) => outdated_text(r),
+            };
+            show_again("v", message, None, true).await
+        }
         Err(e) => match store_refusal(&e, &saved) {
             Some((field, m)) => again(field, &m).await,
             None => Err(store_error(e, &cx)),
@@ -3150,20 +3221,44 @@ struct DeleteQuery {
     name: Option<String>,
 }
 
-fn delete_view(t: &TargetRef, key: &str, errors: Errors) -> DeleteConfirm {
+/// The refusal of a delete of a variable that is not as it was when the page was opened.
+const DELETE_OUTDATED: &str = "This variable was changed after you opened this page, and nothing was deleted. Check it, then type the key again to delete it.";
+
+fn delete_view(
+    t: &TargetRef,
+    key: &str,
+    seen: Option<SeenVariable>,
+    errors: Errors,
+) -> DeleteConfirm {
     let (repo, env) = target_parts(t);
     DeleteConfirm {
-        errors,
         scope: scope_name(t),
         scope_label: scope_label(t),
         repo,
         env,
         key: key.to_owned(),
+        view_href: (errors.message("d") == Some(DELETE_OUTDATED) && seen.is_some())
+            .then(|| format!("/variables/view?{}&name={key}", target_qs(t))),
+        // While the lifetime is not known nothing can be deleted, so nothing is named.
+        seen: seen.and_then(|s| {
+            let l = s.lifetime?;
+            Some(SeenFields {
+                version: s.version,
+                created: s.created_at,
+                was: was_fields(&Was {
+                    enabled: l.enabled,
+                    expiry: l.expires_at,
+                    reminders: l.reminders,
+                }),
+            })
+        }),
+        errors,
         back_href: format!("/variables/edit?{}&name={key}", target_qs(t)),
     }
 }
 
 async fn delete_get(
+    State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
     Ex(sess): Ex<Sess>,
     Query(q): Query<DeleteQuery>,
@@ -3176,13 +3271,29 @@ async fn delete_get(
     );
     let name = VariableName::new(q.name.unwrap_or_default());
     match (target, name) {
-        (Ok(t), Ok(n)) => Ok(page(
-            StatusCode::OK,
-            app_chrome(&a, "Delete variable", "variables"),
-            &delete_view(&t, n.as_str(), Errors::default()),
-        )),
+        (Ok(t), Ok(n)) => {
+            let at = look(&st, &cx_of(&info, &sess), &t, &n).await?;
+            Ok(page(
+                StatusCode::OK,
+                app_chrome(&a, "Delete variable", "variables"),
+                &delete_view(&t, n.as_str(), at, Errors::default()),
+            ))
+        }
         _ => Ok(redirect(info.htmx, "/variables")),
     }
+}
+
+/// The state of one variable, without reading any value: a damaged one can still be deleted.
+async fn look(
+    st: &AppState,
+    cx: &ErrCtx,
+    t: &TargetRef,
+    name: &VariableName,
+) -> Result<Option<SeenVariable>, Response> {
+    let (vars, t, n) = (st.vars.clone(), t.clone(), name.clone());
+    blocking(move || vars.look(&t, &n))
+        .await?
+        .map_err(|e| store_error(e, cx))
 }
 
 #[derive(Deserialize)]
@@ -3197,6 +3308,32 @@ struct DeleteBody {
     key: String,
     #[serde(default)]
     confirm: String,
+    /// What the page was opened at; absent if there was no such variable.
+    version_was: Option<u32>,
+    created_was: Option<i64>,
+    enabled_was: Option<String>,
+    expiry_was: Option<String>,
+    reminders_was: Option<String>,
+}
+
+impl DeleteBody {
+    /// The state the page was opened at, if it says all of it.
+    fn opened(&self) -> Option<SeenVariable> {
+        let was = Was::parse(
+            self.enabled_was.as_deref()?,
+            self.expiry_was.as_deref()?,
+            self.reminders_was.as_deref()?,
+        )?;
+        Some(SeenVariable {
+            version: self.version_was?,
+            created_at: self.created_was?,
+            lifetime: Some(SeenLifetime {
+                enabled: was.enabled,
+                expires_at: was.expiry,
+                reminders: was.reminders,
+            }),
+        })
+    }
 }
 
 async fn delete_post(
@@ -3213,12 +3350,14 @@ async fn delete_post(
     ) else {
         return Ok(redirect(true, "/variables"));
     };
+    let opened = f.opened();
     if f.confirm != name.as_str() {
         return Ok(fragment(
             StatusCode::OK,
             &delete_view(
                 &target,
                 name.as_str(),
+                opened,
                 Errors::one(
                     "d",
                     "The text did not match. Type the key exactly as shown to delete it.",
@@ -3230,15 +3369,35 @@ async fn delete_post(
     let vars = st.vars.clone();
     let t2 = target.clone();
     let deleted = name.as_str().to_owned();
-    let r = blocking(move || vars.delete(&actor, &t2, &name)).await?;
+    let r = if opened.is_some() {
+        let (n, at) = (name.clone(), opened.clone());
+        blocking(move || vars.delete_seen(&actor, &t2, &n, at)).await?
+    } else {
+        // The page did not name all of it: an older page, or the variable was made, or its
+        // lifetime became known, since.
+        match look(&st, &cx, &target, &name).await? {
+            None => Ok(false),
+            Some(now) if now.lifetime.is_none() => Err(VarStoreError::AccessCheck),
+            Some(_) => Err(VarStoreError::Changed),
+        }
+    };
     match r {
         Ok(_) => {}
+        Err(VarStoreError::Changed) => {
+            let at = look(&st, &cx, &target, &name).await?;
+            let errors = Errors::one("d", DELETE_OUTDATED);
+            return Ok(fragment(
+                StatusCode::OK,
+                &delete_view(&target, &deleted, at, errors),
+            ));
+        }
         Err(VarStoreError::AccessCheck) => {
             return Ok(fragment(
                 StatusCode::OK,
                 &delete_view(
                     &target,
                     &deleted,
+                    opened,
                     Errors::one("d", access_message(&deleted)),
                 ),
             ));

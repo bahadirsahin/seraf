@@ -20,8 +20,9 @@ use seraf_core::{
     FileName, FormatChangeError, MAX_FILE_BYTES, SecretValue, ValueFormat, ValueRuleError,
 };
 use seraf_store::{
-    Acting, AuditDetail, LifecycleChange, Passphrase, SecuredChoice, SetOutcome, Store, StoreError,
-    Target, TargetName, ValueChange, restore,
+    Acting, AuditDetail, ExpirySpec, Lifecycle, LifecycleChange, Passphrase, Reminders,
+    SecuredChoice, SeenVariable, SetOutcome, Store, StoreError, Target, TargetName, ValueChange,
+    WriteWhen, restore,
 };
 
 const MARKER: &str = "CONTENT-MARKER-4471";
@@ -1479,4 +1480,224 @@ fn of_many_who_add_the_same_name_at_once_one_wins() {
     let got = got.unwrap().unwrap();
     assert_eq!(got.version, 1);
     assert_eq!(got.value.expose_secret(), format!("v{}", won[0]));
+}
+
+/// Every write that names what it saw is refused after somebody else's, whatever that was. One
+/// call after the other, so nothing depends on timing.
+#[test]
+fn a_write_for_an_older_state_changes_nothing() {
+    let (global, k) = (TargetName::Global, name("K"));
+    let off = LifecycleChange {
+        enabled: Some(false),
+        ..LifecycleChange::default()
+    };
+    for what in ["edited", "deleted", "created again"] {
+        let store = unsealed();
+        create_as(&store, &global, "K", "first").unwrap();
+        let listed = store.list_variables(&Target::Global).unwrap().remove(0);
+        let mut seen = SeenVariable {
+            version: listed.current_version,
+            created_at: listed.created_at,
+            lifecycle: Some(Lifecycle::DEFAULT),
+        };
+        if what == "edited" {
+            store
+                .set_variable(&Target::Global, &k, &val("theirs"), false)
+                .unwrap();
+        } else {
+            assert!(store.delete_variable(&Target::Global, &k).unwrap());
+        }
+        if what == "created again" {
+            create_as(&store, &global, "K", "theirs").unwrap();
+            // The first one was made earlier; the clock of a test does not move that fast.
+            seen.created_at -= 1;
+        }
+        let before = audit_rows(&store);
+        let refused = |e: &StoreError| match what {
+            "deleted" => matches!(e, StoreError::VariableNotFound),
+            _ => matches!(e, StoreError::VariableChanged),
+        };
+        let mine = val("mine");
+        for change in [
+            ValueChange::New {
+                value: &mine,
+                format: ValueFormat::Text,
+                file_name: None,
+            },
+            ValueChange::Keep,
+            ValueChange::Switch(ValueFormat::Multiline),
+        ] {
+            let r = store.put_variable_when_as(
+                acting(&alice()),
+                &global,
+                &k,
+                (change, SecuredChoice::Plain),
+                Some(&off),
+                WriteWhen::Same(seen),
+            );
+            let Err(seraf_store::AccessError::Store(e)) = r else {
+                panic!("{what}: {r:?}")
+            };
+            assert!(refused(&e), "{what}: {e:?}");
+        }
+        let r =
+            store.set_variable_lifecycle_seen_as(acting(&alice()), &global, &k, &off, Some(seen));
+        let Err(seraf_store::AccessError::Store(e)) = r else {
+            panic!("{what}: {r:?}")
+        };
+        assert!(refused(&e), "{what}: {e:?}");
+        let r = store.delete_variable_seen_as(acting(&alice()), &global, &k, Some(seen));
+        if what == "deleted" {
+            assert!(!r.unwrap());
+        } else {
+            assert!(refused(&r.unwrap_err()), "{what}");
+        }
+        assert_eq!(audit_rows(&store), before, "{what}");
+        let got = store.get_variable(&Target::Global, &k, None).unwrap();
+        assert_eq!(got.is_none(), what == "deleted");
+        if let Some(got) = got {
+            assert_eq!(got.value.expose_secret(), "theirs");
+            assert!(store.variable_lifecycle(&global, &k).unwrap().enabled);
+        }
+    }
+    // As seen, it is written.
+    let store = unsealed();
+    create_as(&store, &global, "K", "first").unwrap();
+    let listed = store.list_variables(&Target::Global).unwrap().remove(0);
+    let seen = SeenVariable {
+        version: listed.current_version,
+        created_at: listed.created_at,
+        lifecycle: Some(Lifecycle::DEFAULT),
+    };
+    assert_eq!(store.variable_seen(&global, &k).unwrap(), Some(seen));
+    store
+        .set_variable_lifecycle_seen_as(acting(&alice()), &global, &k, &off, Some(seen))
+        .unwrap();
+    let seen = store.variable_seen(&global, &k).unwrap().unwrap();
+    assert!(
+        store
+            .delete_variable_seen_as(acting(&alice()), &global, &k, Some(seen))
+            .unwrap()
+    );
+}
+
+/// A lifecycle change makes no new version, so it is compared itself.
+#[test]
+fn a_write_for_an_older_lifecycle_changes_nothing() {
+    let (global, k) = (TargetName::Global, name("K"));
+    let change = |enabled, expiry, reminders| LifecycleChange {
+        enabled,
+        expiry,
+        reminders,
+    };
+    let mine = change(Some(true), ExpirySpec::Days(90), None);
+    let other = Reminders::from_days(&[14]).unwrap();
+    for theirs in [
+        change(Some(false), ExpirySpec::Keep, None),
+        change(None, ExpirySpec::Days(30), None),
+        change(None, ExpirySpec::Never, None),
+        change(None, ExpirySpec::Keep, Some(other)),
+    ] {
+        let store = unsealed();
+        create_as(&store, &global, "K", "first").unwrap();
+        let start = change(None, ExpirySpec::Days(365), None);
+        let set = |c: &LifecycleChange, seen| {
+            store.set_variable_lifecycle_seen_as(acting(&alice()), &global, &k, c, seen)
+        };
+        set(&start, None).unwrap();
+        let seen = store.variable_seen(&global, &k).unwrap().unwrap();
+        set(&theirs, None).unwrap();
+        let (now, before) = (
+            store.variable_seen(&global, &k).unwrap(),
+            audit_rows(&store),
+        );
+        assert_eq!(now.unwrap().version, seen.version);
+
+        let changed = |e: seraf_store::AccessError| {
+            matches!(
+                e,
+                seraf_store::AccessError::Store(StoreError::VariableChanged)
+            )
+        };
+        let value = val("mine");
+        let new = ValueChange::New {
+            value: &value,
+            format: ValueFormat::Text,
+            file_name: None,
+        };
+        for (value, life) in [
+            (new, None),
+            (new, Some(&mine)),
+            (ValueChange::Keep, Some(&mine)),
+        ] {
+            let r = store.put_variable_when_as(
+                acting(&alice()),
+                &global,
+                &k,
+                (value, SecuredChoice::Plain),
+                life,
+                WriteWhen::Same(seen),
+            );
+            assert!(changed(r.unwrap_err()), "{theirs:?}");
+        }
+        assert!(changed(set(&mine, Some(seen)).unwrap_err()), "{theirs:?}");
+        let r = store.delete_variable_seen_as(acting(&alice()), &global, &k, Some(seen));
+        assert!(matches!(r, Err(StoreError::VariableChanged)), "{theirs:?}");
+        assert_eq!(store.variable_seen(&global, &k).unwrap(), now, "{theirs:?}");
+        assert_eq!(audit_rows(&store), before, "{theirs:?}");
+    }
+}
+
+/// A lifecycle that was not known when a change was made, and is now, counts as a change.
+#[test]
+fn a_write_made_without_knowing_the_lifecycle_is_refused_once_it_is_known() {
+    let store = unsealed();
+    let (global, k) = (TargetName::Global, name("K"));
+    create_as(&store, &global, "K", "first").unwrap();
+    let mut seen = store.variable_seen(&global, &k).unwrap().unwrap();
+    seen.lifecycle = None;
+    let off = LifecycleChange {
+        enabled: Some(false),
+        ..LifecycleChange::default()
+    };
+    let r = store.set_variable_lifecycle_seen_as(acting(&alice()), &global, &k, &off, Some(seen));
+    assert!(matches!(
+        r,
+        Err(seraf_store::AccessError::Store(StoreError::VariableChanged))
+    ));
+    let r = store.delete_variable_seen_as(acting(&alice()), &global, &k, Some(seen));
+    assert!(matches!(r, Err(StoreError::VariableChanged)));
+    assert!(store.variable_lifecycle(&global, &k).unwrap().enabled);
+}
+
+/// A variable whose value is damaged can be looked at and deleted, and so can its neighbours.
+#[test]
+fn a_damaged_value_does_not_keep_a_variable_from_being_deleted() {
+    let (_dir, path) = common::new_db();
+    let global = TargetName::Global;
+    {
+        let store = Store::open(&path).unwrap();
+        store
+            .initialize(&common::pass(), &common::recovery(), common::params())
+            .unwrap();
+        create_as(&store, &global, "BAD", "v").unwrap();
+        create_as(&store, &global, "GOOD", "v").unwrap();
+        store.seal();
+    }
+    common::edit(
+        &path,
+        "UPDATE variable_versions SET value_blob = zeroblob(length(value_blob)) \
+         WHERE variable_id = (SELECT id FROM variables WHERE name = 'BAD')",
+    );
+    let store = common::reopen(&path);
+    let read = store.get_variable(&Target::Global, &name("BAD"), None);
+    assert!(read.is_err(), "the value is damaged");
+    for key in ["GOOD", "BAD"] {
+        let k = name(key);
+        let seen = store.variable_seen(&global, &k).unwrap();
+        assert!(seen.is_some(), "{key}");
+        let r = store.delete_variable_seen_as(acting(&alice()), &global, &k, seen);
+        assert!(r.unwrap(), "{key}");
+        assert_eq!(store.variable_seen(&global, &k).unwrap(), None, "{key}");
+    }
 }

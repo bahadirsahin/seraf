@@ -691,6 +691,10 @@ pub const OUTDATED_PLAIN: &str = "This variable was changed after you opened thi
 /// The same for a secured variable, whose value is never shown.
 pub const OUTDATED_SECURED: &str = "This variable was changed after you opened this form, and your change was not saved. To replace the newer value, enter your value again.";
 
+/// The same when its lifetime was changed. The Lifetime section starts again from what is
+/// stored, so this asks for every change, the value included.
+pub const LIFETIME_OUTDATED: &str = "This variable was changed after you opened this form, and nothing was saved. The Lifetime section now shows the current settings. Make all your changes again, including any new value.";
+
 /// The refusal of a save of a variable that is gone.
 pub const DELETED: &str = "This variable was deleted after you opened this form, and your change was not saved. To create it again, enter a value.";
 /// Next to the error of another field, when the form came with a new value: that is never sent

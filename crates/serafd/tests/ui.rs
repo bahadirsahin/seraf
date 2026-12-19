@@ -1562,17 +1562,23 @@ fn saving_the_edit_form_adds_a_version_only_for_a_new_value_or_flag() {
         assert_eq!(version(key), first);
         assert_eq!(changes(key), 1, "{key}: the first value only");
 
-        // A form that went stale does not undo what changed since it was loaded.
+        // A form that went stale is refused, and undoes nothing that changed since it was
+        // loaded.
         let stale = browser.edit_form(key).put("remind_3", "on");
         assert_eq!(
             saved(&browser.edit_form(key).untick("enabled")),
             ["variable.disable"]
         );
-        assert_eq!(saved(&stale), ["variable.expiry"], "{key}");
+        let r = browser.post(&stale);
+        assert!(
+            r.contains("was changed after you opened this form"),
+            "{key}: {r}"
+        );
         let lifecycle = store
             .variable_lifecycle(&TargetName::Global, &VariableName::new(key).unwrap())
             .unwrap();
         assert!(!lifecycle.enabled, "{key}: still disabled");
+        assert!(!lifecycle.reminders.contains(3), "{key}");
         assert_eq!(version(key), first);
 
         // A new value is a new version, alone and with an expiry.
