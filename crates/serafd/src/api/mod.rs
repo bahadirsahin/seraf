@@ -98,6 +98,11 @@ impl ApiConfig {
 
 /// Requests in progress at once from authenticated callers, over all connections.
 pub const MAX_IN_FLIGHT: usize = 64;
+/// Requests in progress at once from one identity: a quarter of [`MAX_IN_FLIGHT`], so
+/// one runner with stuck jobs cannot use every permit.
+pub const MAX_IN_FLIGHT_PER_IDENTITY: usize = MAX_IN_FLIGHT / 4;
+/// How long a request waits for a permit of its identity before it is refused.
+pub const IDENTITY_WAIT: Duration = Duration::from_secs(10);
 /// `Enroll` calls in progress at once. They come from callers without a certificate and
 /// have their own limit, so they never take permits that authenticated calls need.
 pub const MAX_ENROLLS_IN_FLIGHT: usize = 4;
@@ -118,6 +123,14 @@ pub struct Shared {
     enroll_source_rate: ratelimit::KeyedLimit<std::net::IpAddr>,
     /// The limit on `Renew` calls per identity.
     renew_rate: ratelimit::KeyedLimit<seraf_core::IdentityId>,
+    /// Permits per identity for authenticated requests. A request takes its identity's
+    /// permit before the shared one, so a waiting request holds no shared permit.
+    identity_calls: Arc<ratelimit::InFlightPerKey<seraf_core::IdentityId>>,
+    /// How long a request waits for its identity's permit; tests shorten it.
+    identity_wait: Duration,
+    /// The limit on the log lines about that limit being reached, apart from
+    /// `rate_log` so neither can suppress the other's lines.
+    identity_log: ratelimit::LogLimiter,
     /// The limit on the log lines about those limits being reached.
     rate_log: ratelimit::LogLimiter,
     /// The CAs of this cycle, which sign client certificates. None only in tests of the
@@ -137,6 +150,9 @@ impl Shared {
             enroll_rate: ratelimit::TokenBucket::enroll(),
             enroll_source_rate: ratelimit::enroll_per_source(),
             renew_rate: ratelimit::renew_per_identity(),
+            identity_calls: ratelimit::InFlightPerKey::new(MAX_IN_FLIGHT_PER_IDENTITY),
+            identity_wait: IDENTITY_WAIT,
+            identity_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
             rate_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
             ca: None,
         }
@@ -150,6 +166,14 @@ impl Shared {
         self
     }
 
+    /// The same, with requests waiting `wait` for their identity's permit (for tests; the
+    /// production wait is [`IDENTITY_WAIT`]).
+    #[must_use]
+    pub fn with_identity_wait(mut self, wait: Duration) -> Self {
+        self.identity_wait = wait;
+        self
+    }
+
     /// The same, with the CAs that sign the client certificates of `Enroll` and `Renew`.
     #[must_use]
     pub fn with_ca(mut self, ca: Arc<pki::CaSet>) -> Self {
@@ -157,7 +181,10 @@ impl Shared {
         self
     }
 
-    /// Runs store work on a blocking thread, so a slow disk never stalls the runtime.
+    /// Runs store work on a blocking thread, so a slow disk never stalls the runtime. The
+    /// work keeps the permits of the request it belongs to until it ends, even if the
+    /// request is cancelled meanwhile; otherwise cancelled requests could queue work
+    /// without limit.
     ///
     /// # Errors
     ///
@@ -167,9 +194,25 @@ impl Shared {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        tokio::task::spawn_blocking(work)
-            .await
-            .map_err(|e| ApiError::internal("blocking task", &e))
+        self.blocking_with(layer::current_permits(), work).await
+    }
+
+    /// [`Self::blocking`] with the permits given, for work before the request is served.
+    async fn blocking_with<T, F>(
+        &self,
+        permits: Option<Arc<layer::Admitted>>,
+        work: F,
+    ) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            let _permits = permits;
+            work()
+        })
+        .await
+        .map_err(|e| ApiError::internal("blocking task", &e))
     }
 }
 

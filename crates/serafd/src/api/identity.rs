@@ -146,7 +146,7 @@ impl Identities {
         // The limit comes before anything is checked or signed: a retry loop from the
         // previous certificate would otherwise sign and record a certificate per call.
         let now = std::time::Instant::now();
-        if !self.shared.renew_rate.take(principal.identity(), now) {
+        if let Err(retry_after) = self.shared.renew_rate.try_take(principal.identity(), now) {
             if self.shared.rate_log.check(now).is_some() {
                 warn!(
                     "identity {} asked from {peer} to renew too often ({} an hour, at most {} at once): if this machine is not meant to renew this often, its credentials may be copied; revoke it with `serafd identity revoke {}`",
@@ -156,7 +156,7 @@ impl Identities {
                     principal.name()
                 );
             }
-            return Err(ApiError::RenewRateLimited);
+            return Err(ApiError::RenewRateLimited { retry_after });
         }
         // The certificate that was presented, to compare its key with the new one.
         let presented = request
