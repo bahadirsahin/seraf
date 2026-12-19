@@ -867,7 +867,14 @@ fn a_changed_flag_shows_in_older_versions_too() {
         let value = (change, SecuredChoice::Plain);
         store.put_variable_when_as(&Actor::Container, &target, &name("D"), value, None, when)
     };
-    put(WriteWhen::Always).unwrap();
+    // By name it is refused; a version from before that rule is written by the test helper.
+    let r = put(WriteWhen::Always);
+    assert!(
+        matches!(r, Err(AccessError::Store(StoreError::WasSecured))),
+        "{r:?}"
+    );
+    let (_, dep) = web_targets(&store);
+    store.set_variable(&dep, &name("D"), &value, false).unwrap();
     let seen = store.variable_seen(&target, &name("D")).unwrap().unwrap();
     let r = put(WriteWhen::Same(seen));
     assert!(

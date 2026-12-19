@@ -74,6 +74,11 @@ pub enum StoreError {
         "no stored version of this value is intact, so it cannot be replaced: delete the variable, then add it again"
     )]
     NoIntactVersion,
+    /// A variable is stored as plain, but an intact version shows that it was secured.
+    #[error(
+        "the variable was secured, but the database now marks it as plain: it was changed outside serafd; stop serafd and restore the database from a backup, or delete the variable with `serafd var rm` and set it again"
+    )]
+    WasSecured,
     /// The access data failed its integrity check, so a change that touches it was refused.
     #[error(
         "the access data failed its integrity check, so this change was refused: run `serafd access verify`, then `serafd access accept` or `serafd access reset`"
@@ -258,6 +263,7 @@ mod tests {
             | StoreError::Integrity
             | StoreError::VersionDamaged
             | StoreError::NoIntactVersion
+            | StoreError::WasSecured
             | StoreError::AccessIntegrity
             | StoreError::UnsupportedFormat(_)
             | StoreError::UnknownMasterKey(_)
@@ -310,6 +316,7 @@ mod tests {
             StoreError::Integrity,
             StoreError::VersionDamaged,
             StoreError::NoIntactVersion,
+            StoreError::WasSecured,
             StoreError::AccessIntegrity,
             StoreError::UnsupportedFormat(9),
             StoreError::UnknownMasterKey(2),
