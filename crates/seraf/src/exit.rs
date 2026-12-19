@@ -13,7 +13,7 @@ pub const ERROR: u8 = 1;
 pub const NOT_FOUND: u8 = 2;
 /// Denied, not enrolled, or a certificate that is no longer valid.
 pub const DENIED: u8 = 3;
-/// Sealed, unreachable or rate-limited.
+/// Sealed, unreachable, rate-limited or too many requests at once.
 pub const UNAVAILABLE: u8 = 4;
 /// Incompatible versions.
 pub const INCOMPATIBLE: u8 = 5;
@@ -68,7 +68,7 @@ pub const fn for_reason(reason: Reason) -> u8 {
         | Reason::Superseded
         | Reason::IdentityExpired
         | Reason::EnrollmentRefused => DENIED,
-        Reason::Sealed | Reason::RateLimited => UNAVAILABLE,
+        Reason::Sealed | Reason::RateLimited | Reason::TooManyRequests => UNAVAILABLE,
         Reason::ClientTooOld => INCOMPATIBLE,
         Reason::BadRequest
         | Reason::CsrRefused
@@ -129,6 +129,7 @@ mod tests {
             (Reason::ClientTooOld, 5),
             (Reason::Sealed, 4),
             (Reason::RateLimited, 4),
+            (Reason::TooManyRequests, 4),
             (Reason::TooLarge, 1),
             (Reason::AccessIntegrity, 1),
             (Reason::Internal, 1),

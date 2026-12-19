@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 
 use seraf_core::format_utc;
 use seraf_pki::TokenError;
-use seraf_proto::{HEADER_REASON, Reason};
+use seraf_proto::{HEADER_REASON, HEADER_RETRY_AFTER, Reason};
 use seraf_store::{AccessError, AuthFailure, StoreError};
 use tonic::{Code, Status, metadata::MetadataValue};
 use tracing::error;
@@ -117,9 +117,24 @@ pub enum ApiError {
     /// G15: the answer would exceed 4 MiB of values.
     TooLarge,
     /// G16: too many enrollment attempts.
-    RateLimited,
+    RateLimited {
+        /// Whole seconds until a call can succeed, at least 1; sent in the
+        /// `seraf-retry-after` trailer.
+        retry_after: u64,
+    },
     /// G16, for `Renew`: this identity renewed too often.
-    RenewRateLimited,
+    RenewRateLimited {
+        /// Whole seconds until a call can succeed, at least 1; sent in the
+        /// `seraf-retry-after` trailer.
+        retry_after: u64,
+    },
+    /// G21: this identity has too many requests in progress, and one waited too long.
+    /// There is no retry hint: nobody knows when the identity's other requests end.
+    TooManyRequests {
+        /// The identity's id, from its certificate: the limit applies before the store
+        /// looks up the name.
+        identity: String,
+    },
     /// G17: the client's API revision is too old, or missing.
     ClientTooOld {
         /// The revision the client sent, 0 if it sent none.
@@ -159,7 +174,10 @@ impl ApiError {
             Self::CsrRefused(_) | Self::SameKey | Self::BadRequest { .. } | Self::TooManyNames => {
                 Code::InvalidArgument
             }
-            Self::TooLarge | Self::RateLimited | Self::RenewRateLimited => Code::ResourceExhausted,
+            Self::TooLarge
+            | Self::RateLimited { .. }
+            | Self::RenewRateLimited { .. }
+            | Self::TooManyRequests { .. } => Code::ResourceExhausted,
             Self::ClientTooOld { .. } => Code::FailedPrecondition,
             Self::Sealed => Code::Unavailable,
             Self::AccessIntegrity | Self::Internal { .. } => Code::Internal,
@@ -184,7 +202,8 @@ impl ApiError {
             Self::SameKey => Reason::SameKey,
             Self::BadRequest { .. } | Self::TooManyNames => Reason::BadRequest,
             Self::TooLarge => Reason::TooLarge,
-            Self::RateLimited | Self::RenewRateLimited => Reason::RateLimited,
+            Self::RateLimited { .. } | Self::RenewRateLimited { .. } => Reason::RateLimited,
+            Self::TooManyRequests { .. } => Reason::TooManyRequests,
             Self::ClientTooOld { .. } => Reason::ClientTooOld,
             Self::Sealed => Reason::Sealed,
             Self::AccessIntegrity => Reason::AccessIntegrity,
@@ -244,12 +263,15 @@ impl ApiError {
                 "more than 256 names in one request: split the request".into()
             }
             Self::TooLarge => "the answer would exceed 4 MiB of values: ask for fewer variables, for example with --only".into(),
-            Self::RateLimited => {
+            Self::RateLimited { .. } => {
                 "too many enrollment attempts on this server: wait a minute, then try again".into()
             }
-            Self::RenewRateLimited => {
+            Self::RenewRateLimited { .. } => {
                 "this identity renewed too often: wait ten minutes, then run `seraf renew` again".into()
             }
+            Self::TooManyRequests { identity } => format!(
+                "too many requests at once for identity `{identity}`: run fewer jobs at the same time with this identity, or give each runner its own identity"
+            ),
             Self::ClientTooOld { client, needed } => format!(
                 "this client uses API revision {client} and the server needs {needed} or later: upgrade seraf to {} or later",
                 env!("CARGO_PKG_VERSION")
@@ -265,12 +287,29 @@ impl ApiError {
         }
     }
 
+    /// The seconds a caller should wait before it retries, for the answers that have a
+    /// known time.
+    #[must_use]
+    pub const fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited { retry_after } | Self::RenewRateLimited { retry_after } => {
+                Some(*retry_after)
+            }
+            _ => None,
+        }
+    }
+
     /// Builds the gRPC status, with the reason in the `seraf-reason` trailer.
     #[must_use]
     pub fn to_status(&self) -> Status {
         let mut status = Status::new(self.code(), self.message());
         if let Ok(value) = MetadataValue::try_from(self.reason().as_str()) {
             status.metadata_mut().insert(HEADER_REASON, value);
+        }
+        if let Some(seconds) = self.retry_after() {
+            status
+                .metadata_mut()
+                .insert(HEADER_RETRY_AFTER, MetadataValue::from(seconds));
         }
         status
     }
@@ -431,8 +470,11 @@ mod tests {
             },
             ApiError::TooManyNames,
             ApiError::TooLarge,
-            ApiError::RateLimited,
-            ApiError::RenewRateLimited,
+            ApiError::RateLimited { retry_after: 18 },
+            ApiError::RenewRateLimited { retry_after: 540 },
+            ApiError::TooManyRequests {
+                identity: "0b9e5c6a-3f0e-4d8e-9a51-7a3c2f1e4b6d".into(),
+            },
             ApiError::ClientTooOld {
                 client: 0,
                 needed: 1,

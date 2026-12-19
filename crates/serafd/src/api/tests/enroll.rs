@@ -449,7 +449,7 @@ async fn the_eleventh_enroll_in_a_minute_is_rate_limited() {
         .unwrap_err();
     assert!(refused(&status) == Some(Reason::RateLimited));
     assert!(status.code() == Code::ResourceExhausted);
-    assert!(status.message() == ApiError::RateLimited.message());
+    assert!(status.message() == ApiError::RateLimited { retry_after: 1 }.message());
     assert!(status_of_identity(&fx, "rate-1") == IdentityStatus::Pending);
     assert!(logged(&["enrollment rate limit reached (10 per minute)"]));
     // The limit is over all callers, not per connection: another connection is limited too.
@@ -810,7 +810,7 @@ async fn renewing_too_often_is_rate_limited_per_identity() {
     let status = renew_as(&fx, &current, &keypair_p384()).await.unwrap_err();
     assert!(refused(&status) == Some(Reason::RateLimited));
     assert!(status.code() == Code::ResourceExhausted);
-    assert!(status.message() == ApiError::RenewRateLimited.message());
+    assert!(status.message() == ApiError::RenewRateLimited { retry_after: 1 }.message());
     assert!(logged(&["identity ren-fast", "renew too often"]));
     // Nothing was signed for the refused call, and the certificate in use still works.
     assert!(answer_of(&fx, &current).await == Answer::Ok);

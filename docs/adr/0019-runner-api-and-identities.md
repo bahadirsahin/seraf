@@ -420,3 +420,8 @@ JSON and shell output are written by hand into zeroizing buffers.
   - **Records.** A new certificate record names the active CA. A request in flight across activation fails its transaction, and the client renews again at its next run.
   - **`pending`** also covers identities that must enroll again after `serafd ca replace`.
   - **Listener.** Every change of the CAs restarts the runner API cycle: open connections end, and clients retry.
+
+- 2026-12-19 (v0.5.0): limits on requests in progress, and a retry hint.
+  - **Per identity.** At most 16 requests in progress from one identity (a quarter of the 64 in total), counted by the identity id in the verified client certificate. A request waits up to 10 seconds for a place, holding no shared permit, then is refused with `RESOURCE_EXHAUSTED`. A request that is cancelled or times out keeps its place until its store work has ended, because that work cannot be cancelled and would otherwise queue up without limit. `Enroll` is not affected.
+  - **New reason `too-many-requests`**, exit code 4, instead of `rate-limited`. A client from before this change prints the enrollment text for every `rate-limited` answer, which would be wrong here. For a reason it does not know it prints the server's own message, which is right. The server sends no wait, because nobody knows when the identity's other requests end.
+  - **`seraf-retry-after`.** Every `rate-limited` answer carries this trailer: the seconds to wait, whole, rounded up, at least 1. A client that does not know it ignores it. It is additive and does not change the proto files.
