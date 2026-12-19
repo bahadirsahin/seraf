@@ -64,6 +64,9 @@ pub const HEADER_SERVER_VERSION: &str = "seraf-server-version";
 pub const HEADER_API_REVISION: &str = "seraf-api-revision";
 /// Trailer on gRPC errors: the fixed reason string, see [`Reason`].
 pub const HEADER_REASON: &str = "seraf-reason";
+/// Trailer on `rate-limited` errors: the seconds to wait before the same call can
+/// succeed, a whole number of at least 1, rounded up.
+pub const HEADER_RETRY_AFTER: &str = "seraf-retry-after";
 
 /// The fixed reason carried in the `seraf-reason` trailer of a gRPC error.
 ///
@@ -86,6 +89,7 @@ pub enum Reason {
     ClientTooOld,
     Sealed,
     RateLimited,
+    TooManyRequests,
     TooLarge,
     AccessIntegrity,
     Internal,
@@ -93,7 +97,7 @@ pub enum Reason {
 
 impl Reason {
     /// Every reason, in the order of the ADR table.
-    pub const ALL: [Reason; 18] = [
+    pub const ALL: [Reason; 19] = [
         Reason::NotFound,
         Reason::ContextDenied,
         Reason::ReenrollmentRequired,
@@ -109,6 +113,7 @@ impl Reason {
         Reason::ClientTooOld,
         Reason::Sealed,
         Reason::RateLimited,
+        Reason::TooManyRequests,
         Reason::TooLarge,
         Reason::AccessIntegrity,
         Reason::Internal,
@@ -133,6 +138,7 @@ impl Reason {
             Reason::ClientTooOld => "client-too-old",
             Reason::Sealed => "sealed",
             Reason::RateLimited => "rate-limited",
+            Reason::TooManyRequests => "too-many-requests",
             Reason::TooLarge => "too-large",
             Reason::AccessIntegrity => "access-integrity",
             Reason::Internal => "internal",
@@ -361,7 +367,7 @@ mod tests {
     // Test 28.
     #[test]
     fn reason_strings_round_trip() {
-        assert_eq!(Reason::ALL.len(), 18);
+        assert_eq!(Reason::ALL.len(), 19);
         let mut seen = std::collections::HashSet::new();
         for r in Reason::ALL {
             let s = r.as_str();
