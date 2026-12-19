@@ -5,6 +5,7 @@
 
 use rcgen::{BasicConstraints, DnType};
 use seraf_pki::{TokenId, TokenVerifier};
+use seraf_proto::HEADER_RETRY_AFTER;
 use seraf_proto::v1::enrollment_service_server::EnrollmentService;
 use seraf_proto::v1::{EnrollResponse, GetStatusResponse, IssuedCertificate, RenewResponse};
 use seraf_store::{AuditEvent, AuditOutcome, IdentityInfo, IdentityStatus};
@@ -459,6 +460,91 @@ async fn the_eleventh_enroll_in_a_minute_is_rate_limited() {
     // Authenticated calls are not counted against it.
     let runner = fx.runner("rate-2", &web_rules());
     assert!(answer_of(&fx, &runner).await == Answer::Ok);
+}
+
+/// The seconds in the `seraf-retry-after` trailer of an answer.
+fn retry_after_of(status: &Status) -> Option<String> {
+    status
+        .metadata()
+        .get(HEADER_RETRY_AFTER)
+        .map(|v| v.to_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn a_configured_total_limit_takes_effect_with_its_wait_and_survives_a_restart() {
+    let fx = fixture_with(|c| c.enroll_per_minute = 5);
+    let mut enroll = anonymous(&fx).await;
+    let csr = csr_of(&keypair_p384());
+    for _ in 0..5 {
+        let status = enroll_with(&mut enroll, "x", csr.clone())
+            .await
+            .unwrap_err();
+        assert!(refused(&status) == Some(Reason::EnrollmentRefused));
+    }
+    // The sixth is limited, and the wait is the one the configured rate gives: 12 seconds.
+    let status = enroll_with(&mut enroll, "x", csr.clone())
+        .await
+        .unwrap_err();
+    assert!(refused(&status) == Some(Reason::RateLimited));
+    assert!(retry_after_of(&status).as_deref() == Some("12"));
+    assert!(logged(&[
+        "enrollment rate limit reached (5 per minute)",
+        "raise `--enroll-limit`;",
+    ]));
+    assert!(!logged(&["enrollment rate limit reached (10 per minute)"]));
+
+    // Seal and unseal build the listener again: the configured limit is still the one.
+    fx.seal();
+    fx.wait_for(Listener::Closed(ListenerReason::Sealed));
+    fx.unseal();
+    fx.wait_for(Listener::Listening);
+    let mut enroll = anonymous(&fx).await;
+    for _ in 0..5 {
+        let status = enroll_with(&mut enroll, "x", csr.clone())
+            .await
+            .unwrap_err();
+        assert!(refused(&status) == Some(Reason::EnrollmentRefused));
+    }
+    let status = enroll_with(&mut enroll, "x", csr).await.unwrap_err();
+    assert!(refused(&status) == Some(Reason::RateLimited));
+    assert!(retry_after_of(&status).as_deref() == Some("12"));
+}
+
+#[tokio::test]
+async fn a_configured_limit_per_source_takes_effect_with_its_wait_and_survives_a_restart() {
+    let fx = fixture_with(|c| c.enroll_per_source = 4);
+    let mut enroll = anonymous(&fx).await;
+    let csr = csr_of(&keypair_p384());
+    for _ in 0..4 {
+        let status = enroll_with(&mut enroll, "x", csr.clone())
+            .await
+            .unwrap_err();
+        assert!(refused(&status) == Some(Reason::EnrollmentRefused));
+    }
+    let status = enroll_with(&mut enroll, "x", csr.clone())
+        .await
+        .unwrap_err();
+    assert!(refused(&status) == Some(Reason::RateLimited));
+    assert!(retry_after_of(&status).as_deref() == Some("15"));
+    assert!(logged(&[
+        "enrollment rate limit for one source reached (4 per minute)",
+        "raise `--enroll-limit-per-source`;",
+    ]));
+
+    fx.seal();
+    fx.wait_for(Listener::Closed(ListenerReason::Sealed));
+    fx.unseal();
+    fx.wait_for(Listener::Listening);
+    let mut enroll = anonymous(&fx).await;
+    for _ in 0..4 {
+        let status = enroll_with(&mut enroll, "x", csr.clone())
+            .await
+            .unwrap_err();
+        assert!(refused(&status) == Some(Reason::EnrollmentRefused));
+    }
+    let status = enroll_with(&mut enroll, "x", csr).await.unwrap_err();
+    assert!(refused(&status) == Some(Reason::RateLimited));
+    assert!(retry_after_of(&status).as_deref() == Some("15"));
 }
 
 #[tokio::test]

@@ -214,14 +214,11 @@ impl TokenBucket {
         }
     }
 
-    /// The limit on `Enroll` over all callers: 10 a minute, burst 10.
+    /// The limit on `Enroll` over all callers: `per_minute` a minute, burst `per_minute`
+    /// (the default is [`ENROLLS_PER_MINUTE`]).
     #[must_use]
-    pub fn enroll() -> Self {
-        Self::new(
-            ENROLLS_PER_MINUTE,
-            ENROLLS_PER_MINUTE,
-            Duration::from_secs(60),
-        )
+    pub fn enroll(per_minute: u32) -> Self {
+        Self::new(per_minute, per_minute, Duration::from_secs(60))
     }
 
     /// Takes one call from the bucket at time `now`; `false` means the limit is reached.
@@ -298,14 +295,11 @@ impl<K: Eq + Hash> KeyedLimit<K> {
     }
 }
 
-/// The limit on `Enroll` per source: 3 a minute.
+/// The limit on `Enroll` per source: `per_minute` a minute, burst `per_minute` (the
+/// default is [`ENROLLS_PER_SOURCE_PER_MINUTE`]).
 #[must_use]
-pub fn enroll_per_source() -> KeyedLimit<IpAddr> {
-    KeyedLimit::new(
-        ENROLLS_PER_SOURCE_PER_MINUTE,
-        ENROLLS_PER_SOURCE_PER_MINUTE,
-        Duration::from_secs(60),
-    )
+pub fn enroll_per_source(per_minute: u32) -> KeyedLimit<IpAddr> {
+    KeyedLimit::new(per_minute, per_minute, Duration::from_secs(60))
 }
 
 /// The limit on `Renew` per identity: 6 an hour, burst 3.
@@ -468,7 +462,7 @@ mod tests {
     // The wait comes from the bucket, in whole seconds, rounded up, at least 1.
     #[test]
     fn the_enroll_bucket_says_how_long_to_wait() {
-        let bucket = TokenBucket::enroll();
+        let bucket = TokenBucket::enroll(ENROLLS_PER_MINUTE);
         let start = Instant::now();
         for _ in 0..10 {
             assert_eq!(bucket.try_take(start), Ok(()));
@@ -488,6 +482,26 @@ mod tests {
         assert_eq!(bucket.try_take(start + Duration::from_secs(6)), Ok(()));
         // Just taken: the next one is six seconds away again.
         assert_eq!(bucket.try_take(start + Duration::from_secs(6)), Err(6));
+    }
+
+    // A configured rate sets both the burst and the wait.
+    #[test]
+    fn the_configured_enroll_rates_set_the_burst_and_the_wait() {
+        let start = Instant::now();
+        let total = TokenBucket::enroll(5);
+        for _ in 0..5 {
+            assert_eq!(total.try_take(start), Ok(()));
+        }
+        assert_eq!(total.try_take(start), Err(12));
+        let one = enroll_per_source(1);
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        assert_eq!(one.try_take(ip, start), Ok(()));
+        assert_eq!(one.try_take(ip, start), Err(60));
+        let many = enroll_per_source(60);
+        for _ in 0..60 {
+            assert_eq!(many.try_take(ip, start), Ok(()));
+        }
+        assert_eq!(many.try_take(ip, start), Err(1));
     }
 
     #[test]
