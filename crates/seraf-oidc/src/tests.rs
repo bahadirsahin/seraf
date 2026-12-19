@@ -411,7 +411,7 @@ fn debug_output_shows_no_token_signature_or_claims() {
     let u = UnverifiedToken::parse(token.as_bytes()).unwrap();
     let v = u.verify(&rules(), &KEYS, NOW).unwrap();
     let shown = format!("{u:?} {v:?} {:?} {:?}", *KEYS, rules().claim_map());
-    for secret in [
+    for (number, hidden) in [
         &h,
         &p,
         &s,
@@ -421,8 +421,12 @@ fn debug_output_shows_no_token_signature_or_claims() {
         "jti-1",
         "refs/heads/main",
         "rsa-a",
-    ] {
-        assert!(!shown.contains(secret), "Debug leaks {secret}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The message gives the position only, never the value.
+        assert!(!shown.contains(hidden), "Debug shows value {number}");
     }
     assert!(!format!("{:?}", TokenError::InvalidClaim(Field::Ref)).contains("main"));
 }
