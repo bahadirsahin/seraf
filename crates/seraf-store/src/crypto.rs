@@ -73,7 +73,7 @@ impl MasterKey {
     }
 
     /// A master key with known bytes, for known-answer tests.
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn from_bytes_for_tests(id: u32, bytes: [u8; KEY_LEN]) -> Self {
         Self {
             id,

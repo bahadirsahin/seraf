@@ -69,6 +69,8 @@ tempfile = "3.27.0"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
+# `fuzzing` is set by cargo-fuzz (see fuzz/README.md); it never is in a normal build.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

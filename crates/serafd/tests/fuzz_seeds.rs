@@ -1,0 +1,745 @@
+//! The seeds of the fuzz targets in `fuzz/` (see `fuzz/README.md`).
+//!
+//! `committed_seeds_still_decode` is a normal test: when a format changes (a control protocol
+//! version, a protobuf field, a record layout) it fails until the seeds are written again with
+//!
+//! ```text
+//! cargo test -p serafd --test fuzz_seeds -- --ignored write_fuzz_seeds
+//! ```
+//!
+//! Everything here is made up for the test: random test keys, a throwaway store with weak KDF
+//! parameters, and no private key in any seed (a PEM private key would also look like a leaked
+//! one to a secret scanner). The files are made fresh on every run, so a rewrite changes all of
+//! them.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use seraf_auth::{Role, Username};
+use seraf_core::{
+    EnvironmentName, IdentityKind, IdentityName, RepositorySlug, SecretValue, ValueFormat,
+    VariableName,
+};
+use seraf_pki::{
+    Ca, CaCertificate, CertificateDer, ClientCertRequest, ClientKey, EnrollmentToken, IdentityId,
+    TokenMacKey, UnixTime, VerifiedCsr, certificates_from_pem, certificates_to_pem,
+    parse_client_certificate,
+};
+use seraf_proto::v1::{
+    Context, EnrollRequest, GetVariableRequest, ListVariableNamesRequest, ListVariablesRequest,
+    RenewRequest,
+};
+use seraf_store::{
+    ExpirySpec, IdentityStatus, KdfParams, LifecycleChange, Passphrase, Pattern, RecoveryKey, Rule,
+    SecuredChoice, Store, Target, restore,
+};
+use serafd::control::protocol::{
+    CaAction, Request, Response, Secret, Selector, Status, VarEntry, WebhookRequest, WireRecovery,
+    WireState, decode_list, encode_list, read_request, read_response, write_request,
+    write_response,
+};
+use serafd::control::records::{
+    EnvEntry, IdentityEntry, RuleEntry, decode_envs, decode_generation, decode_identities,
+    decode_rules, encode_envs, encode_generation, encode_identities, encode_rules,
+};
+use serafd::control::{UserEntry, VarLifecycle, decode_users, encode_users};
+use tonic_prost::prost::Message;
+use zeroize::Zeroizing;
+
+/// The targets that have seeds. `access_rows` has none: its input is a stream of choices for
+/// the columns of a table, which only the fuzzer writes usefully.
+const TARGETS: [&str; 8] = [
+    "api_enroll",
+    "api_requests",
+    "pki_der",
+    "control_request",
+    "control_reply",
+    "store_blob",
+    "restore_input",
+    "ui_headers",
+];
+
+fn seeds_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds")
+}
+
+fn t(secs: u64) -> UnixTime {
+    UnixTime::since_unix_epoch(Duration::from_secs(secs))
+}
+
+fn secret(text: &str) -> Secret {
+    Zeroizing::new(text.as_bytes().to_vec())
+}
+
+fn slug(s: &str) -> RepositorySlug {
+    RepositorySlug::new(s).unwrap()
+}
+
+fn env(s: &str) -> EnvironmentName {
+    EnvironmentName::new(s).unwrap()
+}
+
+fn runner(s: &str) -> IdentityName {
+    IdentityName::new(s).unwrap()
+}
+
+fn vname(s: &str) -> VariableName {
+    VariableName::new(s).unwrap()
+}
+
+fn with_prefix(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend_from_slice(body);
+    out
+}
+
+type Seed = (&'static str, String, Vec<u8>);
+
+fn seed(target: &'static str, name: &str, bytes: Vec<u8>) -> Seed {
+    (target, name.to_owned(), bytes)
+}
+
+// ---- network -------------------------------------------------------------------------------
+
+fn network_seeds(out: &mut Vec<Seed>) {
+    let key = ClientKey::generate().unwrap();
+    let csr = key.csr_der().unwrap();
+    let new_token = EnrollmentToken::generate(
+        &TokenMacKey::from_bytes(&[7; 32]),
+        IdentityId::generate().unwrap(),
+        IdentityKind::Runner,
+        t(1_800_000_000),
+        EnrollmentToken::DEFAULT_TTL,
+    )
+    .unwrap();
+    let text = new_token.token.to_text().expose_secret().to_owned();
+
+    out.push(seed(
+        "api_enroll",
+        "enroll",
+        EnrollRequest {
+            token: text.clone(),
+            csr: csr.clone(),
+        }
+        .encode_to_vec(),
+    ));
+    out.push(seed(
+        "api_enroll",
+        "enroll-token-only",
+        EnrollRequest {
+            token: text.clone(),
+            csr: Vec::new(),
+        }
+        .encode_to_vec(),
+    ));
+    out.push(seed(
+        "api_enroll",
+        "renew",
+        RenewRequest { csr }.encode_to_vec(),
+    ));
+    out.push(seed("api_enroll", "token-text", text.into_bytes()));
+
+    let context = Some(Context {
+        repository: "myapp".to_owned(),
+        environment: "production".to_owned(),
+    });
+    let get = GetVariableRequest {
+        context: context.clone(),
+        name: "DATABASE_URL".to_owned(),
+        version: Some(2),
+    };
+    out.push(seed(
+        "api_requests",
+        "get",
+        with_prefix(0, &get.encode_to_vec()),
+    ));
+    let list = ListVariablesRequest {
+        context: context.clone(),
+        include_secured: true,
+        names: vec!["DATABASE_URL".to_owned()],
+    };
+    out.push(seed(
+        "api_requests",
+        "list",
+        with_prefix(1, &list.encode_to_vec()),
+    ));
+    let names = ListVariableNamesRequest { context };
+    out.push(seed(
+        "api_requests",
+        "names",
+        with_prefix(2, &names.encode_to_vec()),
+    ));
+    let repository = GetVariableRequest {
+        context: Some(Context {
+            repository: "myapp".to_owned(),
+            environment: String::new(),
+        }),
+        name: "API_HOST".to_owned(),
+        version: None,
+    };
+    out.push(seed(
+        "api_requests",
+        "get-repository",
+        with_prefix(0, &repository.encode_to_vec()),
+    ));
+}
+
+fn pki_seeds(out: &mut Vec<Seed>) {
+    let now = t(1_800_000_000);
+    let ca = Ca::generate(now).unwrap();
+    let key = ClientKey::generate().unwrap();
+    let csr_der = key.csr_der().unwrap();
+    let csr = VerifiedCsr::from_der(&csr_der).unwrap();
+    let name = runner("runner-01");
+    let issued = ca
+        .issue_client(
+            &ClientCertRequest {
+                csr: &csr,
+                identity: IdentityId::generate().unwrap(),
+                kind: IdentityKind::Runner,
+                name: &name,
+                not_after_cap: None,
+            },
+            now,
+        )
+        .unwrap();
+    let ca_der = ca.certificate().der().clone();
+    out.push(seed("pki_der", "csr.der", csr_der));
+    out.push(seed(
+        "pki_der",
+        "client-cert.der",
+        issued.der.as_ref().to_vec(),
+    ));
+    out.push(seed("pki_der", "ca-cert.der", ca_der.as_ref().to_vec()));
+    out.push(seed(
+        "pki_der",
+        "ca-cert.pem",
+        certificates_to_pem(&[ca_der]).into_bytes(),
+    ));
+}
+
+// ---- control socket ------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)] // one entry per request
+fn requests() -> Vec<(&'static str, Request)> {
+    let lifecycle = LifecycleChange {
+        enabled: Some(true),
+        expiry: ExpirySpec::Days(90),
+        reminders: None,
+    };
+    let environment_rule = Rule::Environment {
+        repository: Pattern::Exact(slug("myapp")),
+        environment: Pattern::Any,
+        allow_protected: false,
+    };
+    vec![
+        ("status", Request::Status),
+        ("seal", Request::Seal),
+        (
+            "unseal",
+            Request::Unseal(secret("a test passphrase, not real")),
+        ),
+        (
+            "init",
+            Request::Init {
+                passphrase: secret("a test passphrase, not real"),
+                recovery_key: secret("not a recovery key"),
+            },
+        ),
+        (
+            "change-passphrase",
+            Request::ChangePassphrase {
+                current: secret("one test passphrase"),
+                new: secret("another test passphrase"),
+            },
+        ),
+        ("rekey-plan", Request::RekeyPlan),
+        ("ca-init", Request::CaInit),
+        ("ca-plan", Request::CaPlan(CaAction::Rotate)),
+        (
+            "ca-replace",
+            Request::CaReplace {
+                planned_ids: vec![1, 2],
+            },
+        ),
+        ("var-list", Request::VarList(Selector::All)),
+        (
+            "var-set",
+            Request::VarSet {
+                target: Selector::Environment(slug("myapp"), env("production")),
+                name: vname("DATABASE_URL"),
+                secured: SecuredChoice::Secured,
+                create: true,
+                lifecycle,
+                format: ValueFormat::Text,
+                file_name: None,
+                value: secret("postgres://example.invalid/db"),
+            },
+        ),
+        (
+            "var-set-file",
+            Request::VarSet {
+                target: Selector::Global,
+                name: vname("TLS_BUNDLE"),
+                secured: SecuredChoice::Keep,
+                create: false,
+                lifecycle: LifecycleChange::default(),
+                format: ValueFormat::File,
+                file_name: Some("bundle.pem".to_owned()),
+                value: secret("Zm9v"),
+            },
+        ),
+        (
+            "var-expire",
+            Request::VarExpire {
+                target: Selector::Repository(slug("myapp")),
+                name: vname("API_KEY"),
+                change: LifecycleChange {
+                    enabled: None,
+                    expiry: ExpirySpec::Days(30),
+                    reminders: None,
+                },
+            },
+        ),
+        (
+            "var-enable",
+            Request::VarEnable {
+                target: Selector::Global,
+                name: vname("API_KEY"),
+                enable: false,
+            },
+        ),
+        (
+            "var-delete",
+            Request::VarDelete {
+                target: Selector::Global,
+                name: vname("API_KEY"),
+            },
+        ),
+        (
+            "identity-add",
+            Request::IdentityAdd {
+                name: runner("runner-01"),
+                kind: IdentityKind::Runner,
+            },
+        ),
+        ("identity-list", Request::IdentityList),
+        (
+            "identity-revoke",
+            Request::IdentityRevoke(runner("runner-01")),
+        ),
+        (
+            "rule-add",
+            Request::RuleAdd {
+                identity: runner("runner-01"),
+                rule: environment_rule,
+            },
+        ),
+        (
+            "rule-delete",
+            Request::RuleDelete {
+                identity: runner("runner-01"),
+                rule: Rule::Repository(Pattern::Any),
+            },
+        ),
+        ("rule-list", Request::RuleList(Some(runner("runner-01")))),
+        (
+            "token-create",
+            Request::TokenCreate {
+                identity: runner("runner-01"),
+                ttl_secs: 900,
+            },
+        ),
+        (
+            "env-protect",
+            Request::EnvProtect {
+                protect: true,
+                repository: slug("myapp"),
+                environment: env("production"),
+            },
+        ),
+        (
+            "access-accept",
+            Request::AccessAccept {
+                generation: 3,
+                fingerprint: "00112233445566778899aabbccddeeff".to_owned(),
+            },
+        ),
+        ("access-reset", Request::AccessReset { generation: 3 }),
+        (
+            "user-add",
+            Request::UserAdd {
+                name: Username::parse("alice").unwrap(),
+                role: Role::User,
+                expires_secs: 3600,
+            },
+        ),
+        ("user-list", Request::UserList),
+        (
+            "backup",
+            Request::Backup {
+                dir: None,
+                staging: true,
+            },
+        ),
+        ("webhook-show", Request::Webhook(WebhookRequest::Show)),
+        (
+            "webhook-set",
+            Request::Webhook(WebhookRequest::Set {
+                url: Zeroizing::new("https://hooks.example.invalid/seraf".to_owned()),
+                allow_internal: false,
+            }),
+        ),
+    ]
+}
+
+fn control_seeds(out: &mut Vec<Seed>) {
+    for (name, request) in requests() {
+        let mut bytes = Vec::new();
+        write_request(&mut bytes, &request).unwrap_or_else(|e| panic!("{name}: {e}"));
+        out.push(seed("control_request", name, bytes));
+    }
+
+    let entry = |name: &str, secured: bool| VarEntry {
+        repository: Some(slug("myapp")),
+        environment: Some(env("production")),
+        name: vname(name),
+        secured,
+        version: 3,
+        updated_at: 1_800_000_000,
+        format: ValueFormat::Text,
+        file_name: None,
+        file_size: None,
+        lifecycle: Some(VarLifecycle {
+            enabled: true,
+            expires_at: Some(1_900_000_000),
+        }),
+    };
+    let reply = |status, message: &str| {
+        let mut bytes = Vec::new();
+        let response = Response::new(status, WireState::Unsealed, message)
+            .with_recovery(WireRecovery::NotReported);
+        write_response(&mut bytes, &response).unwrap();
+        bytes
+    };
+    out.push(seed(
+        "control_reply",
+        "response-ok",
+        with_prefix(0, &reply(Status::Ok, "unsealed")),
+    ));
+    out.push(seed(
+        "control_reply",
+        "response-refused",
+        with_prefix(0, &reply(Status::Forbidden, "refused for this user")),
+    ));
+    let listing = encode_list(
+        &[entry("DATABASE_URL", true), entry("API_HOST", false)],
+        1_800_000_100,
+    )
+    .unwrap();
+    out.push(seed("control_reply", "var-list", with_prefix(5, &listing)));
+    out.push(seed(
+        "control_reply",
+        "generation",
+        with_prefix(8, &encode_generation(7)),
+    ));
+    let identity = IdentityEntry {
+        name: runner("runner-01"),
+        kind: IdentityKind::Runner,
+        status: IdentityStatus::Active,
+        verified: true,
+        expires_at: None,
+        enrolled_at: Some(1_800_000_000),
+        last_seen_at: Some(1_800_000_050),
+        certificate_not_after: Some(1_800_086_400),
+    };
+    out.push(seed(
+        "control_reply",
+        "identities",
+        with_prefix(1, &encode_identities(&[identity]).unwrap()),
+    ));
+    let rule = RuleEntry {
+        identity: runner("runner-01"),
+        rule: Rule::Repository(Pattern::Exact(slug("myapp"))),
+        verified: true,
+    };
+    out.push(seed(
+        "control_reply",
+        "rules",
+        with_prefix(2, &encode_rules(&[rule]).unwrap()),
+    ));
+    let protected = EnvEntry {
+        repository: slug("myapp"),
+        environment: env("production"),
+        verified: true,
+    };
+    out.push(seed(
+        "control_reply",
+        "envs",
+        with_prefix(3, &encode_envs(&[protected]).unwrap()),
+    ));
+    let user = UserEntry {
+        name: Username::parse("alice").unwrap(),
+        role: Role::User,
+        state: seraf_auth::UserState::Active,
+        disabled: false,
+        temp_used: true,
+        last_login_at: Some(1_800_000_000),
+        temp_expires_at: None,
+    };
+    out.push(seed(
+        "control_reply",
+        "users",
+        with_prefix(4, &encode_users(&[user]).unwrap()),
+    ));
+}
+
+// ---- store ---------------------------------------------------------------------------------
+
+/// A private directory with a real path (a backup directory may not have a symlink in its
+/// path, and the temporary directory is one on macOS).
+fn private_dir() -> tempfile::TempDir {
+    let base = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("fz")
+        .tempdir_in(base)
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn read_column(db: &Path, sql: &str) -> Vec<u8> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn store_seeds(out: &mut Vec<Seed>) {
+    let pass = Passphrase::from_bytes(b"a throwaway test passphrase").unwrap();
+    let work = private_dir();
+    let db = work.path().join("seraf.db");
+    let store = Store::open(&db).unwrap();
+    let recovery = RecoveryKey::generate().unwrap();
+    store
+        .initialize(&pass, &recovery, KdfParams::insecure_for_tests())
+        .unwrap();
+    store
+        .set_variable(
+            &Target::Global,
+            &vname("SEED_VALUE"),
+            &SecretValue::new("a made-up value".to_owned()).unwrap(),
+            true,
+        )
+        .unwrap();
+    store
+        .create_identity(&runner("seed-runner"), IdentityKind::Runner)
+        .unwrap();
+
+    let backups = private_dir();
+    let (path, _) = store.backup_into(backups.path(), false).unwrap();
+    out.push(seed(
+        "restore_input",
+        "backup-with-data",
+        fs::read(path).unwrap(),
+    ));
+    // The store holds its database exclusively; the blobs are read once it is closed.
+    drop(store);
+
+    // The recovery key text is made up for this run and opens nothing else.
+    out.push(seed(
+        "store_blob",
+        "recovery-text",
+        with_prefix(3, recovery.to_text().expose_secret().as_bytes()),
+    ));
+    let value = read_column(&db, "SELECT value_blob FROM variable_versions LIMIT 1");
+    out.push(seed("store_blob", "value-blob", with_prefix(0, &value)));
+    let wrapped = read_column(&db, "SELECT wrapped_master_key FROM keystore WHERE id = 1");
+    out.push(seed("store_blob", "wrapped-key", with_prefix(1, &wrapped)));
+    out.push(seed(
+        "store_blob",
+        "passphrase",
+        with_prefix(4, b"a throwaway test passphrase"),
+    ));
+
+    let plain = private_dir();
+    let empty = Store::open(&plain.path().join("seraf.db")).unwrap();
+    empty
+        .initialize(
+            &pass,
+            &RecoveryKey::generate().unwrap(),
+            KdfParams::insecure_for_tests(),
+        )
+        .unwrap();
+    let backups = private_dir();
+    let (path, _) = empty.backup_into(backups.path(), false).unwrap();
+    out.push(seed(
+        "restore_input",
+        "backup-empty",
+        fs::read(path).unwrap(),
+    ));
+}
+
+fn ui_seeds(out: &mut Vec<Seed>) {
+    let token = "A".repeat(43);
+    let cases: [(&str, Vec<u8>); 8] = [
+        (
+            "cookie",
+            with_prefix(0, format!("seraf_session={token}").as_bytes()),
+        ),
+        (
+            "cookie-two",
+            with_prefix(
+                0,
+                format!("theme=dark; seraf_session={token}; x=y").as_bytes(),
+            ),
+        ),
+        ("host-localhost", with_prefix(1, b"localhost:8080")),
+        ("host-ipv6", with_prefix(1, b"[::1]:8080")),
+        ("host-subdomain", with_prefix(1, b"seraf.localhost")),
+        (
+            "request-target",
+            with_prefix(2, b"http://127.0.0.1:8080/login\xff127.0.0.1:8080"),
+        ),
+        ("session-token", with_prefix(3, token.as_bytes())),
+        (
+            "password-hash",
+            with_prefix(4, b"$argon2id$v=19$m=65536,t=3,p=1$c29tZXNhbHQ$aGFzaA"),
+        ),
+    ];
+    for (name, bytes) in cases {
+        out.push(seed("ui_headers", name, bytes));
+    }
+}
+
+fn all_seeds() -> Vec<Seed> {
+    let mut out = Vec::new();
+    network_seeds(&mut out);
+    pki_seeds(&mut out);
+    control_seeds(&mut out);
+    store_seeds(&mut out);
+    ui_seeds(&mut out);
+    out
+}
+
+// ---- what "decodes" means ------------------------------------------------------------------
+
+/// Whether the seed still has the shape its target reads. Mirrors the first steps of the target.
+fn decodes(target: &str, name: &str, bytes: &[u8]) -> bool {
+    let Some((kind, rest)) = bytes.split_first() else {
+        return false;
+    };
+    match target {
+        "api_enroll" => match name {
+            "token-text" => EnrollmentToken::parse(bytes).is_ok(),
+            "renew" => {
+                RenewRequest::decode(bytes).is_ok_and(|r| VerifiedCsr::from_der(&r.csr).is_ok())
+            }
+            _ => EnrollRequest::decode(bytes).is_ok_and(|r| {
+                EnrollmentToken::parse(r.token.as_bytes()).is_ok()
+                    && (r.csr.is_empty() || VerifiedCsr::from_der(&r.csr).is_ok())
+            }),
+        },
+        "api_requests" => match kind {
+            0 => GetVariableRequest::decode(rest).is_ok_and(|r| r.context.is_some()),
+            1 => ListVariablesRequest::decode(rest).is_ok_and(|r| r.context.is_some()),
+            2 => ListVariableNamesRequest::decode(rest).is_ok_and(|r| r.context.is_some()),
+            _ => false,
+        },
+        "pki_der" => {
+            if name == "ca-cert.pem" {
+                certificates_from_pem(bytes).is_ok_and(|c| !c.is_empty())
+            } else if name.starts_with("csr") {
+                VerifiedCsr::from_der(bytes).is_ok()
+            } else if name.starts_with("client") {
+                parse_client_certificate(&CertificateDer::from(bytes.to_vec())).is_ok()
+            } else {
+                CaCertificate::from_der(bytes).is_ok()
+            }
+        }
+        "control_request" => {
+            let mut input = bytes;
+            read_request(&mut input).is_ok() && input.is_empty()
+        }
+        "control_reply" => match kind {
+            0 => {
+                let mut input = rest;
+                read_response(&mut input).is_ok() && input.is_empty()
+            }
+            1 => decode_identities(rest).is_ok_and(|v| !v.is_empty()),
+            2 => decode_rules(rest).is_ok_and(|v| !v.is_empty()),
+            3 => decode_envs(rest).is_ok_and(|v| !v.is_empty()),
+            4 => decode_users(rest).is_ok_and(|v| !v.is_empty()),
+            5 => decode_list(rest).is_ok_and(|l| !l.entries.is_empty()),
+            8 => decode_generation(rest).is_ok(),
+            _ => false,
+        },
+        "store_blob" => match kind {
+            0 => rest.len() > 77 + 16 && rest[0] == 1,
+            1 => rest.len() == 61 && rest[0] == 1,
+            3 => RecoveryKey::parse(rest).is_ok(),
+            4 => Passphrase::from_bytes(rest).is_ok(),
+            _ => false,
+        },
+        "restore_input" => {
+            let dir = private_dir();
+            restore(&mut &bytes[..], &dir.path().join("seraf.db")).is_ok()
+        }
+        "ui_headers" => match kind {
+            0 => String::from_utf8_lossy(rest).contains("seraf_session="),
+            1 => std::str::from_utf8(rest).is_ok(),
+            2 => rest.contains(&0xff),
+            3 => seraf_auth::SessionToken::parse(&String::from_utf8_lossy(rest)).is_some(),
+            4 => String::from_utf8_lossy(rest).starts_with("$argon2id$"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[test]
+fn committed_seeds_still_decode() {
+    let root = seeds_dir();
+    let mut total = 0_u64;
+    for target in TARGETS {
+        let dir = root.join(target);
+        let mut files: Vec<_> = fs::read_dir(&dir)
+            .unwrap_or_else(|_| panic!("fuzz/seeds/{target} is missing: run write_fuzz_seeds"))
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "fuzz/seeds/{target} has no seeds");
+        for file in files {
+            let bytes = fs::read(&file).unwrap();
+            total += bytes.len() as u64;
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                decodes(target, &name, &bytes),
+                "the seed fuzz/seeds/{target}/{name} no longer decodes: a format changed, run `cargo test -p serafd --test fuzz_seeds -- --ignored write_fuzz_seeds`"
+            );
+        }
+    }
+    assert!(total < 1 << 20, "the seeds are over 1 MiB ({total} bytes)");
+}
+
+#[test]
+#[ignore = "writes fuzz/seeds; run it when a format changes"]
+fn write_fuzz_seeds() {
+    let root = seeds_dir();
+    let seeds = all_seeds();
+    for target in TARGETS {
+        let dir = root.join(target);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+    }
+    for (target, name, bytes) in &seeds {
+        assert!(
+            decodes(target, name, bytes),
+            "generated seed {target}/{name} does not decode"
+        );
+        fs::write(root.join(target).join(name), bytes).unwrap();
+    }
+}

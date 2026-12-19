@@ -1,0 +1,12 @@
+# Runner API messages (proto/seraf/v1) and the names they carry.
+token_prefix="seraf_enr_"
+tag_field1="\x0a"
+tag_field2="\x12"
+tag_field3="\x1a"
+tag_field4="\x20"
+repository="myapp"
+environment="production"
+name="DATABASE_URL"
+dot="."
+dash="-"
+underscore="_"

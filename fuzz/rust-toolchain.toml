@@ -1,0 +1,5 @@
+# cargo-fuzz needs nightly compiler flags. Bump the date by hand, about once a month, and
+# run every target for a minute before merging the bump.
+[toolchain]
+channel = "nightly-2026-12-16"
+profile = "minimal"

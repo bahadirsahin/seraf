@@ -1,0 +1,91 @@
+[package]
+name = "seraf-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Coverage-guided fuzz targets for Seraf (cargo-fuzz). Not part of the main workspace."
+
+[package.metadata]
+cargo-fuzz = true
+
+# The fuzz crate is its own workspace with its own Cargo.lock, so `cargo build --workspace`
+# in the repository root never builds it. `unsafe_code = "forbid"` is not inherited:
+# `fuzz_target!` expands to unsafe code. The targets contain no other unsafe code.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+prost = "0.14.6"
+seraf-auth = { path = "../crates/seraf-auth" }
+seraf-pki = { path = "../crates/seraf-pki" }
+seraf-proto = { path = "../crates/seraf-proto" }
+seraf-store = { path = "../crates/seraf-store" }
+seraf-web = { path = "../crates/seraf-web", features = ["ui"] }
+serafd = { path = "../crates/serafd" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "api_enroll"
+path = "fuzz_targets/api_enroll.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_requests"
+path = "fuzz_targets/api_requests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pki_der"
+path = "fuzz_targets/pki_der.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_request"
+path = "fuzz_targets/control_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_reply"
+path = "fuzz_targets/control_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_blob"
+path = "fuzz_targets/store_blob.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "access_rows"
+path = "fuzz_targets/access_rows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "restore_input"
+path = "fuzz_targets/restore_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ui_headers"
+path = "fuzz_targets/ui_headers.rs"
+test = false
+doc = false
+bench = false
