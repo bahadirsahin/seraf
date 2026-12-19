@@ -1407,6 +1407,9 @@ mod tests {
         let mut server =
             ControlServer::bind(&socket, store, KdfParams::insecure_for_tests()).unwrap();
         server.io_timeout = Duration::from_millis(300);
+        // Connected before the server accepts and before the second client exists, so the slow
+        // client is always the first in the queue, however busy the machine is.
+        let mut slow_stream = UnixStream::connect(&socket).unwrap();
         let handle = thread::spawn(move || {
             let started = Instant::now();
             server.serve_one().unwrap();
@@ -1414,25 +1417,26 @@ mod tests {
             server.serve_one().unwrap();
             first
         });
-        // One byte every 100 ms: a full header would take a second.
-        let slow_socket = socket.clone();
+        // One byte every 200 ms: no single wait reaches the timeout, but a full header would take
+        // almost two seconds. Returns how many bytes went out before the server hung up.
+        let header = b"SRFC\x02\x01\x00\x00\x00\x00";
         let slow = thread::spawn(move || {
-            let mut s = UnixStream::connect(slow_socket).unwrap();
-            for b in b"SRFC\x02\x01\x00\x00\x00\x00" {
-                if s.write_all(&[*b]).is_err() {
-                    break;
+            for (sent, b) in header.iter().enumerate() {
+                if slow_stream.write_all(&[*b]).is_err() {
+                    return sent;
                 }
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(200));
             }
+            header.len()
         });
-        thread::sleep(Duration::from_millis(50));
         // Queued behind the slow client until the deadline cuts it off.
         let resp = call(&socket, &Request::Status).unwrap();
         assert_eq!(resp.status, Status::Ok);
         let first = handle.join().unwrap();
         assert!(first >= Duration::from_millis(250), "{first:?}");
-        assert!(first < Duration::from_millis(900), "{first:?}");
-        slow.join().unwrap();
+        // Cut off, not finished: counted in bytes, so a slow machine does not matter.
+        let sent = slow.join().unwrap();
+        assert!(sent < header.len(), "{sent} bytes were accepted");
     }
 
     fn rekey_req(pw: &[u8], new_pw: &[u8], key: &RecoveryKey) -> Request {
