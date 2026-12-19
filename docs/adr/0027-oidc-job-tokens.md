@@ -1,6 +1,6 @@
 # 27. OIDC job tokens
 
-- Status: Proposed (amends [ADR 0017](0017-ci-neutral-variables-scopes-and-platform-presets.md), [ADR 0018](0018-internal-ca-and-runner-enrollment.md) and [ADR 0019](0019-runner-api-and-identities.md))
+- Status: Accepted (amends [ADR 0017](0017-ci-neutral-variables-scopes-and-platform-presets.md), [ADR 0018](0018-internal-ca-and-runner-enrollment.md) and [ADR 0019](0019-runner-api-and-identities.md))
 - Date: 2026-12-19
 
 ## Context
