@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/bahadirsahin/seraf/releases/tag/v0.4.1) - 2026-12-19
+
+### Upgrade notes
+
+- **Upgrade soon.** This release fixes a security problem in `serafd access verify`, see "Security" below. There is no database migration, and the control protocol stays at version 9.
+- **Before you upgrade, check the access data on the running server.** The upgrade restarts serafd, and after a restart a complete older copy of the access data passes the check. Run `serafd access verify`, then `serafd status`. Upgrade if `verify` lists no "differences from the data the server verified" **and** `status` says `access: verified`. In 0.4.0 and older, the line "everything verifies" alone is not enough. If you have just restored a backup, review and accept the data first. Otherwise do not restart, seal or unseal the server: stop whoever can write to the volume, then run `serafd access reset`, after which every machine must enroll again.
+- **A running server that finds access data it did not verify itself stops using it.** If `serafd access verify` or `serafd backup` finds such data, the runner API closes until you run `serafd access accept` or `serafd access reset`. Do not restart, seal or unseal the server then; `serafd access verify` says what to do (`docs/operations.md`, section 12).
+- **`serafd backup` is refused in that case**, so that no backup of such data looks verified. Scripts that take backups should check the exit code.
+- **More rows can be marked `(unverified)`.** `serafd identity ls`, the other access lists and the Runners page now also mark rows that differ from the data the server verified last. After a restore, every row is marked until you accept the data.
+- **Changed advice after a restore.** Accepting the data opens the runner API at once. If something was revoked or removed after the backup, block the runners' access to the port first, then accept, then revoke and remove it again (`docs/operations.md`, sections 9 and 12).
+- **`serafd access verify` prints more.** It lists each difference with the old and the new state of the row. Scripts that read this output need updating.
+- **`serafd access accept`** always continues with a generation above the last verified one, and its audit entry says when older data was accepted.
+
+### Security
+
+- `serafd access verify` could report rolled-back access data as verified. 0.1.0 to 0.4.0 are affected, and the severity is low. See "Before you upgrade" above ([#152](https://github.com/bahadirsahin/seraf/pull/152))
+- `serafd backup` could make a backup of such data that looked verified; it is now refused ([#152](https://github.com/bahadirsahin/seraf/pull/152))
+- Text from a changed database can no longer control the terminal in the output of `serafd access verify` ([#152](https://github.com/bahadirsahin/seraf/pull/152))
+
 ## [0.4.0](https://github.com/bahadirsahin/seraf/releases/tag/v0.4.0) - 2026-12-19
 
 ### Upgrade notes
