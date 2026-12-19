@@ -11,6 +11,8 @@ This page is for the person who sets up a CI runner and for the jobs that run on
 
 `bash run.sh install-cli` installs the right archive for the host after checking its hash against the verified script. `install-cli` writes to `/usr/local/bin` by default, which usually needs root. Run it with `sudo`, or give `--dest` (or `SERAF_DEST`) a directory you own, such as `$HOME/.local/bin`, which must exist; it needs nothing else from root. To install by hand, see [release](release.md). `seraf --version` prints the version.
 
+**Upgrade `seraf` on the runners before you add file variables.** An older `seraf` does not know the file format: `get` prints the stored base64 text, `run` sets `NAME` to that text and no `NAME_FILE`, and `export` includes it. Nothing is lost (`seraf get NAME | base64 -d` still works), but a job written for `NAME_FILE` fails with an empty path. Multiline values work with any version.
+
 ## 2. Enroll
 
 Run this once per machine. Make a token for the identity (see "Enrollment tokens" in [operations](operations.md)), then on the machine:
@@ -53,8 +55,8 @@ The context is a **claim made by the job**, not proof. It only chooses among the
 
 | Command | What it does |
 |---|---|
-| `seraf ls` | Outside a CI job it needs `--repo NAME` or a default repository in `client.toml`. The names, secured flag, scope (`global`, `repository` or `environment`), version and update time of the variables this machine can read. Never values. `--json` prints one array of objects |
-| `seraf get NAME` | One value to standard output, exactly as stored: no newline is added (on a terminal a plain value gets one so the prompt starts on its own line). `--version N` reads an older version |
+| `seraf ls` | Outside a CI job it needs `--repo NAME` or a default repository in `client.toml`. The names, secured flag, format (`text`, `multiline`, `file` or `unknown`), scope (`global`, `repository` or `environment`), version and update time of the variables this machine can read. Never values. `--json` prints one array of objects, with the format under the key `format` |
+| `seraf get NAME` | One value to standard output, exactly as stored: no newline is added (on a terminal a plain value gets one so the prompt starts on its own line). A file value is written decoded. `--version N` reads an older version. `--to-file PATH` writes it to a file instead (see below) |
 | `seraf status` | The server and both versions, this machine's identity, its certificate (key type, expiry, renewal date), the CA pins, the rules, and the context with its sources. It needs no repository |
 
 A **secured** value is refused when standard output is a terminal, unless you add `--reveal`. In a job, pipe it to the tool that needs it:
@@ -64,6 +66,36 @@ seraf get REGISTRY_TOKEN | docker login -u ci --password-stdin registry.example.
 ```
 
 The most specific scope wins: environment, then repository, then global (ADR 0017). Global variables are included only if the runner has a `global` rule.
+
+### Formats: text, multiline and file
+
+Every variable has a format, set by the operator ([operations](operations.md), section 11): **text** (one line), **multiline** (an SSH key, a PEM certificate, a kubeconfig) or **file** (binary content such as a `.p12` or `.jks`, up to 48 KiB). `seraf ls` shows it in the FORMAT column.
+
+- A text or multiline value is written exactly as stored, line breaks included.
+- A file value is written **decoded** (the original bytes) to a pipe or a file. It is **never written to a terminal**, not even with `--reveal`: `seraf get NAME` on a terminal is refused and names `seraf get NAME --to-file PATH`.
+- `--base64` writes a file value's stored base64 text instead of the bytes, for a manifest or a step that wants base64. It checks that the text is valid base64 first. Unlike the decoded bytes, the text may go to a terminal; a secured value then needs `--reveal`. It works only for file values, and not together with `--to-file`.
+
+### Write a value to a file: `--to-file`
+
+Many tools want a path, not a value (`ssh -i`, a signing keystore, `kubectl --kubeconfig`). Do not use `seraf get NAME > file` for that: the shell creates the file first, with its own umask, often readable by every local user. Use `--to-file`:
+
+```sh
+dir="$(mktemp -d)"
+seraf get RELEASE_KEYSTORE --to-file "$dir/release.jks"
+seraf get DEPLOY_KEY --to-file "$dir/id_ed25519"
+ssh -i "$dir/id_ed25519" deploy@example.org
+rm -rf "$dir"
+```
+
+- The file gets mode **0600**, whatever the umask. It is written under a temporary name in the same directory and then moved into place, so a failure leaves the old file or none, never half a file. Nothing goes to standard output; one line on standard error names the variable, format, size, path and the file's real mode, never the content.
+- PATH must not exist, unless you add `--force` (it replaces the file, and a symlink at PATH is replaced, not followed). A directory is refused.
+- **The whole path is checked**, because the tool that reads the file follows the path again. Every directory and every symlink on the way must belong to you or to root, and a directory that others can write must be sticky (like `/tmp`). Otherwise another user could swap the file before the tool reads it, and `seraf` refuses and names the directory.
+  - This refuses some common places. A job that runs as root in a container, with a workspace owned by another user id, cannot write anywhere in that workspace, even in a subdirectory it made itself. A directory that the group can write (a umask of 002 makes them) is refused as well. **A private directory from `mktemp -d` works in both cases.**
+  - `seraf` also reads the mode and the owner back before it writes anything, and refuses if the file system would give the file to someone else or open it to others (some network shares do).
+  - **On a Mac shared with other users, these checks cannot prove that a directory is private.** Access control lists are not checked, and neither is who mounted a disk image. Use `--to-file` only in a directory that you know is yours.
+- PATH always comes from your command line, never from the server.
+- If the folder cannot be flushed to disk, or the temporary file cannot be removed, `seraf` still exits 0 and says so on standard error; delete the temporary file if it names one.
+- SIGINT, SIGTERM and SIGHUP are held back until the short write has finished or failed, then `seraf` exits with 128 plus the signal number. PATH has its old state or the whole new file.
 
 ## 5. Run a command with variables
 
@@ -78,6 +110,33 @@ seraf run --prefix APP_ -- make test        # APP_NAME, APP_URL, ...
 - **Exit codes.** The command's own once it has started. If it cannot start: 127 when it is not found (`check the command name and PATH`), 126 for any other reason, for example no execute permission. A name given to `--only` that the server does not show exits 2 and nothing is started (`not found for repository web (no environment): NAME: check the names with seraf ls`). The other codes before the command starts are those of `seraf get` (ADR 0019).
 - **Refused names.** `seraf run` and the shell format of `seraf export` refuse names that change how the loader, shells and common language runtimes start (exit 1, nothing is started, and nothing is written for `export`): `PATH`, `IFS`, `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PROMPT_COMMAND`; the shell prompts `PS0` to `PS4`, `PROMPT` to `PROMPT4`, `RPROMPT`, `RPROMPT2`; `NODE_OPTIONS`, `PERL5OPT`, `PERL5LIB`, `PERL5DB`, `PERLLIB`, `RUBYOPT`, `RUBYLIB`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONWARNINGS`, `PYTHONHOME`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`; `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`; `EDITOR`, `VISUAL`, `PAGER`, `GIT_PAGER`, `LESSOPEN`, `LESSCLOSE`, `BROWSER`, `GCONV_PATH`, `HOSTALIASES`, `ZDOTDIR`; and names that start with `LD_`, `DYLD_`, `SERAF_` or `GIT_CONFIG`. **This list cannot be complete.** Anyone who can write a variable that a job reads can influence that job, so grant write access to variables accordingly. `--format json` is data and does not refuse names. The check is on the name as it will be set, after `--prefix`, so `--prefix CI_` lets a variable `PATH` through as `CI_PATH`. Rename the variable on the server, or use `--prefix`. `seraf run` without `--only` stops if any variable in the context has a refused name: list names with `seraf ls` and use `--only`.
 - A value with a NUL byte cannot be an environment variable or a shell word; `seraf` says so and names `seraf get NAME` for it.
+
+### File variables in `seraf run`
+
+Text and multiline values are environment variables, as above. A **file** value cannot be one, so `seraf run` writes it to a file and gives the command the path:
+
+```sh
+seraf run --only RELEASE_KEYSTORE,API_URL -- ./gradlew assembleRelease
+# the command gets API_URL, and RELEASE_KEYSTORE_FILE holds the path of the keystore file;
+# the file and its directory are removed when gradlew ends
+```
+
+- Each file variable `NAME` becomes a file in a private directory (mode 0700), with mode 0600. `NAME_FILE` (with your `--prefix`, if any) holds its absolute path, and `NAME` itself is not set. The file keeps the extension of the stored file name when it is 1 to 16 letters or digits, so that tools such as `security import` recognize the type.
+- `NAME_FILE` must not collide with another variable, and must not be a refused name (`GIT_CONFIG_FILE` is refused, for example). Two file names that differ only in upper and lower case are refused too, because some file systems treat them as one file. Any of these stops the run before anything is written or started.
+- **The directory.** Without `--files-dir DIR`, `seraf` picks the first private place that works: `$XDG_RUNTIME_DIR` (if it is yours with mode 0700), `/dev/shm` on Linux, then `$TMPDIR` and `/tmp`. A place that cannot be used is skipped, also when writing there fails. With `--files-dir`, give a private directory of yours, such as one from `mktemp -d`: there is no fallback, and the same whole-path checks as for `--to-file` apply. If no place works, `seraf run` stops before it starts the command and says what it tried.
+- **`seraf` stays the command's parent** when file values are present (without them it still replaces itself with the command, as before). It forwards SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGUSR1 and SIGUSR2 to the command, removes the files and the directory when the command ends, and exits with the command's code, or 128 plus the signal number if a signal ended it. The values are not kept in memory after the command has started.
+- A process that outlives the command (a daemon it started) loses the file when the command exits. A job that needs the file longer should use `seraf get --to-file` and remove the file itself.
+
+**Limits of signal forwarding.**
+- SIGINT or SIGQUIT sent only to `seraf` in the foreground of a terminal does not reach the command, because `seraf` cannot tell it from the Ctrl-C that the command already received. An example is a container with a terminal and `STOPSIGNAL SIGINT`. SIGTERM, the default, is always forwarded.
+- A signal sent to the whole process group reaches the command twice, once directly and once forwarded. Some tools treat a second signal as "quit at once" and skip a clean shutdown. A supervisor should signal `seraf` only. A normal Ctrl-C in a terminal reaches the command once.
+- Signals ignored at the start (`nohup`) stay ignored on Linux. On macOS, `seraf` cannot ask which ones are ignored, so the command gets the default action there.
+
+**After a crash or SIGKILL** the directory is left behind, with the files in it, mode 0600. Memory-backed places (`$XDG_RUNTIME_DIR`, `/dev/shm`) are emptied at reboot. A later `seraf run` removes old `seraf-run-*` directories of the same user, silently, only when it is sure they are not in use: the directory is a real one of this user with mode 0700, is at least 60 seconds old, and its lock is free (each run holds a lock on its directory until it ends). The check works only where a lock protects everyone who can see the directory, so on a network or shared file system (NFS, SMB, FUSE, 9p, a folder shared with a virtual machine or another machine) or one that is not known to be local, `seraf` writes to a directory named `seraf-run-shared-<pid>-<random>` that no run ever removes as a leftover. `seraf run` still works there and removes its own directory at the end. **After a crash or SIGKILL, delete `seraf-run-shared-*` directories by hand**, once no run uses them.
+
+One more limit: the lock belongs to `seraf`, not to the command. If `seraf` is killed with SIGKILL while its command keeps running, a later run can remove files that command still uses, once the directory is 60 seconds old.
+
+If a file cannot be written and its directory cannot be removed either, `seraf run` stops with an error that names the directory and says it may hold the values. Delete it.
 - The command gets the umask that `seraf` was started with (`seraf` uses 077 only for itself). Core dumps stay off for the command: the soft and the hard limit are both 0, so the command cannot turn them back on.
 
 ## 6. Export variables
@@ -91,7 +150,8 @@ seraf export --include-secured | some-tool-that-reads-env
 ```
 
 - **Shell format** (the default) writes `export NAME='value'`, with each `'` in a value written as `'\''`, which `eval` in any POSIX shell reads back exactly. Use it only with `eval "$(...)"` or a pipe, never `> file`.
-- **JSON** writes one object, name to value.
+- **JSON** writes one object, name to value. Multiline values keep their line breaks (`\n` in JSON).
+- **File variables are left out**, in both formats, with a note on standard error that names them. `export` writes no files; use `seraf get NAME --to-file PATH` for one, or `seraf run`. `--only` with a file variable's name exits 64 with the same advice.
 - **Secured variables are left out** unless `--include-secured` is given, and they are never written to a terminal: `seraf export --include-secured` with standard output on a terminal is refused (exit 1) before anything is fetched. Pipe it to a command. `--only NAME` for a secured variable without `--include-secured` leaves it out silently; a name that does not exist exits 2.
 - After `eval`, the values are variables of that shell, visible to `set` and to everything it starts. Prefer `seraf run`, which leaves nothing behind in your shell.
 

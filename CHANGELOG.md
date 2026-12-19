@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Back up first.** Take `docker exec serafd /serafd backup > seraf-before-upgrade.db` before you switch images (see `docs/release.md`, "Upgrading and rolling back"). This release adds database migration 0007 (value formats and file names), and migrations only go forward: an older image cannot open the upgraded database. **To go back you need that backup**; restore it with the old image as described in `docs/release.md`. The first start after the upgrade logs once, at level info: "database upgraded from schema version N to M: an older serafd cannot open it any more, so keep the backup from before the upgrade until you are sure you will not go back".
+- **Variables have a format: text, multiline or file.** Existing values become text and are served exactly as before, even a text value that has line breaks. New values follow the format rules (`docs/operations.md`, section 11). Admin UI and `serafd var set` can add multiline values and binary files of at most 48 KiB.
+- **`serafd var set --stdin` changes.** Input with a line break is now saved as **multiline** when `--format` is not given. That includes a one-line value with a final line break, such as from `echo`; the bytes stay the same. In multiline values, Windows line endings (CRLF) become LF and a byte order mark at the start is removed, and a note on standard error says so. A text value with a line break is refused when you ask for `--format text`. To keep the bytes exactly, use `--format file`; runners then get a file, not a text value. Scripts that strip the final newline should use `tr -d '\r\n'`, not `tr -d '\n'`.
+- **Upgrade `seraf` on the runners before you add file variables.** An older `seraf` prints a file's base64 text, sets `NAME` to it with no `NAME_FILE`, and includes it in `export`. Multiline values work with any version (`docs/runners.md`, section 1).
+- **New runner commands and options.** `seraf get --to-file PATH [--force]` and `--base64`; `seraf run` writes file variables to private files and sets `NAME_FILE` (and stays the command's parent until it ends); `seraf export` leaves file variables out; `seraf ls` has a FORMAT column and the JSON key `format`. `--to-file` and `--files-dir` refuse directories that other users could use to swap a file: use a private directory from `mktemp -d`. On network and shared file systems, directories named `seraf-run-shared-*` that a crash left behind must be deleted by hand (`docs/runners.md`, section 5).
+- **Control protocol v9.** The `serafd` CLI and the daemon must be the same version. This matters only inside the one container, where both come from the same image. A restore or a rollback to an older image must change both.
+- **`serafd webhook show` spelling.** The failure reason for a receiver that answered with a bad status is now printed as `http_status`, not `http-status`. Scripts that read this output need updating.
+- **Wording of the CA rollover.** `serafd status`, `ca show` and `ca rotate` now say "ready once every machine has renewed, by DATE at the latest". Scripts that match the old text `ready by DATE at the latest` need updating.
+
 ## [0.3.0](https://github.com/bahadirsahin/seraf/releases/tag/v0.3.0) - 2026-12-19
 
 ### Upgrade notes
