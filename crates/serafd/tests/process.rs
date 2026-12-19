@@ -1691,6 +1691,63 @@ fn serve_logs_the_enrollment_limits_once_at_start() {
 }
 
 #[test]
+fn a_key_with_control_characters_is_logged_on_one_line() {
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let db = dir.path().join("seraf.db");
+    let socket = dir.path().join("c.sock");
+    initialized_db(&db);
+    let other = "2026-12-20T00:00:00.000000Z  INFO other";
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO protected_environments VALUES (?1, 'production', 1, zeroblob(32))",
+            [format!("a/b\n{other}\r\u{1b}[2J")],
+        )
+        .unwrap();
+
+    let mut child = Command::new(BIN)
+        .args([
+            "serve",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--listen",
+            LISTEN,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&socket);
+    let unseal = call(&socket, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
+    assert_eq!(unseal.status, Status::Ok);
+    kill(
+        Pid::from_raw(i32::try_from(child.id()).unwrap()),
+        Signal::SIGTERM,
+    )
+    .unwrap();
+    let mut log = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut log)
+        .unwrap();
+    wait_exit(&mut child);
+
+    // The row is named in the log, and all of it is on one line.
+    assert!(log.contains(other), "{log}");
+    assert!(!log.lines().any(|l| l.starts_with(other)), "{log}");
+    assert!(!log.contains(['\r', '\u{1b}']), "{log}");
+}
+
+#[test]
 fn a_secret_shaped_like_owner_and_name_in_repo_is_never_shown() {
     let secret = "wJalrXUtnFEMIK7MDENG/bPxRfiCYEXAMPLEKEY";
     for args in [
