@@ -7863,6 +7863,278 @@ mod formats {
         assert!(env.vars.list(&TargetRef::Global).unwrap().is_empty());
     }
 
+    const DAMAGED_NOTE: &str = "The current value is damaged or was changed outside serafd, so it cannot be shown or kept. Enter a new value.";
+    const DAMAGED_SECURED: &str = "This variable cannot be secured, because a stored version of its value is damaged. Delete the variable, then add it again as secured.";
+
+    const NO_INTACT: &str = "No stored version of this value is intact, so it cannot be replaced here. Delete the variable, then add it again.";
+
+    /// K with an intact version 1 and a damaged version 2.
+    fn damaged_k(env: &Env, format: ValueFormat) {
+        store(env, "K", "older", format, false, None);
+        store(env, "K", "canary", format, false, None);
+        env.vars.damage_value("K", 2);
+    }
+
+    #[tokio::test]
+    async fn the_list_opens_with_a_damaged_value_and_marks_only_that_one() {
+        let (env, mut c) = admin().await;
+        store(&env, "BAD", "canary-bad", ValueFormat::Text, false, None);
+        store(&env, "GOOD", "canary-good", ValueFormat::Text, false, None);
+        env.vars.damage_value("BAD", 1);
+        let r = c.get(&env, "/variables").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body.matches(">Damaged</span>").count(), 1);
+        assert!(r.body.contains("canary-good") && !r.body.contains("canary-bad"));
+        for link in ["edit", "disable", "delete"] {
+            let href = format!("/variables/{link}?scope=global&#38;name=BAD");
+            assert!(r.body.contains(&href), "{link}: {}", r.body);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_of_a_damaged_variable_says_what_to_do_and_shows_none_of_it() {
+        let (env, mut c) = admin().await;
+        damaged_k(&env, ValueFormat::Multiline);
+        let url = "/variables/view?scope=global&name=K";
+        let first = "The value of this variable is damaged or was changed outside serafd, so it is not shown.";
+        let fails = "Runner requests that include it fail.";
+        let r = c.get(&env, url).await;
+        assert!(r.body.contains(&format!(
+            "{first} {fails} Select Edit to enter a new value or to delete the variable."
+        )));
+        assert!(
+            r.body
+                .contains("<dt>Value</dt><dd><span class=\"badge bad\">Damaged</span></dd>")
+        );
+        assert!(
+            r.body
+                .contains("<dd>An error: every request that includes this variable fails.</dd>")
+        );
+        assert!(!r.body.contains("<dt>Size</dt>") && !r.body.contains("canary"));
+        let mut user = onboard(&env, "vera", Role::User).await;
+        let r = user.get(&env, url).await;
+        let text = format!("{first} {fails} Ask an admin to replace it.");
+        assert!(r.body.contains(&text), "{}", r.body);
+        // A disabled variable is "not found" for runners, whatever its value.
+        others("disabled")(&env.vars);
+        let r = c.get(&env, url).await;
+        assert!(
+            r.body.contains(first) && !r.body.contains(fails),
+            "{}",
+            r.body
+        );
+        assert!(r.body.contains("while it is disabled or expired"));
+    }
+
+    #[tokio::test]
+    async fn the_edit_page_of_a_damaged_variable_asks_for_a_new_value() {
+        let (env, mut c) = admin().await;
+        damaged_k(&env, ValueFormat::Text);
+        let body = edit(&env, &mut c, "K").await;
+        for fmt in ["text", "multiline"] {
+            let g = group(&body, fmt);
+            assert!(g.contains(DAMAGED_NOTE), "{fmt}");
+            assert!(
+                !g.contains("keep the current") && !g.contains("is kept"),
+                "{fmt}"
+            );
+            assert!(
+                g.contains(&format!("aria-describedby=\"vd-{fmt} vh-{fmt}")),
+                "{fmt}"
+            );
+        }
+        assert!(!group(&body, "file").contains(DAMAGED_NOTE));
+        assert!(!body.contains("canary"));
+        // A new value repairs it.
+        let mut form = value_fields(&env, "K", "fresh");
+        form.push(("format", "text"));
+        form.push(("format_was", "text"));
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(
+            r.target().is_some_and(|t| t.contains("done=saved")),
+            "{}",
+            r.body
+        );
+        let k = row(&env, "K");
+        assert_eq!((k.version, k.damaged), (3, false));
+        assert_eq!(k.plain_value.unwrap().expose_secret(), "fresh");
+        assert!(!edit(&env, &mut c, "K").await.contains(DAMAGED_NOTE));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_secured_value_or_file_is_marked_and_can_only_be_replaced() {
+        let (env, mut c) = admin().await;
+        store(&env, "S", "canary", ValueFormat::Text, true, None);
+        store(&env, "M", "canary\n", ValueFormat::Multiline, true, None);
+        store(
+            &env,
+            "F",
+            "Y2FuYXJ5",
+            ValueFormat::File,
+            true,
+            Some("a.jks"),
+        );
+        for key in ["S", "M", "F"] {
+            env.vars.damage_value(key, 1);
+        }
+        let r = c.get(&env, "/variables").await;
+        assert_eq!(r.body.matches(">Damaged</span>").count(), 3);
+        for (key, fmt) in [("S", "text"), ("M", "multiline"), ("F", "file")] {
+            let body = edit(&env, &mut c, key).await;
+            let g = group(&body, fmt);
+            assert!(
+                g.contains(&format!("id=\"vd-{fmt}\">{DAMAGED_NOTE}")),
+                "{g}"
+            );
+            assert_eq!(body.matches("data-state=\"existing\"").count(), 0, "{key}");
+            assert!(!body.contains("is kept unless"), "{key}");
+            let url = format!("/variables/view?scope=global&name={key}");
+            let page = c.get(&env, &url).await.body;
+            assert!(page.contains(">Damaged</span>") && !page.contains("<dt>Size</dt>"));
+            // The tick of a secured variable is no request to secure it.
+            let mut form = value_fields(&env, key, "fresh");
+            form.extend([
+                ("format", "text"),
+                ("format_was", "text"),
+                ("secured", "on"),
+            ]);
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert!(r.target().is_some(), "{key}: {}", r.body);
+            assert!(!row(&env, key).damaged, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_variable_with_no_intact_version_can_only_be_deleted_or_change_its_lifetime() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "canary", ValueFormat::Text, false, None);
+        env.vars.damage_value("K", 1);
+        let page = c.get(&env, "/variables/view?scope=global&name=K").await;
+        assert!(page.body.contains(&format!("include it fail. {NO_INTACT}")));
+        assert!(!page.body.contains("Select Edit"));
+        let body = edit(&env, &mut c, "K").await;
+        assert!(body.contains(NO_INTACT) && !body.contains(DAMAGED_NOTE));
+        for control in [
+            "name=\"value\"",
+            "name=\"format\"",
+            "name=\"secured\"",
+            "name=\"file_b64\"",
+        ] {
+            assert!(!body.contains(control), "{control}");
+        }
+        assert!(body.contains("/variables/delete?scope=global&#38;name=K"));
+        // A request made by hand is refused, whatever it asks for.
+        let hand: [&[(&str, &str)]; 5] = [
+            &[("value", "typed-canary")],
+            &[("value", "typed-canary"), ("secured", "on")],
+            &[("secured", "on")],
+            &[("format", "multiline"), ("format_was", "text")],
+            &[("format", "file"), ("file_b64", "eA=="), ("file_name", "a")],
+        ];
+        for extra in hand {
+            let mut form = value_fields(&env, "K", "");
+            form.retain(|(k, _)| !extra.iter().any(|(e, _)| e == k));
+            form.extend_from_slice(extra);
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert!(
+                r.body.contains(&format!("<a href=\"#v\">{NO_INTACT}</a>")),
+                "{extra:?}: {}",
+                r.body
+            );
+            assert!(!r.body.contains("canary"));
+            assert_unique_ids(&r.body);
+            assert_eq!((row(&env, "K").version, row(&env, "K").secured), (1, false));
+        }
+        // What the form itself sends: the lifetime.
+        let mut form = hidden(&body);
+        form.extend([("enabled", "on"), ("expiry", "30")]);
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        let k = row(&env, "K");
+        assert!(k.lifecycle.expires_at.is_some() && k.damaged && k.version == 1);
+        // Deleted meanwhile, the form adds, and Secured is ticked.
+        let form = hidden(&edit(&env, &mut c, "K").await)
+            .into_iter()
+            .chain([("enabled", "on"), ("expiry", "none")])
+            .collect::<Vec<_>>();
+        env.vars
+            .delete(&who(), &TargetRef::Global, &VariableName::new("K").unwrap())
+            .unwrap();
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(r.body.contains("<h1>Add variable</h1>"), "{}", r.body);
+        assert!(attrs(&r.body, "s").contains(" checked"));
+    }
+
+    #[tokio::test]
+    async fn secured_is_ticked_for_a_new_variable_only() {
+        let (env, mut c) = admin().await;
+        store(&env, "PLAIN", "v", ValueFormat::Text, false, None);
+        for (key, ticked) in [("", true), ("NEW", true), ("PLAIN", false)] {
+            let body = edit(&env, &mut c, key).await;
+            assert_eq!(attrs(&body, "s").contains(" checked"), ticked, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_value_is_never_kept_under_a_new_format_or_flag() {
+        let (env, mut c) = admin().await;
+        damaged_k(&env, ValueFormat::Text);
+        let switch = "The current value is damaged. Enter a new value to change the format.";
+        for (format, secured, value, at, text) in [
+            ("multiline", false, "", "v", switch),
+            ("text", true, "", "s", DAMAGED_SECURED),
+            // Not with a new value either: the damaged version stays in the history.
+            ("text", true, "typed-canary", "s", DAMAGED_SECURED),
+            ("multiline", true, "", "s", DAMAGED_SECURED),
+            ("file", true, "", "s", DAMAGED_SECURED),
+        ] {
+            let mut form = value_fields(&env, "K", value);
+            form.push(("format", format));
+            form.push(("format_was", "text"));
+            if secured {
+                form.push(("secured", "on"));
+            }
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert!(r.body.contains(text), "{format} {value}: {}", r.body);
+            assert!(
+                r.body.contains(&format!("<a href=\"#{at}\">")),
+                "{}",
+                r.body
+            );
+            assert_eq!(
+                r.body.contains("Your new value was not saved"),
+                !value.is_empty()
+            );
+            assert!(!r.body.contains("canary"), "{}", r.body);
+            assert_unique_ids(&r.body);
+            let k = row(&env, "K");
+            assert_eq!((k.version, k.secured, k.damaged), (2, false, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lifetime_of_a_damaged_variable_can_change_and_an_older_damage_blocks_securing() {
+        let (env, mut c) = admin().await;
+        damaged_k(&env, ValueFormat::Text);
+        let life = [("enabled", "on"), ("enabled_was", "on"), ("expiry", "30")];
+        let form = life_fields(&env, "K", &life);
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(
+            r.target().is_some_and(|t| t.contains("done=saved")),
+            "{}",
+            r.body
+        );
+        let k = row(&env, "K");
+        assert!(k.lifecycle.expires_at.is_some() && k.damaged && k.version == 2);
+        // The value is replaced; version 2 is still damaged.
+        store(&env, "K", "second", ValueFormat::Text, false, None);
+        let mut form = value_fields(&env, "K", "");
+        form.push(("secured", "on"));
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(r.body.contains(DAMAGED_SECURED), "{}", r.body);
+        assert!(!row(&env, "K").secured);
+    }
+
     #[tokio::test]
     async fn an_edit_cannot_write_another_variable() {
         let (env, mut c) = admin().await;

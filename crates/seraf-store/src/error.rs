@@ -62,6 +62,18 @@ pub enum StoreError {
         "stored data failed its integrity check: stop serafd and restore the database from a backup; do not keep using this copy"
     )]
     Integrity,
+    /// A stored version of a variable does not authenticate, so the variable cannot be made
+    /// secured: that writes every version again.
+    #[error(
+        "stored data failed its integrity check: stop serafd and restore the database from a backup; do not keep using this copy"
+    )]
+    VersionDamaged,
+    /// No stored version of a variable authenticates, so nothing shows that it was plain, and
+    /// a new value for it is refused.
+    #[error(
+        "no stored version of this value is intact, so it cannot be replaced: delete the variable, then add it again"
+    )]
+    NoIntactVersion,
     /// The access data failed its integrity check, so a change that touches it was refused.
     #[error(
         "the access data failed its integrity check, so this change was refused: run `serafd access verify`, then `serafd access accept` or `serafd access reset`"
@@ -244,6 +256,8 @@ mod tests {
             | StoreError::RecoveryKey(_)
             | StoreError::KeystoreCorrupt
             | StoreError::Integrity
+            | StoreError::VersionDamaged
+            | StoreError::NoIntactVersion
             | StoreError::AccessIntegrity
             | StoreError::UnsupportedFormat(_)
             | StoreError::UnknownMasterKey(_)
@@ -294,6 +308,8 @@ mod tests {
             RecoveryKeyError::Internal.into(),
             StoreError::KeystoreCorrupt,
             StoreError::Integrity,
+            StoreError::VersionDamaged,
+            StoreError::NoIntactVersion,
             StoreError::AccessIntegrity,
             StoreError::UnsupportedFormat(9),
             StoreError::UnknownMasterKey(2),
@@ -372,7 +388,8 @@ mod tests {
     #[test]
     fn every_error_says_what_to_do_next() {
         // "name: what happened, then what to do" and a verb of the next step.
-        const STEPS: [&str; 17] = [
+        const STEPS: [&str; 18] = [
+            "delete the variable",
             "run `serafd",
             "try again",
             "start again",

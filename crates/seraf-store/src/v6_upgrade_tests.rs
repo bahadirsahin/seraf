@@ -248,7 +248,7 @@ fn a_v0_3_0_database_is_migrated_and_every_value_serves_as_before() {
         .iter()
         .find(|l| l.info.name.as_str() == "BRAVO")
         .unwrap();
-    assert_eq!(bravo.info.size_bytes, 13);
+    assert_eq!(bravo.info.size_bytes, Some(13));
 
     // After the migration the old rows go through the write paths of this version.
     // The secured upgrade of a plain variable re-encrypts both old versions under their

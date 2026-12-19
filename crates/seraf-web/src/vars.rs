@@ -246,6 +246,12 @@ pub struct VariableRow {
     /// The value of a plain Text or Multiline variable. Always `None` when `secured` is true,
     /// and for a File: the content of a file is never shown.
     pub plain_value: Option<SecretValue>,
+    /// The stored value is damaged, so `plain_value` is `None`. A secured value or a file is
+    /// never read, so this tells only of one that is too short to be a value.
+    pub damaged: bool,
+    /// No stored version of this plain variable is intact: nothing shows that it was not
+    /// secured, so its value cannot be replaced.
+    pub no_intact_version: bool,
     /// Enabled, expiry and reminders.
     pub lifecycle: LifecycleView,
 }
@@ -381,6 +387,12 @@ pub enum VarStoreError {
     /// approved text and has no content in it.
     #[error("{0}")]
     Value(String),
+    /// A stored version of the variable is damaged, so that it cannot be made secured.
+    #[error("a stored version is damaged")]
+    VersionDamaged,
+    /// No stored version of the variable is intact, so its value cannot be replaced.
+    #[error("no stored version is intact")]
+    NoIntactVersion,
     /// The access data failed its integrity check: lifecycle changes are refused.
     #[error("the access data failed its integrity check")]
     AccessCheck,
@@ -403,11 +415,13 @@ pub trait VariableStore: Send + Sync {
     }
     /// Repositories and their environments.
     fn targets(&self) -> Result<Vec<RepositoryEntry>, VarStoreError>;
-    /// The variables of one target, sorted by name. Secured values are never included.
+    /// The variables of one target, sorted by name. Secured values are never included. A
+    /// damaged value does not fail the list: its row says so and carries nothing of it.
     fn list(&self, t: &TargetRef) -> Result<Vec<VariableRow>, VarStoreError>;
     /// The value that version `version` of a plain Text or Multiline variable held, to tell
     /// whether a form opened at that version changed it. `None` if the variable is secured now,
     /// if that version was a File, and if there is no such variable or version.
+    /// `None` also for a damaged value.
     fn plain_value_at(
         &self,
         t: &TargetRef,
@@ -544,9 +558,18 @@ mod memory {
         version: u32,
         /// The text and format of every version, the first one first.
         versions: Vec<(String, ValueFormat)>,
+        /// The versions whose value is damaged.
+        damaged: Vec<u32>,
         created_at: i64,
         updated_at: i64,
         lifecycle: LifecycleView,
+    }
+
+    impl Stored {
+        /// A plain variable of which every version is damaged.
+        fn no_intact(&self) -> bool {
+            !self.secured && (1..=self.version).all(|v| self.damaged.contains(&v))
+        }
     }
 
     /// What a [`ValueEdit`] leaves stored, worked out by the rules of `seraf_core`.
@@ -785,9 +808,30 @@ mod memory {
             self.access_failed.store(failed, Ordering::SeqCst);
         }
 
-        /// Makes every read of a value fail, as if one in the scope were damaged.
+        /// Makes every read of a value fail, as if a row in the scope were malformed.
         pub fn set_damaged(&self, damaged: bool) {
             self.damaged.store(damaged, Ordering::SeqCst);
+        }
+
+        /// Damages the stored value of one version of a global variable.
+        ///
+        /// # Panics
+        ///
+        /// If there is no such variable.
+        pub fn damage_value(&self, name: &str, version: u32) {
+            let key = (target_key(&TargetRef::Global), name.to_owned());
+            let mut data = lock(&self.data);
+            let Some(s) = data.get_mut(&key) else {
+                panic!("no variable {name}");
+            };
+            s.damaged.push(version);
+        }
+
+        /// Undoes every [`MemoryVariables::damage_value`].
+        pub fn repair_values(&self) {
+            for s in lock(&self.data).values_mut() {
+                s.damaged.clear();
+            }
         }
 
         /// Makes the next `list` find nothing, as one that ran before somebody else's write.
@@ -969,7 +1013,7 @@ mod memory {
             name: &VariableName,
             (value, choice): (ValueEdit<'_>, SecuredChoice),
             edit: &LifecycleEdit,
-            when: SaveWhen,
+            when: &SaveWhen,
         ) -> Result<SetResult, VarStoreError> {
             let key = (target_key(t), name.as_str().to_owned());
             let now = *lock(&self.now);
@@ -977,7 +1021,7 @@ mod memory {
             match when {
                 SaveWhen::New if data.contains_key(&key) => return Err(VarStoreError::Exists),
                 SaveWhen::Always | SaveWhen::New => {}
-                SaveWhen::Same(seen) => self.as_seen(data.get(&key), &seen)?,
+                SaveWhen::Same(seen) => self.as_seen(data.get(&key), seen)?,
             }
             let want_secured = choice == SecuredChoice::Secured;
             let failed = self.access_failed.load(Ordering::SeqCst);
@@ -989,6 +1033,16 @@ mod memory {
                     return Err(VarStoreError::AccessCheck);
                 }
                 let new = apply(edit, &s.lifecycle, now)?;
+                // As the store: a kept value is read, and securing reads every version.
+                if !matches!(value, ValueEdit::New { .. }) && s.damaged.contains(&s.version) {
+                    return Err(VarStoreError::Unavailable);
+                }
+                if want_secured && !s.secured && !s.damaged.is_empty() {
+                    return Err(VarStoreError::VersionDamaged);
+                }
+                if matches!(when, SaveWhen::Same(_)) && !want_secured && s.no_intact() {
+                    return Err(VarStoreError::NoIntactVersion);
+                }
                 let content = content_of(Some(s), value)?;
                 if let Some(v) = &content.value {
                     v.clone_into(&mut s.value);
@@ -1026,6 +1080,7 @@ mod memory {
                     Stored {
                         target: t.clone(),
                         versions: vec![(value.clone(), content.format)],
+                        damaged: Vec::new(),
                         value,
                         format: content.format,
                         file_name: content.file_name,
@@ -1091,7 +1146,10 @@ mod memory {
                 }
                 let name =
                     VariableName::new(name.clone()).map_err(|_| VarStoreError::Unavailable)?;
-                let plain_value = if s.secured || s.format == ValueFormat::File {
+                let read = !s.secured && s.format != ValueFormat::File;
+                // For a secured value or a file: as if cut short, which shows without reading.
+                let damaged = s.damaged.contains(&s.version);
+                let plain_value = if !read || damaged {
                     None
                 } else {
                     Some(
@@ -1109,9 +1167,11 @@ mod memory {
                     created_at: s.created_at,
                     format: s.format,
                     file_name: s.file_name.clone(),
-                    size_bytes: counted.then_some(s.size_bytes),
+                    size_bytes: (counted && !damaged).then_some(s.size_bytes),
                     line_count: s.line_count.filter(|_| counted),
                     plain_value,
+                    damaged,
+                    no_intact_version: s.no_intact(),
                     lifecycle: self.shown(&s.lifecycle),
                 });
             }
@@ -1143,7 +1203,8 @@ mod memory {
         ) -> Result<Option<SecretValue>, VarStoreError> {
             let key = (target_key(t), name.as_str().to_owned());
             let data = lock(&self.data);
-            let Some(s) = data.get(&key).filter(|s| !s.secured) else {
+            let readable = |s: &&Stored| !s.secured && !s.damaged.contains(&version);
+            let Some(s) = data.get(&key).filter(readable) else {
                 return Ok(None);
             };
             let at = usize::try_from(version).ok().and_then(|v| v.checked_sub(1));
@@ -1177,7 +1238,7 @@ mod memory {
             when: SaveWhen,
         ) -> Result<SetResult, VarStoreError> {
             self.run_before_write();
-            self.write(who, t, name, value, edit, when)
+            self.write(who, t, name, value, edit, &when)
         }
 
         fn set_lifecycle_seen(

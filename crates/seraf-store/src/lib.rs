@@ -60,9 +60,9 @@ pub use restore::{RestoreSummary, clean_stale_restores, restore};
 pub use role_merge::{FormerRole, RoleMergeReport};
 pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
 pub use variables::{
-    EnvironmentId, ListedVariable, RepositoryId, RepositoryListing, SecuredChoice, SeenVariable,
-    SetOutcome, Target, TargetName, ValueChange, Variable, VariableInfo, WriteWhen,
-    variable_audit_subject,
+    DamagedVariable, EnvironmentId, ListedVariable, ReadVariable, RepositoryId, RepositoryListing,
+    SecuredChoice, SeenVariable, SetOutcome, Target, TargetName, ValueChange, Variable,
+    VariableInfo, WriteWhen, variable_audit_subject,
 };
 pub use webhook::{
     Attempt, AttemptOutcome, DeliveryRecord, DeliveryState, HISTORY_LEN, MAX_ATTEMPTS, MAX_URL_LEN,

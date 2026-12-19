@@ -67,7 +67,9 @@ fn seed(vars: &MemoryVariables) {
             environments: envs.into_iter().map(env).collect(),
         });
     }
-    let rows: [(TargetRef, &str, &str, bool); 6] = [
+    let rows: [(TargetRef, &str, &str, bool); 7] = [
+        // Two versions, so that one can be damaged and the other intact.
+        (TargetRef::Global, "REGION", "eu-west-1", false),
         (TargetRef::Global, "REGION", "eu-central-1", false),
         (TargetRef::Global, "LOG_LEVEL", "info", false),
         (
@@ -418,6 +420,21 @@ async fn user(
     Ok(temp.to_string())
 }
 
+/// Damages the newest version of the global variable REGION, or with `all` both, so that no
+/// version of it is intact. Without `name`, repairs every value.
+async fn damage(State(c): State<Control>, Query(q): Query<HashMap<String, String>>) -> StatusCode {
+    match q.get("name") {
+        Some(name) => {
+            c.vars.damage_value(name, 2);
+            if q.contains_key("all") {
+                c.vars.damage_value(name, 1);
+            }
+        }
+        None => c.vars.repair_values(),
+    }
+    StatusCode::NO_CONTENT
+}
+
 async fn store(State(c): State<Control>, Query(q): Query<HashMap<String, String>>) -> StatusCode {
     let status = match q.get("status").map(String::as_str) {
         Some("sealed") => StoreStatus::Sealed,
@@ -521,6 +538,7 @@ async fn main() {
         .route("/advance", post(advance))
         .route("/user", post(user))
         .route("/store", post(store))
+        .route("/damage", post(damage))
         .route("/webhook", post(webhook))
         .with_state(Control {
             auth,

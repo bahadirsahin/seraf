@@ -291,6 +291,8 @@ pub struct FormatState {
 /// The Text group.
 pub struct TextGroup {
     pub hidden: bool,
+    /// The stored value is damaged: says so above the field.
+    pub damaged: Option<&'static str>,
     /// `v-error` while it is the chosen group, else `v-error-text`.
     pub error_id: &'static str,
     /// `v` while it is the chosen group, else `v-text`.
@@ -306,6 +308,8 @@ pub struct TextGroup {
 /// The Multiline group.
 pub struct MultilineGroup {
     pub hidden: bool,
+    /// The stored value is damaged: says so above the box.
+    pub damaged: Option<&'static str>,
     /// `v-error` while it is the chosen group, else `v-error-multiline`.
     pub error_id: &'static str,
     pub id: &'static str,
@@ -335,6 +339,8 @@ pub struct WarningLine {
 /// The File group.
 pub struct FileGroup {
     pub hidden: bool,
+    /// The stored file is damaged: says so above the field.
+    pub damaged: Option<&'static str>,
     /// `v-error` while it is the chosen group, else `v-error-file`.
     pub error_id: &'static str,
     pub id: &'static str,
@@ -439,11 +445,15 @@ fn kind_of(r: &VariableRow) -> &'static str {
 
 /// `{name} · {size} · {kind}` of a stored file, or without the name.
 fn stored_file_status(r: &VariableRow) -> String {
-    let size = r.size_bytes.map_or_else(String::new, kib_text);
-    match r.file_name.as_ref() {
-        Some(n) => format!("{n} \u{b7} {size} \u{b7} {}", kind_of(r)),
-        None => format!("{size} \u{b7} {}", kind_of(r)),
-    }
+    [
+        r.file_name.as_ref().map(ToString::to_string),
+        r.size_bytes.map(kib_text),
+        Some(kind_of(r).to_owned()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" \u{b7} ")
 }
 
 /// The value field for the form of `stored` (or a new variable), with `chosen` ticked.
@@ -470,16 +480,24 @@ pub fn build(
         .map(|v| v.expose_secret().to_owned())
         .unwrap_or_default();
 
+    // A damaged value cannot be kept, so no text may say that it is.
+    let damaged = stored.is_some_and(|r| r.damaged);
+    let file_stored = stored_format == Some(ValueFormat::File);
+    let notice = (damaged && !file_stored).then_some(DAMAGED);
+
     // Text.
     let text_err = err_for(ValueFormat::Text);
     let text_hint = hint_key(ValueFormat::Text, stored_format, false);
     let mut text_hints = Vec::new();
     if stored.is_some() {
-        text_hints.push(span("switch", HINT_SWITCH, text_hint));
+        if !damaged {
+            text_hints.push(span("switch", HINT_SWITCH, text_hint));
+        }
         text_hints.push(span("from-file", HINT_FROM_FILE, text_hint));
     }
     let text = TextGroup {
         hidden: chosen != ValueFormat::Text,
+        damaged: notice,
         error_id: error_id_of(ValueFormat::Text, chosen),
         id: id_of(ValueFormat::Text, chosen),
         value: if stored_format == Some(ValueFormat::Text) {
@@ -487,9 +505,13 @@ pub fn build(
         } else {
             String::new()
         },
-        keeps: stored.is_some() && stored_format != Some(ValueFormat::File),
+        keeps: stored.is_some() && stored_format != Some(ValueFormat::File) && !damaged,
         describedby: described(
-            &["vh-text"],
+            if notice.is_some() {
+                &["vd-text", "vh-text"]
+            } else {
+                &["vh-text"]
+            },
             error_id_of(ValueFormat::Text, chosen),
             text_err.as_ref(),
         ),
@@ -502,6 +524,7 @@ pub fn build(
     // After a refusal of this value the box is open and empty, as after Replace: the error
     // links to the box, which must be there to take the focus.
     let ml_existing = secured_stored
+        && !damaged
         && matches!(
             stored_format,
             Some(ValueFormat::Text | ValueFormat::Multiline)
@@ -517,8 +540,10 @@ pub fn build(
     };
     ml_hints.push(secured_sentence);
     if stored.is_some() {
-        ml_hints.push(span("existing", HINT_ML_EXISTING, ml_key));
-        ml_hints.push(span("switch", HINT_SWITCH, ml_key));
+        if !damaged {
+            ml_hints.push(span("existing", HINT_ML_EXISTING, ml_key));
+            ml_hints.push(span("switch", HINT_SWITCH, ml_key));
+        }
         ml_hints.push(span("from-file", HINT_FROM_FILE, ml_key));
     }
     let ml_value = if ml_existing || stored_format == Some(ValueFormat::File) {
@@ -528,6 +553,7 @@ pub fn build(
     };
     let multiline = MultilineGroup {
         hidden: chosen != ValueFormat::Multiline,
+        damaged: notice,
         error_id: error_id_of(ValueFormat::Multiline, chosen),
         id: id_of(ValueFormat::Multiline, chosen),
         state: if ml_existing { "existing" } else { "open" },
@@ -541,7 +567,11 @@ pub fn build(
             .filter(|r| ml_existing && r.format == ValueFormat::Multiline)
             .and_then(|r| Some(counter_text(u64::from(r.line_count?), r.size_bytes?))),
         describedby: described(
-            &["vh-multiline", "vc-multiline"],
+            if notice.is_some() {
+                &["vd-multiline", "vh-multiline", "vc-multiline"]
+            } else {
+                &["vh-multiline", "vc-multiline"]
+            },
             error_id_of(ValueFormat::Multiline, chosen),
             ml_err.as_ref(),
         ),
@@ -557,18 +587,21 @@ pub fn build(
     };
 
     // File.
-    let file_existing = stored_format == Some(ValueFormat::File)
-        && !(after_error && chosen == ValueFormat::File && error.is_some());
+    let file_existing =
+        file_stored && !damaged && !(after_error && chosen == ValueFormat::File && error.is_some());
     let file_err = err_for(ValueFormat::File);
     let file_key = hint_key(ValueFormat::File, stored_format, file_existing);
     let mut file_hints = Vec::new();
     if stored.is_some() {
-        file_hints.push(span("existing", HINT_FILE_EXISTING, file_key));
+        if !damaged {
+            file_hints.push(span("existing", HINT_FILE_EXISTING, file_key));
+        }
         file_hints.push(span("to-file", HINT_TO_FILE, file_key));
     }
     let stored_file = stored.filter(|r| r.format == ValueFormat::File);
     let file = FileGroup {
         hidden: chosen != ValueFormat::File,
+        damaged: (damaged && file_stored).then_some(DAMAGED),
         error_id: error_id_of(ValueFormat::File, chosen),
         id: id_of(ValueFormat::File, chosen),
         state: if file_existing { "existing" } else { "none" },
@@ -581,7 +614,11 @@ pub fn build(
         stored_status: stored_file.map(stored_file_status).unwrap_or_default(),
         runner: runner_command(key, stored_file.and_then(|r| r.file_name.as_ref())),
         describedby: described(
-            &["vh-file", "fs-file"],
+            if damaged && file_stored {
+                &["vd-file", "vh-file", "fs-file"]
+            } else {
+                &["vh-file", "fs-file"]
+            },
             error_id_of(ValueFormat::File, chosen),
             file_err.as_ref(),
         ),
@@ -695,6 +732,17 @@ pub const OUTDATED_SECURED: &str = "This variable was changed after you opened t
 /// stored, so this asks for every change, the value included.
 pub const LIFETIME_OUTDATED: &str = "This variable was changed after you opened this form, and nothing was saved. The Lifetime section now shows the current settings. Make all your changes again, including any new value.";
 
+/// Above the value field of a variable whose stored value is damaged.
+pub const DAMAGED: &str = "The current value is damaged or was changed outside serafd, so it cannot be shown or kept. Enter a new value.";
+/// Instead of the value field, and as the refusal of a save: nothing shows whether the variable
+/// was secured, so a new value could make a secret plain.
+pub const NO_INTACT_VERSION: &str = "No stored version of this value is intact, so it cannot be replaced here. Delete the variable, then add it again.";
+/// The refusal of a new format without a new value for it.
+pub const DAMAGED_SWITCH: &str =
+    "The current value is damaged. Enter a new value to change the format.";
+/// The refusal, at Secured, of making a variable with a damaged version secured.
+pub const DAMAGED_SECURED: &str = "This variable cannot be secured, because a stored version of its value is damaged. Delete the variable, then add it again as secured.";
+
 /// The refusal of a save of a variable that is gone.
 pub const DELETED: &str = "This variable was deleted after you opened this form, and your change was not saved. To create it again, enter a value.";
 /// Next to the error of another field, when the form came with a new value: that is never sent
@@ -773,6 +821,7 @@ pub fn plan(input: &ValueInput<'_>, stored: Option<&VariableRow>) -> Result<Valu
         return match switch {
             Some((_, ValueFormat::File)) => Err(refused(&FormatChangeError::ToFileNeedsValue)),
             Some((ValueFormat::File, _)) => Err(refused(&FormatChangeError::FromFileNeedsValue)),
+            Some(_) if stored.is_some_and(|r| r.damaged) => Err(("v", DAMAGED_SWITCH.to_owned())),
             Some((_, to)) => Ok(ValuePlan::Keep { switch: Some(to) }),
             None => Ok(ValuePlan::Keep { switch: None }),
         };
@@ -821,6 +870,8 @@ mod tests {
             size_bytes: None,
             line_count: None,
             plain_value: None,
+            damaged: false,
+            no_intact_version: false,
             lifecycle: crate::vars::LifecycleView::new(),
         }
     }

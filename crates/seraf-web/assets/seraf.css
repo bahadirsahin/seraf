@@ -315,6 +315,7 @@ textarea.mono{display:block;font-family:var(--font-mono);font-size:var(--text-14
 .tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-8);margin-top:var(--space-8)}
 .tools .count{margin-left:auto;color:var(--muted);font-size:var(--text-13);line-height:var(--leading-13);font-family:var(--font-mono)}
 .field-notice{margin:var(--space-8) var(--space-0) var(--space-0);font-size:var(--text-15)}
+.field-notice.damaged{margin-bottom:var(--space-8)}
 .field-notice p{margin:var(--space-0)}
 .field-notice p:not([hidden]) ~ p:not([hidden]){margin-top:var(--space-4)}
 .filepick{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-12)}
