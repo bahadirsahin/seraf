@@ -57,7 +57,7 @@ You need a Linux host with Docker, [cosign](https://github.com/sigstore/cosign/r
 **1. Download and verify the release.** Pick the version, then fetch three files from its [release page](https://github.com/bahadirsahin/seraf/releases):
 
 ```bash
-VERSION=0.4.0   # the version you want to install
+VERSION=0.4.1   # the version you want to install
 BASE=https://github.com/bahadirsahin/seraf/releases/download/v$VERSION
 curl -fLO "$BASE/SHA256SUMS"
 curl -fLO "$BASE/SHA256SUMS.sigstore.json"
