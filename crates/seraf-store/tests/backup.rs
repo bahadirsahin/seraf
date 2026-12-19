@@ -547,6 +547,16 @@ fn a_restored_store_stays_closed_until_the_access_data_is_accepted() {
     assert!(advice.contains("restored from a backup"), "{advice}");
     assert!(advice.contains("serafd access accept"), "{advice}");
     assert!(advice.contains("serafd access reset"), "{advice}");
+    assert!(
+        advice.contains(
+            "first block the runners' access to the port, because accepting opens the runner API"
+        ),
+        "{advice}"
+    );
+    assert!(
+        advice.contains("and revoke and remove again what was revoked or removed after the backup"),
+        "{advice}"
+    );
     // Changes to the access data are refused while it is failed.
     assert!(
         restored

@@ -2,7 +2,7 @@
 //! tables with their generation, how they are loaded and checked against their
 //! MACs, and how a change is written back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -284,79 +284,123 @@ impl AccessData {
             .contains_key(&(repository.to_owned(), environment.to_owned()))
     }
 
-    /// Describes how `self` (the database) differs from `other` (memory), row by row.
+    /// Describes how `self` (the database) differs from `other` (memory), row by row. A
+    /// changed row shows both sides; no line holds a key, a verifier or other secret.
     pub(crate) fn differences(&self, other: &Self) -> Vec<String> {
+        self.changes(other)
+            .into_iter()
+            .map(|(_, _, line)| line)
+            .collect()
+    }
+
+    /// The rows that differ between `self` and `other`, by table and the key a failed row
+    /// has.
+    pub(crate) fn differing_rows(&self, other: &Self) -> HashSet<(Table, String)> {
+        self.changes(other)
+            .into_iter()
+            .map(|(table, row, _)| (table, row))
+            .collect()
+    }
+
+    fn changes(&self, other: &Self) -> Vec<(Table, String, String)> {
         let mut out = Vec::new();
         diff_maps(
-            "certificate_authorities",
-            &self.cas,
-            &other.cas,
+            Table::CertificateAuthorities,
+            (&self.cas, &other.cas),
             &mut out,
-            ToString::to_string,
+            (ToString::to_string, |k| format!("ca {k}")),
+            describe_ca,
         );
         diff_maps(
-            "identities",
-            &self.identities,
-            &other.identities,
+            Table::Identities,
+            (&self.identities, &other.identities),
             &mut out,
-            ToString::to_string,
+            (ToString::to_string, ToString::to_string),
+            describe_identity,
         );
-        diff_maps("access_rules", &self.rules, &other.rules, &mut out, |k| {
-            format!("{} {} {} {}", k.0, k.1, k.2, k.3)
-        });
+        let rule_key = |k: &RuleKey| format!("{} {} {} {}", k.0, k.1, k.2, k.3);
         diff_maps(
-            "protected_environments",
-            &self.protected,
-            &other.protected,
+            Table::AccessRules,
+            (&self.rules, &other.rules),
             &mut out,
-            |k| format!("{}/{}", k.0, k.1),
+            (rule_key, rule_key),
+            describe_rule,
         );
-        diff_maps("certificates", &self.certs, &other.certs, &mut out, |k| {
-            hex(k)
-        });
+        let env_key = |k: &(String, String)| format!("{}/{}", k.0, k.1);
         diff_maps(
-            "enrollment_tokens",
-            &self.tokens,
-            &other.tokens,
+            Table::ProtectedEnvironments,
+            (&self.protected, &other.protected),
             &mut out,
-            |k| hex(k),
+            (env_key, env_key),
+            describe_protected,
         );
         diff_maps(
-            "variable_lifecycle",
-            &self.lifecycle,
-            &other.lifecycle,
+            Table::Certificates,
+            (&self.certs, &other.certs),
             &mut out,
-            LifecycleKey::subject,
+            (|k| hex(k), |k| hex(k)),
+            describe_cert,
+        );
+        diff_maps(
+            Table::EnrollmentTokens,
+            (&self.tokens, &other.tokens),
+            &mut out,
+            (|k| hex(k), |k| hex(k)),
+            describe_token,
+        );
+        diff_maps(
+            Table::VariableLifecycle,
+            (&self.lifecycle, &other.lifecycle),
+            &mut out,
+            (LifecycleKey::subject, LifecycleKey::subject),
+            describe_lifecycle,
         );
         out
     }
 }
 
+/// Appends a line for every row that differs: table, the key of a failed row, the line.
+/// `show` gives the key in the line, `row` the key a failed row of the table has.
 fn diff_maps<K: Ord, V: PartialEq>(
-    table: &str,
-    db: &BTreeMap<K, V>,
-    memory: &BTreeMap<K, V>,
-    out: &mut Vec<String>,
-    show: impl Fn(&K) -> String,
+    table: Table,
+    (db, memory): (&BTreeMap<K, V>, &BTreeMap<K, V>),
+    out: &mut Vec<(Table, String, String)>,
+    (show, row): (impl Fn(&K) -> String, impl Fn(&K) -> String),
+    describe: impl Fn(&V) -> String,
 ) {
+    let name = table.name();
     for (k, v) in db {
         match memory.get(k) {
-            None => out.push(format!(
-                "{table} {}: in the database but not in memory",
-                show(k)
+            None => out.push((
+                table,
+                row(k),
+                format!("{name} {}: only in the database: {}", show(k), describe(v)),
             )),
-            Some(m) if m != v => out.push(format!(
-                "{table} {}: differs from the copy in memory",
-                show(k)
-            )),
+            Some(m) if m != v => out.push((table, row(k), {
+                let (now, last) = (describe(v), describe(m));
+                let hidden = if now == last {
+                    " (a field that is not shown differs)"
+                } else {
+                    ""
+                };
+                format!(
+                    "{name} {}: now {now}; verified last: {last}{hidden}",
+                    show(k)
+                )
+            })),
             Some(_) => {}
         }
     }
-    for k in memory.keys() {
+    for (k, m) in memory {
         if !db.contains_key(k) {
-            out.push(format!(
-                "{table} {}: in memory but not in the database",
-                show(k)
+            out.push((
+                table,
+                row(k),
+                format!(
+                    "{name} {}: only in the data this server verified last: {}",
+                    show(k),
+                    describe(m)
+                ),
             ));
         }
     }
@@ -399,6 +443,10 @@ pub struct IntegrityReport {
     /// Whether the stored set MAC is all zeros, which `serafd restore` writes to force a
     /// review of the restored access data. `BLAKE2b` never produces it in practice.
     pub restored: bool,
+    /// Whether the server refuses the access data, whatever the database looks like now. A
+    /// complete older copy that someone put back verifies on its own, so the rows and the set
+    /// MAC alone cannot tell.
+    pub refused: bool,
     /// The set MAC over the rows as they are in the database, under the access key.
     pub(crate) fingerprint_mac: Mac,
 }
@@ -419,11 +467,24 @@ impl IntegrityReport {
     /// What to do next, in words an operator can act on.
     #[must_use]
     pub fn advice(&self) -> String {
-        if self.restored && !self.failed_rows.is_empty() {
+        if self.refused && self.failed_rows.is_empty() && self.set_mac_ok {
+            let (generation, fingerprint) = (self.generation.unwrap_or(0), self.fingerprint());
+            match &self.differences_from_memory {
+                Some(d) if !d.is_empty() => format!(
+                    "the data verifies on its own, but it is not the data this server verified last, so it may be an older copy that someone put back: do not seal or restart the server, because it would then use this data; first stop whoever can write to the volume, then run `serafd access reset` (every machine must enroll again), or, only if you can explain the differences above, first block the runners' access to the port, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}` and then at once revoke again what was revoked since"
+                ),
+                Some(_) => format!(
+                    "the data is again the data this server verified last, but it was changed in between: find out who can write to the volume, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}`"
+                ),
+                None => format!(
+                    "the data verifies now, but it did not when the server was unsealed, and there is no verified copy to compare it with: review it with `serafd identity ls` and `serafd rule ls`, compare the generation with the highest one in the server's log, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}` if it is right, or `serafd access reset` if it is not"
+                ),
+            }
+        } else if self.restored && !self.failed_rows.is_empty() {
             "the access data looks restored from a backup, but some rows fail their check: a verified backup has no failing rows, so either the backup was taken as stored while sealed and already failed, or the database was changed afterwards; prefer `serafd access reset`, and do not accept these rows unless you know why they differ".to_owned()
         } else if self.restored {
             format!(
-                "restored from a backup: review the rows above with `serafd identity ls` and `serafd rule ls`, revoke again what was revoked after the backup, then run `serafd access accept --generation {} --fingerprint {}`; if you did not run `serafd restore`, someone changed the database: prefer `serafd access reset`",
+                "restored from a backup: review the rows above with `serafd identity ls` and `serafd rule ls`; if something was revoked or removed after the backup, first block the runners' access to the port, because accepting opens the runner API; then run `serafd access accept --generation {} --fingerprint {}`, and revoke and remove again what was revoked or removed after the backup; if you did not run `serafd restore`, someone changed the database: prefer `serafd access reset`",
                 self.generation.unwrap_or(0),
                 self.fingerprint()
             )
@@ -438,10 +499,22 @@ impl IntegrityReport {
         }
     }
 
+    /// Whether the rows with their MACs, the generation and the stored set MAC are the ones of
+    /// `snap`.
+    pub(crate) fn is_snapshot(&self, snap: &AccessSnapshot) -> bool {
+        if snap.generation == 0 {
+            return self.generation.is_none() && self.set_mac_ok;
+        }
+        self.generation == Some(snap.generation)
+            && self.failed_rows.is_empty()
+            && self.set_mac_ok
+            && macs_equal(&self.fingerprint_mac, &snap.set_mac)
+    }
+
     /// Whether everything matched.
     #[must_use]
     pub fn is_ok(&self) -> bool {
-        self.failed_rows.is_empty() && self.set_mac_ok
+        self.failed_rows.is_empty() && self.set_mac_ok && !self.refused
     }
 
     /// A report for a check that could not even read the database.
@@ -454,6 +527,7 @@ impl IntegrityReport {
             differences_from_memory: None,
             failed_details: Vec::new(),
             restored: false,
+            refused: false,
             fingerprint_mac: [0; 32],
         }
     }
@@ -885,6 +959,7 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
             differences_from_memory: None,
             failed_details: details,
             restored: integrity.is_some_and(|(_, stored)| stored == [0_u8; 32]),
+            refused: false,
             fingerprint_mac,
         },
         has_unreadable_rows: unreadable,
