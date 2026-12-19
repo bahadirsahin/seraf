@@ -1,0 +1,71 @@
+name: Release watch
+
+# A daily, read-only check that the published releases are still what was signed (ADR 0021,
+# docs/release.md section 15). It changes nothing. No secret besides github.token, no OIDC token.
+# The job fails on a problem and also when a check could not run, so a broken check never looks like a pass.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Check the published releases
+    # Only on the default branch: .github/allowed_signers of this checkout is the trusted copy.
+    if: github.repository == 'bahadirsahin/seraf' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read   # check out main; read tags and releases
+      actions: read   # read the signing runs and their approvals
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Official release binary, verified against a pinned SHA-256 (from cosign_checksums.txt of the
+      # release, itself checked with `cosign verify-blob` and its Sigstore bundle). Same as release.yml.
+      - name: Install cosign
+        env:
+          COSIGN_VERSION: 3.1.6
+          COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/cosign" "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $RUNNER_TEMP/cosign" | sha256sum -c -
+          install -d "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/cosign" "$RUNNER_TEMP/bin/cosign"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Check the releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=0
+          scripts/release-watch.sh --defer-if-release-running >"$RUNNER_TEMP/release-watch.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/release-watch.txt"
+          {
+            echo "## Release watch"
+            echo
+            case "$status" in
+              0) echo "All checks passed." ;;
+              1) echo "**PROBLEM: something is not as it was signed.** See docs/release.md, section 15." ;;
+              3) echo "**Skipped:** a release is being published right now. The next run checks again." ;;
+              *) echo "**Some checks could not run.** This is not a pass." ;;
+            esac
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/release-watch.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$status" in
+            0) ;;
+            3) echo "::notice::A release is being published; the check was skipped." ;;
+            *) exit 1 ;;
+          esac

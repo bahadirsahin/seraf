@@ -110,3 +110,7 @@ release-prep version="":
 # Create and push the signed release tag (ADR 0013): prints the commands, runs them after you type the version
 release-tag *args:
     scripts/release-tag.sh {{quote(args)}}
+
+# Read-only check that the published releases are still what was signed (ADR 0021): tags, signatures, files, signing runs, registry tags. Needs gh, cosign 3, curl, jq. Run it from main. Optional: --version X.Y.Z
+release-watch *args:
+    scripts/release-watch.sh {{args}}
