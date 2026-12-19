@@ -189,7 +189,14 @@ jobs:
       # "(MIT OR Apache-2.0) AND NCSA": dependency-review.yml skips its licence check by name, and this
       # step is what still checks it, on every pull request. fuzz.yml repeats it every night for new
       # advisories. --locked and --config are options of cargo-deny itself, so they precede `check`.
-      - run: cargo-deny --log-level warn --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
+      # RUSTUP_TOOLCHAIN: the repository's own toolchain. Without it, fuzz/rust-toolchain.toml would make
+      # rustup download the nightly here, without the checksum check of scripts/fuzz-ci.sh.
+      - name: Check the fuzz crates
+        run: |
+          RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)"
+          [ -n "$RUSTUP_TOOLCHAIN" ] || exit 1
+          export RUSTUP_TOOLCHAIN
+          cargo-deny --log-level warn --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
 
   machete:
     name: Unused dependencies

@@ -87,7 +87,14 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # Licences, sources, bans and advisories of the fuzz workspace, with the repository's deny.toml.
       # (--locked and --config are options of cargo-deny itself, so they come before `check`.)
-      - run: cargo-deny --log-level warn --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
+      # RUSTUP_TOOLCHAIN: the repository's own toolchain. Without it, fuzz/rust-toolchain.toml would make
+      # rustup download the nightly here, without the checksum check of scripts/fuzz-ci.sh.
+      - name: Check the fuzz crates
+        run: |
+          RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)"
+          [ -n "$RUSTUP_TOOLCHAIN" ] || exit 1
+          export RUSTUP_TOOLCHAIN
+          cargo-deny --log-level warn --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
 
   check:
     name: Harness (compile check, target list)
