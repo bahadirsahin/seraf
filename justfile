@@ -11,7 +11,7 @@ setup:
     prek install --install-hooks
 
 # Run everything CI runs
-check: fmt-check clippy test msrv deny machete typos workflows secrets image-lint image-check
+check: fmt-check clippy clippy-linux test msrv deny machete typos workflows secrets image-lint image-check
 
 # Format all code
 fmt:
@@ -25,6 +25,10 @@ fmt-check:
 clippy:
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Lint the Linux-only code on a Mac, in a container without a network. Skipped, with a message, if Docker is not running
+clippy-linux:
+    scripts/clippy-linux.sh
 
 # Run unit, integration and doc tests
 test:
@@ -81,7 +85,7 @@ build:
 
 # Lint the Dockerfiles exactly as CI does
 image-lint:
-    hadolint --config .hadolint.yaml docker/Dockerfile crates/seraf-web/tests/ui/Dockerfile
+    hadolint --config .hadolint.yaml docker/Dockerfile docker/clippy.Dockerfile crates/seraf-web/tests/ui/Dockerfile
 
 # Build the serafd image for this machine's architecture (runs the Dockerfile "verify" stage first)
 image:
