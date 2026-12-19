@@ -462,12 +462,15 @@ async fn the_eleventh_enroll_in_a_minute_is_rate_limited() {
     assert!(answer_of(&fx, &runner).await == Answer::Ok);
 }
 
-/// The seconds in the `seraf-retry-after` trailer of an answer.
-fn retry_after_of(status: &Status) -> Option<String> {
-    status
-        .metadata()
-        .get(HEADER_RETRY_AFTER)
-        .map(|v| v.to_str().unwrap().to_owned())
+/// Whether the `seraf-retry-after` trailer of an answer is the wait of a limit that gives one
+/// request every `seconds`. The limit refills while the test sends its requests, so on a slow
+/// machine the wait is shorter by up to the time since `first`, taken before the first request.
+fn waits_for(status: &Status, seconds: u64, first: Instant) -> bool {
+    let wait = status.metadata().get(HEADER_RETRY_AFTER);
+    let wait: u64 = wait.unwrap().to_str().unwrap().parse().unwrap();
+    let wait = Duration::from_secs(wait);
+    let full = Duration::from_secs(seconds);
+    wait <= full && wait + first.elapsed() >= full
 }
 
 #[tokio::test]
@@ -475,6 +478,7 @@ async fn a_configured_total_limit_takes_effect_with_its_wait_and_survives_a_rest
     let fx = fixture_with(|c| c.enroll_per_minute = 5);
     let mut enroll = anonymous(&fx).await;
     let csr = csr_of(&keypair_p384());
+    let first = Instant::now();
     for _ in 0..5 {
         let status = enroll_with(&mut enroll, "x", csr.clone())
             .await
@@ -486,7 +490,7 @@ async fn a_configured_total_limit_takes_effect_with_its_wait_and_survives_a_rest
         .await
         .unwrap_err();
     assert!(refused(&status) == Some(Reason::RateLimited));
-    assert!(retry_after_of(&status).as_deref() == Some("12"));
+    assert!(waits_for(&status, 12, first));
     assert!(logged(&[
         "enrollment rate limit reached (5 per minute)",
         "raise `--enroll-limit`;",
@@ -499,6 +503,7 @@ async fn a_configured_total_limit_takes_effect_with_its_wait_and_survives_a_rest
     fx.unseal();
     fx.wait_for(Listener::Listening);
     let mut enroll = anonymous(&fx).await;
+    let first = Instant::now();
     for _ in 0..5 {
         let status = enroll_with(&mut enroll, "x", csr.clone())
             .await
@@ -507,7 +512,7 @@ async fn a_configured_total_limit_takes_effect_with_its_wait_and_survives_a_rest
     }
     let status = enroll_with(&mut enroll, "x", csr).await.unwrap_err();
     assert!(refused(&status) == Some(Reason::RateLimited));
-    assert!(retry_after_of(&status).as_deref() == Some("12"));
+    assert!(waits_for(&status, 12, first));
 }
 
 #[tokio::test]
@@ -515,6 +520,7 @@ async fn a_configured_limit_per_source_takes_effect_with_its_wait_and_survives_a
     let fx = fixture_with(|c| c.enroll_per_source = 4);
     let mut enroll = anonymous(&fx).await;
     let csr = csr_of(&keypair_p384());
+    let first = Instant::now();
     for _ in 0..4 {
         let status = enroll_with(&mut enroll, "x", csr.clone())
             .await
@@ -525,7 +531,7 @@ async fn a_configured_limit_per_source_takes_effect_with_its_wait_and_survives_a
         .await
         .unwrap_err();
     assert!(refused(&status) == Some(Reason::RateLimited));
-    assert!(retry_after_of(&status).as_deref() == Some("15"));
+    assert!(waits_for(&status, 15, first));
     assert!(logged(&[
         "enrollment rate limit for one source reached (4 per minute)",
         "raise `--enroll-limit-per-source`;",
@@ -536,6 +542,7 @@ async fn a_configured_limit_per_source_takes_effect_with_its_wait_and_survives_a
     fx.unseal();
     fx.wait_for(Listener::Listening);
     let mut enroll = anonymous(&fx).await;
+    let first = Instant::now();
     for _ in 0..4 {
         let status = enroll_with(&mut enroll, "x", csr.clone())
             .await
@@ -544,7 +551,7 @@ async fn a_configured_limit_per_source_takes_effect_with_its_wait_and_survives_a
     }
     let status = enroll_with(&mut enroll, "x", csr).await.unwrap_err();
     assert!(refused(&status) == Some(Reason::RateLimited));
-    assert!(retry_after_of(&status).as_deref() == Some("15"));
+    assert!(waits_for(&status, 15, first));
 }
 
 #[tokio::test]
