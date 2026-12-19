@@ -377,9 +377,11 @@ seraf is pre-1.0.
 |---|---|---|
 | M1 | Encrypted store, `init` / `unseal` / `seal` / `status`, recovery key, `var` commands | done |
 | M2 | Internal CA, identities, rules and enrollment tokens, mTLS server, the `seraf` CLI | done |
-| M3 · **v0.1.0** | First signed release, backup and restore, command-line management of variables | in progress |
-| M4 · v0.2.0 | Admin UI | planned |
-| M5 · v0.3.0 | Hardening, fuzzing, reproducible builds | planned |
+| M3 · **v0.1.0** | First signed release, backup and restore, command-line management of variables | done |
+| M4 · v0.2.0 | Admin UI | done |
+| M5 · v0.3.0 | Variable expiry and reminders, the signed webhook, planned CA rotation | release candidate |
+| v0.4.0 | Multiline and file variables | planned |
+| v0.5.0 | Fuzzing, per-identity request limits, transparency-log monitoring, reproducible builds, a documentation site | planned |
 | M6 · **v1.0.0** | Stable API and storage format, generic OIDC job tokens for Bitbucket Pipelines and GitHub Actions, outside security review | planned |
 
 
