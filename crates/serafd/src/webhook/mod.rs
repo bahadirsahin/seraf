@@ -220,7 +220,7 @@ pub enum TestOutcome {
         delivered: bool,
         /// The sentence to show.
         message: String,
-        /// Why it failed, as an underscore code ([`client::Reason::audit_code`]); `None` after
+        /// Why it failed, as an underscore code ([`client::Reason::code`]); `None` after
         /// a delivery.
         reason: Option<&'static str>,
         /// The HTTP status of the answer, if the receiver answered.
@@ -412,14 +412,14 @@ impl Service {
         if spawned.is_err() {
             return TestOutcome::Done {
                 delivered: false,
-                reason: Some(Reason::Internal.audit_code()),
+                reason: Some(Reason::Internal.code()),
                 http: None,
                 message: "Webhook not sent: serafd could not start a worker for the test. See the serafd log, then run `serafd webhook test` again.".to_owned(),
             };
         }
         rx.recv_timeout(self.test_wait).unwrap_or_else(|_| TestOutcome::Done {
             delivered: false,
-            reason: Some(Reason::Timeout.audit_code()),
+            reason: Some(Reason::Timeout.code()),
             http: None,
             message: format!(
                 "Webhook test timed out after {} seconds: the receiver or the name server did not answer. The attempt may still finish and then shows in `serafd webhook show`; check the receiver and the container's DNS and network, then run `serafd webhook test` again.",
@@ -452,7 +452,7 @@ impl Service {
         }
         TestOutcome::Done {
             delivered: sent.failure().is_none(),
-            reason: sent.failure().map(Reason::audit_code),
+            reason: sent.failure().map(Reason::code),
             http: sent.status(),
             message: sent.describe(),
         }

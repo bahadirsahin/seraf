@@ -97,29 +97,10 @@ pub enum Reason {
 }
 
 impl Reason {
-    /// The fixed code.
+    /// The fixed code, with underscores (`blocked_address`, `dns_failed`, ...): the same text
+    /// in the history, the audit log, the log and the answers of `serafd webhook`.
     #[must_use]
     pub const fn code(self) -> &'static str {
-        match self {
-            Self::Blocked => "blocked-address",
-            Self::DnsFailed => "dns-failed",
-            Self::ConnectFailed => "connect-failed",
-            Self::Timeout => "timeout",
-            Self::TlsFailed => "tls-failed",
-            Self::BadResponse => "bad-response",
-            Self::HttpStatus => "http-status",
-            Self::Redirect => "redirect",
-            Self::UrlInvalid => "url-invalid",
-            Self::Internal => "internal",
-        }
-    }
-}
-
-impl Reason {
-    /// The same code in underscore form (`blocked_address`, `dns_failed`, ...), for the
-    /// admin UI's structured results. [`Reason::code`] keeps the hyphen form of the history.
-    #[must_use]
-    pub const fn audit_code(self) -> &'static str {
         match self {
             Self::Blocked => "blocked_address",
             Self::DnsFailed => "dns_failed",

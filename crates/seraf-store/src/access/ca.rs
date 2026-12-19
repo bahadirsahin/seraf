@@ -198,6 +198,31 @@ pub struct CaActivatePlan {
     pub generation: u64,
 }
 
+/// An activation waits until every certificate that the server would still accept was
+/// issued at least this long after the rotate committed: the time that requests on the old
+/// listener cycle may still need (ADR 0023).
+pub(crate) const READY_MARGIN_SECS: i64 = 3600;
+
+/// The longest life of a certificate the server issues: the runner certificate's, which is
+/// longer than the personal one's (a test against `seraf-pki` keeps it that way).
+const LONGEST_CERT_LIFETIME_SECS: i64 = 30 * 86_400;
+
+/// The time by which the next CA, made at `rotated_at`, is ready at the latest, as `status`,
+/// `ca show`, the activate plan and `ca rotate` show it. `ready_by` is the latest end of the
+/// certificates that block now. While `now` is before `rotated_at` plus the margin, a
+/// certificate issued in that first hour still counts as old, so the time is the later of
+/// `ready_by` and the end of such a certificate (margin plus the longest certificate
+/// lifetime); after that hour `ready_by` alone is right.
+#[must_use]
+pub fn next_ca_ready_by(rotated_at: i64, now: i64, ready_by: Option<i64>) -> Option<i64> {
+    let margin_end = rotated_at.saturating_add(READY_MARGIN_SECS);
+    if now >= margin_end {
+        return ready_by;
+    }
+    let latest = margin_end.saturating_add(LONGEST_CERT_LIFETIME_SECS);
+    Some(ready_by.map_or(latest, |t| t.max(latest)))
+}
+
 /// What a `ca activate` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaActivateOutcome {

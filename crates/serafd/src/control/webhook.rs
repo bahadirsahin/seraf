@@ -223,10 +223,13 @@ fn outcome_text(
 ) -> String {
     use seraf_store::AttemptOutcome as O;
     let status = http_status.map_or_else(String::new, |s| format!(" (HTTP {s})"));
+    // Rows written before the codes had underscores keep a hyphen (`http-status`): show them
+    // the same way as new ones.
+    let code = |fallback: &str| error.unwrap_or(fallback).replace('-', "_");
     match outcome {
         O::Delivered => format!("delivered{status}"),
-        O::Failed => format!("failed: {}{status}", error.unwrap_or("unknown")),
-        O::Blocked => format!("not sent: {}", error.unwrap_or("blocked-address")),
+        O::Failed => format!("failed: {}{status}", code("unknown")),
+        O::Blocked => format!("not sent: {}", code("blocked_address")),
     }
 }
 
@@ -397,6 +400,34 @@ mod describe_tests {
         assert!(
             bare.contains("\nURL: https://hooks.example.com\n"),
             "{bare}"
+        );
+    }
+
+    #[test]
+    fn a_reason_code_is_shown_with_underscores_even_in_an_old_row() {
+        use seraf_store::AttemptOutcome as O;
+        for (stored, shown) in [
+            (Some("http-status"), "failed: http_status (HTTP 500)"),
+            (Some("http_status"), "failed: http_status (HTTP 500)"),
+        ] {
+            assert_eq!(outcome_text(O::Failed, Some(500), stored), shown);
+        }
+        assert_eq!(
+            outcome_text(O::Failed, None, Some("dns-failed")),
+            "failed: dns_failed"
+        );
+        assert_eq!(
+            outcome_text(O::Blocked, None, Some("blocked-address")),
+            "not sent: blocked_address"
+        );
+        assert_eq!(
+            outcome_text(O::Blocked, None, None),
+            "not sent: blocked_address"
+        );
+        assert_eq!(outcome_text(O::Failed, None, None), "failed: unknown");
+        assert_eq!(
+            outcome_text(O::Delivered, Some(204), None),
+            "delivered (HTTP 204)"
         );
     }
 }

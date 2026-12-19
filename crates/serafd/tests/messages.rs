@@ -279,6 +279,7 @@ fn lifecycle_messages() -> Vec<String> {
         t::enabled_but_expired("DB_PASSWORD", at),
         t::is_disabled("DB_PASSWORD"),
         t::nothing_to_change("DB_PASSWORD", "global", "enabled"),
+        t::already_enabled_but_expired("DB_PASSWORD", "global", at),
     ]);
     // A refused date option, with the value shown and not shown.
     for (flag, text) in [
@@ -613,7 +614,11 @@ fn the_rotate_and_activate_plans_and_outcomes_name_real_commands() {
             .iter()
             .any(|l| l.contains("their next renewal") || l.contains("next renewal"))
     );
-    assert!(outcome.iter().any(|l| l.contains("possible from")));
+    assert!(
+        outcome
+            .iter()
+            .any(|l| l.contains("possible once every machine has renewed, by"))
+    );
     for line in lines.iter().chain(&outcome) {
         named_things_exist(line);
         no_key_material(line);

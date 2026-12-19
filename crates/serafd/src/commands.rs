@@ -1088,7 +1088,7 @@ pub fn ca_rotate_outcome_lines(done: &CaRotateRecord) -> Vec<String> {
         "runners pick up the next CA at their next renewal: no action on any machine".to_owned(),
     );
     lines.push(format!(
-        "activation is possible from {} at the latest; `serafd status` says when it is ready",
+        "activation is possible once every machine has renewed, by {} at the latest; `serafd status` says when it is ready",
         utc(done.activate_by)
     ));
     lines.push(
@@ -1147,7 +1147,10 @@ pub fn ca_activate_plan_lines(plan: &CaPlanRecord) -> Vec<String> {
             ));
         }
         if let Some(by) = plan.ready_by {
-            lines.push(format!("  ready by {} at the latest", utc(by)));
+            lines.push(format!(
+                "  ready once every identity above has renewed, by {} at the latest",
+                utc(by)
+            ));
         }
     }
     lines
