@@ -11,6 +11,11 @@ build-dir = "target/book"
 create-missing = false
 
 [output.html]
+# One small stylesheet of ours (the admin UI colours and the logo), and a theme folder that holds
+# only the favicon: every other file of the theme stays mdBook's own.
+additional-css = ["book-theme/seraf-docs.css"]
+theme = "book-theme"
+no-section-label = true
 default-theme = "light"
 preferred-dark-theme = "navy"
 # One link to the source repository in the page header. Nothing is loaded from it.

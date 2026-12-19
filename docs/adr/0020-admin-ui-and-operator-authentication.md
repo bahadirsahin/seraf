@@ -163,7 +163,7 @@ Every refusal, in the UI and in `seraf ui`, says what happened and what to do ne
 - sealed: "Seraf is sealed. Run `docker exec -it serafd /serafd unseal` on the host.";
 - expired or ended session: "Your session expired after 30 minutes without activity. Sign in again." (or "after 8 hours"; or "You were signed out because your password or role changed.");
 - failed sign-in: "Invalid username, password or code. Check them and try again." The message never says which part was wrong;
-- backoff: "Too many attempts. Try again in <n> minutes.";
+- backoff: "Too many attempts. Try again in `<n>` minutes.";
 - missing permission: "Your role (viewer) cannot change variables. Ask an admin.";
 - CSRF or origin failure: "This form expired or came from another page. Reload the page and submit again.";
 - a POST without `HX-Request` (scripts off, or another client; amended 2026-12-18): "This form is sent by the page's script, and this request came without it. Turn on JavaScript for this page, reload it and submit again.";
