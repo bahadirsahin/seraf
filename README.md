@@ -111,10 +111,10 @@ docker exec serafd /serafd token create runner-01
 **5. Install the CLI and enroll the runner** (on the runner). Copy the `seraf enroll` line that `token create` printed. The token is asked for at a prompt (or read with `--token-stdin`), never passed as an argument:
 
 ```bash
-bash run.sh install-cli --dest /usr/local/bin
+sudo bash run.sh install-cli --dest /usr/local/bin
 sudo seraf enroll --server ci.example.org:8443 --ca-pin sha256:<pin> --owner <ci-user>
 seraf status
-seraf ls
+seraf ls --repo myapp --env production
 ```
 
 Secured values are not printed to a terminal. In a job, use `seraf run -- <command>` or pipe `seraf get NAME` into the tool that needs it.
