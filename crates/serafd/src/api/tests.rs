@@ -206,7 +206,8 @@ fn launch(
     tweak(&mut config);
     let api = start(Arc::clone(&store), config).unwrap();
     let control = api.control();
-    control.notifier.poke(true);
+    // No signal here: `start` opens the port by itself. A signal that comes after that would end
+    // the cycle, and port 0 would give the next one another port.
     Fixture {
         dir,
         store,
