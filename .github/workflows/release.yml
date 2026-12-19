@@ -17,6 +17,7 @@ on:
       - .github/workflows/release.yml
       - .github/allowed_signers
       - scripts/release*.sh
+      - scripts/reproduce.sh
       - scripts/run.sh.in
       - scripts/image.sh
       - docker/**
@@ -79,6 +80,8 @@ jobs:
           persist-credentials: false
       # shellcheck comes with the runner image.
       - run: shellcheck -s bash scripts/*.sh scripts/run.sh.in
+      - name: Self-test the reproduction script (offline)
+        run: scripts/release-selftest.sh --reproduce
 
   deny:
     name: Dependencies (cargo deny)
@@ -170,11 +173,30 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      # A fixed Xcode, so the compiler, SDK and linker do not change with the runner image. The
+      # macos-26 (arm64) image list (image 20261207.0551.1) has /Applications/Xcode_26.6.app, its
+      # default at that time. When GitHub removes it, the next step fails: pick a version from the
+      # list in https://github.com/actions/runner-images (images/macos/macos-26-arm64-Readme.md).
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check the selected Xcode and record its version
+        run: |
+          [ -d "$DEVELOPER_DIR" ] || { echo "::error::$DEVELOPER_DIR does not exist on this runner image"; exit 1; }
+          {
+            echo "## macOS toolchain"
+            echo
+            echo '```'
+            xcodebuild -version
+            echo "SDK $(xcrun --sdk macosx --show-sdk-version)"
+            xcrun clang --version
+            echo '```'
+            echo "A rebuild with \`just reproduce --with-macos\` is only expected to match with this Xcode."
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Build, ad-hoc sign and smoke-test
         env:
           SOURCE_DATE_EPOCH: ${{ needs.meta.outputs.source_date_epoch }}

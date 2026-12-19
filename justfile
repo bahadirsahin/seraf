@@ -103,6 +103,11 @@ image-scan:
 image-check:
     scripts/image.sh check
 
+# Rebuild a release and compare it with the published one: just reproduce 0.3.0 [--arch amd64|arm64|both] [--with-macos]. Needs Docker and cosign 3; not part of `just check`
+[positional-arguments]
+reproduce version *args:
+    scripts/reproduce.sh "$@"
+
 # Prepare a release (ADR 0013): checks main and "CI OK", then release-plz on a release/vX.Y.Z branch. VERSION is optional (needed for X.Y.Z-rc.N)
 release-prep version="":
     scripts/release-prep.sh {{quote(version)}}

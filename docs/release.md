@@ -1,6 +1,6 @@
 # Releases
 
-This page has two parts. Part 1 is for operators: how to check a release and install it. Part 2 is for maintainers: how to cut a release. The design is in [ADR 0021](adr/0021-release-and-supply-chain.md) (it amends [ADR 0011](adr/0011-distribution-and-signing.md)).
+This page has three parts. Part 1 is for operators: how to check a release and install it. Part 2 is for maintainers: how to cut a release. Part 3 is for anyone who wants to rebuild a release and compare it. The design is in [ADR 0021](adr/0021-release-and-supply-chain.md) (it amends [ADR 0011](adr/0011-distribution-and-signing.md)).
 
 In the examples, replace `X.Y.Z` with the version you want (for a pre-release, `X.Y.Z-rc.N`). The commands work the same in any CI system or on a workstation.
 
@@ -282,7 +282,7 @@ Operators who verify with cosign and pull by digest are not affected by an unsig
 
 ## 14. SLSA
 
-The GitHub artifact attestations reach **SLSA Build Level 2**. Level 3 needs the build in a reusable workflow; that is later work. macOS binaries are not promised to be reproducible.
+The GitHub artifact attestations reach **SLSA Build Level 2**. Level 3 needs the build in a reusable workflow; that is later work. macOS binaries are not promised to be reproducible (see section 16).
 
 ## 15. How releases are watched
 
@@ -321,3 +321,81 @@ Run it from a checkout of `main`, so that `.github/allowed_signers` and `CHANGEL
 - A release's title and notes can still be edited after publication, and they are not checked.
 - Only `run.sh`, `SHA256SUMS` and its bundle are downloaded. The other files are compared through the digest GitHub reports.
 - In the registries only the image signatures are checked, not the provenance attestations.
+
+# Part 3. Reproduce a release
+
+## 16. Reproduce a release
+
+You can rebuild a release from its source and compare the result with what was published. This checks that the published files came from the tagged source. The comparison trusts the signed tag, your own checkout (its scripts and `.github/allowed_signers`), the pinned base images and BuildKit (pulled by digest), and the crates in `Cargo.lock` (checked by their checksums). It does not trust the outputs of the release workflow.
+
+**Status.** v0.3.0 for `linux/arm64` was rebuilt on 2026-12-19 on an arm64 Mac, and the platform manifest and both binaries matched. `linux/amd64` has not been compared yet, and no claim is made that every build is reproducible. The build is designed for it (pinned tools, `SOURCE_DATE_EPOCH`, offline compile, no cache). Until more comparisons are green, treat a difference as a finding to investigate, not as proof of an attack, and not as proof of a clean build either.
+
+### Requirements
+
+- A checkout of this repository on a current `main`, with its full history (not a shallow clone). The script checks the tag signature with `.github/allowed_signers` from this checkout, never from the tag, and checks that the tagged commit is on `main`.
+- Docker with buildx and a running daemon, `git`, `curl`, `jq`, `tar`, and cosign 3 or newer (section 2).
+- Network access to GitHub and to the registry. Disk space for a full build without cache, and time: it compiles everything from source.
+- The default is the architecture of your Docker host. An arm64 Mac with Docker builds `linux/arm64` natively. Another architecture runs emulated: it is slow, so it is not the reference.
+
+### Command
+
+```bash
+just reproduce X.Y.Z                      # the host's architecture
+just reproduce X.Y.Z --arch both          # amd64 and arm64
+just reproduce X.Y.Z --arch arm64 --with-macos   # also the macOS binaries (on a Mac)
+```
+
+`just reproduce` runs `scripts/reproduce.sh`. It keeps its files under `target/reproduce/vX.Y.Z/` (set `SERAF_REPRODUCE_DIR` to use another absolute path). While it runs it also adds a git worktree and two private refs (`refs/reproduce/...`) to your repository; it removes them at the end, also after a failure, and touches nothing else in `.git`. It deletes the work directory of an earlier run only if that directory holds the marker file `.seraf-reproduce-workdir`; otherwise it stops and asks you to move the directory. `SERAF_REGISTRY` selects `docker.io` (default) or `ghcr.io`, as for `run.sh`.
+
+The exit status:
+
+| Status | Meaning |
+|---|---|
+| 0 | Every compared item matches. |
+| 1 | At least one compared item differs. |
+| 2 | Something could not be checked (a tool is missing, a download or build failed, a file is not in `SHA256SUMS`). This is never a match. |
+
+### What it does
+
+1. Fetches the tag and `main`, verifies the tag, and checks that its commit is on `main`. Only an SSH signature by a key in `.github/allowed_signers` passes: PGP and X.509 signatures are refused. Nothing from the tag runs before this passes.
+2. Checks out a clean copy of the tagged commit.
+3. Downloads `SHA256SUMS` and its bundle, verifies them with cosign and the exact identity of that tag's release workflow (the command in section 3), then checks `run.sh` and every archive it uses against `SHA256SUMS`.
+4. Reads the image index digest from `run.sh` by parsing it (the script is never run), fetches that index from the registry by digest and checks its hash. The platform manifest digests come from that index.
+5. Checks the published index and `run.sh` themselves (see the table below), rebuilds with a new builder and no cache, then compares.
+
+Archive members are checked by type as well as by name: only regular files and the one directory are accepted. After unpacking, a link or special file makes the item fail before anything is hashed.
+
+Which scripts run. The image build is driven by `scripts/image.sh reproduce` of your current checkout, with the tagged source tree and its `docker/Dockerfile` as the build context. This is on purpose: older tags have no `reproduce` mode. Packaging, the image index, rendering `run.sh` and the macOS build use the scripts of the tag, because those made the published files. So code from the tag runs during the build, after its signature was verified. If the tag pinned another BuildKit than your checkout, the script says so, because that can change the result.
+
+### What is compared
+
+| Item | How |
+|---|---|
+| Platform manifest digest (`linux/amd64`, `linux/arm64`) | The rebuilt OCI archive against the manifest digest in the published index. |
+| `serafd` and `seraf` binaries | SHA-256 of the rebuilt file against the file inside the published archive. |
+| The Linux archives | On Linux with GNU tar: the bytes. Elsewhere (macOS): the members only, that is names, types, contents and the full modes (including setuid, setgid and sticky bits). Owners, times and the compressed bytes are not compared there. |
+| Published index form | Always: the canonical index JSON is built from the two published manifest digests and sizes, and must equal the published index byte for byte. |
+| Published `run.sh` render | Always: `run.sh` is rendered with the tag's script from the published index digest and the four published `seraf` archives (each checked against `SHA256SUMS`), and must equal the published `run.sh` byte for byte. |
+| Image index digest (rebuilt) | Only with `--arch both`: the index is built again from the two rebuilt manifests. |
+| `run.sh` (rebuilt) | Only with `--arch both` on Linux: rendered again from the rebuilt index digest and archives and the published macOS archives, then compared as bytes. |
+| Published files | Every archive that is used must match `SHA256SUMS`. One that does not is reported as a difference. |
+| macOS binaries | Only with `--with-macos`, see below. |
+
+Not compared, and listed as `SKIP` in the table: the SBOMs (each carries a timestamp and a random serial number), the signatures and attestations (the signature of `SHA256SUMS` is verified, not rebuilt), and the macOS archives (they are checked against `SHA256SUMS` and used to render `run.sh` again, not rebuilt). A `SKIP` is not a match.
+
+### macOS limits
+
+`--with-macos` needs a Mac and builds with the tag's `scripts/release-macos.sh`. It installs `cargo-auditable` and two rustup targets, and the checkout path and the cargo home must have no white space (set `SERAF_REPRODUCE_DIR` if your checkout path has some). The result depends on the Xcode version. Releases built after the change that fixes it select one Xcode and record the version in the job summary of the `cli-macos` job. Select the same one with `DEVELOPER_DIR` before you run the command. A macOS difference with another Xcode is expected and is not an alarm by itself. The ad-hoc signature identifier is `seraf` in releases built after that change; earlier macOS binaries used the file name, so they do not match. macOS reproduction is best effort in 0.x (ADR 0021).
+
+### Older releases
+
+Releases published before the reproducibility inputs were added can differ in the macOS binaries (the signature identifier and the C file paths). Linux items should match if the inputs did not change since then. Expect differences where the tag and your checkout differ, for example in BuildKit.
+
+### CI
+
+- `scheduled.yml` builds `main` twice for each architecture on separate runners with fresh builders and compares the platform manifest digest and the binaries. A difference fails the job. This is not part of "CI OK".
+- The workflow "Reproduce a release" (run by hand from `main`, with a version; it checks out the full history) runs `scripts/reproduce.sh` for both architectures on native runners. It has read-only access and no secrets. It is also not part of "CI OK". Because each architecture runs on its own runner, the rebuilt index digest and the rebuilt `run.sh` are not compared there (the published index and `run.sh` are still checked); use `--arch both` locally for those.
+
+### If an item differs
+
+The script keeps the published and the rebuilt files and prints their places. Compare a pair with `diffoscope PUBLISHED REBUILT` (install it, or run it in a container you trust). Possible harmless causes are a different tool on the packaging side, a different BuildKit, or a first comparison that finds an input that was not fixed. But a release that does not rebuild from its tag could also be a compromised build. Do not post it in public. Report it privately, as [SECURITY.md](../SECURITY.md) describes.
