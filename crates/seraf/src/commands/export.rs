@@ -41,9 +41,9 @@ pub async fn run(ctx: &mut Ctx<'_>, args: &ExportArgs) -> Result<(), Failure> {
     if args.include_secured && ctx.out.is_terminal() {
         return Err(messages::export_secured_to_terminal());
     }
-    let prepared = prepare(ctx)?;
+    let prepared = prepare(ctx, args.auth.auth)?;
     let context = prepared.context()?;
-    let session = prepared.connect(&ctx.options.retry).await?;
+    let (session, _) = prepared.connect(ctx.options).await?;
     let fetched = fetch(&session, &context, &selection, args.include_secured).await?;
     // A secured file named with `--only` is not fetched without `--include-secured`, but it is
     // still a file that was named: it gets the same refusal. The names come from the listing,

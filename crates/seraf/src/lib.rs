@@ -44,6 +44,9 @@ pub mod messages;
 pub mod output;
 pub mod runfiles;
 pub mod session;
+pub mod signin;
+#[cfg(test)]
+mod testing;
 pub mod tls;
 pub mod tofile;
 pub mod token;
@@ -67,7 +70,7 @@ pub use output::{Memory, Output, Stdout};
 
 use cli::Cli;
 use commands::Ctx;
-use messages::TOKEN_PREFIX;
+use messages::{JWT_PREFIX, TOKEN_PREFIX};
 
 /// How a run is set up. The defaults are the real thing; tests change them.
 #[derive(Clone, Debug)]
@@ -83,6 +86,19 @@ pub struct Options {
     /// Makes the step with this number fail while files are written, as if the machine
     /// had crashed there. For tests of crash safety.
     pub fail_write_at: Option<usize>,
+    /// Tests only: where the request to GitHub goes and what it trusts. The finished
+    /// program has no such switch.
+    #[cfg(test)]
+    pub(crate) github: Option<GithubTest>,
+}
+
+/// The mock GitHub of a test: where TCP goes, the one root added, and the time limits.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct GithubTest {
+    pub addr: std::net::SocketAddr,
+    pub root: rustls_pki_types::CertificateDer<'static>,
+    pub limits: github::Limits,
 }
 
 impl Default for Options {
@@ -93,6 +109,8 @@ impl Default for Options {
             detect: true,
             input: Input::Process,
             fail_write_at: None,
+            #[cfg(test)]
+            github: None,
         }
     }
 }
@@ -105,16 +123,35 @@ impl Options {
     }
 }
 
-/// Hides every enrollment token in `text`.
+/// Hides every token in `text`: enrollment tokens and job tokens, up to the end of the word.
 fn redact_tokens(text: &str) -> String {
+    redact(text, &[(TOKEN_PREFIX, false), (JWT_PREFIX, true)])
+}
+
+/// Hides job tokens only. Failures keep their own words about enrollment tokens (they name
+/// the prefix `seraf_enr_`), but a job token must never reach a log.
+fn redact_job_tokens(text: &str) -> String {
+    redact(text, &[(JWT_PREFIX, true)])
+}
+
+/// Cuts every word that starts with one of the prefixes. The flag says that the word is a job
+/// token, which has dots and dashes in it as well.
+fn redact(text: &str, prefixes: &[(&str, bool)]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(TOKEN_PREFIX) {
+    // The earliest of the prefixes.
+    while let Some((at, jwt)) = prefixes
+        .iter()
+        .filter_map(|(prefix, jwt)| rest.find(prefix).map(|at| (at, *jwt)))
+        .min_by_key(|(at, _)| *at)
+    {
         out.push_str(&rest[..at]);
         out.push_str("[token removed]");
         let tail = &rest[at..];
         let end = tail
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || c == '_' || (jwt && matches!(c, '.' | '-')))
+            })
             .unwrap_or(tail.len());
         rest = &tail[end..];
     }
@@ -193,8 +230,9 @@ where
         Err(failure) => {
             // Nothing to do if standard error is gone. An empty message is an exit code that
             // has said everything already (a command's, or a signal's).
+            // Whatever the message was made of, a pasted token is not repeated.
             if !failure.message.is_empty() {
-                let _ = writeln!(ctx.err, "seraf: {}", failure.message);
+                let _ = writeln!(ctx.err, "seraf: {}", redact_job_tokens(&failure.message));
             }
             failure.code
         }
@@ -216,6 +254,27 @@ mod tests {
             &Options::default(),
         );
         (code, out.bytes, String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn a_job_token_is_cut_out_up_to_the_end_of_its_word() {
+        let t = format!("e{}.e{}.sig-9_x", "yJhead", "yJbody");
+        assert!(redact_tokens(&format!("got {t} here")) == "got [token removed] here");
+        assert!(redact_tokens(&format!("{t},{t}")) == "[token removed],[token removed]");
+        assert!(redact_tokens("nothing to see") == "nothing to see");
+        // An enrollment token and a job token in one text.
+        let both = format!("{}abc and {t}!", crate::messages::TOKEN_PREFIX);
+        let cut = redact_tokens(&both);
+        assert!(cut == "[token removed] and [token removed]!", "{cut}");
+    }
+
+    #[test]
+    fn a_pasted_job_token_is_not_repeated_by_a_usage_error() {
+        let t = format!("e{}.e{}.sig", "yJhead", "yJbody");
+        for args in [["get", t.as_str()], ["ls", t.as_str()], [t.as_str(), "x"]] {
+            let (_, _, err) = run_args(&args);
+            assert!(!err.contains("eyJ") && !err.contains("body"), "{err}");
+        }
     }
 
     // Test 62: usage errors exit 64.

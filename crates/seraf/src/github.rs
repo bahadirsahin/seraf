@@ -472,15 +472,24 @@ impl Client {
     }
 }
 
-/// The TLS configuration. `extra` (a test root) is added to the public roots.
-fn tls_config(
+/// What GitHub's certificate is checked against: the public web roots, and nothing else.
+/// `extra` (a test root) is added to them.
+pub(crate) fn roots(
     extra: Option<rustls_pki_types::CertificateDer<'static>>,
-) -> Result<Arc<ClientConfig>, rustls::Error> {
+) -> Result<RootCertStore, rustls::Error> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(cert) = extra {
         roots.add(cert)?;
     }
+    Ok(roots)
+}
+
+/// The TLS configuration. `extra` (a test root) is added to the public roots.
+fn tls_config(
+    extra: Option<rustls_pki_types::CertificateDer<'static>>,
+) -> Result<Arc<ClientConfig>, rustls::Error> {
+    let roots = roots(extra)?;
     let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
         .with_protocol_versions(&[&TLS13, &TLS12])?
         .with_root_certificates(roots)

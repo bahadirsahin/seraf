@@ -6,11 +6,13 @@
 //! machine may ask.
 
 use super::Ctx;
+use crate::cli::UnenrollArgs;
 use crate::config::resolve_dir;
 use crate::exit::Failure;
 use crate::files::{self, Dir, Lock};
 use crate::messages;
 use crate::session::Machine;
+use crate::signin::{self, Method};
 
 /// Revokes this machine on the server and deletes the files.
 ///
@@ -18,7 +20,11 @@ use crate::session::Machine;
 ///
 /// C22 if another command holds the lock, the errors of loading the credentials and of
 /// asking the server, and C25 for a file that cannot be deleted.
-pub async fn run(ctx: &mut Ctx<'_>) -> Result<(), Failure> {
+pub async fn run(ctx: &mut Ctx<'_>, args: &UnenrollArgs) -> Result<(), Failure> {
+    // A job token leaves nothing to remove, and this command never holds one.
+    if signin::method(args.auth.auth, ctx.env)? == Method::JobToken {
+        return Err(messages::unenroll_with_token());
+    }
     let dir = resolve_dir(ctx.cli.config_dir.as_deref(), ctx.env);
     let dir = Dir::open(&dir)?;
     let lock = Lock::acquire("unenroll", &dir, None)?;

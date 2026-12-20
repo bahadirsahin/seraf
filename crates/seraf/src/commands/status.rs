@@ -4,6 +4,10 @@
 //!
 //! It asks the server (`GetStatus`) but needs no repository: a missing one is shown as
 //! "not set" instead of failing.
+//!
+//! Signed in with a job token, the certificate and the CA pins are replaced by the line
+//! "signed in:" (the issuer and until when the token is valid), and the repository and
+//! environment by one line "context:", both from what the server says the token holds.
 
 use std::fmt::Write as _;
 
@@ -12,9 +16,11 @@ use seraf_proto::v1::{CertificateState, GetStatusResponse, IdentityKind};
 use seraf_proto::{API_PACKAGE, API_REVISION};
 
 use super::{Ctx, prepare};
+use crate::cli::StatusArgs;
 use crate::context::Resolved;
 use crate::exit::Failure;
 use crate::messages::{self, clean};
+use crate::session::Linked;
 
 /// What the answer and the local files say, ready to print.
 #[derive(Debug)]
@@ -37,30 +43,56 @@ pub struct StatusView<'a> {
     pub context: &'a Resolved,
 }
 
+/// What the answer says about a job's token, ready to print.
+#[derive(Debug)]
+pub struct JobStatusView<'a> {
+    /// `host:port`.
+    pub server: String,
+    /// The server's release version, from its response headers.
+    pub server_version: Option<String>,
+    /// The server's answer.
+    pub response: &'a GetStatusResponse,
+}
+
 /// Asks the server and prints the report.
 ///
 /// # Errors
 ///
-/// Every error of connecting and asking, and a failed write.
-pub async fn run(ctx: &mut Ctx<'_>) -> Result<(), Failure> {
-    let prepared = prepare(ctx)?;
-    let session = prepared.connect(&ctx.options.retry).await?;
+/// Every error of connecting and asking, and a failed write. A job that named a repository or
+/// environment other than the token's gets the report first and then the text for a mismatch.
+pub async fn run(ctx: &mut Ctx<'_>, args: &StatusArgs) -> Result<(), Failure> {
+    let access = prepare(ctx, args.auth.auth)?;
+    let (session, linked) = access.connect(ctx.options).await?;
     let (response, server_version) = session.status().await?;
-    let validity = prepared.identity.validity;
-    let secs = |t: seraf_pki::UnixTime| i64::try_from(t.as_secs()).unwrap_or(i64::MAX);
-    let view = StatusView {
-        server: prepared.config.server.display(),
-        server_version,
-        response: &response,
-        key: prepared.identity.algorithm,
-        not_before: secs(validity.not_before),
-        not_after: secs(validity.not_after),
-        pins: prepared.ca.iter().map(|c| c.pin().to_string()).collect(),
-        context: &prepared.resolved,
+    let text = match &linked {
+        Linked::Machine(prepared) => {
+            let validity = prepared.identity.validity;
+            let secs = |t: seraf_pki::UnixTime| i64::try_from(t.as_secs()).unwrap_or(i64::MAX);
+            render(&StatusView {
+                server: prepared.config.server.display(),
+                server_version,
+                response: &response,
+                key: prepared.identity.algorithm,
+                not_before: secs(validity.not_before),
+                not_after: secs(validity.not_after),
+                pins: prepared.ca.iter().map(|c| c.pin().to_string()).collect(),
+                context: &prepared.resolved,
+            })
+        }
+        Linked::Job(job) => render_job(&JobStatusView {
+            server: job.server(),
+            server_version,
+            response: &response,
+        }),
     };
     ctx.out
-        .write_all(render(&view).as_bytes())
-        .map_err(|e| messages::cannot_write_output(&e))
+        .write_all(text.as_bytes())
+        .map_err(|e| messages::cannot_write_output(&e))?;
+    match &linked {
+        Linked::Machine(_) => Ok(()),
+        // `GetStatus` has no context to check, so it is checked here.
+        Linked::Job(job) => job.check_named(&response),
+    }
 }
 
 fn key_name(key: ClientKeyAlgorithm) -> &'static str {
@@ -82,6 +114,7 @@ fn kind_name(kind: i32) -> &'static str {
     match IdentityKind::try_from(kind) {
         Ok(IdentityKind::Runner) => "runner",
         Ok(IdentityKind::Personal) => "personal",
+        Ok(IdentityKind::Job) => "job",
         _ => "unknown",
     }
 }
@@ -93,24 +126,18 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// The report as text.
-#[must_use]
-pub fn render(view: &StatusView<'_>) -> String {
-    let r = view.response;
-    let mut out = String::new();
+/// The lines every report starts with: the server, the versions and the identity.
+fn head(out: &mut String, server: &str, server_version: Option<&str>, r: &GetStatusResponse) {
     let mut line = |label: &str, text: String| {
         let _ = writeln!(out, "{label:<13}{text}");
     };
-
-    line("server:", view.server.clone());
+    line("server:", server.to_owned());
     line(
         "versions:",
         format!(
             "seraf {} (API {API_PACKAGE}, revision {API_REVISION}); serafd {} (revision {})",
             env!("CARGO_PKG_VERSION"),
-            view.server_version
-                .as_deref()
-                .map_or_else(|| clean(&r.server_version, 40), |v| clean(v, 40)),
+            server_version.map_or_else(|| clean(&r.server_version, 40), |v| clean(v, 40)),
             r.api_revision,
         ),
     );
@@ -126,6 +153,64 @@ pub fn render(view: &StatusView<'_>) -> String {
         ),
         None => line("identity:", "unknown".to_owned()),
     }
+}
+
+/// The lines of the rules.
+fn rules(out: &mut String, r: &GetStatusResponse) {
+    let mut line = |label: &str, text: String| {
+        let _ = writeln!(out, "{label:<13}{text}");
+    };
+    if r.rules.is_empty() {
+        line("rules:", "none".to_owned());
+    }
+    for (n, rule) in r.rules.iter().enumerate() {
+        line(if n == 0 { "rules:" } else { "" }, clean(rule, 200));
+    }
+}
+
+/// The report of a job as text.
+#[must_use]
+pub fn render_job(view: &JobStatusView<'_>) -> String {
+    let r = view.response;
+    let mut out = String::new();
+    head(&mut out, &view.server, view.server_version.as_deref(), r);
+    let (signed_in, context) = match &r.job_token {
+        Some(t) => (
+            format!(
+                "with this job's token (issuer {}, valid until {})",
+                clean(&t.issuer, 40),
+                messages::date(t.valid_until)
+            ),
+            if t.environment.is_empty() {
+                format!(
+                    "{}, no environment (from the token)",
+                    clean(&t.repository, 80)
+                )
+            } else {
+                format!(
+                    "{}, environment {} (from the token)",
+                    clean(&t.repository, 80),
+                    clean(&t.environment, 80)
+                )
+            },
+        ),
+        None => ("unknown".to_owned(), "unknown".to_owned()),
+    };
+    let _ = writeln!(out, "{:<13}{signed_in}", "signed in:");
+    let _ = writeln!(out, "{:<13}{context}", "context:");
+    rules(&mut out, r);
+    out
+}
+
+/// The report as text.
+#[must_use]
+pub fn render(view: &StatusView<'_>) -> String {
+    let r = view.response;
+    let mut out = String::new();
+    head(&mut out, &view.server, view.server_version.as_deref(), r);
+    let mut line = |label: &str, text: String| {
+        let _ = writeln!(out, "{label:<13}{text}");
+    };
     // Renewal is due when under a third of the lifetime is left.
     let lifetime = (view.not_after - view.not_before).max(0);
     let renew_from = view.not_after - lifetime / 3;

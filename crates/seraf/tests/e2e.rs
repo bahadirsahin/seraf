@@ -219,7 +219,7 @@ impl Server {
             let channel = seraf::client::connect(&target, &tls, &RetryPolicy::none())
                 .await
                 .unwrap();
-            EnrollmentServiceClient::with_interceptor(channel, Headers)
+            EnrollmentServiceClient::with_interceptor(channel, Headers::default())
                 .enroll(EnrollRequest { token: ticket, csr })
                 .await
                 .unwrap()

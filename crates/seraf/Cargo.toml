@@ -12,6 +12,8 @@ publish.workspace = true
 seraf-core.workspace = true
 seraf-pki.workspace = true
 seraf-proto.workspace = true
+# Only `UnverifiedToken::claim_for_display`, for `seraf claims`: no key and no verification here.
+seraf-oidc = { path = "../seraf-oidc" }
 base64ct.workspace = true
 clap.workspace = true
 # `client` for the one request to GitHub (`github.rs`); tonic links hyper already.
@@ -45,6 +47,8 @@ rcgen.workspace = true
 tempfile.workspace = true
 # The mock GitHub in `github/tests.rs` reads and writes raw bytes.
 tokio = { workspace = true, features = ["io-util"] }
+# The mock `serafd` in `testing/mock_serafd.rs` serves the runner API over its own TLS.
+tonic = { workspace = true, features = ["router", "server"] }
 proptest.workspace = true
 
 [lints]

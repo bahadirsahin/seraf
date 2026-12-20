@@ -906,3 +906,177 @@ async fn a_chain_that_github_trusts_is_refused_by_both_serafd_verifiers() {
     // Neither connection got as far as a request.
     assert!(m.heads().len() == 1, "only the GitHub client's request");
 }
+
+// ---- the whole sign-in: GitHub's token request, then serafd ----
+
+mod sign_in {
+    use super::*;
+    use crate::testing::Case;
+    use crate::testing::mock_serafd::Mock as Serafd;
+
+    struct Both {
+        github: Mock,
+        serafd: Serafd,
+        // The runtime that keeps the mock GitHub running.
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    fn both(reply: Reply) -> Both {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ca = new_ca(now_secs());
+        let github = runtime.block_on(async {
+            let config = server_config(&ca, HOST, &[&TLS13]);
+            start(config, ca.certificate().der().clone(), vec![reply]).await
+        });
+        Both {
+            github,
+            serafd: Serafd::start(),
+            _runtime: runtime,
+        }
+    }
+
+    fn case(b: &Both) -> Case {
+        let tmp = tempfile::tempdir().unwrap();
+        // The directory must outlive the run; it is removed with the process.
+        let dir = tmp.keep();
+        let mut case = Case::empty()
+            .set("SERAF_CONFIG_DIR", dir.to_str().unwrap())
+            .set("GITHUB_ACTIONS", "true")
+            .set("SERAF_AUDIENCE", "seraf")
+            .set("SERAF_SERVER", &b.serafd.server())
+            .set("SERAF_CA_PIN", &b.serafd.pin())
+            .set(
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                &format!("https://{HOST}{PATH}?api-version=2.0"),
+            )
+            .set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", REQUEST_TOKEN);
+        case.options.github = Some(crate::GithubTest {
+            addr: b.github.addr,
+            root: b.github.root.clone(),
+            limits: LIMITS,
+        });
+        case
+    }
+
+    #[test]
+    fn the_job_gets_a_token_from_github_and_signs_in_with_it() {
+        let b = both(good());
+        let r = case(&b).run(&["get", "DB_PASSWORD"]);
+        assert!(r.code == 0 && r.out == "fixture-db-value", "{}", r.err);
+        let heads = b.github.heads();
+        assert!(heads.len() == 1 && heads[0].contains("audience=seraf"));
+        let seen = b.serafd.seen();
+        assert!(seen.len() == 1);
+        assert!(seen[0].token.as_deref() == Some(GOOD_TOKEN));
+        assert!(!seen[0].client_cert);
+        // The request token went to GitHub and nowhere else.
+        assert!(!seen[0].header_names.iter().any(|n| n == "authorization"));
+        assert!(!r.err.contains(REQUEST_TOKEN) && !r.out.contains(REQUEST_TOKEN));
+    }
+
+    #[test]
+    fn an_impostor_serafd_gets_no_request_when_the_token_comes_from_github() {
+        let b = both(good());
+        let other = Serafd::start();
+        let r = case(&b)
+            .set("SERAF_SERVER", &other.server())
+            .run(&["get", "DB_PASSWORD"]);
+        assert!(r.code == 1, "{}", r.err);
+        assert!(other.requests() == 0);
+        // The token is requested first, as the design says; what matters is that the
+        // impostor got no request and the output holds neither token.
+        assert!(!r.err.contains(GOOD_TOKEN) && !r.err.contains(REQUEST_TOKEN));
+    }
+
+    #[test]
+    fn the_missing_pieces_of_the_github_source_are_named() {
+        let b = both(good());
+        let r =
+            case(&b)
+                .without("SERAF_AUDIENCE")
+                .run(&["get", "DB_PASSWORD", "--auth", "job-token"]);
+        assert!(
+            r.code == 64 && r.err.contains("SERAF_AUDIENCE is not set"),
+            "{}",
+            r.err
+        );
+        let r = case(&b)
+            .without("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .run(&["get", "DB_PASSWORD"]);
+        assert!(
+            r.code == 3 && r.err.contains("id-token: write"),
+            "{}",
+            r.err
+        );
+        let r = case(&b)
+            .without("ACTIONS_ID_TOKEN_REQUEST_URL")
+            .run(&["get", "DB_PASSWORD"]);
+        assert!(
+            r.code == 3 && r.err.contains("id-token: write"),
+            "{}",
+            r.err
+        );
+        for url in [
+            "http://run-actions-1.actions.githubusercontent.com/x",
+            "https://evil.example/x",
+            "https://user@run-actions-1.actions.githubusercontent.com/x",
+        ] {
+            let r = case(&b)
+                .set("ACTIONS_ID_TOKEN_REQUEST_URL", url)
+                .run(&["get", "DB_PASSWORD"]);
+            assert!(r.code == 1 && r.err.contains("GitHub"), "{url}: {}", r.err);
+            assert!(!r.err.contains(REQUEST_TOKEN));
+        }
+        assert!(
+            b.github.heads().is_empty(),
+            "a request went out for a refused address"
+        );
+        assert!(b.serafd.requests() == 0);
+    }
+
+    #[test]
+    fn claims_shows_the_claims_of_the_token_github_gives_and_not_the_token() {
+        use crate::testing::claims::{FULL, github_claims, token_with};
+        let token = token_with(&github_claims());
+        let b = both(ok(&format!(r#"{{"count":1,"value":"{token}"}}"#)));
+        // No server or pin is needed, and serafd is never contacted.
+        let r = case(&b)
+            .without("SERAF_SERVER")
+            .without("SERAF_CA_PIN")
+            .run(&["claims"]);
+        assert!(r.code == 0 && r.out == FULL, "{}", r.err);
+        assert!(b.github.heads().len() == 1 && b.github.heads()[0].contains("audience=seraf"));
+        assert!(b.serafd.connections() == 0);
+        assert!(!r.out.contains(&token) && !r.err.contains(REQUEST_TOKEN));
+    }
+
+    #[test]
+    fn claims_with_an_answer_that_is_no_token_says_it_is_not_usable() {
+        // GitHub's answer holds a string of the right shape that is not a token.
+        let b = both(good());
+        let r = case(&b).run(&["claims"]);
+        assert!(
+            r.code == 4
+                && r.err
+                    .contains("cannot get a token from GitHub (the token in its answer does not have the form of a token)"),
+            "{}",
+            r.err
+        );
+        assert!(!r.err.contains(GOOD_TOKEN));
+    }
+
+    #[test]
+    fn a_variable_wins_over_github_and_no_request_goes_to_github() {
+        let b = both(good());
+        let r = case(&b)
+            .set("SERAF_ID_TOKEN", "aaa.bbb.ccc")
+            .run(&["get", "DB_PASSWORD"]);
+        assert!(r.code == 0, "{}", r.err);
+        assert!(b.github.heads().is_empty());
+        assert!(b.serafd.seen()[0].token.as_deref() == Some("aaa.bbb.ccc"));
+    }
+}

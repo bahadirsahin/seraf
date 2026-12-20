@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustls::client::Resumption;
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -154,6 +155,57 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
+/// What a job trusts the server through. Only ever the server's own CA, never the public web
+/// roots: those are for the request to GitHub alone ([`crate::github`]).
+#[derive(Clone, Debug)]
+pub enum Trust {
+    /// The pin of the server's CA (`SERAF_CA_PIN`): the chain must hold a CA with this key.
+    Pin(CaPin),
+    /// The CA certificates of `ca.pem`, on a machine that is enrolled.
+    Bundle(RootCertStore),
+}
+
+/// What checks the server's certificate on a job's connection. The same object is used by
+/// [`job_config`], and tests ask it directly what it accepts.
+///
+/// # Errors
+///
+/// rustls refuses the roots.
+pub fn job_verifier(
+    trust: Trust,
+) -> Result<(Arc<dyn ServerCertVerifier>, Option<PinHandle>), rustls::Error> {
+    match trust {
+        Trust::Pin(pin) => {
+            let (verifier, handle) = pinned_verifier(pin);
+            Ok((verifier, Some(handle)))
+        }
+        Trust::Bundle(roots) => {
+            let verifier =
+                WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(provider()))
+                    .build()
+                    .map_err(|e| rustls::Error::General(e.to_string()))?;
+            Ok((verifier, None))
+        }
+    }
+}
+
+/// The client configuration of a job: no client certificate, and the server is trusted
+/// through `trust`. There is no parameter for a key, so a job connection can never go out
+/// with one. With a pin, the handle tells what the pin check concluded.
+///
+/// # Errors
+///
+/// rustls refuses the protocol versions.
+pub fn job_config(trust: Trust) -> Result<(Arc<ClientConfig>, Option<PinHandle>), rustls::Error> {
+    let (verifier, handle) = job_verifier(trust)?;
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok((finish(config), handle))
+}
+
 /// The client configuration of `seraf enroll`: no client certificate, and the server is
 /// trusted only through `pin`. The handle tells what the pin check concluded.
 ///
@@ -161,16 +213,23 @@ impl ServerCertVerifier for PinnedVerifier {
 ///
 /// rustls refuses the protocol versions.
 pub fn pinned_config(pin: CaPin) -> Result<(Arc<ClientConfig>, PinHandle), rustls::Error> {
-    let outcome = Arc::new(Mutex::new(Outcome::default()));
+    let (verifier, handle) = pinned_verifier(pin);
     let config = ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(&[&TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
-            pin,
-            outcome: Arc::clone(&outcome),
-        }))
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    Ok((finish(config), PinHandle(outcome)))
+    Ok((finish(config), handle))
+}
+
+/// The verifier of a pinned connection, with the handle that reads its verdict.
+fn pinned_verifier(pin: CaPin) -> (Arc<dyn ServerCertVerifier>, PinHandle) {
+    let outcome = Arc::new(Mutex::new(Outcome::default()));
+    let verifier = Arc::new(PinnedVerifier {
+        pin,
+        outcome: Arc::clone(&outcome),
+    });
+    (verifier, PinHandle(outcome))
 }
 
 #[cfg(test)]

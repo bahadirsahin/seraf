@@ -25,6 +25,7 @@ use crate::exit::Failure;
 use crate::files::{self, Dir, Entry, Lock};
 use crate::messages;
 use crate::session::Machine;
+use crate::signin::{self, Method};
 
 /// Renews the certificate if it is due, or if `args.force`.
 ///
@@ -33,6 +34,10 @@ use crate::session::Machine;
 /// C22 if another command holds the lock, the errors of loading the credentials (C1 to
 /// C5), of connecting and asking, C43 for an answer that fails the checks, and C25.
 pub async fn run(ctx: &mut Ctx<'_>, args: &RenewArgs) -> Result<(), Failure> {
+    // A job token is never renewed, and this command never holds one: it loads a `Machine`.
+    if signin::method(args.auth.auth, ctx.env)? == Method::JobToken {
+        return Err(messages::renew_with_token());
+    }
     let dir = resolve_dir(ctx.cli.config_dir.as_deref(), ctx.env);
     let dir = Dir::open(&dir)?;
     let _lock = Lock::acquire("renew", &dir, None)?;
