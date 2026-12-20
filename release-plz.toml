@@ -12,6 +12,6 @@ semver_check = false
 git_only = true
 git_tag_name = "v{{ version }}"
 # One changelog for the whole project: every crate writes its section into the root CHANGELOG.md,
-# and scripts/release-changelog.sh merges them into one. (changelog_include is not used: release-plz
+# and `cargo xtask release-changelog` merges them into one. (changelog_include is not used: release-plz
 # 0.5.0 ignores it for a package with no earlier release, so a first release would miss commits.)
 changelog_path = "./CHANGELOG.md"

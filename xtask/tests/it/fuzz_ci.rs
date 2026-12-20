@@ -93,10 +93,7 @@ fn fake_data(s: &Sandbox, name: &str, content: &[u8]) {
 }
 
 fn fake_script(s: &Sandbox, name: &str, body: &str) {
-    let path = s.root().join("bin").join(name);
-    let _ = fs::remove_file(&path);
-    fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    s.install_script(name, &format!("#!/bin/sh\n{body}"));
 }
 
 const CODE: &str = r#"code() { if [ -f "$SANDBOX_FAKES/$1" ]; then cat "$SANDBOX_FAKES/$1"; else echo "$2"; fi; }

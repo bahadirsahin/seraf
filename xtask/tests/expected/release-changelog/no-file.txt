@@ -1,0 +1,5 @@
+exit: 1
+stderr| release-changelog: CHANGELOG.md not found
+dir 755 home
+dir 755 tmp
+dir 755 work

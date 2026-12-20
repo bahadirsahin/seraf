@@ -196,7 +196,7 @@ These settings are already in place for this repository. The list records what t
    git config user.signingkey ~/.ssh/id_ed25519.pub
    ```
 
-5. **Local tools.** Install `release-plz` 0.5.0 exactly (`cargo install --locked release-plz@0.5.0`; `just release-prep` checks the version; also needs `git`, `gh` logged in, and `cargo`) and cosign. `release-plz.toml` keeps it local: it writes the root `CHANGELOG.md` and publishes nothing. Every crate writes into that changelog, and `scripts/release-changelog.sh` merges the per-crate sections into one. Changes outside the crates (`docker/`, `scripts/`, `.github/`) are not picked up: add their entries by hand in the release pull request.
+5. **Local tools.** Install `release-plz` 0.5.0 exactly (`cargo install --locked release-plz@0.5.0`; `just release-prep` checks the version; also needs `git`, `gh` logged in, and `cargo`) and cosign. `release-plz.toml` keeps it local: it writes the root `CHANGELOG.md` and publishes nothing. Every crate writes into that changelog, and `cargo xtask release-changelog` merges the per-crate sections into one. Changes outside the crates (`docker/`, `scripts/`, `.github/`) are not picked up: add their entries by hand in the release pull request.
 6. **GHCR package.** GHCR packages start private. After the first release, make the package public and re-run the `verify` job.
 
 ## 9. Cutting a release

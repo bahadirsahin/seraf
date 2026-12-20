@@ -1,0 +1,27 @@
+exit: 0
+dir 755 home
+dir 755 tmp
+dir 755 work
+file 640 work/CHANGELOG.md
+  | # Changelog
+  | 
+  | All notable changes.
+  | 
+  | ## [0.6.0] - 2026-02-01
+  | 
+  | ### Added
+  | 
+  | - *(web)* newest ([#13](https://example.invalid/pull/13))
+  | - *(cli)* a new thing ([#12](https://example.invalid/pull/12))
+  | - *(core)* a core thing ([#9](https://example.invalid/pull/9))
+  | 
+  | ### Fixed
+  | 
+  | - *(web)* another bug ([#11](https://example.invalid/pull/11))
+  | - *(cli)* a bug ([#10](https://example.invalid/pull/10))
+  | 
+  | ## [0.5.0] - 2026-01-01
+  | 
+  | ### Added
+  | 
+  | - old ([#1](https://example.invalid/pull/1))

@@ -1,12 +1,13 @@
 //! Maintainer tools for the seraf repository, run as `cargo xtask COMMAND`.
 //!
-//! Commands: `docs-check`, `clippy-linux`, `ui`, `fuzz-ci`. The helper modules are what later
-//! commands are built from.
+//! Commands: `docs-check`, `clippy-linux`, `ui`, `fuzz-ci`, `release-changelog` and `release-prep`. The
+//! helper modules are what later commands are built from.
 
 pub mod clippy_linux;
 pub mod docs_check;
 pub mod fail;
 pub mod fuzz_ci;
+pub mod release;
 pub mod repo;
 pub mod run;
 pub mod scratch;
@@ -19,6 +20,8 @@ use fail::Fail;
 
 /// The one internal command: the cleanup helper that `scratch::Scratch` starts.
 const SCRATCH_HELPER: &str = "__scratch-cleanup";
+/// The other internal command: the functions of `release::` for the shared test table.
+const RELEASE_LIB: &str = "__release-lib";
 
 /// Run the command named by `args` (the arguments after the program name).
 ///
@@ -45,6 +48,12 @@ pub fn run(args: &[OsString]) -> Result<(), Fail> {
     }
     if first == "fuzz-ci" {
         return fuzz_ci::run(rest);
+    }
+    match first.to_str() {
+        Some("release-changelog") => return release::changelog::run(rest),
+        Some("release-prep") => return release::prep::run(rest),
+        Some(RELEASE_LIB) => return release::lib_command(rest),
+        _ => {}
     }
     Err(Fail::usage(format!(
         "unknown command '{}'",
