@@ -31,7 +31,7 @@ The core names no platform; a platform is a preset (ADR 0017). Version 0.6.0 shi
 - A **trust policy** maps the token to one identity of the new kind `job`. If no policy matches, or several with different identities do, the request is refused.
 - A policy names a repository by the platform's immutable id and its owner's id, never by name, through a mapping to the seraf repository. It must also name a ref or an environment, unless the operator explicitly allows any ref.
 - The token's claims fix the context of the request. The identity's rules are those of ADR 0019.
-- A **protected environment** is served only by a policy that names it and an exact ref. This is checked on every request.
+- A **protected environment** is served only by a policy that names it and one exact branch or tag (`refs/heads/…` or `refs/tags/…`). This is checked on every request.
 - Presets list the **triggers** they accept (GitHub Actions: `push`, `workflow_dispatch`, `schedule`, `release`). A policy can allow more, but never for a protected environment.
 
 ### Issuer keys
@@ -43,6 +43,13 @@ The core names no platform; a platform is a preset (ADR 0017). Version 0.6.0 shi
 - An issuer can instead have a pinned key set, for servers that must not connect out.
 
 Issuers, mappings and policies are access data in the store, covered by the MACs of ADR 0019.
+
+### Log and audit log
+
+- **The token is never logged.** The container log and the audit log name a token by a fingerprint: the first 16 hexadecimal characters of the SHA-256 of the token without its signature.
+- **Values from a token are data.** Subject, token id, run, repository id and names are cut after 64 characters and written as printable ASCII, with everything else, quotes and backslashes as codes.
+- **Refusals** are recorded as `oidc.denied` (the token is not accepted) and `access.denied` (the context is refused), each with the exact reason. The job gets one text for every reason why its token is not accepted.
+- **At most one a minute:** per issuer and reason, per job identity and reason, and per issuer for a changed repository name (`oidc.rename-seen`). This limit also applies to the log lines of refusals. What is left out is counted. The next entry of the same kind carries the count, or an entry of its own after the minute and at a seal or stop. If the process is killed, the counts of at most the last 70 seconds are lost.
 
 ### Rows that failed their check, and old copies
 
