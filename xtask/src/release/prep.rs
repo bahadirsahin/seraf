@@ -17,9 +17,10 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use serde_json::Value;
-
-use super::{changelog, changelog_has, ci_ok, gh_json, is_release_version, workspace_version};
+use super::{
+    changelog, changelog_has, ci_ok, git, is_release_version, output_or_empty, repository_name,
+    workspace_version,
+};
 use crate::fail::{self, Fail};
 use crate::run::Cmd;
 
@@ -29,17 +30,6 @@ const FUZZ_LOCK: &str = "fuzz/Cargo.lock";
 
 fn fail(message: impl AsRef<str>) -> Fail {
     Fail::new(1, format!("release-prep: {}", message.as_ref()))
-}
-
-/// The output of a command that may fail: what it printed, even if it failed afterwards, or nothing
-/// if it did not start. For the places where the bash script put a `$(...)` inside a test, which
-/// uses the output whatever the exit code.
-fn output_or_empty(cmd: &Cmd) -> String {
-    cmd.capture_partial().unwrap_or_default()
-}
-
-fn git(args: &[&str]) -> Cmd {
-    Cmd::new("git").args(args.iter().copied())
 }
 
 /// `command -v TOOL`: an executable file of that name in a folder of `PATH`.
@@ -115,7 +105,7 @@ fn check_start() -> Result<(), Fail> {
             "main is not up to date with origin/main; run 'git pull --ff-only'",
         ));
     }
-    let repo = repository_name()?;
+    let repo = repository_name("release-prep")?;
     if !ci_ok(&repo, &head) {
         return Err(fail(format!(
             "'CI OK' is not green on {head} yet; wait for the CI run on main"
@@ -267,17 +257,6 @@ After the pull request is squash-merged and CI is green on main: just release-ta
 "
     );
     fail::write_all(&mut io::stdout().lock(), &next)
-}
-
-/// `owner/name` of the repository `gh` picks. The bash script asked `gh` to cut the field out with
-/// `--jq`; here the JSON is parsed in-process.
-fn repository_name() -> Result<String, Fail> {
-    let json = gh_json()
-        .args(["repo", "view", "--json", "nameWithOwner"])
-        .capture()?;
-    let value: Value = serde_json::from_str(&json)
-        .map_err(|_| Fail::new(1, "release-prep: cannot read the answer of 'gh repo view'"))?;
-    Ok(value["nameWithOwner"].as_str().unwrap_or("null").to_owned())
 }
 
 /// The `[workspace.package]` version of `Cargo.toml`, as `$(workspace_version)` gave it.

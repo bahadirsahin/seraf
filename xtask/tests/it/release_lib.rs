@@ -801,7 +801,7 @@ fn ci_ok_asks_about_the_commit_it_was_given() {
 
 /// Two ed25519 keys, made once with the real `ssh-keygen` (in a sandbox), and written into every
 /// sandbox, so that the same tag gives the same object and the same output on both sides.
-fn keys() -> &'static [(Vec<u8>, Vec<u8>); 2] {
+pub fn keys() -> &'static [(Vec<u8>, Vec<u8>); 2] {
     static KEYS: OnceLock<[(Vec<u8>, Vec<u8>); 2]> = OnceLock::new();
     KEYS.get_or_init(|| {
         let sandbox = Sandbox::new(&["ssh-keygen"]);

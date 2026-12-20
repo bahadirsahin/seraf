@@ -971,8 +971,8 @@ mod tests {
         );
     }
 
-    /// A stand-in for a release script: it finds its repository from its own path (the way
-    /// `release-tag.sh` does) and tags it. The sandbox runs the copy, so only the sandbox's
+    /// A stand-in for a release script: it finds its repository from its own path (the way the old
+    /// `release-tag.sh` did) and tags it. The sandbox runs the copy, so only the sandbox's
     /// repository gets the tag; the real checkout is only read, to show it stays unchanged.
     #[test]
     fn a_script_that_finds_its_repo_from_its_path_tags_only_the_sandbox() {

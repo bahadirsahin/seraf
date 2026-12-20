@@ -139,7 +139,7 @@ release-prep version="":
 
 # Create and push the signed release tag (ADR 0013): prints the commands, runs them after you type the version
 release-tag *args:
-    scripts/release-tag.sh {{quote(args)}}
+    cargo xtask release-tag {{quote(args)}}
 
 # Build the docs site (mdBook) and check its links; `cargo xtask docs-check --fetch` gets the pinned tools
 docs-check:

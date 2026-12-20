@@ -1,6 +1,6 @@
 //! Maintainer tools for the seraf repository, run as `cargo xtask COMMAND`.
 //!
-//! Commands: `docs-check`, `clippy-linux`, `ui`, `fuzz-ci`, `release-changelog` and `release-prep`. The
+//! Commands: `docs-check`, `clippy-linux`, `ui`, `fuzz-ci`, `release-changelog`, `release-prep` and `release-tag`. The
 //! helper modules are what later commands are built from.
 
 pub mod clippy_linux;
@@ -52,6 +52,7 @@ pub fn run(args: &[OsString]) -> Result<(), Fail> {
     match first.to_str() {
         Some("release-changelog") => return release::changelog::run(rest),
         Some("release-prep") => return release::prep::run(rest),
+        Some("release-tag") => return release::tag::run(rest),
         Some(RELEASE_LIB) => return release::lib_command(rest),
         _ => {}
     }
