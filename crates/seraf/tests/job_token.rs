@@ -74,6 +74,29 @@ fn a_job_run_that_keeps_a_parent_for_files_does_not_pass_the_token_on() {
     assert!(mock.seen()[0].token.is_some());
 }
 
+/// The guide says so: only the token itself is removed. In GitHub Actions the command can still
+/// ask for a token of its own, as every step of the job can. The request address is not one of
+/// GitHub's, so the inner `seraf` stops at its check: nothing is sent.
+#[test]
+fn the_command_of_a_github_job_can_still_ask_for_its_own_token() {
+    let mock = Mock::start();
+    let o = seraf(&mock)
+        .env("GITHUB_ACTIONS", "true")
+        .env("SERAF_AUDIENCE", "https://seraf.example.com")
+        .env("ACTIONS_ID_TOKEN_REQUEST_URL", "https://127.0.0.1/x?y=1")
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture-request")
+        .args(["run", "--", env!("CARGO_BIN_EXE_seraf"), "claims"])
+        .output()
+        .unwrap();
+    let (code, out, err) = text(&o);
+    assert!(code != 0 && out.is_empty(), "{code} {out}");
+    assert!(
+        err.contains("GitHub") && !err.contains("is not set"),
+        "{err}"
+    );
+    assert!(!err.contains("fixture-request"));
+}
+
 fn machine(mock: &Mock) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();

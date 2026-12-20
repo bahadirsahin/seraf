@@ -7,6 +7,8 @@ This page is for the person who sets up a CI runner and for the jobs that run on
 2. On the runner, you install `seraf` and enroll with the token and the server's CA pin.
 3. Jobs read variables with `seraf run`, `seraf get` or `seraf export`. A timer renews the certificate.
 
+Instead of steps 1 and 2, a job can sign in with its own token: see [Sign in with the job's own token](#14-sign-in-with-the-jobs-own-token).
+
 ## 1. Install
 
 `bash run.sh install-cli` installs the right archive for the host after checking its hash against the verified script. `install-cli` writes to `/usr/local/bin` by default, which usually needs root. Run it with `sudo`, or give `--dest` (or `SERAF_DEST`) a directory you own, such as `$HOME/.local/bin`, which must exist; it needs nothing else from root. To install by hand, see [release](release.md). `seraf --version` prints the version.
@@ -51,13 +53,15 @@ If both platforms or neither are detected, nothing is detected. A context has to
 
 The context is a **claim made by the job**, not proof. It only chooses among the variables the server's rules already allow for this runner. It never grants access. A context the runner has no rule for is refused as a whole, with the same answer whether or not it exists. Use `seraf status` to see the context and where each part came from.
 
+A job that signs in with its own token gets its repository and environment from the token instead (section 14).
+
 ## 4. Reading values
 
 | Command | What it does |
 |---|---|
 | `seraf ls` | Outside a CI job it needs `--repo NAME` or a default repository in `client.toml`. The names, secured flag, format (`text`, `multiline`, `file` or `unknown`), scope (`global`, `repository` or `environment`), version and update time of the variables this machine can read. Never values. `--json` prints one array of objects, with the format under the key `format` |
 | `seraf get NAME` | One value to standard output, exactly as stored: no newline is added (on a terminal a plain value gets one so the prompt starts on its own line). A file value is written decoded. `--version N` reads an older version. `--to-file PATH` writes it to a file instead (see below) |
-| `seraf status` | The server and both versions, this machine's identity, its certificate (key type, expiry, renewal date), the CA pins, the rules, and the context with its sources. It needs no repository |
+| `seraf status` | The server and both versions, this machine's identity, its certificate (key type, expiry, renewal date), the CA pins, the rules, and the context with its sources. It needs no repository. With a job token it shows how the job signed in instead of the certificate and the CA pins |
 
 A **secured** value is refused when standard output is a terminal, unless you add `--reveal`. In a job, pipe it to the tool that needs it:
 
@@ -194,7 +198,7 @@ Anyone who can change `ca.pem` or `client.toml` can point a runner at a server o
 
 ## 10. In a pipeline
 
-Both platforms use self-hosted Linux runners with `seraf` enrolled. The jobs only call `seraf`; the runner's identity and rules decide what it can read.
+Both examples use self-hosted Linux runners with `seraf` enrolled. For a job without an enrolled runner, see section 14. The jobs only call `seraf`; the runner's identity and rules decide what it can read.
 
 Bitbucket Pipelines:
 
@@ -236,7 +240,7 @@ Do not put an enrollment token in a pipeline file, a variable of the CI platform
 | 0 | Success |
 | 1 | Any other error, including a refused variable name and a secured value on a terminal |
 | 2 | Not found |
-| 3 | Denied, not enrolled, revoked, or the certificate is no longer valid |
+| 3 | Denied, not enrolled, revoked, or the certificate or job token is not valid (any more) |
 | 4 | The server is sealed, unreachable or rate-limiting, or too many requests at once for this identity (run fewer jobs at the same time with it, or give each runner its own identity) |
 | 5 | The server's API is incompatible with this `seraf` |
 | 64 | Usage error (2 already means "not found") |
@@ -261,7 +265,7 @@ Command substitution puts a secret into a shell variable; use it only where `ser
 - A runner is trusted with what its rules allow, and with nothing else. Dedicate runners to a repository or a level of trust where jobs must not see each other's variables, because jobs on one runner share its credentials.
 - A copied `credentials.pem` works until it is revoked or until an hour after the real holder's next renewal. If a copy renews first, the real runner is refused, and the audit log shows both. Revoke the identity and enroll again.
 - Anyone who can write a variable that a job reads can influence that job. See "Refused names" above, and grant write access accordingly.
-- `seraf` never accepts a token or a value as an argument, and never reads a token from the environment.
+- `seraf` never accepts a token or a value as an argument. It never reads an enrollment token from the environment. A job token comes only from `SERAF_ID_TOKEN`, `SERAF_ID_TOKEN_FILE` or GitHub (section 14).
 
 ## 13. macOS
 
@@ -319,3 +323,135 @@ Use `launchctl bootout` with the same domain and path to stop it.
 **ACLs are not checked.** `seraf` checks the owner and the mode bits. A macOS access control list that gives another user access to a file does not show in the mode bits and is not checked. Only the owner or root can add one, but do not set ACLs on the configuration directory (`ls -le` shows them).
 
 **Swap.** macOS always encrypts swap, so the advice to run runners without swap (see "Notes on security") applies to Linux only.
+
+## 14. Sign in with the job's own token
+
+Instead of an enrolled machine, a CI job can sign in with the identity token that its CI platform gives it (an OIDC token). The runner then needs no certificate and no enrollment: nothing is stored on it. It needs `serafd` 0.6.0 or later, and a policy that an operator set up for the job's repository (ask an operator; the server side is in [operations](operations.md)). The design is in [ADR 0027](adr/0027-oidc-job-tokens.md).
+
+A job that signs in with a token can only read variables and show its own status. `seraf renew` and `seraf unenroll` are for enrolled machines and refuse `--auth job-token`. Version 0.6.0 has a preset for GitHub Actions. Runners of Bitbucket Pipelines use certificates, as described above.
+
+### The settings
+
+None of these values is a secret, except the token itself. The first four can be plain CI variables.
+
+| Variable | Option | Meaning |
+|---|---|---|
+| `SERAF_AUTH` | `--auth METHOD` | How to sign in: `auto` (the default), `certificate` or `job-token`. The option wins over the variable |
+| `SERAF_SERVER` | | The server, as `HOST` or `HOST:PORT` |
+| `SERAF_CA_PIN` | | The pin of the server's CA: `sha256:` and 64 hex digits, as `serafd ca show` prints it. It holds one pin |
+| `SERAF_AUDIENCE` | | The audience to ask GitHub for. Ask an operator for the value. It is needed in GitHub Actions, and not when you set `SERAF_ID_TOKEN` or `SERAF_ID_TOKEN_FILE` yourself |
+| `SERAF_ID_TOKEN` | | The token itself, for a CI service that puts it into a variable |
+| `SERAF_ID_TOKEN_FILE` | | The path of a file that holds the token |
+
+Set `SERAF_SERVER` and `SERAF_CA_PIN` together. One of them alone is an error. `seraf` checks the pin and the server's name before it sends the token. It writes no file.
+
+**How the method is chosen.** The option `--auth` comes first, then `SERAF_AUTH`, then `auto`. With `auto`:
+
+1. If `credentials.pem` exists, `seraf` uses the certificate. If the certificate is expired or damaged, you get that error. `seraf` never changes to the token by itself.
+2. Otherwise, if any of `SERAF_AUDIENCE`, `SERAF_ID_TOKEN` or `SERAF_ID_TOKEN_FILE` is set, it uses the token.
+3. Otherwise it says that the machine is not enrolled.
+
+So on an enrolled machine, a job that wants the token must say `--auth job-token` (or set `SERAF_AUTH=job-token`). With `job-token` and neither `SERAF_SERVER` nor `SERAF_CA_PIN` set, `seraf` takes the server from `client.toml` and trusts the CAs in `ca.pem`.
+
+**Where the token comes from.** The first match wins:
+
+1. `SERAF_ID_TOKEN_FILE`, or `SERAF_ID_TOKEN`. Setting both is refused.
+2. In GitHub Actions, a request to GitHub, made on each call, with the audience from `SERAF_AUDIENCE`. It goes only over HTTPS to `*.actions.githubusercontent.com`.
+
+`seraf` takes a token from no option and never prints it.
+
+### GitHub Actions
+
+The runner needs the `seraf` program, but no enrollment. The job needs the permission `id-token: write`. GitHub normally does not give it to jobs for pull requests from forks.
+
+```yaml
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      SERAF_SERVER: seraf.example.com:8443
+      SERAF_CA_PIN: sha256:PIN
+      SERAF_AUDIENCE: AUDIENCE-FROM-AN-OPERATOR
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install seraf
+        env:
+          SERAF_VERSION: 0.6.0
+          SERAF_SHA256: SHA256-OF-THE-ARCHIVE
+        run: |
+          file="seraf-$SERAF_VERSION-x86_64-linux.tar.gz"
+          curl -fsSLO --proto '=https' "https://github.com/bahadirsahin/seraf/releases/download/v$SERAF_VERSION/$file"
+          echo "$SERAF_SHA256  $file" | sha256sum -c -
+          tar -xzf "$file"
+          sudo install -m 0755 "${file%.tar.gz}/seraf" /usr/local/bin/seraf
+      - run: seraf run --only DB_PASSWORD -- ./deploy.sh
+```
+
+The install step stops if the archive does not have the hash in `SERAF_SHA256`. Take that hash once from the line of the archive in `SHA256SUMS`, after you verified that file with cosign ([release](release.md), sections 2 and 3), and change it together with the version. A runner that already has `seraf` does not need this step.
+
+There is no `seraf enroll` step. The repository and the environment come from the token (see below), so the job does not set `SERAF_ENV`.
+
+### Another CI service
+
+If the CI service puts the token into a variable, pass it on as `SERAF_ID_TOKEN`. An operator must have set up that service as an issuer. Get the token right before the step: by default the server refuses a token 15 minutes after it was issued.
+
+```yaml
+# MY_CI_OIDC_TOKEN stands for the variable that your CI service fills with the token
+script:
+  - export SERAF_SERVER=seraf.example.com:8443
+  - export SERAF_CA_PIN=sha256:PIN
+  - export SERAF_ID_TOKEN="$MY_CI_OIDC_TOKEN"
+  - seraf run --only DB_PASSWORD -- ./deploy.sh
+```
+
+If the service mounts the token as a file, set `SERAF_ID_TOKEN_FILE=/path/to/token` instead. GitHub Enterprise Server, and a runner that reaches the internet only through a proxy, also use `SERAF_ID_TOKEN`: `seraf` does not support them for its own request to GitHub.
+
+### Repository and environment
+
+The token says which repository and which environment the job has, and `seraf` does not use `client.toml` or the variables of the CI platform for them. The server allows only what the token says.
+
+`--repo`, `--env`, `--no-env`, `SERAF_REPO` and `SERAF_ENV` still work, but only as a check. If they name another repository or environment than the token has, the request is refused: `this job's token is for another repository or environment: remove --repo, --env, SERAF_REPO and SERAF_ENV, or correct them`. You cannot use them to ask for something else.
+
+### See the claims: `seraf claims`
+
+An operator needs the ids of the job's repository and owner to write the policy. Run `seraf claims` in the job and give the output to the operator:
+
+```
+issuer:         https://token.actions.githubusercontent.com
+audience:       https://seraf.example.com
+repository:     acme/web-app (id 123456789)
+owner:          acme (id 987654)
+ref:            refs/heads/main
+environment:    production
+trigger:        push
+workflow:       acme/web-app/.github/workflows/deploy.yml@refs/heads/main
+To map this repository, an operator runs:
+  serafd oidc repo add REPO --issuer NAME --id 123456789 --owner-id 987654
+```
+
+- It makes no connection to `serafd`, so it needs no server and no pin, and it works before anything is set up there. It has no `--auth` option. It always uses the job's token, also on an enrolled machine.
+- It needs the token source, so in GitHub Actions it needs `SERAF_AUDIENCE` and the permission `id-token: write`.
+- **The values are not verified.** This machine has no keys to check them. They are shown as plain ASCII, with codes for anything else, and a missing claim shows `none`. Treat them as hints for the operator, not as proof.
+- The token is never shown. The last two lines appear only if both ids are numbers.
+
+### Change the server's CA
+
+`SERAF_CA_PIN` holds one pin. When an operator activates a new CA (see [operations](operations.md), "Plan a CA rollover"), change the variable at the same moment. From then on, jobs with the old pin fail with `the server's CA does not match SERAF_CA_PIN ...`. The operator can give you the new pin beforehand: `serafd ca rotate` already shows it. Change it in every place where you keep the variable. A job that takes the server and CA from `client.toml` and `ca.pem` (`--auth job-token` without the variables) has no pin to change.
+
+### Good to know
+
+- **Size.** A token can be at most 8 KiB (8192 bytes). A larger one is refused, not cut. White space at both ends does not count.
+- **Form.** A token has three parts, separated by dots, made of letters, digits, `-` and `_`.
+- **Nested `seraf`.** `seraf run` removes `SERAF_ID_TOKEN` from the environment of the command it starts, so a `seraf` inside that command cannot use that token. This does not keep the command from getting a job token: `SERAF_ID_TOKEN_FILE` stays set, and in GitHub Actions so do `SERAF_AUDIENCE` and GitHub's own request variables. The command can read the file or ask GitHub for a new token, as every step of the job can. `--only` limits what `seraf` hands over, not what the command can read with a token of its own. Run commands you do not trust in a separate job without `id-token: write`.
+- **Token file.** It must be a regular file (not a pipe), owned by the user that runs `seraf` or by root, and not changeable by the group or others. A file that others can only read is accepted, because CI systems often mount tokens like that. It can hold at most 16 KiB, and a newline at the end is fine.
+- **Check it.** `seraf status` shows how the job signed in and which context it has. You should see these lines, with your own values:
+
+  ```
+  signed in:   with this job's token (issuer github, valid until 2026-12-20 14:35 UTC)
+  context:     web-app, environment production (from the token)
+  ```
+- **Wrong server.** A server older than 0.6.0 answers `this server does not accept job tokens: ask an operator to upgrade serafd to 0.6.0 or later` (exit code 5).
+- **Policy missing.** `no policy lets this job in: run seraf claims in the job and give its output to an operator` (exit code 3).
