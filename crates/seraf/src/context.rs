@@ -18,6 +18,7 @@
 use std::fmt;
 
 use seraf_core::{Context, EnvironmentName, RepositorySlug};
+use seraf_proto::v1::Context as WireContext;
 
 use crate::env::Env;
 use crate::exit::Failure;
@@ -92,6 +93,34 @@ impl Resolved {
             repository,
             environment: self.environment.value.clone(),
         })
+    }
+}
+
+/// The context of one request: the message that goes on the wire, and the words that
+/// error texts quote. They are kept apart so that a credential that names no repository
+/// can still say what it asked for, without the texts having to rebuild it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestContext {
+    /// The proto message.
+    pub wire: WireContext,
+    /// The context as the texts say it, e.g. "repository `web-app` (no environment)".
+    pub words: String,
+}
+
+impl From<&Context> for RequestContext {
+    fn from(context: &Context) -> Self {
+        Self {
+            wire: WireContext {
+                repository: context.repository.to_string(),
+                environment: context
+                    .environment
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                environment_from_token: false,
+            },
+            words: context.to_string(),
+        }
     }
 }
 

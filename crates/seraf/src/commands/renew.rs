@@ -24,7 +24,7 @@ use crate::config::{CA_PEM, CREDENTIALS_PEM, resolve_dir};
 use crate::exit::Failure;
 use crate::files::{self, Dir, Entry, Lock};
 use crate::messages;
-use crate::session::Prepared;
+use crate::session::Machine;
 
 /// Renews the certificate if it is due, or if `args.force`.
 ///
@@ -40,7 +40,7 @@ pub async fn run(ctx: &mut Ctx<'_>, args: &RenewArgs) -> Result<(), Failure> {
 
     let now = ctx.options.now();
     // No renewal warning: renewing is the answer to it.
-    let prepared = Prepared::load(ctx.cli, ctx.env, now, ctx.options.detect)?;
+    let prepared = Machine::load(ctx.cli, ctx.env, now, ctx.options.detect)?;
     let validity = prepared.identity.validity;
     if !args.force && !validity.renewal_due(now) {
         let secs = |t: seraf_pki::UnixTime| i64::try_from(t.as_secs()).unwrap_or(i64::MAX);

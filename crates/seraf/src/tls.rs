@@ -37,28 +37,34 @@ pub fn provider() -> CryptoProvider {
     provider
 }
 
-/// The client configuration: trust `roots`, and show `identity` if there is one.
-///
-/// # Errors
-///
-/// rustls refuses the key.
-pub fn client_config(
-    roots: RootCertStore,
-    identity: Option<(Vec<CertificateDer<'static>>, Arc<dyn SigningKey>)>,
-) -> Result<Arc<ClientConfig>, rustls::Error> {
-    let builder = ClientConfig::builder_with_provider(Arc::new(provider()))
-        .with_protocol_versions(&[&TLS13])?
-        .with_root_certificates(roots);
-    let mut config = match identity {
-        Some((chain, signer)) => builder.with_client_cert_resolver(Arc::new(
-            SingleCertAndKey::from(CertifiedKey::new(chain, signer)),
-        )),
-        None => builder.with_no_client_auth(),
-    };
+/// What every client configuration of `seraf` shares: ALPN `h2`, no session resumption
+/// and no early data.
+fn finish(mut config: ClientConfig) -> Arc<ClientConfig> {
     config.alpn_protocols = vec![b"h2".to_vec()];
     config.resumption = Resumption::disabled();
     config.enable_early_data = false;
-    Ok(Arc::new(config))
+    Arc::new(config)
+}
+
+/// The client configuration of a machine: trust `roots`, and show the certificate `chain`
+/// with its `signer`. There is no way to build it without a key, so a machine connection
+/// can never go out without one.
+///
+/// # Errors
+///
+/// rustls refuses the protocol versions.
+pub fn machine_config(
+    roots: RootCertStore,
+    chain: Vec<CertificateDer<'static>>,
+    signer: Arc<dyn SigningKey>,
+) -> Result<Arc<ClientConfig>, rustls::Error> {
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&TLS13])?
+        .with_root_certificates(roots)
+        .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(CertifiedKey::new(
+            chain, signer,
+        ))));
+    Ok(finish(config))
 }
 
 /// What the pinned verifier learned, for the code that started the handshake.
@@ -156,7 +162,7 @@ impl ServerCertVerifier for PinnedVerifier {
 /// rustls refuses the protocol versions.
 pub fn pinned_config(pin: CaPin) -> Result<(Arc<ClientConfig>, PinHandle), rustls::Error> {
     let outcome = Arc::new(Mutex::new(Outcome::default()));
-    let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(&[&TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
@@ -164,19 +170,26 @@ pub fn pinned_config(pin: CaPin) -> Result<(Arc<ClientConfig>, PinHandle), rustl
             outcome: Arc::clone(&outcome),
         }))
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    config.resumption = Resumption::disabled();
-    config.enable_early_data = false;
-    Ok((Arc::new(config), PinHandle(outcome)))
+    Ok((finish(config), PinHandle(outcome)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::testing::{at, issue, new_ca, now_secs, write_dir};
 
     #[test]
     fn the_configuration_is_tls13_with_the_restricted_algorithms() {
-        let config = client_config(RootCertStore::empty(), None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        write_dir(
+            tmp.path(),
+            "localhost:8443",
+            &issue(new_ca(now_secs()), now_secs()),
+        );
+        let (chain, key) = crate::credentials::load(tmp.path(), at(now_secs()))
+            .unwrap()
+            .into_tls();
+        let config = machine_config(RootCertStore::empty(), chain, key).unwrap();
         assert!(config.alpn_protocols == [b"h2".to_vec()]);
         assert!(!config.enable_early_data);
         let p = provider();

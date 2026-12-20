@@ -9,12 +9,13 @@
 
 use std::collections::BTreeSet;
 
-use seraf_core::{Context, VariableName};
+use seraf_core::VariableName;
 use seraf_proto::MAX_NAMES;
 use tonic::Code;
 use zeroize::Zeroizing;
 
 use crate::client::Session;
+use crate::context::RequestContext;
 use crate::exit::Failure;
 use crate::messages;
 use crate::value::ValueKind;
@@ -206,7 +207,7 @@ pub struct Fetched {
 /// Every error of asking, and C20.
 pub async fn fetch(
     session: &Session,
-    context: &Context,
+    context: &RequestContext,
     selection: &Selection,
     include_secured: bool,
 ) -> Result<Vec<Fetched>, Failure> {
@@ -249,7 +250,7 @@ pub async fn fetch(
         missing.retain(|n| !infos.iter().any(|i| i.secured && &i.name == n));
     }
     if !missing.is_empty() {
-        return Err(messages::only_names_missing(&context.to_string(), &missing));
+        return Err(messages::only_names_missing(&context.words, &missing));
     }
     Ok(found
         .into_iter()

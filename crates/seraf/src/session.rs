@@ -5,23 +5,21 @@
 //! connection is made.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use rustls_pki_types::UnixTime;
-use seraf_core::Context;
 use seraf_pki::{CaCertificate, CertIdentity};
 
 use crate::cli::Cli;
-use crate::client::{self, RetryPolicy, Session, Target};
+use crate::client::{Link, RetryPolicy, Session, Target};
 use crate::config::{CA_PEM, ClientConfig, resolve_dir};
-use crate::context::{self, Resolved};
+use crate::context::{self, RequestContext, Resolved};
 use crate::credentials::{self, load_ca_bundle};
 use crate::env::Env;
 use crate::exit::Failure;
 use crate::messages::{self, CallInfo};
 
-/// Everything a command needs before it connects.
-pub struct Prepared {
+/// Everything a command needs before it connects, as a machine with a certificate.
+pub struct Machine {
     /// The configuration directory.
     pub dir: PathBuf,
     /// `client.toml`.
@@ -34,11 +32,10 @@ pub struct Prepared {
     pub resolved: Resolved,
     /// C3, if the certificate is due for renewal: to print on standard error.
     pub warning: Option<String>,
-    target: Target,
-    tls: Arc<rustls::ClientConfig>,
+    link: Link,
 }
 
-impl Prepared {
+impl Machine {
     /// Reads the directory and checks it, at time `now`.
     ///
     /// # Errors
@@ -55,15 +52,15 @@ impl Prepared {
         let identity = credentials.identity;
         let bundle = load_ca_bundle(&dir)?;
         let (chain, key) = credentials.into_tls();
-        let tls = crate::tls::client_config(bundle.roots, Some((chain, key))).map_err(|_| {
-            messages::credentials_damaged(&dir.join(crate::config::CREDENTIALS_PEM))
-        })?;
-        let resolved = context::resolve(&cli.context_flags(), env, &config.defaults(), detect)?;
         let target = Target {
             server: config.server.clone(),
             config_path: config.path.clone(),
             ca_path: dir.join(CA_PEM),
         };
+        let link = Link::machine(target, bundle.roots, chain, key).map_err(|_| {
+            messages::credentials_damaged(&dir.join(crate::config::CREDENTIALS_PEM))
+        })?;
+        let resolved = context::resolve(&cli.context_flags(), env, &config.defaults(), detect)?;
         Ok(Self {
             dir,
             config,
@@ -71,8 +68,7 @@ impl Prepared {
             ca: bundle.certificates,
             resolved,
             warning,
-            target,
-            tls,
+            link,
         })
     }
 
@@ -81,8 +77,10 @@ impl Prepared {
     /// # Errors
     ///
     /// C7 when no repository was found.
-    pub fn context(&self) -> Result<Context, Failure> {
-        self.resolved.require(&self.config.path)
+    pub fn context(&self) -> Result<RequestContext, Failure> {
+        self.resolved
+            .require(&self.config.path)
+            .map(|context| RequestContext::from(&context))
     }
 
     /// What messages quote about this machine.
@@ -103,11 +101,6 @@ impl Prepared {
     ///
     /// The failure of the last attempt (C8 to C13, C27, C30, C31).
     pub async fn connect(&self, policy: &RetryPolicy) -> Result<Session, Failure> {
-        let channel = client::connect(&self.target, &self.tls, policy).await?;
-        Ok(Session::new(
-            channel,
-            self.call_info(),
-            self.target.server.display(),
-        ))
+        self.link.connect(policy, self.call_info()).await
     }
 }

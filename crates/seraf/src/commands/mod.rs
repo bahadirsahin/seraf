@@ -21,7 +21,7 @@ use crate::cli::{Cli, Command};
 use crate::env::Env;
 use crate::exit::Failure;
 use crate::output::Output;
-use crate::session::Prepared;
+use crate::session::Machine;
 
 /// What a command is given.
 pub struct Ctx<'a> {
@@ -67,9 +67,9 @@ pub async fn dispatch(ctx: &mut Ctx<'_>) -> Result<(), Failure> {
 ///
 /// # Errors
 ///
-/// See [`Prepared::load`].
-pub fn prepare(ctx: &mut Ctx<'_>) -> Result<Prepared, Failure> {
-    let prepared = Prepared::load(ctx.cli, ctx.env, ctx.options.now(), ctx.options.detect)?;
+/// See [`Machine::load`].
+pub fn prepare(ctx: &mut Ctx<'_>) -> Result<Machine, Failure> {
+    let prepared = Machine::load(ctx.cli, ctx.env, ctx.options.now(), ctx.options.detect)?;
     if let Some(warning) = &prepared.warning {
         // A warning that cannot be printed is not worth failing for.
         let _ = writeln!(ctx.err, "seraf: {warning}");

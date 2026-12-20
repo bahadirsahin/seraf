@@ -16,15 +16,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
-use rustls::{AlertDescription, CertificateError, ClientConfig};
-use seraf_core::Context;
+use rustls::sign::SigningKey;
+use rustls::{AlertDescription, CertificateError, ClientConfig, RootCertStore};
+use rustls_pki_types::CertificateDer;
+use seraf_pki::{CaPin, PkiError};
 use seraf_proto::v1::enrollment_service_client::EnrollmentServiceClient;
 use seraf_proto::v1::identity_service_client::IdentityServiceClient;
 use seraf_proto::v1::variable_service_client::VariableServiceClient;
 use seraf_proto::v1::{
-    Context as WireContext, EnrollRequest, EnrollResponse, GetStatusRequest, GetStatusResponse,
-    GetVariableRequest, ListVariableNamesRequest, ListVariablesRequest, RenewRequest,
-    RenewResponse, UnenrollRequest, Variable, VariableInfo,
+    EnrollRequest, EnrollResponse, GetStatusRequest, GetStatusResponse, GetVariableRequest,
+    ListVariableNamesRequest, ListVariablesRequest, RenewRequest, RenewResponse, UnenrollRequest,
+    Variable, VariableInfo,
 };
 use seraf_proto::{
     API_REVISION, HEADER_API_REVISION, HEADER_CLIENT_VERSION, HEADER_SERVER_VERSION,
@@ -41,8 +43,10 @@ use tonic::{Code, Request, Status};
 use tower::service_fn;
 
 use crate::config::ServerAddr;
+use crate::context::RequestContext;
 use crate::exit::Failure;
 use crate::messages::{self, CallInfo, CallKind};
+use crate::tls::{self, PinHandle};
 
 /// How long the TCP connection and, separately, the TLS handshake may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -130,6 +134,116 @@ pub struct Target {
     pub config_path: PathBuf,
     /// `ca.pem`, for messages.
     pub ca_path: PathBuf,
+}
+
+/// How `seraf` shows itself to the server, and what it trusts: the TLS setup with its
+/// check of the server, ready to connect. Its fields are private and each constructor
+/// builds a complete one, so no caller assembles a combination by hand.
+pub struct Link {
+    target: Target,
+    tls: Arc<ClientConfig>,
+    /// Set only for enrollment: what to tell when the pin check refused the server.
+    pinned: Option<Pinned>,
+}
+
+/// The pin check of an enrollment connection.
+struct Pinned {
+    handle: PinHandle,
+    /// The pin as the person wrote it, for the message.
+    shown: String,
+}
+
+impl Link {
+    /// A machine: the server is trusted through `roots` (`ca.pem`), and this machine shows
+    /// its certificate `chain` and proves it with `signer`.
+    ///
+    /// # Errors
+    ///
+    /// rustls refuses the configuration.
+    pub fn machine(
+        target: Target,
+        roots: RootCertStore,
+        chain: Vec<CertificateDer<'static>>,
+        signer: Arc<dyn SigningKey>,
+    ) -> Result<Self, rustls::Error> {
+        Ok(Self {
+            target,
+            tls: tls::machine_config(roots, chain, signer)?,
+            pinned: None,
+        })
+    }
+
+    /// Enrollment: no certificate is shown, and the server is trusted only through `pin`
+    /// (`shown` is the pin as typed). The handle tells what the pin check concluded, for
+    /// the answer's check.
+    ///
+    /// # Errors
+    ///
+    /// rustls refuses the protocol versions.
+    pub fn enrollment(
+        target: Target,
+        pin: CaPin,
+        shown: &str,
+    ) -> Result<(Self, PinHandle), rustls::Error> {
+        let (tls, handle) = tls::pinned_config(pin)?;
+        let link = Self {
+            target,
+            tls,
+            pinned: Some(Pinned {
+                handle: handle.clone(),
+                shown: shown.to_owned(),
+            }),
+        };
+        Ok((link, handle))
+    }
+
+    /// Connects, with retries for failures to connect. `call` holds the facts that messages
+    /// quote about this side.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the last attempt (C8 to C13, C27, C30, C31).
+    pub async fn connect(&self, policy: &RetryPolicy, call: CallInfo) -> Result<Session, Failure> {
+        let channel = match &self.pinned {
+            None => connect(&self.target, &self.tls, policy).await?,
+            Some(pinned) => {
+                let (result, _) = retry(policy, || async {
+                    connect_once(&self.target, Arc::clone(&self.tls))
+                        .await
+                        .map_err(|e| refine(e, &pinned.handle, &self.target, &pinned.shown))
+                })
+                .await;
+                result.map_err(|e| e.failure)?
+            }
+        };
+        Ok(Session::new(channel, call, self.target.server.display()))
+    }
+}
+
+/// Replaces a connection failure with the pin's verdict when the pin check refused the
+/// server. Such a failure is never retried.
+fn refine(error: ClientError, pins: &PinHandle, target: &Target, pin: &str) -> ClientError {
+    let Some(refusal) = pins.refusal() else {
+        return error;
+    };
+    let addr = target.server.display();
+    let failure = match refusal {
+        PkiError::PinMismatch => messages::pin_mismatch(pin),
+        PkiError::WrongServerName => {
+            messages::wrong_server_name(&target.server.host, &[], &target.config_path)
+        }
+        PkiError::Expired | PkiError::NotYetValid | PkiError::CaExpired => {
+            messages::server_certificate_not_valid_now(&addr)
+        }
+        _ => messages::tls_failed(
+            &addr,
+            "its certificate does not verify against the pinned CA",
+        ),
+    };
+    ClientError {
+        failure,
+        retryable: false,
+    }
 }
 
 /// Connects, with retries for failures to connect.
@@ -457,9 +571,9 @@ pub struct NameList {
 }
 
 impl Session {
-    /// A session over `channel`. `call` holds the facts that messages quote.
-    #[must_use]
-    pub fn new(channel: Channel, call: CallInfo, addr: String) -> Self {
+    /// A session over `channel`. `call` holds the facts that messages quote. Only a
+    /// [`Link`] makes one, so every session went through a constructor's TLS setup.
+    fn new(channel: Channel, call: CallInfo, addr: String) -> Self {
         Self {
             channel,
             call,
@@ -561,18 +675,18 @@ impl Session {
     /// The failure to show, with its exit code.
     pub async fn get_variable(
         &self,
-        context: &Context,
+        context: &RequestContext,
         name: &str,
         version: Option<u32>,
     ) -> Result<Variable, Failure> {
         let call = CallInfo {
-            context: Some(context.to_string()),
+            context: Some(context.words.clone()),
             name: Some(name.to_owned()),
             version,
             ..self.call.clone()
         };
         let request = GetVariableRequest {
-            context: Some(wire_context(context)),
+            context: Some(context.wire.clone()),
             name: name.to_owned(),
             version,
         };
@@ -597,18 +711,18 @@ impl Session {
     /// The failure to show, with its exit code.
     pub async fn list_variables(
         &self,
-        context: &Context,
+        context: &RequestContext,
         names: &[String],
         include_secured: bool,
     ) -> Result<Vec<Variable>, Failure> {
         let call = CallInfo {
-            context: Some(context.to_string()),
+            context: Some(context.words.clone()),
             ..self.call.clone()
         };
         let response = self
             .variables()
             .list_variables(ListVariablesRequest {
-                context: Some(wire_context(context)),
+                context: Some(context.wire.clone()),
                 include_secured,
                 names: names.to_vec(),
             })
@@ -623,15 +737,15 @@ impl Session {
     /// # Errors
     ///
     /// The failure to show, with its exit code.
-    pub async fn list_names(&self, context: &Context) -> Result<NameList, Failure> {
+    pub async fn list_names(&self, context: &RequestContext) -> Result<NameList, Failure> {
         let call = CallInfo {
-            context: Some(context.to_string()),
+            context: Some(context.words.clone()),
             ..self.call.clone()
         };
         let response = self
             .variables()
             .list_variable_names(ListVariableNamesRequest {
-                context: Some(wire_context(context)),
+                context: Some(context.wire.clone()),
             })
             .await
             .map_err(|s| self.fail(&s, &call))?;
@@ -661,18 +775,6 @@ impl Session {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         Ok((response.into_inner(), server_version))
-    }
-}
-
-fn wire_context(context: &Context) -> WireContext {
-    WireContext {
-        repository: context.repository.to_string(),
-        environment: context
-            .environment
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        environment_from_token: false,
     }
 }
 

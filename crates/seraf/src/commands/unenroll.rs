@@ -10,7 +10,7 @@ use crate::config::resolve_dir;
 use crate::exit::Failure;
 use crate::files::{self, Dir, Lock};
 use crate::messages;
-use crate::session::Prepared;
+use crate::session::Machine;
 
 /// Revokes this machine on the server and deletes the files.
 ///
@@ -22,7 +22,7 @@ pub async fn run(ctx: &mut Ctx<'_>) -> Result<(), Failure> {
     let dir = resolve_dir(ctx.cli.config_dir.as_deref(), ctx.env);
     let dir = Dir::open(&dir)?;
     let lock = Lock::acquire("unenroll", &dir, None)?;
-    let prepared = Prepared::load(ctx.cli, ctx.env, ctx.options.now(), ctx.options.detect)?;
+    let prepared = Machine::load(ctx.cli, ctx.env, ctx.options.now(), ctx.options.detect)?;
     let session = prepared.connect(&ctx.options.retry).await?;
     session.unenroll().await?;
     files::remove_all(&dir)?;
