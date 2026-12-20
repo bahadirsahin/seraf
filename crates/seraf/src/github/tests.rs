@@ -3,7 +3,7 @@
 //! The mock listens on loopback with a certificate from a test CA. The test client
 //! differs from the real one in two things only: TCP goes to the mock's address, and the
 //! test CA is one more root. The URL check, the name check and everything else are the
-//! real code, so the URL names `test.actions.githubusercontent.com`.
+//! real code, so the URL names a host like GitHub's own, `run-actions-1-azure-eastus.actions.githubusercontent.com`.
 
 #![allow(clippy::too_many_lines)]
 
@@ -26,12 +26,13 @@ use super::*;
 use crate::credentials::testing::{at, issue, new_ca, now_secs, write_dir};
 use crate::tls;
 
-const HOST: &str = "test.actions.githubusercontent.com";
+const HOST: &str = "run-actions-1-azure-eastus.actions.githubusercontent.com";
+const PATH: &str = "/_apis/distributedtask/hubs/Actions/plans/p1/jobs/j1/idtoken";
 const REQUEST_TOKEN: &str = "req-token-SECRET-123";
 const GOOD_TOKEN: &str = "eyJhbGciOi.eyJzdWIiOi.c2ln";
 
 fn url() -> GithubUrl {
-    GithubUrl::parse(&format!("https://{HOST}/_apis/id?api-version=2.0"))
+    GithubUrl::parse(&format!("https://{HOST}{PATH}?api-version=2.0"))
         .unwrap()
         .with_audience("seraf")
 }
@@ -62,6 +63,11 @@ fn raw(bytes: &[u8]) -> Reply {
     }
 }
 
+/// No answer at all: the connection is dropped after the request, without a TLS close.
+fn lost() -> Reply {
+    raw(b"")
+}
+
 fn status(code: u16) -> Reply {
     raw(format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
 }
@@ -69,15 +75,34 @@ fn status(code: u16) -> Reply {
 fn ok(body: &str) -> Reply {
     raw(
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .as_bytes(),
     )
 }
 
+fn good_json() -> String {
+    format!(r#"{{"count":1,"value":"{GOOD_TOKEN}"}}"#)
+}
+
+/// What GitHub sends: a declared length, and a further field next to `value`.
 fn good() -> Reply {
-    ok(&format!(r#"{{"count":1,"value":"{GOOD_TOKEN}"}}"#))
+    ok(&good_json())
+}
+
+/// The same answer in chunked encoding, split in the middle of the token.
+fn good_chunked() -> Reply {
+    let body = good_json();
+    let (a, b) = body.split_at(body.len() / 2);
+    raw(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+            a.len(),
+            b.len()
+        )
+        .as_bytes(),
+    )
 }
 
 struct Mock {
@@ -147,6 +172,10 @@ async fn start(
                     log.push(String::from_utf8_lossy(&buf).into_owned());
                     replies[(log.len() - 1).min(replies.len() - 1)].clone()
                 };
+                if reply.bytes.is_empty() {
+                    // Dropped, not shut down: the client sees the connection end.
+                    return;
+                }
                 if tls.write_all(&reply.bytes).await.is_err() {
                     return;
                 }
@@ -217,6 +246,10 @@ fn a_github_url_is_accepted_and_normalised() {
     assert!(format!("{u:?}") == "GithubUrl(pipelines.actions.githubusercontent.com)");
 }
 
+fn suffix(host: &str) -> UrlError {
+    UrlError::Suffix(host.to_owned())
+}
+
 #[test]
 fn urls_that_could_send_the_token_elsewhere_are_refused() {
     let cases: &[(&str, UrlError)] = &[
@@ -261,24 +294,33 @@ fn urls_that_could_send_the_token_elsewhere_are_refused() {
         // The first dot of the suffix.
         (
             "https://evilactions.githubusercontent.com/",
-            UrlError::Suffix,
+            suffix("evilactions.githubusercontent.com"),
         ),
-        ("https://actions.githubusercontent.com/", UrlError::Suffix),
+        (
+            "https://actions.githubusercontent.com/",
+            suffix("actions.githubusercontent.com"),
+        ),
         (".actions.githubusercontent.com", UrlError::Scheme),
         ("https://.actions.githubusercontent.com/", UrlError::Host),
         (
-            "https://a.actions.githubusercontent.com.evil.example/",
-            UrlError::Suffix,
+            "https://A.actions.githubusercontent.com.evil.example/p?q=1",
+            suffix("a.actions.githubusercontent.com.evil.example"),
         ),
-        ("https://a.actions.githubusercontent.org/", UrlError::Suffix),
+        (
+            "https://a.actions.githubusercontent.org/",
+            suffix("a.actions.githubusercontent.org"),
+        ),
         ("https://a..actions.githubusercontent.com/", UrlError::Host),
         ("https://-a.actions.githubusercontent.com/", UrlError::Host),
         ("https://a_b.actions.githubusercontent.com/", UrlError::Host),
         ("https://[::1]/", UrlError::Port),
-        ("https://127.0.0.1/", UrlError::Suffix),
+        ("https://127.0.0.1/", suffix("127.0.0.1")),
     ];
     for (text, want) in cases {
-        assert!(GithubUrl::parse(text).err() == Some(*want), "{text:?}");
+        assert!(
+            GithubUrl::parse(text).err().as_ref() == Some(want),
+            "{text:?}"
+        );
     }
 }
 
@@ -318,7 +360,12 @@ async fn a_good_answer_gives_the_token_and_the_request_has_the_expected_headers(
     let heads = m.heads();
     assert!(heads.len() == 1);
     let mut lines = heads[0].split("\r\n");
-    assert!(lines.next() == Some("GET /_apis/id?api-version=2.0&audience=seraf HTTP/1.1"));
+    assert!(
+        lines.next()
+            == Some(&*format!(
+                "GET {PATH}?api-version=2.0&audience=seraf HTTP/1.1"
+            ))
+    );
     let mut names: Vec<String> = Vec::new();
     for line in lines.take_while(|l| !l.is_empty()) {
         let (name, value) = line.split_once(": ").unwrap();
@@ -345,7 +392,7 @@ fn the_request_token_is_marked_sensitive() {
     assert!(r.headers()[AUTHORIZATION].is_sensitive());
     assert!(!r.headers()[ACCEPT].is_sensitive());
     // Not a header value: refused, not sent.
-    assert!(request(&url(), "bad\ntoken").err() == Some(FetchError::Internal));
+    assert!(request(&url(), "bad\ntoken").err() == Some(FetchError::RequestTokenUnusable));
 }
 
 #[tokio::test]
@@ -453,8 +500,46 @@ async fn a_body_without_a_declared_size_is_limited_too() {
 #[tokio::test]
 async fn a_cut_body_is_refused() {
     let cut = raw(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"value\":");
-    let m = mock(vec![cut]).await;
-    assert!(err(get(&m, &fast(0)).await) == FetchError::BadResponse);
+    let m = mock(vec![cut.clone()]).await;
+    assert!(err(get(&m, &fast(2)).await) == FetchError::CutOff);
+    assert!(m.heads().len() == MAX_TRIES, "a cut body is tried again");
+    let m = mock(vec![cut, good()]).await;
+    assert!(get(&m, &fast(2)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_connection_lost_before_the_status_line_is_tried_again() {
+    // Dropped after the request: ends as no connection, and the third try works.
+    let m = mock(vec![lost()]).await;
+    assert!(err(get(&m, &fast(2)).await) == FetchError::ConnectFailed);
+    assert!(m.heads().len() == MAX_TRIES);
+    let m = mock(vec![lost(), lost(), good()]).await;
+    assert!(get(&m, &fast(2)).await.is_ok());
+    // Closed during the handshake: a plain I/O failure, not a TLS verdict.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            drop(tcp);
+        }
+    });
+    let ca = new_ca(now_secs());
+    let r = Client::for_tests(addr, ca.certificate().der().clone(), LIMITS)
+        .fetch(&url(), REQUEST_TOKEN, &fast(2))
+        .await;
+    assert!(err(r) == FetchError::ConnectFailed);
+    assert!(count.load(Ordering::SeqCst) == MAX_TRIES);
+}
+
+#[tokio::test]
+async fn both_encodings_of_the_real_answer_are_read() {
+    let m = mock(vec![good_chunked()]).await;
+    assert!(get(&m, &fast(0)).await.unwrap().expose() == GOOD_TOKEN);
+    let m = mock(vec![good()]).await;
+    assert!(get(&m, &fast(0)).await.unwrap().expose() == GOOD_TOKEN);
 }
 
 #[tokio::test]
@@ -475,42 +560,48 @@ async fn an_oversized_head_is_refused() {
     let pad = "a".repeat(HEAD_LIMIT + 100);
     let head = format!("HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\n\r\n{{}}");
     let m = mock(vec![raw(head.as_bytes())]).await;
-    assert!(err(get(&m, &fast(0)).await) == FetchError::BadResponse);
+    assert!(err(get(&m, &fast(0)).await) == FetchError::NotHttp);
 }
 
 #[tokio::test]
 async fn something_that_is_not_http_is_refused() {
     let m = mock(vec![raw(b"hello\r\n\r\n")]).await;
-    assert!(err(get(&m, &fast(2)).await) == FetchError::BadResponse);
+    assert!(err(get(&m, &fast(2)).await) == FetchError::NotHttp);
     assert!(m.heads().len() == 1);
 }
 
 #[tokio::test]
 async fn a_value_that_is_not_one_plain_token_is_refused() {
     let big = format!("{}.b.c", "a".repeat(8192));
-    let cases = [
+    let not_json = [
         "{}".to_owned(),
         "not json".to_owned(),
         r#"{"value":1}"#.to_owned(),
         r#"{"value":null}"#.to_owned(),
-        r#"{"value":""}"#.to_owned(),
-        r#"{"value":"not a token"}"#.to_owned(),
-        r#"{"value":"a.b"}"#.to_owned(),
         // An escape: the borrowed text cannot hold it.
         r#"{"value":"a\u002eb.c"}"#.to_owned(),
         r#"{"value":"a.b\n.c"}"#.to_owned(),
         // Repeated.
         r#"{"value":"a.b.c","value":"d.e.f"}"#.to_owned(),
         r#"{"value":"a.b.c"} {}"#.to_owned(),
-        format!(r#"{{"value":"{big}"}}"#),
     ];
-    for body in cases {
-        let m = mock(vec![ok(&body)]).await;
-        assert!(
-            err(get(&m, &fast(2)).await) == FetchError::BadAnswer,
-            "{body:.60}"
-        );
-        assert!(m.heads().len() == 1, "no retry for an answer: {body:.60}");
+    let malformed = [
+        r#"{"value":""}"#.to_owned(),
+        r#"{"value":"not a token"}"#.to_owned(),
+        r#"{"value":"a.b"}"#.to_owned(),
+    ];
+    let too_long = [format!(r#"{{"value":"{big}"}}"#)];
+    let groups = [
+        (FetchError::NotJson, &not_json[..]),
+        (FetchError::TokenMalformed, &malformed[..]),
+        (FetchError::TokenTooLong, &too_long[..]),
+    ];
+    for (want, bodies) in groups {
+        for body in bodies {
+            let m = mock(vec![ok(body)]).await;
+            assert!(err(get(&m, &fast(2)).await) == want, "{body:.60}");
+            assert!(m.heads().len() == 1, "no retry for an answer: {body:.60}");
+        }
     }
     // The largest token that is accepted, and one with spaces around it.
     let largest = format!("{}.b.c", "a".repeat(8192 - 4));
@@ -534,7 +625,7 @@ async fn a_certificate_for_another_name_is_refused_and_nothing_is_sent() {
         &[&TLS13, &TLS12],
     );
     let m = start(config, ca.certificate().der().clone(), vec![good()]).await;
-    assert!(err(get(&m, &fast(2)).await) == FetchError::TlsFailed);
+    assert!(err(get(&m, &fast(2)).await) == FetchError::CertificateRefused);
     assert!(m.heads().is_empty(), "the request token was not sent");
     assert!(m.connections.load(Ordering::SeqCst) == 1, "no retry");
 }
@@ -546,7 +637,7 @@ async fn a_certificate_from_an_untrusted_ca_is_refused_and_nothing_is_sent() {
     // The client trusts another test CA, not this one.
     let other = new_ca(now_secs());
     let m = start(config, other.certificate().der().clone(), vec![good()]).await;
-    assert!(err(get(&m, &fast(2)).await) == FetchError::TlsFailed);
+    assert!(err(get(&m, &fast(2)).await) == FetchError::CertificateRefused);
     assert!(m.heads().is_empty());
 }
 
@@ -568,42 +659,168 @@ async fn a_server_that_is_not_tls_fails_the_handshake() {
 
 // ---- what the errors show ----
 
-#[tokio::test]
-async fn no_error_shows_the_request_token() {
-    let mut errors = Vec::new();
-    for reply in [status(403), status(500), raw(b"junk\r\n\r\n"), ok("{}")] {
-        let m = mock(vec![reply]).await;
-        errors.push(err(get(&m, &fast(1)).await));
+/// A text that no error may ever show.
+const SENTINEL: &str = "SENTINEL";
+
+/// Every variant, listed through an exhaustive match so that a new one cannot be missed.
+fn all_variants() -> Vec<FetchError> {
+    let all = vec![
+        FetchError::DnsFailed,
+        FetchError::ConnectFailed,
+        FetchError::Timeout,
+        FetchError::CertificateRefused,
+        FetchError::TlsFailed,
+        FetchError::Status(403),
+        FetchError::NotHttp,
+        FetchError::CutOff,
+        FetchError::BodyTooLarge,
+        FetchError::NotJson,
+        FetchError::TokenTooLong,
+        FetchError::TokenMalformed,
+        FetchError::RequestTokenUnusable,
+        FetchError::ConfigRefused,
+    ];
+    for e in &all {
+        match e {
+            FetchError::DnsFailed
+            | FetchError::ConnectFailed
+            | FetchError::Timeout
+            | FetchError::CertificateRefused
+            | FetchError::TlsFailed
+            | FetchError::Status(_)
+            | FetchError::NotHttp
+            | FetchError::CutOff
+            | FetchError::BodyTooLarge
+            | FetchError::NotJson
+            | FetchError::TokenTooLong
+            | FetchError::TokenMalformed
+            | FetchError::RequestTokenUnusable
+            | FetchError::ConfigRefused => {}
+        }
     }
+    all
+}
+
+fn shows(e: FetchError) -> String {
+    format!("{e:?} | {e} | {}", e.reason())
+}
+
+#[tokio::test]
+async fn no_error_shows_the_request_token_the_job_token_the_path_the_query_or_the_answer() {
+    let request_token = format!("req-{SENTINEL}-token");
+    let secret_url = GithubUrl::parse(&format!(
+        "https://{HOST}/{SENTINEL}path/{SENTINEL}more?{SENTINEL}query=1"
+    ))
+    .unwrap();
+    let junk = format!("{SENTINEL}junk\r\n\r\n");
+    let long = format!("{SENTINEL}{}.b.c", "a".repeat(8192));
+    let bodies = [
+        format!(r#"{{"value":"{SENTINEL}job.x y.z"}}"#),
+        format!(r#"{{"value":"{long}"}}"#),
+        format!("{SENTINEL} not json"),
+        format!(r#"{{"value":"{SENTINEL}\u002e.b.c"}}"#),
+    ];
+    let mut replies = vec![
+        status(403),
+        status(500),
+        raw(junk.as_bytes()),
+        lost(),
+        raw(format!("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{SENTINEL}").as_bytes()),
+    ];
+    replies.extend(bodies.iter().map(|b| ok(b)));
+    let mut errors = all_variants();
+    for reply in replies {
+        let m = mock(vec![reply]).await;
+        let client = Client::for_tests(m.addr, m.root.clone(), LIMITS);
+        let r = client.fetch(&secret_url, &request_token, &fast(1)).await;
+        errors.push(err(r));
+        // The request really carried the sentinels, so the check is not empty.
+        assert!(m.heads()[0].contains(SENTINEL));
+    }
+    // A request token that cannot be a header, with the sentinel in it.
+    let r = Client::for_tests(
+        "127.0.0.1:9".parse().unwrap(),
+        new_ca(now_secs()).certificate().der().clone(),
+        LIMITS,
+    )
+    .fetch(&secret_url, &format!("{SENTINEL}\n"), &fast(0))
+    .await;
+    errors.push(err(r));
+    // Certificate and TLS failures.
     let ca = new_ca(now_secs());
     let config = server_config(&ca, "other.actions.githubusercontent.com", &[&TLS13]);
     let m = start(config, ca.certificate().der().clone(), vec![good()]).await;
-    errors.push(err(get(&m, &fast(0)).await));
-    for e in errors {
-        let shown = format!("{e:?} {e} {}", e.reason());
-        assert!(
-            !shown.contains("SECRET") && !shown.contains(REQUEST_TOKEN),
-            "{shown}"
-        );
+    let r = Client::for_tests(m.addr, m.root.clone(), LIMITS)
+        .fetch(&secret_url, &request_token, &fast(0))
+        .await;
+    errors.push(err(r));
+    for e in &errors {
+        let shown = shows(*e);
+        assert!(!shown.contains(SENTINEL), "{shown}");
     }
+    // The URL itself shows its host only.
+    assert!(!format!("{secret_url:?}").contains(SENTINEL));
     assert!(!format!("{:?}", url()).contains("audience"));
 }
 
 #[test]
-fn every_error_has_one_of_the_approved_reasons() {
-    let all = [
-        (FetchError::DnsFailed, "its name does not resolve"),
-        (FetchError::ConnectFailed, "the connection failed"),
-        (FetchError::Timeout, "no answer in time"),
-        (FetchError::TlsFailed, "the TLS handshake failed"),
-        (FetchError::Status(403), "HTTP status 403"),
-        (FetchError::BadResponse, "its answer is not usable"),
-        (FetchError::BodyTooLarge, "its answer is not usable"),
-        (FetchError::BadAnswer, "its answer is not usable"),
-        (FetchError::Internal, "the connection failed"),
+fn url_errors_show_nothing_of_the_address_except_the_host_of_the_suffix_error() {
+    let h = "a.actions.githubusercontent.com";
+    let secret = format!("{SENTINEL}path?q={SENTINEL}");
+    let bad = [
+        format!("https://{SENTINEL}user@{h}/{secret}"),
+        format!("https://{h}:{SENTINEL}/{secret}"),
+        format!("https://{h}:8443/{secret}"),
+        format!("https://{h}/{secret}#{SENTINEL}"),
+        format!("https://{h}/{secret}\\{SENTINEL}"),
+        format!("http://{h}/{secret}"),
+        format!("https://{h}/{secret} {SENTINEL}"),
+        format!("https://-{h}/{secret}"),
+        format!("https://{h}/{secret}\u{e9}"),
     ];
-    for (e, words) in all {
-        assert!(e.reason() == words && e.to_string() == words);
+    for url in &bad {
+        let e = GithubUrl::parse(url).err().unwrap();
+        assert!(!format!("{e:?}").contains(SENTINEL), "{e:?}");
+    }
+    // The suffix error holds the host, and only the host.
+    let e = GithubUrl::parse(&format!("https://evil.example/{secret}"))
+        .err()
+        .unwrap();
+    assert!(e == UrlError::Suffix("evil.example".to_owned()));
+    assert!(format!("{e:?}") == r#"Suffix("evil.example")"#);
+    // A host with the sentinel in a user-information position never reaches it.
+    let e = GithubUrl::parse(&format!("https://{SENTINEL}.example/{secret}"))
+        .err()
+        .unwrap();
+    assert!(!format!("{e:?}").contains("path"));
+}
+
+#[test]
+fn every_error_has_one_of_the_approved_reasons() {
+    const NAME: &str = "its name does not resolve";
+    const CONNECT: &str = "the connection failed";
+    const TLS: &str = "the TLS handshake failed";
+    const ANSWER: &str = "its answer is not usable";
+    let expected = [
+        NAME,
+        CONNECT,
+        "no answer in time",
+        TLS,
+        TLS,
+        "HTTP status 403",
+        ANSWER,
+        ANSWER,
+        ANSWER,
+        ANSWER,
+        ANSWER,
+        ANSWER,
+        CONNECT,
+        CONNECT,
+    ];
+    let all = all_variants();
+    assert!(all.len() == expected.len());
+    for (e, words) in all.into_iter().zip(expected) {
+        assert!(e.reason() == words && e.to_string() == words, "{e:?}");
     }
 }
 

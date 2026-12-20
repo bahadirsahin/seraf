@@ -20,7 +20,9 @@
 //! * **Limits.** 5 s for the name and the connection, 10 s from the TLS handshake to the
 //!   last byte, 16 KiB for the head and 16 KiB for the body. No proxy, no redirects.
 //! * **Tries.** Up to 3, with the pauses of the [`RetryPolicy`], only when there was no
-//!   connection, on a timeout, on 429 and on 5xx.
+//!   connection (also one lost before the status line), on a timeout, on a body cut off,
+//!   on 429 and on 5xx. The request is a GET, so repeating it is safe. A certificate or
+//!   protocol failure of TLS is final.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -43,7 +45,7 @@ use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 use crate::client::RetryPolicy;
-use crate::token::JobToken;
+use crate::token::{JobToken, TokenError};
 
 /// What every host of the request URL ends with. The first dot is part of it, so
 /// `evilactions.githubusercontent.com` does not match.
@@ -58,8 +60,9 @@ pub const BODY_LIMIT: usize = 16 * 1024;
 pub const MAX_TRIES: usize = 3;
 
 /// Why a URL is not one that `seraf` sends the request token to. No wording: all of them
-/// are one message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// are one message. Only [`UrlError::Suffix`] carries something, the host name, because the
+/// rest of the address (path, query, user information) may be secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UrlError {
     /// Empty, too long, or not printable ASCII without spaces.
     Form,
@@ -75,8 +78,9 @@ pub enum UrlError {
     Port,
     /// Not a valid host name.
     Host,
-    /// A valid host that is not under [`HOST_SUFFIX`].
-    Suffix,
+    /// A valid host name that is not under [`HOST_SUFFIX`]: the name, lower case, as a
+    /// message may show it.
+    Suffix(String),
     /// A path or query that hyper cannot send.
     Path,
 }
@@ -194,56 +198,75 @@ fn check_host(host: &str) -> Result<(), UrlError> {
     }
     match host.strip_suffix(HOST_SUFFIX) {
         Some(front) if !front.is_empty() => Ok(()),
-        _ => Err(UrlError::Suffix),
+        _ => Err(UrlError::Suffix(host.to_owned())),
     }
 }
 
-/// Why the request gave no token.
+/// Why the request gave no token. The variants are the causes a message may name; the
+/// words of [`FetchError::reason`] are fewer, so several share one. No variant holds
+/// anything from the request or the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchError {
     /// The name did not resolve.
     DnsFailed,
-    /// No address accepted a connection.
+    /// No address accepted a connection, or the connection was lost with a plain I/O
+    /// error before the status line (reset or closed during the handshake or while
+    /// waiting for the answer).
     ConnectFailed,
     /// A time limit.
     Timeout,
-    /// The TLS handshake failed: the certificate, its name, or the protocol.
+    /// The certificate was not accepted: unknown issuer, wrong name, expired, and the like.
+    CertificateRefused,
+    /// Any other TLS failure: the protocol, an alert, a server that does not speak TLS.
     TlsFailed,
     /// Any status but 200, redirects included.
     Status(u16),
-    /// The answer is not HTTP, its head is over the limit, or its body is cut short.
-    BadResponse,
+    /// The answer is not HTTP, or its head is over the limit.
+    NotHttp,
+    /// The body of a 200 was cut off.
+    CutOff,
     /// The body is over the limit.
     BodyTooLarge,
-    /// The body is not `{"value": "<token>"}` with one plain, valid token.
-    BadAnswer,
-    /// The request could not be built: the request token is not a header value, or rustls
-    /// refused its configuration.
-    Internal,
+    /// The body is not JSON with a plain text field `value` (a missing, repeated, escaped or
+    /// non-text one).
+    NotJson,
+    /// The token in the answer is over [`crate::token::MAX_LEN`].
+    TokenTooLong,
+    /// The token in the answer is not in the form of a token.
+    TokenMalformed,
+    /// The request token cannot be a header value.
+    RequestTokenUnusable,
+    /// rustls refused our own configuration.
+    ConfigRefused,
 }
 
 impl FetchError {
     /// The REASON of "cannot get a token from GitHub (REASON)": the words the user
-    /// approved (N7). The two causes that are on our side have no words of their own
-    /// and share one that fits.
+    /// approved (N7). Several causes share one.
     #[must_use]
     pub fn reason(self) -> String {
         match self {
             Self::DnsFailed => "its name does not resolve".to_owned(),
-            Self::ConnectFailed | Self::Internal => "the connection failed".to_owned(),
-            Self::Timeout => "no answer in time".to_owned(),
-            Self::TlsFailed => "the TLS handshake failed".to_owned(),
-            Self::Status(code) => format!("HTTP status {code}"),
-            Self::BadResponse | Self::BodyTooLarge | Self::BadAnswer => {
-                "its answer is not usable".to_owned()
+            Self::ConnectFailed | Self::RequestTokenUnusable | Self::ConfigRefused => {
+                "the connection failed".to_owned()
             }
+            Self::Timeout => "no answer in time".to_owned(),
+            Self::CertificateRefused | Self::TlsFailed => "the TLS handshake failed".to_owned(),
+            Self::Status(code) => format!("HTTP status {code}"),
+            Self::NotHttp
+            | Self::CutOff
+            | Self::BodyTooLarge
+            | Self::NotJson
+            | Self::TokenTooLong
+            | Self::TokenMalformed => "its answer is not usable".to_owned(),
         }
     }
 
-    /// Whether another try may help: no connection, a timeout, 429 and 5xx.
+    /// Whether another try may help: no connection, a timeout, a body cut off, 429 and 5xx.
+    /// The request is a GET, so repeating it is safe.
     fn retryable(self) -> bool {
         match self {
-            Self::DnsFailed | Self::ConnectFailed | Self::Timeout => true,
+            Self::DnsFailed | Self::ConnectFailed | Self::Timeout | Self::CutOff => true,
             Self::Status(code) => code == 429 || (500..=599).contains(&code),
             _ => false,
         }
@@ -254,6 +277,54 @@ impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.reason())
     }
+}
+
+/// The `io::Error` kind somewhere in the chain of sources of `error`, if there is one.
+fn io_kind(error: &(dyn std::error::Error + 'static)) -> Option<std::io::ErrorKind> {
+    let mut at = Some(error);
+    while let Some(e) = at {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return Some(io.kind());
+        }
+        at = e.source();
+    }
+    None
+}
+
+/// What a failed TLS handshake was, from the structure of the error and not its text.
+fn classify_handshake(error: &std::io::Error) -> FetchError {
+    // rustls hands its verdict over as the inner error of an `io::Error`. (`source()` of an
+    // `io::Error` skips that inner error, so `get_ref` is the way in.)
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::InvalidCertificate(_)) => FetchError::CertificateRefused,
+        Some(_) => FetchError::TlsFailed,
+        // No TLS verdict: the connection broke (reset, closed, ...). A temporary failure.
+        None => FetchError::ConnectFailed,
+    }
+}
+
+/// What a failed HTTP exchange was. `lost` is the answer to a plain I/O failure: before the
+/// status line the connection is gone ([`FetchError::ConnectFailed`]); in the body the body
+/// is cut ([`FetchError::CutOff`]). Garbled HTTP is [`FetchError::NotHttp`] in both.
+fn classify_http(error: &hyper::Error, lost: FetchError) -> FetchError {
+    if error.is_parse() || error.is_parse_too_large() || error.is_parse_status() {
+        return FetchError::NotHttp;
+    }
+    if error.is_timeout() {
+        return FetchError::Timeout;
+    }
+    let io = io_kind(error);
+    if io == Some(std::io::ErrorKind::InvalidData) {
+        // Hyper's own decoder (a bad chunk size, say), not the network.
+        return FetchError::NotHttp;
+    }
+    if error.is_incomplete_message() || error.is_closed() || error.is_canceled() || io.is_some() {
+        return lost;
+    }
+    FetchError::NotHttp
 }
 
 /// The time limits of one try.
@@ -297,10 +368,10 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`FetchError::Internal`] if rustls refuses its configuration.
+    /// [`FetchError::ConfigRefused`] if rustls refuses its configuration.
     pub fn new() -> Result<Self, FetchError> {
         Ok(Self {
-            tls: tls_config(None).map_err(|_| FetchError::Internal)?,
+            tls: tls_config(None).map_err(|_| FetchError::ConfigRefused)?,
             limits: Limits::DEFAULT,
             #[cfg(test)]
             redirect: None,
@@ -347,7 +418,7 @@ impl Client {
 
     async fn once(&self, url: &GithubUrl, request_token: &str) -> Result<JobToken, FetchError> {
         let request = request(url, request_token)?;
-        let name = ServerName::try_from(url.host.clone()).map_err(|_| FetchError::Internal)?;
+        let name = ServerName::try_from(url.host.clone()).map_err(|_| FetchError::ConfigRefused)?;
         let tcp = timeout(self.limits.connect, self.connect(url))
             .await
             .map_err(|_| FetchError::Timeout)??;
@@ -355,15 +426,17 @@ impl Client {
             let tls = TlsConnector::from(Arc::clone(&self.tls))
                 .connect(name, tcp)
                 .await
-                .map_err(|_| FetchError::TlsFailed)?;
+                .map_err(|e| classify_handshake(&e))?;
             exchange(tls, request, Instant::now() + self.limits.exchange).await
         };
         let body = timeout(self.limits.exchange, run)
             .await
             .map_err(|_| FetchError::Timeout)??;
-        let answer: Answer<'_> =
-            serde_json::from_slice(&body).map_err(|_| FetchError::BadAnswer)?;
-        JobToken::parse(answer.value).map_err(|_| FetchError::BadAnswer)
+        let answer: Answer<'_> = serde_json::from_slice(&body).map_err(|_| FetchError::NotJson)?;
+        JobToken::parse(answer.value).map_err(|e| match e {
+            TokenError::TooLong => FetchError::TokenTooLong,
+            _ => FetchError::TokenMalformed,
+        })
     }
 
     async fn connect(&self, url: &GithubUrl) -> Result<TcpStream, FetchError> {
@@ -420,7 +493,7 @@ fn request(
     request_token: &str,
 ) -> Result<hyper::Request<Empty<Bytes>>, FetchError> {
     let bearer = Zeroizing::new(format!("Bearer {request_token}"));
-    let mut auth = HeaderValue::from_str(&bearer).map_err(|_| FetchError::Internal)?;
+    let mut auth = HeaderValue::from_str(&bearer).map_err(|_| FetchError::RequestTokenUnusable)?;
     auth.set_sensitive(true);
     hyper::Request::builder()
         .method(hyper::Method::GET)
@@ -430,7 +503,7 @@ fn request(
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, concat!("seraf/", env!("CARGO_PKG_VERSION")))
         .body(Empty::new())
-        .map_err(|_| FetchError::Internal)
+        .map_err(|_| FetchError::ConfigRefused)
 }
 
 /// One request and its answer over a finished TLS connection. Returns the body of a 200;
@@ -447,7 +520,7 @@ where
         .max_buf_size(HEAD_LIMIT)
         .handshake(TokioIo::new(io))
         .await
-        .map_err(|_| FetchError::BadResponse)?;
+        .map_err(|e| classify_http(&e, FetchError::ConnectFailed))?;
     let driver = tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -455,7 +528,7 @@ where
         let response = sender
             .send_request(request)
             .await
-            .map_err(|_| FetchError::BadResponse)?;
+            .map_err(|e| classify_http(&e, FetchError::ConnectFailed))?;
         let status = response.status().as_u16();
         // A redirect is a status like any other: it is never followed, and its body and
         // `Location` are never read.
@@ -477,7 +550,7 @@ where
             match timeout_at(deadline, body.frame()).await {
                 Err(_) => return Err(FetchError::Timeout),
                 Ok(None) => break,
-                Ok(Some(Err(_))) => return Err(FetchError::BadResponse),
+                Ok(Some(Err(e))) => return Err(classify_http(&e, FetchError::CutOff)),
                 Ok(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
                         if data.len() > BODY_LIMIT - collected.len() {
