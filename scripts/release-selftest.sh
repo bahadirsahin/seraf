@@ -830,14 +830,31 @@ case "\$1 \$2" in
             *image.revision*) echo '$commit' ;;
         esac ;;
     "container inspect")
+        if [ -e "$1/gone" ]; then exit 1; fi
         if [ -n "\${FAKE_OLD_ARGS:-}" ]; then # a previous container exists; --format asks for its arguments
-            case "\$*" in *--format*) echo "\$FAKE_OLD_ARGS" ;; esac
+            case "\$*" in
+                *ExitCode*) if [ -e "$1/stopped" ]; then echo "\${FAKE_OLD_AFTER-exited 0}"; else echo "running 0"; fi ;;
+                *State.Status*) if [ -e "$1/stopped" ]; then echo exited; else echo "\${FAKE_OLD_STATUS:-running}"; fi ;;
+                *--format*) echo "\$FAKE_OLD_ARGS" ;;
+            esac
             exit 0
         fi
         exit 1 ;;
     "inspect --format") echo "\${FAKE_STATE_STATUS:-running}" ;; # docker inspect: container status
     "logs "*) echo "\${FAKE_LOGS-INFO admin UI listening}" ;;
     "exec "*) echo "\${FAKE_STATE:-sealed}" ;; # the next-step probe: serafd health
+    "stop "*)
+        echo "\$@" >>"$1/calls"
+        : >"$1/stopped"
+        if [ -n "\${FAKE_STOP_KILLS:-}" ]; then kill -s "\$FAKE_STOP_KILLS" "\$PPID"; fi # Ctrl-C, lost connection
+        exit "\${FAKE_STOP_RC:-0}" ;;
+    "rm "*)
+        echo "\$@" >>"$1/calls"
+        if [ -n "\${FAKE_RM_FAILS:-}" ]; then # Docker is removing it already: gone | stuck
+            if [ "\$FAKE_RM_FAILS" = gone ]; then : >"$1/gone"; fi
+            echo "removal is already in progress" >&2
+            exit 1
+        fi ;;
     *) echo "\$@" >>"$1/calls" ;;
 esac
 FAKE
@@ -887,7 +904,7 @@ if PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name= >/dev/null 
 # change them.
 rm -f "$work/fd-ok/calls"
 PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example >/dev/null || fail "plain deploy failed"
-golden="run -d --pull=never --name serafd --restart unless-stopped --read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /run:rw,noexec,nosuid,size=1m,mode=0700,uid=65532,gid=65532 --tmpfs /tmp:rw,noexec,nosuid,size=8m,mode=0700,uid=65532,gid=65532 --pids-limit 256 --memory 256m --memory-swap 256m --ulimit core=0 -p 8443:8443 -v serafd-data:/data docker.io/bahadirsahin/serafd@$digest serve --server-name a.example"
+golden="run -d --pull=never --name serafd --restart unless-stopped --stop-timeout 30 --read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /run:rw,noexec,nosuid,size=1m,mode=0700,uid=65532,gid=65532 --tmpfs /tmp:rw,noexec,nosuid,size=8m,mode=0700,uid=65532,gid=65532 --pids-limit 256 --memory 256m --memory-swap 256m --ulimit core=0 -p 8443:8443 -v serafd-data:/data docker.io/bahadirsahin/serafd@$digest serve --server-name a.example"
 [ "$(grep '^run ' "$work/fd-ok/calls")" = "$golden" ] || fail "docker run arguments without --ui changed: $(grep '^run ' "$work/fd-ok/calls")"
 rm -f "$work/fd-ok/calls"
 SERAF_UI=0 PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example >/dev/null || fail "deploy with SERAF_UI=0 failed"
@@ -930,6 +947,39 @@ out="$(deploy_old 'serve --server-name a.example --enroll-limit-per-source 20')"
 case "$out" in *"set SERAF_ENROLL_LIMIT to keep it"*) fail "redeploy named a limit the old container did not have" ;; esac
 out="$(deploy_old 'serve --server-name a.example')" || fail "redeploy failed"
 case "$out" in *"enrollment limit"*) fail "redeploy spoke of limits although there were none: $out" ;; esac
+
+# A redeploy stops the old container before it removes it, and warns when that was not a clean stop.
+# The deploy goes on in every case. redeploy WARNING(yes|no) WHAT [NAME=VALUE]...
+redeploy() {
+    local want="$1" what="$2" got=no
+    shift 2
+    rm -f "$work/fd-ok/calls" "$work/fd-ok/stopped" "$work/fd-ok/gone"
+    out="$(env FAKE_OLD_ARGS=serve "$@" PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example 2>"$work/redeploy.err")" || fail "redeploy failed: $what"
+    case "$(cat "$work/redeploy.err")" in *"did not stop cleanly"*"docker exec serafd /serafd access verify"*) got=yes ;; esac
+    [ "$got" = "$want" ] || fail "redeploy, $what: warning=$got, expected $want: $(cat "$work/redeploy.err")"
+    # The image is pulled before the stop, so the server is away only for a moment.
+    [ "$(cut -d' ' -f1-4 "$work/fd-ok/calls")" = "pull --quiet docker.io/bahadirsahin/serafd@$digest
+stop -t 30 serafd
+rm -f serafd
+run -d --pull=never --name" ] || fail "redeploy, $what: wrong order of docker calls: $(cat "$work/fd-ok/calls")"
+}
+redeploy no "clean stop"
+redeploy yes "killed after the timeout" FAKE_OLD_AFTER="exited 137"
+redeploy yes "stopped with an error" FAKE_OLD_AFTER="exited 1"
+redeploy yes "docker stop failed" FAKE_STOP_RC=1 FAKE_OLD_AFTER="running 0"
+redeploy yes "paused container that was killed" FAKE_OLD_STATUS=paused FAKE_OLD_AFTER="exited 137"
+redeploy no "started with --rm, gone after the stop" FAKE_OLD_AFTER="" FAKE_RM_FAILS=gone
+redeploy no "started with --rm, being removed" FAKE_OLD_AFTER="removing 0" FAKE_RM_FAILS=gone
+for sig in HUP INT TERM; do redeploy no "SIG$sig during the stop" FAKE_STOP_KILLS="$sig"; done
+for status in created exited dead restarting; do
+    redeploy no "old container was $status" FAKE_OLD_STATUS="$status" FAKE_OLD_AFTER="exited 137"
+done
+rm -f "$work/fd-ok/calls" "$work/fd-ok/stopped" "$work/fd-ok/gone"
+if err="$(FAKE_OLD_ARGS=serve FAKE_RM_FAILS=stuck PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example 2>&1)"; then fail "deploy went on although the old container could not be removed"; fi
+case "$err" in *"removal is already in progress"*) ;; *) fail "a failed removal hides Docker's error: $err" ;; esac
+rm -f "$work/fd-ok/calls" "$work/fd-ok/stopped"
+PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example >/dev/null || fail "first deploy failed"
+if grep -qE '^(stop|rm) ' "$work/fd-ok/calls"; then fail "a first deploy stopped or removed a container"; fi
 for bad in 2 yes true ''; do
     if [ -n "$bad" ] && SERAF_UI="$bad" "$bash_bin" "$run" version >/dev/null 2>&1; then fail "SERAF_UI='$bad' accepted"; fi
 done

@@ -338,9 +338,34 @@ prepare_ui_host() {
     fi
 }
 
+# Stops and removes the previous container. On SIGTERM serafd seals the store and exits with 0.
+# -t: containers from before --stop-timeout have Docker's 10 s. `docker stop` returns 0 even when the
+# container did not stop by itself, so the exit code decides; it sets
+# unclean_stop=1 for the caller. A failed stop does not end the deploy: `docker rm -f` then removes the
+# container as before.
+stop_old_container() {
+    local was after _
+    was="$(docker container inspect --format '{{.State.Status}}' "$container" 2>/dev/null || true)"
+    docker stop -t 30 "$container" >/dev/null 2>&1 || true
+    after="$(docker container inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$container" 2>/dev/null || true)"
+    case "$was" in
+        # Nothing was running: not started, already stopped, or between two starts of a crash loop.
+        created | exited | dead | restarting) ;;
+        # Empty or "removing": started by hand with --rm, so Docker removes it and the code is unknown.
+        *) case "$after" in "exited 0" | "" | removing*) ;; *) unclean_stop=1 ;; esac ;;
+    esac
+    # Docker may still be removing it (--rm): wait until it is gone.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if docker rm -f "$container" >/dev/null 2>&1; then return; fi
+        docker container inspect "$container" >/dev/null 2>&1 || return 0
+        sleep 1
+    done
+    docker rm -f "$container" >/dev/null # once more, with Docker's own error
+}
+
 cmd_deploy() {
     local -a server_names=() ui_users=() ui_uids=() ui_mount=() ui_serve=()
-    local ui_on="$ui_env" ui_dir_missing=0 ui_conf_missing=0
+    local ui_on="$ui_env" ui_dir_missing=0 ui_conf_missing=0 unclean_stop=0
     local env_names="${SERAF_SERVER_NAMES:-}" part
     if [ -n "$env_names" ]; then
         case "$env_names" in
@@ -421,13 +446,18 @@ cmd_deploy() {
                 *" --enroll-limit-per-source "* | *" --enroll-limit-per-source="*) echo "note: the previous container had its own enrollment limit per source address; this deploy uses the server's default (set SERAF_ENROLL_LIMIT_PER_SOURCE to keep it)" ;;
             esac
         fi
-        docker rm -f "$container" >/dev/null
+        echo "stopping the previous container (up to 30 seconds)"
+        # From here to the start of the new container, Ctrl-C or a lost connection must not end the
+        # script: the server would stay stopped, also after a reboot.
+        trap '' HUP INT TERM
+        stop_old_container
     fi
     # Flags from docs/container.md. --pull=never: run exactly what was verified.
     docker run -d \
         --pull=never \
         --name "$container" \
         --restart unless-stopped \
+        --stop-timeout 30 \
         --read-only \
         --user 65532:65532 \
         --cap-drop ALL \
@@ -441,7 +471,9 @@ cmd_deploy() {
         -v "$volume:/data" \
         ${ui_mount[@]+"${ui_mount[@]}"} \
         "$image_ref" serve "${name_args[@]}" ${limit_args[@]+"${limit_args[@]}"} ${ui_serve[@]+"${ui_serve[@]}"} >/dev/null
+    trap - HUP INT TERM
     echo "started $container from $image_ref"
+    [ "$unclean_stop" -eq 0 ] || echo "warning: the previous container did not stop cleanly. After unsealing, check the access data: docker exec $container /serafd access verify" >&2
     # The next step depends on the volume: a new one needs init, an existing one unseal. Ask the
     # daemon with `health` (same state word as `status`, but a 3 s timeout and exit 0 in every seal
     # state); it needs a moment to start: 10 tries, each at most about 4 s.

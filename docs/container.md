@@ -29,6 +29,7 @@ The base is `gcr.io/distroless/static-debian13:nonroot`. It provides CA certific
 docker run -d \
   --name serafd \
   --restart unless-stopped \
+  --stop-timeout 30 \
   --read-only \
   --user 65532:65532 \
   --cap-drop ALL \
@@ -48,6 +49,7 @@ Runners check the server certificate against the name they connect to, so pass e
 | Flag | Why |
 |---|---|
 | `--restart unless-stopped` | Comes back after a reboot or crash (sealed) |
+| `--stop-timeout 30` | Gives serafd up to 30 seconds to finish and seal on `docker stop`; Docker's default is 10 |
 | `--read-only` | The root filesystem cannot be changed |
 | `--tmpfs /run`, `--tmpfs /tmp` | The only writable places besides `/data`; `noexec,nosuid` |
 | `--user 65532:65532` | Runs as non-root |
