@@ -49,10 +49,12 @@ Issuers, mappings and policies are access data in the store, covered by the MACs
 Issuers, repository mappings and policies are part of the access data of ADR 0019. An old copy of such a row would let a job in without any certificate, so they get stricter rules than the rest:
 
 - `serafd access accept` refuses while one of these rows failed its check or is not proven current. The operator removes such rows with a command, or runs `serafd access reset`.
-- **What proves a row:** the copy the server verified before, or else a set MAC that matches the whole stored state, or the state a restore started from.
+- **What proves a row:** the copy the server verified before. Without it, a set MAC that matches the whole stored state, or the state a restore started from. While a saved refusal exists (ADR 0029), the set MAC counts only if the refusal names exactly that state.
 - **A removal signs nothing.** The server remembers the proven rows that are left, together with the generation and the state of all other access data at that moment. If anything differs later, every row is in doubt. Nothing older counts again, and the check stays failed until `access accept`.
 
-**Limit:** this memory ends when the server is sealed or restarted. Until `access accept`, the file still holds the last signed generation and set MAC. Someone who can write to the volume can undo a removal, and after a seal or restart the removed rows count again. This is the rollback limit of ADR 0019. The removal command therefore tells the operator to run `access accept` soon, and not to seal or restart the server before that.
+**After a seal or restart:** the memory of the proven rows is lost, but the refusal is not. The removal command saves it beside the database (ADR 0029), so the server stays refused, and rows that someone put back are in doubt.
+
+**Limit:** until `access accept`, the database still holds the last signed generation and set MAC. Someone who can write to the volume while the server is stopped can undo a removal and delete the saved refusal too. Then the removed rows count again. This is the rollback limit of ADR 0019 and ADR 0029. The removal command therefore tells the operator to run `access accept` soon, and not to seal or restart the server before that.
 
 ## Consequences
 
@@ -62,6 +64,7 @@ Issuers, repository mappings and policies are part of the access data of ADR 001
 - A key that a platform has revoked can stay trusted for up to 24 hours if refreshes fail.
 - Access is bound to immutable platform ids, so the operator maps an id when adding a repository. That the platforms never reuse these ids is an assumption: their documentation, as far as checked, does not promise it.
 - The admin UI has no OIDC pages in 1.0.0; the command line covers everything.
+- From version 1.0.0 on, the job-token commands and flags, their exit codes, and the protocol fields for job tokens don't break before 2.0. Log texts and admin pages may change. Only GitHub Actions is supported at first. Issuer presets, claim names and policies are data, not part of the protocol, so that another issuer can be added without breaking either.
 
 ## Amendments to other ADRs
 
