@@ -927,6 +927,9 @@ impl Store {
         self.put_variable_in(target, name, &Change::Legacy(value), choice)
     }
 
+    /// Test support; the product calls [`Store::put_variable_change_as`], which also checks the
+    /// secured flag.
+    ///
     /// Writes a new version of a variable: a new value in a format (Text, Multiline or File,
     /// with its file name), the same value again, or a switch between Text and Multiline
     /// (ADR 0026). The rules of the format are enforced here on every new value, and the audit
@@ -945,6 +948,7 @@ impl Store {
     /// format, [`StoreError::FormatChange`] if a switch is not allowed, and
     /// [`StoreError::VariableNotFound`] for [`ValueChange::Keep`] or [`ValueChange::Switch`]
     /// on a variable that does not exist.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn put_variable_change(
         &self,
         target: &Target,
@@ -955,6 +959,7 @@ impl Store {
         self.put_variable_in(target, name, &change.into(), choice)
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     fn put_variable_in(
         &self,
         target: &Target,
@@ -1064,7 +1069,9 @@ impl Store {
     ///
     /// As [`Store::put_variable_change`] (inside [`AccessError::Store`]),
     /// [`AccessError::AccessIntegrity`], and [`AccessError::Lifecycle`] if the change is not
-    /// valid (the message says what to choose). Nothing is written after an error.
+    /// valid (the message says what to choose). [`StoreError::WasSecured`] if the variable would
+    /// stay plain although an intact version shows that it was secured: the current one, or any
+    /// if the current one is damaged. Nothing is written after an error.
     pub fn put_variable_change_as<'a>(
         &self,
         actor: impl Into<Acting<'a>>,
@@ -1161,8 +1168,12 @@ impl Store {
                         find_target(tx, target)?
                     };
                     let resolved = resolved.ok_or(StoreError::VariableNotFound)?;
-                    if matches!(when, WriteWhen::Same(_)) && choice != SecuredChoice::Secured {
-                        was_plain_or_secured(tx, mk, &resolved, name)?;
+                    if choice != SecuredChoice::Secured {
+                        match when {
+                            WriteWhen::Same(_) => was_plain_or_secured(tx, mk, &resolved, name)?,
+                            WriteWhen::Always => not_known_secured(tx, mk, &resolved, name)?,
+                            WriteWhen::New => {}
+                        }
                     }
                     write_in_tx(tx, mk, (&actor, &suffix), &resolved, name, value, choice)
                 })?;
@@ -2454,6 +2465,75 @@ fn open_or_damaged(
     }
 }
 
+/// The id, secured flag and current version of a variable.
+fn flag_and_version(
+    conn: &Connection,
+    target: &Target,
+    name: &VariableName,
+) -> Result<Option<(i64, bool, i64)>, StoreError> {
+    let (repo, env) = (target.repository_id(), target.environment_id());
+    let row: Option<(i64, i64, i64)> = conn
+        .query_row(
+            &format!("SELECT id, secured, current_version FROM variables WHERE {IDENTITY}"),
+            params![
+                scope_tag(target.scope()),
+                repo.unwrap_or(0),
+                env.unwrap_or(0),
+                name.as_str()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(id, secured, version)| Ok((id, flag(secured)?, version)))
+        .transpose()
+}
+
+/// Refuses a variable stored as plain that an intact version shows to be secured. Reads only
+/// the current version, unless that one is damaged. Passes if no version is intact: a damaged
+/// value can be replaced by name.
+fn not_known_secured(
+    conn: &Connection,
+    mk: &MasterKey,
+    target: &Target,
+    name: &VariableName,
+) -> Result<(), StoreError> {
+    let Some((id, false, current)) = flag_and_version(conn, target, name)? else {
+        return Ok(());
+    };
+    let names = verified_names(conn, target)?.ok_or(StoreError::Integrity)?;
+    // Whether the version authenticates with this flag; not if its row is malformed.
+    let opens = |version: i64, secured: bool| -> Result<bool, StoreError> {
+        let read = || {
+            let Some(StoredVersion { blob, fmt }) = stored_version(conn, id, version)? else {
+                return Ok(false);
+            };
+            let (scope, number) = (target.scope(), version_from(version)?);
+            let (repo, env) = (target.repository_id(), target.environment_id());
+            let ctx = context(scope, repo, env, &names, name, secured, number, &fmt)?;
+            open_value(mk, &ctx, &blob).map(|_| true)
+        };
+        match read() {
+            Err(e) if is_damage(&e) => Ok(false),
+            other => other,
+        }
+    };
+    if opens(current, false)? {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT version FROM variable_versions WHERE variable_id = ?1 ORDER BY version DESC",
+    )?;
+    let versions = stmt
+        .query_map([id], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for version in versions {
+        if opens(version, true)? {
+            return Err(StoreError::WasSecured);
+        }
+    }
+    Ok(())
+}
+
 /// Checks that a variable stored as plain is plain: an intact version must say so, and none may
 /// say otherwise. A variable stored as secured passes: it stays secured.
 fn was_plain_or_secured(
@@ -2462,24 +2542,13 @@ fn was_plain_or_secured(
     target: &Target,
     name: &VariableName,
 ) -> Result<(), StoreError> {
-    let scope = target.scope();
-    let (repo, env) = (target.repository_id(), target.environment_id());
-    let (id, secured): (i64, i64) = conn
-        .query_row(
-            &format!("SELECT id, secured FROM variables WHERE {IDENTITY}"),
-            params![
-                scope_tag(scope),
-                repo.unwrap_or(0),
-                env.unwrap_or(0),
-                name.as_str()
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or(StoreError::VariableNotFound)?;
-    if flag(secured)? {
+    let (id, secured, _) =
+        flag_and_version(conn, target, name)?.ok_or(StoreError::VariableNotFound)?;
+    if secured {
         return Ok(());
     }
+    let scope = target.scope();
+    let (repo, env) = (target.repository_id(), target.environment_id());
     let names = verified_names(conn, target)?.ok_or(StoreError::Integrity)?;
     let ctx = |secured, version, fmt: &StoredFormat| {
         context(scope, repo, env, &names, name, secured, version, fmt)

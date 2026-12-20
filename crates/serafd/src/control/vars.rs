@@ -19,6 +19,7 @@ use seraf_store::{
     ListedVariable, SealState, SecuredChoice, SetOutcome, Store, StoreError, Target, TargetName,
     ValueChange, Withheld,
 };
+use tracing::error;
 use zeroize::Zeroizing;
 
 use super::protocol::{
@@ -437,6 +438,18 @@ fn set(
                  delete it with `serafd var rm` and set it again"
             ),
         )),
+        Err(AccessError::Store(StoreError::WasSecured)) => {
+            error!("{name} was not set: {}", StoreError::WasSecured);
+            Err(fail(
+                Status::Error,
+                state,
+                format!(
+                    "{name} was secured, but the database now marks it as plain: it was changed \
+                 outside serafd. Nothing was saved. Stop serafd and restore the database from a \
+                 backup, or delete the variable with `serafd var rm` and set it again."
+                ),
+            ))
+        }
         Err(AccessError::Lifecycle(e)) => Err(lifecycle_failure(&e, state, Command::Set)),
         Err(e) => Err(access_failure(&e, state, Some(name))),
     }
@@ -764,7 +777,7 @@ fn enable_message(
     clippy::items_after_statements
 )]
 mod tests {
-    use seraf_store::{KdfParams, RecoveryKey};
+    use seraf_store::{KdfParams, Passphrase, RecoveryKey};
 
     use super::*;
     use crate::control::protocol::decode_list;
@@ -964,6 +977,79 @@ mod tests {
             call(&s, Request::VarList(Selector::Global)).status,
             Status::Ok
         );
+    }
+
+    /// The secured flag is cleared in the file: `var set` without `--secured` notices it from
+    /// any intact version, and otherwise replaces the value as it always did.
+    #[test]
+    fn a_cleared_secured_flag_is_noticed_from_an_intact_version() {
+        const TEXT: &str = "DB_PASSWORD was secured, but the database now marks it as plain: it was changed outside serafd. Nothing was saved. Stop serafd and restore the database from a backup, or delete the variable with `serafd var rm` and set it again.";
+        let zero = "UPDATE variable_versions SET value_blob = zeroblob(120)";
+        let relabel = "UPDATE variable_versions SET format = 3";
+        for (damage, refused) in [
+            (String::new(), true),
+            (format!("{zero} WHERE version = 2;"), true),
+            (format!("{relabel} WHERE version = 2;"), true),
+            (format!("{zero} WHERE version = 1;"), true),
+            (format!("{zero};"), false),
+            (format!("{relabel};"), false),
+        ] {
+            for choice in [SecuredChoice::Keep, SecuredChoice::Plain] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("seraf.db");
+                let s = Store::open(&path).unwrap();
+                let key = RecoveryKey::generate().unwrap();
+                let init = Request::Init {
+                    passphrase: secret(PW),
+                    recovery_key: secret(key.to_text().expose_secret().as_bytes()),
+                };
+                assert_eq!(call(&s, init).status, Status::Ok);
+                let put = |s: &Store, c| set(s, Selector::Global, "DB_PASSWORD", c, false, b"v");
+                for _ in 0..2 {
+                    assert_eq!(put(&s, SecuredChoice::Keep).status, Status::Ok);
+                }
+                drop(s);
+                let count = || -> i64 {
+                    rusqlite::Connection::open(&path)
+                        .unwrap()
+                        .query_row(
+                            "SELECT (SELECT COUNT(*) FROM variable_versions) * 1000 \
+                             + (SELECT COUNT(*) FROM audit_log WHERE action LIKE 'variable.%')",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap()
+                };
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .execute_batch(&format!("{damage} UPDATE variables SET secured = 0;"))
+                    .unwrap();
+                let before = count();
+                let open = || {
+                    let s = Store::open(&path).unwrap();
+                    s.unseal(&Passphrase::from_bytes(PW).unwrap()).unwrap();
+                    s
+                };
+                let s = open();
+                let r = put(&s, choice);
+                if refused {
+                    assert_eq!((r.status, r.message.as_str()), (Status::Error, TEXT));
+                    drop(s);
+                    assert_eq!(count(), before, "{damage}");
+                    let s = open();
+                    // What the text advises works.
+                    let target = Selector::Global;
+                    let name = name("DB_PASSWORD");
+                    let r = call(&s, Request::VarDelete { target, name });
+                    assert_eq!(r.status, Status::Ok, "{}", r.message);
+                    let r = put(&s, SecuredChoice::Keep);
+                    assert!(r.message.ends_with("(secured, new)"), "{}", r.message);
+                } else {
+                    assert_eq!(r.status, Status::Ok, "{damage}: {}", r.message);
+                    assert!(r.message.contains("version 3 (plain)"), "{}", r.message);
+                }
+            }
+        }
     }
 
     #[test]
