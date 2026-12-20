@@ -14,6 +14,7 @@ use tracing::{error, info, warn};
 use crate::api::{self, ApiConfig};
 use crate::cli::ServeArgs;
 use crate::control::{ControlServer, ServeError};
+use crate::logtext::LogWriter;
 use crate::notify::{self, NotifyHandle};
 use crate::webhook::{Service as WebhookService, WebhookSink};
 
@@ -164,7 +165,7 @@ fn init_tracing(args: &ServeArgs) {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::from(args.log_level))
         .with_ansi(false)
-        .with_writer(io::stderr)
+        .with_writer(|| LogWriter(io::stderr()))
         .try_init();
 }
 

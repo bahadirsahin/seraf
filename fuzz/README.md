@@ -8,6 +8,10 @@ This directory is its own Cargo workspace with its own `Cargo.lock`, so `cargo b
 in the repository root never builds it. It needs a pinned nightly Rust (`rust-toolchain.toml`)
 and `cargo install --locked --version 0.13.2 cargo-fuzz`.
 
+rustup downloads that nightly by itself as soon as `cargo` runs in this directory. Set
+`RUSTUP_AUTO_INSTALL=0` to get an error instead. `just deny-fuzz` (part of `just check`) does not need
+the nightly.
+
 ## What the targets cover
 
 | Target | Entry point | Who can reach it |

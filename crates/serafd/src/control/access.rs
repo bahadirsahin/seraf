@@ -30,6 +30,7 @@ use super::records::{
 };
 use crate::api::ListenerStatus;
 use crate::ca::{self, CaState};
+use crate::logtext::one_line;
 
 /// What `--ttl` accepts, in the words an operator reads.
 pub const TTL_MESSAGE: &str = "--ttl must be between 1m and 24h: for example --ttl 30m";
@@ -490,21 +491,6 @@ pub(crate) fn token_create<'a>(
         ),
     )
     .with_secret_body(body))
-}
-
-/// `text` on one line for a terminal: control characters, and the marks that reorder or hide
-/// text, are written as escapes. Backslashes stay, because some keys are escaped already.
-fn one_line(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}' => c.escape_unicode().to_string(),
-            c if c.is_control() => c.escape_default().to_string(),
-            c => c.to_string(),
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
