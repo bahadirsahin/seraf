@@ -133,6 +133,8 @@ pub struct Store {
     pub(crate) refusal_pending_delete: Mutex<Option<std::path::PathBuf>>,
     /// The files this process opened, to notice one that was replaced (ADR 0029).
     pub(crate) open_files: crate::file_check::OpenFiles,
+    /// Whether the process is stopping, and the backup a stop can cancel.
+    pub(crate) stop: crate::stop::StopState,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -196,6 +198,7 @@ impl Store {
             refusal_fault: Mutex::new(None),
             refusal_file_warning: Mutex::new(None),
             refusal_pending_delete: Mutex::new(None),
+            stop: crate::stop::StopState::default(),
         })
     }
 
@@ -409,6 +412,13 @@ impl Store {
     /// Seals the store: the master key is dropped (and zeroized). An
     /// uninitialized store stays uninitialized.
     pub fn seal(&self) -> SealState {
+        self.seal_then(|| self.with_conn_raw(checkpoint)).0
+    }
+
+    /// The steps of [`Store::seal`]; `last` is the final write and runs after the key is
+    /// dropped, while the `keys` write guard is still held. Returns the state and what `last`
+    /// returned, which may keep a lock.
+    pub(crate) fn seal_then<R>(&self, last: impl FnOnce() -> R) -> (SealState, R) {
         let _gate = lock(&self.kdf_gate);
         let mut keys = self.keys_write();
         // Queued refusals are written before the access data is forgotten.
@@ -419,15 +429,15 @@ impl Store {
         }
         // A finding that could not be saved is tried once more before the data is forgotten.
         self.save_refusal_before_seal();
-        // The last write, also if the store was sealed already (a backup writes then too): a log
-        // that is left would be played into whatever file is at the path at the next start, also
-        // one that replaced this database.
-        self.with_conn_raw(checkpoint);
         if matches!(*keys, KeyState::Unsealed(_)) {
             *keys = KeyState::Sealed;
         }
         self.clear_access();
-        keys.seal_state()
+        // The last write, also if the store was sealed already (a backup writes then too): a log
+        // that is left would be played into whatever file is at the path at the next start, also
+        // one that replaced this database.
+        let done = last();
+        (keys.seal_state(), done)
     }
 
     /// Re-wraps the master key under a new passphrase, salt and parameters.
@@ -1114,6 +1124,11 @@ impl Store {
             KeyState::Unsealed(mk) => Some(mk),
         };
         op(mk, &lock(&self.conn))
+    }
+
+    /// The connection lock. Lock order: `kdf_gate`, `keys`, then this.
+    pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        lock(&self.conn)
     }
 
     /// Runs `op` on the connection only, without the key. Lock order: `keys`, then this.

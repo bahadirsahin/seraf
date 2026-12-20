@@ -19,9 +19,10 @@ use serafd::expiry::texts as expiry_texts;
 use serafd::tty::TtyError;
 
 /// Phrases that start a next step when no command is named.
-const STEPS: [&str; 29] = [
+const STEPS: [&str; 30] = [
     "try again",
     "start again",
+    "start serafd again",
     "restore",
     "upgrade",
     "type ",
@@ -119,6 +120,7 @@ fn catalogue() -> Vec<String> {
         StoreError::BackupDirUnsafe("/backup".into()),
         StoreError::RestoreTargetNotEmpty("/data/seraf.db".into()),
         StoreError::BackupAccessUnverified,
+        StoreError::BackupCancelled,
         StoreError::DataDirUnusable("/data".into()),
         StoreError::BackupInvalid("it is not a Seraf database"),
         StoreError::BackupTooNew {

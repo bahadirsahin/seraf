@@ -1100,6 +1100,51 @@ fn the_next_step_while_running_depends_on_whether_the_finding_was_saved() {
         "{advice}"
     );
     assert_eq!(finding_of(&report).1, verified);
+    // With equal CA rows `accept` can work, so the text offers it.
+    assert!(
+        advice.contains("`serafd access accept --generation"),
+        "{advice}"
+    );
+    assert!(!advice.contains("its CAs differ too"), "{advice}");
+}
+
+#[test]
+fn the_next_step_while_running_names_the_cas_when_they_differ() {
+    let w = world();
+    let verified = generation(&w.store);
+    plant_older_copy_with_another_ca(&w.store);
+    let report = w.store.verify_access().unwrap();
+    assert!(report.failed_rows.is_empty(), "the planted row verifies");
+    assert!(
+        report
+            .differences_from_memory
+            .as_ref()
+            .is_some_and(|d| !d.is_empty())
+    );
+    let RefusalKind::Finding {
+        cas_differ,
+        verified_generation,
+        ..
+    } = report.refusal.as_ref().unwrap().kind
+    else {
+        panic!("expected a finding");
+    };
+    assert!(cas_differ);
+    assert_eq!(verified_generation, verified);
+    let advice = report.advice();
+    assert!(
+        advice.starts_with(&format!(
+            "this is not the data this server verified last (generation {verified}), and its CAs differ too, so `serafd access accept` refuses it. First stop whoever can write to the volume"
+        )),
+        "{advice}"
+    );
+    assert!(!advice.contains("access accept --generation"), "{advice}");
+    // What the text says is what the operation does.
+    assert!(matches!(
+        w.store
+            .accept_access(report.generation.unwrap(), &report.fingerprint()),
+        Err(AccessError::CaRowsChanged)
+    ));
 }
 
 #[test]

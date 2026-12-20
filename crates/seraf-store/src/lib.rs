@@ -28,6 +28,7 @@ mod recovery;
 mod rekey;
 mod restore;
 mod role_merge;
+mod stop;
 mod store;
 #[cfg(test)]
 mod v6_upgrade_tests;
@@ -64,6 +65,9 @@ pub use rekey::RekeyFault;
 pub use rekey::{RekeyBlocker, RekeyOutcome, RekeyPlan};
 pub use restore::{RestoreSummary, clean_stale_restores, restore};
 pub use role_merge::{FormerRole, RoleMergeReport};
+pub use stop::ExitGuard;
+#[cfg(any(test, feature = "test-util"))]
+pub use stop::{BackupHook, BackupStage};
 pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
 pub use variables::{
     DamagedVariable, EnvironmentId, ListedVariable, ReadVariable, RepositoryId, RepositoryListing,

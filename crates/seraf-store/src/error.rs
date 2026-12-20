@@ -177,6 +177,11 @@ pub enum StoreError {
         "the server does not trust its access data now, so it makes no backup that would look verified: run `serafd access verify` and do what it says; do not seal the server if it warns against that"
     )]
     BackupAccessUnverified,
+    /// A stop of the server cancelled the backup.
+    #[error(
+        "the server is stopping, so this backup was cancelled and no backup file was made: start serafd again, then run the backup again"
+    )]
+    BackupCancelled,
     /// The data directory of a restore target is missing or not a directory.
     #[error(
         "the data directory {} does not exist or is not a directory: check the `--db` path and that the data volume is mounted, then try again",
@@ -294,6 +299,7 @@ mod tests {
             | StoreError::RestoreTargetNotEmpty(_)
             | StoreError::BackupInvalid(_)
             | StoreError::BackupAccessUnverified
+            | StoreError::BackupCancelled
             | StoreError::DataDirUnusable(_)
             | StoreError::DatabaseIsLink(_)
             | StoreError::File(_)
@@ -369,6 +375,7 @@ mod tests {
             StoreError::RestoreTargetNotEmpty("/data/seraf.db".into()),
             StoreError::BackupInvalid("it is not a Seraf database"),
             StoreError::BackupAccessUnverified,
+            StoreError::BackupCancelled,
             StoreError::DataDirUnusable("/data".into()),
             StoreError::DatabaseIsLink("/data/seraf.db".into()),
             StoreError::File(FileProblem::Replaced("/data/seraf.db".into())),
@@ -412,11 +419,12 @@ mod tests {
     #[test]
     fn every_error_says_what_to_do_next() {
         // "name: what happened, then what to do" and a verb of the next step.
-        const STEPS: [&str; 18] = [
+        const STEPS: [&str; 19] = [
             "delete the variable",
             "run `serafd",
             "try again",
             "start again",
+            "start serafd again",
             "restore",
             "upgrade",
             "type ",

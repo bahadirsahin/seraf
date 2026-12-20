@@ -8,7 +8,7 @@ use std::thread;
 
 use nix::sys::signal::{SigSet, Signal};
 use rustls_pki_types::ServerName;
-use seraf_store::{KdfParams, RecoveryStatus, SealState, Store};
+use seraf_store::{ExitGuard, KdfParams, RecoveryStatus, SealState, Store};
 use tracing::{error, info, warn};
 
 use crate::api::{self, ApiConfig};
@@ -181,12 +181,14 @@ fn spawn_signal_thread(
         .spawn(move || match signals.wait() {
             Ok(signal) => {
                 info!("received {signal}, shutting down");
-                stop_all(&store, &socket, ui, &notifier);
+                // Kept until the process ends: it holds the database connection, so nothing
+                // can write after the last seal.
+                let _exit_guard = stop_all(&store, &socket, ui, &notifier);
                 std::process::exit(0);
             }
             Err(e) => {
                 error!("cannot wait for signals: {e}: shutting down; start serafd again");
-                stop_all(&store, &socket, ui, &notifier);
+                let _exit_guard = stop_all(&store, &socket, ui, &notifier);
                 std::process::exit(1);
             }
         })
@@ -211,25 +213,38 @@ fn remove_socket(socket: &Path) {
 }
 
 /// The whole shutdown, in this order:
+/// 0. tell the store that the process is stopping, so that a running backup is cancelled and
+///    the seal does not wait for it;
 /// 1. stop the notification scheduler, so that no pass runs during the seal;
 /// 2. seal the store (which writes the queued withheld-name audit entries);
 /// 3. end the UI's sessions (after the seal, never before);
 /// 4. remove the UI socket;
 /// 5. stop the UI, waiting a few seconds at most;
 /// 6. remove the control socket;
-/// 7. seal once more: a command that ran during the steps above, such as a backup, may have
-///    written to the database's log, and the process ends without closing the database.
-fn stop_all(store: &Store, socket: &Path, ui: UiStop, notifier: &NotifyHandle) {
+/// 7. seal once more, for the last time: a command that ran during the steps above, such as a
+///    backup, may have written to the database's log, and the process ends without closing
+///    the database. The returned guard keeps the database connection, so that no thread can
+///    write after this seal; the caller keeps it until the process exits.
+///
+/// Nothing after step 7 may need the database. The control server never returns from
+/// `serve`, so the main thread does not end the process before the signal thread does.
+fn stop_all<'a>(
+    store: &'a Store,
+    socket: &Path,
+    ui: UiStop,
+    notifier: &NotifyHandle,
+) -> ExitGuard<'a> {
+    store.begin_stop();
     notifier.stop();
-    seal_around(store, socket, || ui_stop(ui));
+    seal_around(store, socket, || ui_stop(ui))
 }
 
 /// Steps 2 to 7 of [`stop_all`]; `stop_ui` is steps 3 to 5.
-fn seal_around(store: &Store, socket: &Path, stop_ui: impl FnOnce()) {
+fn seal_around<'a>(store: &'a Store, socket: &Path, stop_ui: impl FnOnce()) -> ExitGuard<'a> {
     store.seal();
     stop_ui();
     remove_socket(socket);
-    store.seal();
+    store.seal_for_exit()
 }
 
 // ---- the admin UI ----------------------------------------------------------------------
@@ -426,7 +441,7 @@ mod tests {
         let log_len = || std::fs::metadata(&log).unwrap().len();
         let backups = private_dir();
 
-        seal_around(&store, &socket, || {
+        let guard = seal_around(&store, &socket, || {
             assert_eq!(log_len(), 0, "the first seal empties the log");
             store.backup_into(backups.path(), false).unwrap();
             assert!(log_len() > 0, "the backup writes to the log");
@@ -434,5 +449,6 @@ mod tests {
 
         assert_eq!(log_len(), 0);
         assert!(!socket.exists());
+        drop(guard);
     }
 }
