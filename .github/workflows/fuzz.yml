@@ -158,7 +158,7 @@ jobs:
       fail-fast: false
       matrix:
         # Keep equal to the [[bin]] names of fuzz/Cargo.toml; the "check" job fails if it drifts.
-        target: [api_enroll, api_requests, pki_der, control_request, control_reply, store_blob, access_rows, restore_input, ui_headers]
+        target: [api_enroll, api_requests, pki_der, control_request, control_reply, store_blob, access_rows, restore_input, ui_headers, oidc_token, oidc_documents]
     env:
       # Pinned downloads. The nightly manifest hash is the SHA-256 of
       # https://static.rust-lang.org/dist/<FUZZ_NIGHTLY_DATE>/channel-rust-nightly.toml.

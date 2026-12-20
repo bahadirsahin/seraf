@@ -1,0 +1,1 @@
+{"issuer":"https://issuer.test","jwks_uri":"https://issuer.test/jwks","response_types_supported":["id_token"],"id_token_signing_alg_values_supported":["ES256","RS256"]}
