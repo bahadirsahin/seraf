@@ -15,6 +15,9 @@ use seraf_store::{KdfParams, Passphrase, RecoveryKey, Store};
 use serafd::control::{Request, Status, call};
 use zeroize::Zeroizing;
 
+mod common;
+use common::Watched;
+
 const BIN: &str = env!("CARGO_BIN_EXE_serafd");
 /// Any free port on loopback: tests must not fight over 8443.
 const LISTEN: &str = "127.0.0.1:0";
@@ -408,8 +411,7 @@ fn serve_status_health_and_sigterm() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
 
     // A fresh store is uninitialized: status says so and exits 4, health exits 0.
@@ -491,8 +493,7 @@ fn sigint_also_stops_the_daemon_cleanly() {
             LISTEN,
         ])
         .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
     kill(
         Pid::from_raw(i32::try_from(child.id()).unwrap()),
@@ -571,8 +572,7 @@ fn the_var_commands_against_a_running_daemon_never_leak_a_value() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
     let unseal = call(&socket, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
     assert_eq!(unseal.status, Status::Ok);
@@ -975,8 +975,7 @@ fn the_var_lifecycle_commands_against_a_running_daemon() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
     let unseal = call(&socket, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
     assert_eq!(unseal.status, Status::Ok);
@@ -1286,8 +1285,7 @@ fn the_access_commands_against_a_running_daemon() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
     let cmd = |args: &[&str]| -> (Option<i32>, String, String) {
         let mut full = args.to_vec();
@@ -1485,8 +1483,7 @@ fn the_runner_api_opens_after_unseal_and_the_server_name_reaches_token_create() 
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
     let cmd = |args: &[&str]| -> (Option<i32>, String, String) {
         let mut full = args.to_vec();
@@ -1565,8 +1562,7 @@ fn ca_replace_is_refused_while_sealed_and_before_any_question() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
     let cmd = |args: &[&str]| -> (Option<i32>, String, String) {
         let mut full = args.to_vec();
@@ -1665,8 +1661,7 @@ fn serve_logs_the_enrollment_limits_once_at_start() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
     kill(
         Pid::from_raw(i32::try_from(child.id()).unwrap()),
@@ -1722,8 +1717,7 @@ fn a_key_with_control_characters_is_logged_on_one_line() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
     let unseal = call(&socket, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
     assert_eq!(unseal.status, Status::Ok);

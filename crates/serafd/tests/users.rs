@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
@@ -26,6 +26,9 @@ use serafd::control::{
 use serafd::ui::{self, Accounts, UiConfig};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
+
+mod common;
+use common::{Served, Watched};
 
 /// Builds the request that changes the named user.
 type Change = Box<dyn Fn(&str) -> Request>;
@@ -71,7 +74,7 @@ fn wait_for(path: &Path) {
 /// A daemon without `--ui`: the accounts exist all the same, so `user add` works before the
 /// UI is opened.
 struct Daemon {
-    child: Child,
+    child: Served,
     control: PathBuf,
     _dir: TempDir,
 }
@@ -101,8 +104,7 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .spawn_watched();
         wait_for(&control);
         Self {
             child,

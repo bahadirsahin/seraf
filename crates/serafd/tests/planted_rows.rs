@@ -8,7 +8,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{JoinHandle, sleep, spawn};
@@ -19,6 +19,9 @@ use nix::unistd::Pid;
 use seraf_store::{KdfParams, Passphrase, RecoveryKey, Store};
 use serafd::control::{Request, Status, call};
 use zeroize::Zeroizing;
+
+mod common;
+use common::{Served, Watched};
 
 const BIN: &str = env!("CARGO_BIN_EXE_serafd");
 const PW: &[u8] = b"a long enough test passphrase";
@@ -99,7 +102,7 @@ impl Peak {
 }
 
 struct Daemon {
-    child: Child,
+    child: Served,
     socket: PathBuf,
 }
 
@@ -118,8 +121,7 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .spawn_watched();
         wait_for(socket);
         Self {
             child,

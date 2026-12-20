@@ -176,9 +176,14 @@ fn warn_about_recovery_key(store: &Store) {
 
 fn init_tracing(args: &ServeArgs) {
     // Ignore the error: a subscriber may already be installed (in tests).
+    //
+    // `fmt()` reports a failed write to the log with `eprintln!`, which panics when stderr is
+    // broken too (a closed pipe). A log that cannot be written must never end the daemon or a
+    // thread of it, so those reports are off: a line that cannot be written is dropped.
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::from(args.log_level))
         .with_ansi(false)
+        .log_internal_errors(false)
         .with_writer(|| LogWriter(io::stderr()))
         .try_init();
 }

@@ -38,6 +38,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+// The same helper as the `serafd` tests: no server outlives the test process.
+#[path = "../../serafd/tests/common/mod.rs"]
+mod common;
+use common::{Served, Watched};
+
 const PASSPHRASE: &str = "a long enough test passphrase for the version tests";
 const REPO: &str = "web";
 const TEXT_VALUE: &[u8] = b"plain-text-value-0001";
@@ -372,7 +377,7 @@ struct Server {
     build: Build,
     dir: tempfile::TempDir,
     port: u16,
-    child: Option<Child>,
+    child: Option<Served>,
     pin: String,
 }
 
@@ -419,8 +424,7 @@ impl Server {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
-            .spawn()
-            .unwrap();
+            .spawn_watched();
         self.child = Some(child);
         let end = Instant::now() + Duration::from_secs(PATIENCE);
         loop {

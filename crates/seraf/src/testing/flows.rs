@@ -6,6 +6,7 @@
 
 #![allow(clippy::too_many_lines, clippy::type_complexity, clippy::unused_self)]
 
+use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
@@ -20,12 +21,48 @@ use crate::tls::Trust;
 const VALUE: &str = "fixture-db-value";
 const GET: [&str; 2] = ["get", "DB_PASSWORD"];
 
+thread_local! {
+    /// The directories that [`quiet_dir`] made in this test. Their names are random, and a
+    /// message may name them.
+    static DIRS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What in `text` could be a token, if anything. The directories in `dirs` are taken out first:
+/// a random name can hold the three letters by chance.
+fn token_in(text: &str, dirs: &[String]) -> Option<&'static str> {
+    let text = dirs
+        .iter()
+        .fold(text.to_owned(), |text, dir| text.replace(dir, "DIR"));
+    ["fixturehead", "fixturebody", "eyJ"]
+        .into_iter()
+        .find(|part| text.contains(part))
+}
+
 /// Every run of this file: nothing that could be a token is ever printed.
 fn clean(r: &Ran) {
+    let dirs = DIRS.with_borrow(Clone::clone);
     for text in [&r.out, &r.err] {
-        assert!(!text.contains("eyJ"), "a token reached the output");
-        assert!(!text.contains("fixturehead"), "a token reached the output");
+        if let Some(found) = token_in(text, &dirs) {
+            let shown = ["fixturehead", "fixturebody", "eyJ"]
+                .into_iter()
+                .fold(text.clone(), |text, part| text.replace(part, "[masked]"));
+            panic!("a token reached the output (found {found:?}): {shown}");
+        }
     }
+}
+
+#[test]
+fn the_check_for_a_token_finds_one_and_ignores_the_name_of_a_directory() {
+    let dirs = ["/tmp/.tmpeyJabc".to_owned()];
+    assert!(token_in("cannot read /tmp/.tmpeyJabc/credentials.pem", &dirs).is_none());
+    // Without the directory taken out, its name looks like a token.
+    assert!(token_in("cannot read /tmp/.tmpeyJabc/credentials.pem", &[]) == Some("eyJ"));
+    let token = fake_token("x");
+    assert!(token_in(&format!("in /tmp/.tmpeyJabc: {token}"), &dirs) == Some("fixturehead"));
+    let (_, body) = token.split_once('.').unwrap();
+    assert!(token_in(body, &dirs) == Some("fixturebody"));
+    // Any other token, not only the made-up ones.
+    assert!(token_in(&format!("e{}", "yJhbGciOi"), &dirs) == Some("eyJ"));
 }
 
 fn failed(r: &Ran, code: u8, message: &str) {
@@ -42,6 +79,7 @@ fn failed(r: &Ran, code: u8, message: &str) {
 fn quiet_dir() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    DIRS.with_borrow_mut(|dirs| dirs.push(dir_arg(tmp.path())));
     tmp
 }
 

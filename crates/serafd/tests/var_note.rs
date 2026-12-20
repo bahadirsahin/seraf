@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,9 @@ use seraf_store::{KdfParams, NoteState, Passphrase, RecoveryKey, Store, TargetNa
 use serafd::control::{Request, Status, call};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
+
+mod common;
+use common::{Served, Watched};
 
 const BIN: &str = env!("CARGO_BIN_EXE_serafd");
 const PW: &[u8] = b"a long enough test passphrase";
@@ -63,7 +66,7 @@ fn wait_for(path: &Path) {
 type Ran = (Option<i32>, String, String);
 
 struct Daemon {
-    child: Child,
+    child: Served,
     dir: TempDir,
     socket: PathBuf,
     log: PathBuf,
@@ -113,8 +116,7 @@ impl Daemon {
                     .open(&log)
                     .unwrap(),
             )
-            .spawn()
-            .unwrap();
+            .spawn_watched();
         wait_for(&socket);
         let r = call(&socket, &Request::Unseal(Zeroizing::new(PW.to_vec()))).unwrap();
         assert_eq!(r.status, Status::Ok);
