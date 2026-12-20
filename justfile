@@ -44,8 +44,19 @@ msrv:
     cargo "+$msrv" check --workspace --all-targets --all-features --locked
 
 # Check dependencies: advisories, licenses, bans, sources
-deny:
+deny: deny-fuzz
     cargo deny --all-features check
+
+# Uses the repository's toolchain, as CI does: by itself, rustup would follow
+# fuzz/rust-toolchain.toml and download the nightly. RUSTUP_AUTO_INSTALL=0 makes a missing toolchain
+# an error.
+# Check the dependencies of the fuzz crates (their own workspace)
+deny-fuzz:
+    export RUSTUP_AUTO_INSTALL=0; \
+    RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)"; \
+    [ -n "$RUSTUP_TOOLCHAIN" ] || exit 1; \
+    export RUSTUP_TOOLCHAIN; \
+    cargo deny --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
 
 # Find unused dependencies
 machete:
