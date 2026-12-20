@@ -6,7 +6,7 @@
 
 # ---- fixture: the ui_fixture example, a static musl binary, built with the same pinned Rust
 # image as docker/Dockerfile, pulled from mirror.gcr.io. Bump both together, by hand
-# (docs/container.md); scripts/ui.sh checks that they match.
+# (docs/container.md); `cargo xtask ui` checks that they match.
 FROM mirror.gcr.io/library/rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 AS fixture
 SHELL ["/bin/ash", "-eu", "-o", "pipefail", "-c"]
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} \

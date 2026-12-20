@@ -1,6 +1,6 @@
 //! Maintainer tools for the seraf repository, run as `cargo xtask COMMAND`.
 //!
-//! Commands: `docs-check`, `clippy-linux`. The helper modules are what later commands are built
+//! Commands: `docs-check`, `clippy-linux`, `ui`. The helper modules are what later commands are built
 //! from.
 
 pub mod clippy_linux;
@@ -10,6 +10,7 @@ pub mod repo;
 pub mod run;
 pub mod scratch;
 pub mod text;
+pub mod ui;
 
 use std::ffi::OsString;
 
@@ -37,6 +38,9 @@ pub fn run(args: &[OsString]) -> Result<(), Fail> {
     }
     if first == "clippy-linux" {
         return clippy_linux::run(rest);
+    }
+    if first == "ui" {
+        return ui::run(rest);
     }
     Err(Fail::usage(format!(
         "unknown command '{}'",

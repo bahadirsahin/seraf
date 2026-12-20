@@ -25,7 +25,7 @@ just ui          # build the image, then run the checks
 just ui-update   # rewrite the baselines (then look at the images before you commit them)
 ```
 
-Both call `scripts/ui.sh`, the same script CI runs (job `ui`, part of `CI OK`).
+Both call `cargo xtask ui`, the same command CI runs (job `ui`, part of `CI OK`).
 
 - `Dockerfile` builds one image for `linux/amd64`:
   - the `ui_fixture` example (a static musl binary, built with the same pinned Rust image as `docker/Dockerfile`);
@@ -42,7 +42,7 @@ Baselines are made and compared only in this image, always as `linux/amd64` (on 
 
 ## Updating the pins
 
-Playwright's version, the image tag and the digest move together: `package.json` (exact versions), `package-lock.json`, the `FROM mcr.microsoft.com/playwright:v<version>-noble@sha256:...` line in the `Dockerfile`. `scripts/ui.sh build` fails if the version and the tag differ. Dependabot watches this directory (npm) and the image.
+Playwright's version, the image tag and the digest move together: `package.json` (exact versions), `package-lock.json`, the `FROM mcr.microsoft.com/playwright:v<version>-noble@sha256:...` line in the `Dockerfile`. `cargo xtask ui build` fails if the version and the tag differ. Dependabot watches this directory (npm) and the image.
 
 ## Layout
 
