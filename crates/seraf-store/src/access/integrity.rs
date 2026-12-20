@@ -39,6 +39,7 @@ const ACCESS_KEY_LABEL: &[u8] = b"seraf/access-mac-key";
 pub(crate) const TOKEN_KEY_LABEL: &[u8] = b"seraf/enrollment-token-key";
 const ROW_LABEL: &[u8] = b"seraf/access-row";
 const SET_LABEL: &[u8] = b"seraf/access-set";
+const REFUSAL_LABEL: &[u8] = b"seraf/access-refusal";
 const VERSION: u8 = 0x01;
 
 /// The seven protected tables, in MAC order.
@@ -290,6 +291,14 @@ pub(crate) fn set_mac(
             e.put(mac);
         }
     }
+    Ok(e.finish())
+}
+
+/// The MAC of the saved refusal (ADR 0029): `MAC(lp8("seraf/access-refusal") | 0x01 |
+/// lp16(every byte of the file before its `mac` line))`.
+pub(crate) fn refusal_mac(key: &AccessKey, body: &[u8]) -> Result<Mac, StoreError> {
+    let mut e = Enc::new(key, REFUSAL_LABEL)?;
+    e.lp16(body)?;
     Ok(e.finish())
 }
 

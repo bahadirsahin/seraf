@@ -65,6 +65,7 @@ pub(crate) mod action {
     pub(crate) const ACCESS_DENIED: &str = "access.denied";
     pub(crate) const ACCESS_ACCEPT: &str = "access.accept";
     pub(crate) const ACCESS_RESET: &str = "access.reset";
+    pub(crate) const ACCESS_REFUSED: &str = "access.refused";
     pub(crate) const STORE_BACKUP: &str = "store.backup";
     pub(crate) const STORE_RESTORE: &str = "store.restore";
 }

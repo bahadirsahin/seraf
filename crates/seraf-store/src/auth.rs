@@ -70,6 +70,7 @@ impl From<StoreError> for StorageError {
                 Self::Backend("stored credentials failed their integrity check".to_owned())
             }
             StoreError::DatabaseLocked => Self::Backend("the database is locked".to_owned()),
+            StoreError::File(problem) => Self::Backend(problem.to_string()),
             _ => Self::Backend("database error".to_owned()),
         }
     }
@@ -365,6 +366,7 @@ impl AuthStore {
         f: impl FnOnce(&MasterKey, &Transaction<'_>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         self.store.with_unsealed_as(|mk, conn| {
+            self.store.open_files.check()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| db(&e))?;

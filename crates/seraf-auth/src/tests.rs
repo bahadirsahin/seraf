@@ -2869,3 +2869,28 @@ fn stored_hash_parameters_are_bounded_in_production() {
     let weak = test_hasher().hash("a password of some length").unwrap();
     assert!(!PasswordHash::accepted_in_production(weak.as_str()));
 }
+
+#[test]
+fn a_refused_change_still_ends_the_sessions() {
+    type Change = fn(&Env, &Username) -> Result<(), AuthError>;
+    let changes: [Change; 4] = [
+        |e, n| e.auth.set_disabled(n, true),
+        |e, n| e.auth.set_role(n, Role::Admin),
+        |e, n| e.auth.remove_user(n).map(|_| ()),
+        |e, n| e.auth.reset_user(n, 3600).map(|_| ()),
+    ];
+    for change in changes {
+        let e = Env::new();
+        let acct = e.onboard("erin", Role::User);
+        let issued = e.signin(&acct).unwrap();
+        let works = || {
+            e.auth
+                .authenticate(&ctx(), &[issued.token.as_str()], Freshness::Refresh)
+                .is_ok()
+        };
+        assert!(works());
+        e.users.set_refuse_changes(true);
+        assert!(change(&e, &acct.name).is_err());
+        assert!(!works());
+    }
+}

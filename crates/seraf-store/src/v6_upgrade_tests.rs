@@ -60,6 +60,10 @@ const REPO_PLAIN: [&str; 1] = ["delta"];
 /// under the old context.
 fn v6_database(path: &std::path::Path) {
     let mut conn = Connection::open(path).unwrap();
+    // Like every database that serafd opens.
+    let _: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+        .unwrap();
     migrate_with(&mut conn, &MIGRATIONS[..6]).unwrap();
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))

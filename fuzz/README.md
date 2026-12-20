@@ -19,9 +19,9 @@ the nightly.
 | `api_enroll` | `EnrollRequest` and `RenewRequest` decoding, `EnrollmentToken::parse`, `VerifiedCsr::from_der` | anyone who can open a connection |
 | `api_requests` | the variable requests, `parse_context` and `parse_name` of the runner API | an enrolled runner |
 | `pki_der` | CSR, client and CA certificates, PEM, PKCS#8 PEM | the network (CSR), files and the store |
-| `control_request` | `protocol::read_request` (version 9), then `write_request` | the same user on the control socket |
+| `control_request` | `protocol::read_request`, then `write_request` | the same user on the control socket |
 | `control_reply` | `read_response` and every record decoder | the client side of the socket |
-| `store_blob` | value blobs, wrapped master keys, keystore and recovery rows, recovery key text | the volume, a backup |
+| `store_blob` | value blobs, wrapped master keys, keystore and recovery rows, recovery key text, the file of a saved refusal | the volume, a backup |
 | `access_rows` | the seven tables of access data and the integrity row, with a fixed test key | the volume, a backup |
 | `restore_input` | `restore` on a file, then `Store::open` on the result | a backup file (ADR 0022) |
 | `ui_headers` | `Cookie` and `Host` handling, session token, password hash text | the UI socket |

@@ -124,6 +124,15 @@ pub struct Store {
     /// A fault to inject into the next rekey, and whether it aborts the process (tests only).
     #[cfg(any(test, feature = "test-util"))]
     rekey_fault: Mutex<Option<(crate::rekey::RekeyFault, bool)>>,
+    /// A fault to inject into the saved refusal, and whether it aborts the process (tests only).
+    #[cfg(any(test, feature = "test-util"))]
+    refusal_fault: Mutex<Option<(crate::access::RefusalFault, bool)>>,
+    /// The warning that `accept` or `reset` could not delete the saved refusal, until taken.
+    pub(crate) refusal_file_warning: Mutex<Option<String>>,
+    /// The saved refusal that `accept` or `reset` could not delete, for another try.
+    pub(crate) refusal_pending_delete: Mutex<Option<std::path::PathBuf>>,
+    /// The files this process opened, to notice one that was replaced (ADR 0029).
+    pub(crate) open_files: crate::file_check::OpenFiles,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -141,7 +150,7 @@ impl Store {
     /// Fails if the file cannot be opened or is not a Seraf database, if it
     /// was written by a newer version, or if another process holds it.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        Self::from_connection(db::open(path)?)
+        Self::with_path(db::open(path)?, Some(path))
     }
 
     /// Opens a fresh in-memory store, for tests.
@@ -154,7 +163,14 @@ impl Store {
         Self::from_connection(db::open_in_memory()?)
     }
 
+    /// A store in memory, or in tests one on a connection made by the test.
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+        let path = crate::rekey::db_file(&conn);
+        Self::with_path(conn, path.as_deref())
+    }
+
+    fn with_path(conn: Connection, path: Option<&Path>) -> Result<Self, StoreError> {
         // Only whether a row exists matters here; a damaged row fails later, on unseal.
         let exists: bool =
             conn.query_row("SELECT EXISTS (SELECT 1 FROM keystore)", [], |r| r.get(0))?;
@@ -164,6 +180,7 @@ impl Store {
             KeyState::Uninitialized
         };
         Ok(Self {
+            open_files: crate::file_check::OpenFiles::of(path)?,
             conn: Mutex::new(conn),
             keys: RwLock::new(state),
             kdf_gate: Mutex::new(()),
@@ -175,6 +192,10 @@ impl Store {
             clock_warning: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             rekey_fault: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            refusal_fault: Mutex::new(None),
+            refusal_file_warning: Mutex::new(None),
+            refusal_pending_delete: Mutex::new(None),
         })
     }
 
@@ -259,6 +280,11 @@ impl Store {
         }
         {
             let mut conn = lock(&self.conn);
+            self.open_files.check()?;
+            // A refusal saved for an earlier database must not refuse this one (ADR 0029).
+            if let Some(db) = self.open_files.db_path() {
+                crate::access::refusal::remove_leftover(db)?;
+            }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             record.insert(&tx)?;
             // An upsert, so a dangling planted row is overwritten.
@@ -387,6 +413,16 @@ impl Store {
         let mut keys = self.keys_write();
         // Queued refusals are written before the access data is forgotten.
         self.flush_withheld_now();
+        // The last look at the file before a restart may read it (ADR 0029).
+        if let KeyState::Unsealed(mk) = &*keys {
+            self.compare_before_seal(mk);
+        }
+        // A finding that could not be saved is tried once more before the data is forgotten.
+        self.save_refusal_before_seal();
+        // The last write, also if the store was sealed already (a backup writes then too): a log
+        // that is left would be played into whatever file is at the path at the next start, also
+        // one that replaced this database.
+        self.with_conn_raw(checkpoint);
         if matches!(*keys, KeyState::Unsealed(_)) {
             *keys = KeyState::Sealed;
         }
@@ -443,6 +479,7 @@ impl Store {
         // The keys guard is held across the write so no data operation sees a half state.
         let _keys = self.keys_write();
         let mut conn = lock(&self.conn);
+        self.open_files.check()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         record.update(&tx)?;
         audit::record(
@@ -535,6 +572,7 @@ impl Store {
         let mut keys = self.keys_write();
         {
             let mut conn = lock(&self.conn);
+            self.open_files.check()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             record.update(&tx)?;
             audit::record(
@@ -614,6 +652,7 @@ impl Store {
         };
 
         let mut conn = lock(&self.conn);
+        self.open_files.check()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         record.upsert(&tx)?;
         audit::record(&tx, action::RECOVERY_ROTATE, AuditOutcome::Success, &detail)?;
@@ -698,6 +737,13 @@ impl Store {
 
         let mut keys = self.keys_write();
         let mut conn = lock(&self.conn);
+        // A rekey reads and rewrites everything, so it starts from the file, not the cache.
+        if !self.compare_with_file(&old_mk, &conn)? {
+            let e = StoreError::RekeyRefused(RekeyBlocker::AccessNotVerified);
+            let (outcome, detail) = failure_entry(&e);
+            audit::record_best_effort(&conn, action::KEYSTORE_REKEY, outcome, detail);
+            return Err(e);
+        }
         let result = self.rekey_transaction(
             &mut conn,
             &old_mk,
@@ -720,6 +766,11 @@ impl Store {
                 let (outcome, detail) = failure_entry(&e);
                 audit::record_best_effort(&conn, action::KEYSTORE_REKEY, outcome, detail);
                 checkpoint(&conn);
+                // A database that no longer matches the verified access data made the rekey
+                // refuse; the finding is made here, outside the transaction that was rolled back.
+                if matches!(e, StoreError::RekeyRefused(RekeyBlocker::AccessNotVerified)) {
+                    self.refuse_if_changed(&old_mk, &conn);
+                }
                 Err(e)
             }
         }
@@ -848,7 +899,7 @@ impl Store {
             blockers.extend(check_webhook(conn, mk)?.1);
             let access = match &*self.access.read().unwrap_or_else(PoisonError::into_inner) {
                 AccessState::Ready(snap) => crate::access::plan_access(snap, mk),
-                AccessState::Failed(..) => {
+                AccessState::Failed { .. } => {
                     blockers.push(RekeyBlocker::AccessNotVerified);
                     crate::access::AccessPlan::default()
                 }
@@ -886,6 +937,44 @@ impl Store {
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_rekey_fault(&self, fault: Option<crate::rekey::RekeyFault>, abort: bool) {
         *lock(&self.rekey_fault) = fault.map(|f| (f, abort));
+    }
+
+    /// Injects `fault` into the saved refusal: the save fails with an i/o error there, or the
+    /// process aborts if `abort` is set (a commit fault only ever aborts). Tests only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_refusal_fault(&self, fault: Option<crate::access::RefusalFault>, abort: bool) {
+        *lock(&self.refusal_fault) = fault.map(|f| (f, abort));
+    }
+
+    /// Fails or aborts if the armed refusal fault is one `hits` accepts.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn refusal_fault_hits(
+        &self,
+        hits: impl Fn(crate::access::RefusalFault) -> bool,
+    ) -> std::io::Result<()> {
+        let armed = *lock(&self.refusal_fault);
+        match armed {
+            Some((fault, abort)) if hits(fault) => {
+                if abort {
+                    std::process::abort();
+                }
+                Err(std::io::Error::other("injected refusal fault"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs `sql` on the store's own connection, as a change made behind the server's back that
+    /// its cache sees (a second connection cannot write while the server holds the database).
+    /// Tests only.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn execute_batch_for_tests(&self, sql: &str) -> Result<(), StoreError> {
+        lock(&self.conn).execute_batch(sql)?;
+        Ok(())
     }
 
     /// Shrinks the page cache to `pages` and lets it spill uncommitted pages to the

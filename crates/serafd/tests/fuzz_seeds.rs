@@ -588,6 +588,21 @@ fn store_seeds(out: &mut Vec<Seed>) {
         "passphrase",
         with_prefix(4, b"a throwaway test passphrase"),
     ));
+    // A saved refusal (ADR 0029) with made-up facts. Its MAC is not right under any key: the
+    // target writes the right one. A unit test of seraf-store checks the form.
+    let refusal = format!(
+        "seraf-access-refused 1\nmaster-key 2\nnoticed-at 1766188800\nverified-generation 15\n\
+         verified-set-mac {}\nverified-ca 1 {}\nverified-ca 3 {}\nmac {}\n",
+        "b2".repeat(32),
+        "a1".repeat(32),
+        "a3".repeat(32),
+        "00".repeat(32),
+    );
+    out.push(seed(
+        "store_blob",
+        "refusal-file",
+        with_prefix(5, refusal.as_bytes()),
+    ));
 
     let plain = private_dir();
     let empty = Store::open(&plain.path().join("seraf.db")).unwrap();
@@ -706,6 +721,7 @@ fn decodes(target: &str, name: &str, bytes: &[u8]) -> bool {
             1 => rest.len() == 61 && rest[0] == 1,
             3 => RecoveryKey::parse(rest).is_ok(),
             4 => Passphrase::from_bytes(rest).is_ok(),
+            5 => rest.starts_with(b"seraf-access-refused 1\n"),
             _ => false,
         },
         "restore_input" => {

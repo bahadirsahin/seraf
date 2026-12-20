@@ -274,9 +274,11 @@ impl Store {
         check_backup_dir(dir)?;
         self.with_conn_and_key(|mk, conn| {
             // Unsealed, the copy must hold the data this server verified last.
-            let baseline = match mk {
-                Some(_) => self.backup_baseline()?,
-                None => None,
+            let baseline = if let Some(mk) = mk {
+                self.backup_baseline(mk, conn)?
+            } else {
+                crate::file_check::read_from_disk(conn)?;
+                None
             };
             // Under the connection lock, so no other backup of this store is in flight;
             // files a client may still be streaming are young and stay.
