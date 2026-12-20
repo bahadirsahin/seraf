@@ -64,6 +64,14 @@ pub const HEADER_SERVER_VERSION: &str = "seraf-server-version";
 pub const HEADER_API_REVISION: &str = "seraf-api-revision";
 /// Trailer on gRPC errors: the fixed reason string, see [`Reason`].
 pub const HEADER_REASON: &str = "seraf-reason";
+/// Request metadata: the caller's job token (a JWT), instead of a client
+/// certificate. Sensitive.
+pub const HEADER_ID_TOKEN: &str = "seraf-id-token";
+/// Trailer on `too-many-requests` errors for a caller with a job token: the
+/// name of the job identity. Sent only after the token was accepted.
+pub const HEADER_IDENTITY: &str = "seraf-identity";
+/// Largest job token, in bytes. Equal to the limit in `seraf-oidc`.
+pub const MAX_ID_TOKEN_BYTES: usize = 8 * 1024;
 /// Trailer on `rate-limited` errors: the seconds to wait before the same call can
 /// succeed, a whole number of at least 1, rounded up.
 pub const HEADER_RETRY_AFTER: &str = "seraf-retry-after";
@@ -91,13 +99,19 @@ pub enum Reason {
     RateLimited,
     TooManyRequests,
     TooLarge,
+    BadToken,
+    TokenExpired,
+    NoTrust,
+    ContextMismatch,
+    IssuerUnavailable,
+    TwoCredentials,
     AccessIntegrity,
     Internal,
 }
 
 impl Reason {
     /// Every reason, in the order of the ADR table.
-    pub const ALL: [Reason; 19] = [
+    pub const ALL: [Reason; 25] = [
         Reason::NotFound,
         Reason::ContextDenied,
         Reason::ReenrollmentRequired,
@@ -115,6 +129,12 @@ impl Reason {
         Reason::RateLimited,
         Reason::TooManyRequests,
         Reason::TooLarge,
+        Reason::BadToken,
+        Reason::TokenExpired,
+        Reason::NoTrust,
+        Reason::ContextMismatch,
+        Reason::IssuerUnavailable,
+        Reason::TwoCredentials,
         Reason::AccessIntegrity,
         Reason::Internal,
     ];
@@ -140,6 +160,12 @@ impl Reason {
             Reason::RateLimited => "rate-limited",
             Reason::TooManyRequests => "too-many-requests",
             Reason::TooLarge => "too-large",
+            Reason::BadToken => "bad-token",
+            Reason::TokenExpired => "token-expired",
+            Reason::NoTrust => "no-trust",
+            Reason::ContextMismatch => "context-mismatch",
+            Reason::IssuerUnavailable => "issuer-unavailable",
+            Reason::TwoCredentials => "two-credentials",
             Reason::AccessIntegrity => "access-integrity",
             Reason::Internal => "internal",
         }
@@ -353,6 +379,7 @@ mod tests {
             context: Some(v1::Context {
                 repository: "myapp".into(),
                 environment: String::new(),
+                environment_from_token: false,
             }),
             include_secured: true,
             names: vec!["A".into(), "B".into()],
@@ -367,7 +394,7 @@ mod tests {
     // Test 28.
     #[test]
     fn reason_strings_round_trip() {
-        assert_eq!(Reason::ALL.len(), 19);
+        assert_eq!(Reason::ALL.len(), 25);
         let mut seen = std::collections::HashSet::new();
         for r in Reason::ALL {
             let s = r.as_str();
@@ -383,6 +410,47 @@ mod tests {
         assert_eq!(Reason::parse("Not-Found"), None);
         assert_eq!(Reason::parse("nope"), None);
         assert_eq!(Reason::ContextDenied.as_str(), "context-denied");
+        assert_eq!(Reason::BadToken.as_str(), "bad-token");
+        assert_eq!(Reason::TokenExpired.as_str(), "token-expired");
+        assert_eq!(Reason::NoTrust.as_str(), "no-trust");
+        assert_eq!(Reason::ContextMismatch.as_str(), "context-mismatch");
+        assert_eq!(Reason::IssuerUnavailable.as_str(), "issuer-unavailable");
+        assert_eq!(Reason::TwoCredentials.as_str(), "two-credentials");
+    }
+
+    // ADR 0027: the job token additions are optional fields and new values, so
+    // old and new peers still read each other's messages.
+    #[test]
+    fn job_token_additions_are_additive() {
+        assert_eq!(HEADER_ID_TOKEN, "seraf-id-token");
+        assert_eq!(HEADER_IDENTITY, "seraf-identity");
+        assert_eq!(MAX_ID_TOKEN_BYTES, 8192);
+        assert_eq!(MAX_ID_TOKEN_BYTES, seraf_oidc::MAX_TOKEN_BYTES);
+        assert_eq!(API_REVISION, 1);
+        assert_eq!(v1::IdentityKind::Job as i32, 3);
+        // The new field of `Context` is field 3 (varint); an old reader skips it.
+        let ctx = v1::Context {
+            repository: String::new(),
+            environment: String::new(),
+            environment_from_token: true,
+        };
+        assert_eq!(ctx.encode_to_vec(), [0x18, 0x01]);
+        let old = v1::Context::decode([0x0a, 0x01, b'r'].as_slice()).unwrap();
+        assert!(!old.environment_from_token);
+        // `job_token` is field 8 (length-delimited) of `GetStatusResponse`.
+        let status = v1::GetStatusResponse {
+            job_token: Some(v1::JobTokenStatus {
+                issuer: "github".into(),
+                valid_until: 7,
+                repository: "r".into(),
+                environment: String::new(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(status.encode_to_vec()[0], 0x42);
+        let back = v1::GetStatusResponse::decode(status.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back, status);
+        assert_eq!(v1::GetStatusResponse::default().job_token, None);
     }
 
     // ADR 0026: the fields are additive, with these numbers.

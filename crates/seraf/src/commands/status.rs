@@ -188,6 +188,7 @@ mod tests {
             certificate_not_after: 0,
             server_version: "9.9.9".into(),
             api_revision: 1,
+            job_token: None,
         }
     }
 

@@ -1644,6 +1644,13 @@ pub fn for_reason(reason: Reason, call: &CallInfo, server_message: &str) -> Fail
         ),
         // G18
         Reason::Sealed => "server sealed: ask an operator to run `serafd unseal`".to_owned(),
+        // Job tokens (ADR 0027): the texts say no more than the job may know.
+        Reason::BadToken => "the server did not accept this job's token: check SERAF_AUDIENCE; if it is right, an operator finds the reason in the serafd log".to_owned(),
+        Reason::TokenExpired => "this job's token is too old: start the step again to get a new one".to_owned(),
+        Reason::NoTrust => "no policy lets this job in: run `seraf claims` in the job and give its output to an operator, who can add one with `serafd oidc trust add`".to_owned(),
+        Reason::ContextMismatch => "this job's token is for another repository or environment: remove --repo, --env, SERAF_REPO and SERAF_ENV, or correct them".to_owned(),
+        Reason::IssuerUnavailable => "the server cannot check tokens right now because it has no current keys of the issuer: try again in a few minutes, or ask an operator to look at `serafd status`".to_owned(),
+        Reason::TwoCredentials => "a request may carry a certificate or a job token, not both: update seraf".to_owned(),
         // G19
         Reason::AccessIntegrity => "the server's access data failed its integrity check: ask an operator to run `serafd access verify`".to_owned(),
         // G20: the error id is the server's
@@ -1703,6 +1710,9 @@ mod tests {
     const SERAF_COMMANDS: [&str; 8] = [
         "enroll", "get", "run", "export", "ls", "status", "renew", "unenroll",
     ];
+    // Commands that messages name before the commands exist (ADR 0027); remove
+    // each when its command lands.
+    const PENDING_COMMANDS: [&str; 2] = ["seraf claims", "serafd oidc trust add"];
     // Options named in messages that belong to commands outside this build.
     const OTHER_FLAGS: [&str; 1] = ["--server-name"];
 
@@ -2358,12 +2368,26 @@ mod tests {
     fn named_commands_exist() {
         let seraf = crate::cli::Cli::command();
         let serafd = serafd::Cli::command();
+        // The exception ends by itself: a command that exists must leave the list.
+        for pending in PENDING_COMMANDS {
+            let mut words = pending.split_whitespace();
+            let root = if words.next() == Some("seraf") {
+                &seraf
+            } else {
+                &serafd
+            };
+            let found = words.try_fold(root, |c, w| c.find_subcommand(w));
+            assert!(
+                found.is_none(),
+                "`{pending}` exists now: remove it from PENDING_COMMANDS"
+            );
+        }
         let mut seen_seraf = std::collections::BTreeSet::new();
         let mut seen_serafd = 0;
         for (id, failure, _) in catalogue() {
             // Code spans: text between backticks.
             for (i, span) in failure.message.split('`').enumerate() {
-                if i % 2 == 0 {
+                if i % 2 == 0 || PENDING_COMMANDS.contains(&span) {
                     continue;
                 }
                 let words: Vec<&str> = span.split_whitespace().collect();
@@ -2459,6 +2483,36 @@ mod tests {
         let text = for_reason(Reason::ContextDenied, &call(), SENTINEL).message;
         assert!(text.contains("repository `web` (no environment)"));
         assert!(text.contains("0b9e5c6a-3f0e-4d8e-9a51-7a3c2f1e4b6d"));
+    }
+
+    // The approved texts for the job token reasons (ADR 0027).
+    #[test]
+    fn job_token_reasons_have_their_approved_texts() {
+        let text = |r| for_reason(r, &call(), "").message;
+        assert_eq!(
+            text(Reason::BadToken),
+            "the server did not accept this job's token: check SERAF_AUDIENCE; if it is right, an operator finds the reason in the serafd log"
+        );
+        assert_eq!(
+            text(Reason::TokenExpired),
+            "this job's token is too old: start the step again to get a new one"
+        );
+        assert_eq!(
+            text(Reason::NoTrust),
+            "no policy lets this job in: run `seraf claims` in the job and give its output to an operator, who can add one with `serafd oidc trust add`"
+        );
+        assert_eq!(
+            text(Reason::ContextMismatch),
+            "this job's token is for another repository or environment: remove --repo, --env, SERAF_REPO and SERAF_ENV, or correct them"
+        );
+        assert_eq!(
+            text(Reason::IssuerUnavailable),
+            "the server cannot check tokens right now because it has no current keys of the issuer: try again in a few minutes, or ask an operator to look at `serafd status`"
+        );
+        assert_eq!(
+            text(Reason::TwoCredentials),
+            "a request may carry a certificate or a job token, not both: update seraf"
+        );
     }
 
     #[test]

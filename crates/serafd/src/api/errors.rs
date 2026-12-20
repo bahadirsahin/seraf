@@ -519,12 +519,24 @@ mod tests {
         }
     }
 
-    // Every reason of the ADR table is used by some answer.
+    // Every reason of the ADR table is used by some answer, except the ones for
+    // job tokens (ADR 0027), which this server does not send yet.
     #[test]
     fn every_reason_has_an_answer() {
+        let not_sent_yet = [
+            Reason::BadToken,
+            Reason::TokenExpired,
+            Reason::NoTrust,
+            Reason::ContextMismatch,
+            Reason::IssuerUnavailable,
+            Reason::TwoCredentials,
+        ];
         let used: Vec<Reason> = samples().iter().map(ApiError::reason).collect();
         for reason in Reason::ALL {
-            assert!(used.contains(&reason), "a reason has no catalogue entry");
+            assert!(
+                used.contains(&reason) || not_sent_yet.contains(&reason),
+                "a reason has no catalogue entry"
+            );
         }
     }
 

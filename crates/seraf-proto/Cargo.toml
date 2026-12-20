@@ -17,6 +17,10 @@ tonic.workspace = true
 tonic-prost.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+# Only to check that the token limit equals the one `seraf-oidc` enforces.
+seraf-oidc = { path = "../seraf-oidc" }
+
 [build-dependencies]
 prost-build.workspace = true
 protox.workspace = true

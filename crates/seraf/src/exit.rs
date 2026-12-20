@@ -67,13 +67,21 @@ pub const fn for_reason(reason: Reason) -> u8 {
         | Reason::Revoked
         | Reason::Superseded
         | Reason::IdentityExpired
-        | Reason::EnrollmentRefused => DENIED,
-        Reason::Sealed | Reason::RateLimited | Reason::TooManyRequests => UNAVAILABLE,
+        | Reason::EnrollmentRefused
+        | Reason::BadToken
+        | Reason::TokenExpired
+        | Reason::NoTrust
+        | Reason::ContextMismatch => DENIED,
+        Reason::Sealed
+        | Reason::RateLimited
+        | Reason::TooManyRequests
+        | Reason::IssuerUnavailable => UNAVAILABLE,
         Reason::ClientTooOld => INCOMPATIBLE,
         Reason::BadRequest
         | Reason::CsrRefused
         | Reason::SameKey
         | Reason::TooLarge
+        | Reason::TwoCredentials
         | Reason::AccessIntegrity
         | Reason::Internal => ERROR,
     }
@@ -133,6 +141,12 @@ mod tests {
             (Reason::TooLarge, 1),
             (Reason::AccessIntegrity, 1),
             (Reason::Internal, 1),
+            (Reason::BadToken, 3),
+            (Reason::TokenExpired, 3),
+            (Reason::NoTrust, 3),
+            (Reason::ContextMismatch, 3),
+            (Reason::IssuerUnavailable, 4),
+            (Reason::TwoCredentials, 1),
         ];
         assert!(
             expected.len() == Reason::ALL.len(),

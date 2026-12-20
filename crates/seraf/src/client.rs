@@ -672,6 +672,7 @@ fn wire_context(context: &Context) -> WireContext {
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_default(),
+        environment_from_token: false,
     }
 }
 
