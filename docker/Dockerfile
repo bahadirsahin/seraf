@@ -8,7 +8,7 @@
 # ---- build: official Rust image on Alpine (native musl; gcc and musl-dev included).
 # Pinned by multi-arch index digest, pulled from mirror.gcr.io; bump it by hand (docs/container.md). The Rust version must equal
 # rust-toolchain.toml: bump both in the same pull request.
-FROM mirror.gcr.io/library/rust:1.100.1-alpine3.25@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 AS build
+FROM mirror.gcr.io/library/rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 AS build
 SHELL ["/bin/ash", "-eu", "-o", "pipefail", "-c"]
 
 # Use the image's toolchain as is; rust-toolchain.toml is only compared with it. Without this,

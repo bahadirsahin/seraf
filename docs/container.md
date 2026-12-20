@@ -203,7 +203,7 @@ Dependabot's docker ecosystem cannot bump `mirror.gcr.io/library/rust`: the mirr
 1. Find the new tag and its index digest on Docker Hub (`docker buildx imagetools inspect docker.io/library/rust:<tag>`).
 2. Check that the mirror serves the same digest: `docker buildx imagetools inspect mirror.gcr.io/library/rust:<tag>@sha256:<digest>`.
 3. Update `FROM` in `docker/Dockerfile` (with `rust-toolchain.toml`) and, for BuildKit, `BUILDKIT_IMAGE` in `scripts/image.sh`. Keep the tag and the digest.
-4. The Rust image is pinned in more than one file (today `docker/Dockerfile` and the UI test fixture `crates/seraf-web/tests/ui/Dockerfile`). Find every pin and update them all in one change, then check that the old digest is gone:
+4. The Rust image is pinned in more than one file (today `docker/Dockerfile`, `docker/clippy.Dockerfile` and the UI test fixture `crates/seraf-web/tests/ui/Dockerfile`). Find every pin and update them all in one change, then check that the old digest is gone:
 
    ```bash
    git grep -n 'library/rust:'
