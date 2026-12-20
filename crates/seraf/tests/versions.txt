@@ -1,0 +1,15 @@
+# Released programs that crates/seraf/tests/versions.rs runs against the current ones, and the
+# SHA-256 of their release archives (checked against the signed SHA256SUMS of each release).
+# scripts/version-tests.sh reads this file; the test reads the version column.
+# Archive: PROGRAM-VERSION-ARCH-linux.tar.gz from
+# https://github.com/bahadirsahin/seraf/releases/download/vVERSION/
+#
+# VERSION PROGRAM ARCH SHA256
+0.4.1 seraf  aarch64 eb156f662c395707f30425af52f09053e03e53311b95962088e7c0da6c8b6e1d
+0.4.1 seraf  x86_64  1ead8cf62238aed13e7e8a7f698a7ecea1f1f1f57a4f16ee84ec2cca7c6c2a09
+0.4.1 serafd aarch64 19cafeba0c85c3c41b43a650583fde6b944ec332d8be93bbb4a05ffe8ef60c8f
+0.4.1 serafd x86_64  b6741990b7236300ecce23f068f5654fffe3dfe019e49c126f29e1c9132569f9
+0.5.0 seraf  aarch64 242792a8d3d19c4f2c55e386d6a30993430e023a0f1a2b47520d6f4b4813941d
+0.5.0 seraf  x86_64  e4a4a3fca18703a46b752935951b2c92c1d1cda2f954a7ec99cbf9669c248a74
+0.5.0 serafd aarch64 7d33083c040c2ac543d4c82b23c78e82ed0d19916b914bc8251109e9f8ae7f8b
+0.5.0 serafd x86_64  933c23a1cb057d8c284655ce348d79d1b57ec95b6e181fe3c7cfe9da30fd4036

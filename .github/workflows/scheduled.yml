@@ -2,7 +2,8 @@ name: Scheduled checks
 
 # Things that can break without any code change: new security advisories,
 # new zizmor audits, the next Rust release (tested on beta), and the image build
-# no longer giving the same bytes twice (job "double-build").
+# no longer giving the same bytes twice (job "double-build"). Also the version tests on arm64, which
+# pull requests run on x86_64 only.
 on:
   schedule:
     - cron: "41 5 * * 1"
@@ -78,6 +79,22 @@ jobs:
       - run: rustup toolchain install beta --profile minimal --component clippy
       - run: cargo +beta test --workspace --all-features --locked
       - run: cargo +beta clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  # The job "versions" of ci.yml (x86_64, every pull request), here on arm64.
+  versions-arm:
+    name: Version tests (arm64)
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/version-tests.sh
 
   # Builds main twice for each architecture, on four separate runners with fresh builders
   # (scripts/image.sh reproduce: no cache, no smoke test, no scan), then compares the platform
