@@ -402,4 +402,4 @@ Releases published before the reproducibility inputs were added can differ in th
 
 ### If an item differs
 
-The script keeps the published and the rebuilt files and prints their places. Compare a pair with `diffoscope PUBLISHED REBUILT` (install it, or run it in a container you trust). Possible harmless causes are a different tool on the packaging side, a different BuildKit, or a first comparison that finds an input that was not fixed. But a release that does not rebuild from its tag could also be a compromised build. Do not post it in public. Report it privately, as [SECURITY.md](../SECURITY.md) describes.
+The script keeps the published and the rebuilt files and prints their places. Compare a pair with `diffoscope PUBLISHED REBUILT` (install it, or run it in a container you trust). Possible harmless causes are a different tool on the packaging side, a different BuildKit, or a first comparison that finds an input that was not fixed. But a release that does not rebuild from its tag could also be a compromised build. Do not post it in public. Report it privately, as [SECURITY.md](https://github.com/bahadirsahin/seraf/blob/main/SECURITY.md) describes.

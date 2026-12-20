@@ -41,3 +41,4 @@
   - [24. Variable expiry, enable/disable and expiry notifications](adr/0024-variable-expiry-disable-and-notifications.md)
   - [25. Merge the editor and viewer roles into one user role](adr/0025-merge-editor-and-viewer-into-one-user-role.md)
   - [26. Multiline and file variables](adr/0026-multiline-and-file-variables.md)
+  - [28. A note on each variable](adr/0028-a-note-on-each-variable.md)
