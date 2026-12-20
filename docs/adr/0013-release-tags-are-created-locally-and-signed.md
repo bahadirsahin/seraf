@@ -1,6 +1,6 @@
 # 13. Release tags are created locally and signed
 
-- Status: Accepted
+- Status: Accepted (amended by [ADR 0030](0030-who-creates-release-tags.md))
 - Date: 2026-12-15
 
 ## Context
@@ -25,7 +25,7 @@ No GitHub App is used. "Allow GitHub Actions to create pull requests" stays off.
 
 ## Consequences
 
-- A release needs two things that only the maintainer has: their SSH signing key and their approval on GitHub.
+- A release candidate needs the maintainer's approval on GitHub. A session may create the signed tag on the maintainer's machine (ADR 0030). A final version also needs the maintainer's yes before the tag.
 - Release tags are signed and verifiable (`git tag -v vX.Y.Z`).
 - No extra secret to store or rotate.
 - Each release needs two local commands instead of being fully automatic. That's acceptable at this project's release pace.

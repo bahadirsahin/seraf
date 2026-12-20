@@ -137,9 +137,10 @@ reproduce version *args:
 release-prep version="":
     cargo xtask release-prep {{quote(version)}}
 
-# Create and push the signed release tag (ADR 0013): prints the commands, runs them after you type the version
+# Create and push the signed release tag (ADR 0013, ADR 0030): prints the commands, runs them after you type the version, or at once with --tag and --commit
+[positional-arguments]
 release-tag *args:
-    cargo xtask release-tag {{quote(args)}}
+    cargo xtask release-tag "$@"
 
 # Build the docs site (mdBook) and check its links; `cargo xtask docs-check --fetch` gets the pinned tools
 docs-check:

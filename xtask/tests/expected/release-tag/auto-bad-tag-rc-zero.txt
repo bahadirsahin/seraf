@@ -1,0 +1,54 @@
+exit: 1
+stderr| release-tag: \'v0.6.0-rc.0\' is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)
+dir 755 home
+file 644 ref-updates.log
+  | work refs/heads/main 0000000000000000000000000000000000000000 <ID-1>
+  | origin refs/heads/main 0000000000000000000000000000000000000000 <ID-1>
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 <ID-1>
+  | work refs/heads/main <ID-1> <ID-2>
+  | origin refs/heads/main <ID-1> <ID-2>
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 <ID-2>
+dir 755 tmp
+dir 755 work
+dir 755 work/.github
+file 644 work/.github/allowed_signers
+  | * namespaces=\"git\" ssh-ed25519 <PUBLIC-KEY>
+file 644 work/CHANGELOG.md
+  | # Changelog
+  | 
+  | ## [0.6.0] - 2026-02-01
+  | 
+  | - a change
+file 644 work/Cargo.toml
+  | [workspace]
+  | members = []
+  | 
+  | [workspace.package]
+  | version = \"0.6.0\"
+repo origin head:
+  | exit 0
+  | refs/heads/main
+repo origin head id:
+  | exit 0
+  | <ID-2>
+repo origin refs:
+  | exit 0
+  | refs/heads/main <ID-2> commit  
+repo work head:
+  | exit 0
+  | refs/heads/main
+repo work head id:
+  | exit 0
+  | <ID-2>
+repo work refs:
+  | exit 0
+  | refs/heads/main <ID-2> commit  
+  | refs/remotes/origin/main <ID-2> commit  
+repo work status:
+  | exit 0
+repo work worktrees:
+  | exit 0
+  | worktree <SANDBOX>/work
+  | HEAD <ID-2>
+  | branch refs/heads/main
+  | 

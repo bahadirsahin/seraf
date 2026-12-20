@@ -6,6 +6,7 @@
 //! one table of cases, and `xtask __release-lib FUNCTION ARGS...` is how that test reaches this
 //! side. Each function says which bash function it replaces.
 
+mod auto_tag;
 pub mod changelog;
 pub mod prep;
 pub mod tag;
@@ -66,29 +67,46 @@ pub fn has_ssh_signature(text: &str) -> bool {
 /// merely contains the SSH marker.
 #[must_use]
 pub fn verify_ssh_tag(tag_ref: &str, signers: &str) -> bool {
-    let Ok(object) = Cmd::new("git").args(["cat-file", "tag", tag_ref]).capture() else {
+    verify_ssh_tag_in(tag_ref, signers, false)
+}
+
+/// `verify_ssh_tag`, and with `no_replace` also without the replace refs of the repository
+/// (`GIT_NO_REPLACE_OBJECTS=1`), so that the object that is checked is the one the name points to and
+/// not a stand-in. It does not check the name or the commit of the tag: the caller must.
+#[must_use]
+pub fn verify_ssh_tag_in(tag_ref: &str, signers: &str, no_replace: bool) -> bool {
+    let plain = |cmd: Cmd| {
+        if no_replace {
+            cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+        } else {
+            cmd
+        }
+    };
+    let Ok(object) = plain(Cmd::new("git").args(["cat-file", "tag", tag_ref])).capture() else {
         return false;
     };
     if !has_ssh_signature(&object) {
         let _ = writeln!(io::stderr(), "{tag_ref} has no SSH signature");
         return false;
     }
-    Cmd::new("git")
-        .args([
-            "-c",
-            "gpg.format=ssh",
-            "-c",
-            "gpg.program=false",
-            "-c",
-            "gpg.openpgp.program=false",
-            "-c",
-            "gpg.x509.program=false",
-            "-c",
-        ])
-        .arg(format!("gpg.ssh.allowedSignersFile={signers}"))
-        .args(["verify-tag", tag_ref])
-        .run()
-        .is_ok()
+    plain(
+        Cmd::new("git")
+            .args([
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                "gpg.program=false",
+                "-c",
+                "gpg.openpgp.program=false",
+                "-c",
+                "gpg.x509.program=false",
+                "-c",
+            ])
+            .arg(format!("gpg.ssh.allowedSignersFile={signers}"))
+            .args(["verify-tag", tag_ref]),
+    )
+    .run()
+    .is_ok()
 }
 
 /// `workspace_version`: what `sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p'`

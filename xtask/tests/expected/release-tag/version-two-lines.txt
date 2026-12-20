@@ -1,6 +1,5 @@
 exit: 1
-stderr| release-tag: Cargo.toml version \'1.2.3
-stderr| 1.2.4\' is not X.Y.Z or X.Y.Z-rc.N
+stderr| release-tag: Cargo.toml version \'1.2.3?1.2.4\' is not X.Y.Z or X.Y.Z-rc.N
 dir 755 home
 file 644 ref-updates.log
   | work refs/heads/main 0000000000000000000000000000000000000000 <ID-1>

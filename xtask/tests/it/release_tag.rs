@@ -23,17 +23,18 @@ const SCRIPT: Script = Script {
     command: "release-tag",
 };
 
-const TOOLS: &[&str] = &["git", "ssh-keygen", "cat"];
+pub const TOOLS: &[&str] = &["git", "ssh-keygen", "cat", "find", "sleep"];
 
 /// The version, and the subject of the release commit, of the world a case starts in.
-const VERSION: &str = "0.6.0";
-const SUBJECT: &str = "chore(release): v0.6.0 (#12)";
-const CARGO_TOML: &str = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.6.0\"\n";
-const CHANGELOG: &str = "# Changelog\n\n## [0.6.0] - 2026-02-01\n\n- a change\n";
+pub const VERSION: &str = "0.6.0";
+pub const SUBJECT: &str = "chore(release): v0.6.0 (#12)";
+pub const CARGO_TOML: &str =
+    "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.6.0\"\n";
+pub const CHANGELOG: &str = "# Changelog\n\n## [0.6.0] - 2026-02-01\n\n- a change\n";
 
 /// What "CI OK" says on the commit.
 #[derive(Clone, Copy, PartialEq)]
-enum Ci {
+pub enum Ci {
     Green,
     Red,
     /// `gh repo view` fails with this exit code (0: it answers `{}`).
@@ -44,21 +45,21 @@ enum Ci {
 
 /// The world a case starts in: `main` equal to `origin/main` with the release commit, SSH signing set
 /// up with key 1 (whose public key is in `.github/allowed_signers`), and a green "CI OK".
-struct World<'a> {
-    ci: Ci,
+pub struct World<'a> {
+    pub ci: Ci,
     /// Files to write before the commit (`None`: the file is not there).
-    files: &'a [(&'a str, Option<&'a str>)],
-    subject: &'a str,
+    pub files: &'a [(&'a str, Option<&'a str>)],
+    pub subject: &'a str,
     /// Settings of the repository after the defaults (`None`: not set). `{home}` is the sandbox home.
-    config: &'a [(&'a str, Option<&'a str>)],
+    pub config: &'a [(&'a str, Option<&'a str>)],
     /// Tools that are not installed.
-    missing: &'a [&'a str],
+    pub missing: &'a [&'a str],
     /// A last change, after everything is committed and pushed.
-    tweak: &'a dyn Fn(&Sandbox),
+    pub tweak: &'a dyn Fn(&Sandbox),
 }
 
 impl World<'_> {
-    const DEFAULT: World<'static> = World {
+    pub const DEFAULT: World<'static> = World {
         ci: Ci::Green,
         files: &[],
         subject: SUBJECT,
@@ -67,7 +68,7 @@ impl World<'_> {
         tweak: &|_| {},
     };
 
-    fn build(&self, s: &Sandbox) {
+    pub fn build(&self, s: &Sandbox) {
         s.init_repo();
         let home = s.root().join("home");
         for (n, (private, public)) in keys().iter().enumerate() {
@@ -162,18 +163,18 @@ impl World<'_> {
 }
 
 /// How one case is run, and what it must end in.
-struct Run<'a> {
-    args: &'a [&'a str],
-    stdin: &'a str,
+pub struct Run<'a> {
+    pub args: &'a [&'a str],
+    pub stdin: &'a str,
     /// A command line the program is started through (`env -u HOME`, a `cd`).
-    wrap: &'a [&'a str],
+    pub wrap: &'a [&'a str],
     /// The exit code, and a text that must be in what it printed.
-    exit: i32,
-    says: &'a str,
+    pub exit: i32,
+    pub says: &'a str,
 }
 
 impl Run<'_> {
-    const DEFAULT: Run<'static> = Run {
+    pub const DEFAULT: Run<'static> = Run {
         args: &[],
         stdin: "",
         wrap: &[],
@@ -192,15 +193,31 @@ fn without_keys(mut o: Observed) -> Observed {
 
 /// Run it, check the result against `xtask/tests/expected/release-tag/NAME.txt`, and that it ended as
 /// `run` says.
-fn tag(name: &str, world: &World, run: &Run) -> Observed {
+pub fn tag(name: &str, world: &World, run: &Run) -> Observed {
     let setup = |s: &Sandbox| world.build(s);
-    let command: Vec<&str> = run
+    let words: Vec<String> = run
         .wrap
         .iter()
         .copied()
         .chain([XTASK, "release-tag"])
         .chain(run.args.iter().copied())
+        .map(str::to_owned)
         .collect();
+    // `{HEAD}` and `{PARENT}` are commit ids that only the world knows: the shell asks git for them.
+    let mut command: Vec<&str> = words.iter().map(String::as_str).collect();
+    let script;
+    if run.args.iter().any(|a| a.starts_with('{')) {
+        let quoted: Vec<String> = words
+            .iter()
+            .map(|w| match w.as_str() {
+                "{HEAD}" => "\"$(git rev-parse HEAD)\"".to_owned(),
+                "{PARENT}" => "\"$(git rev-parse HEAD~1)\"".to_owned(),
+                _ => format!("'{w}'"),
+            })
+            .collect();
+        script = format!("exec {}", quoted.join(" "));
+        command = vec!["sh", "-c", &script];
+    }
     let case = Case {
         tools: TOOLS,
         files: &[],
@@ -225,7 +242,7 @@ fn tag(name: &str, world: &World, run: &Run) -> Observed {
     b
 }
 
-fn refuses(name: &str, world: &World, says: &str) {
+pub fn refuses(name: &str, world: &World, says: &str) {
     tag(
         name,
         world,
@@ -238,7 +255,7 @@ fn refuses(name: &str, world: &World, says: &str) {
     );
 }
 
-fn print_only(name: &str, world: &World) {
+pub fn print_only(name: &str, world: &World) {
     tag(
         name,
         world,
@@ -250,7 +267,7 @@ fn print_only(name: &str, world: &World) {
     );
 }
 
-fn write(s: &Sandbox, name: &str, text: &str) {
+pub fn write(s: &Sandbox, name: &str, text: &str) {
     let path = s.work().join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
@@ -270,20 +287,6 @@ fn print_only_prints_the_commands_and_stops() {
         },
     );
     assert!(b.repos.iter().all(|(_, text)| !text.contains("refs/tags/")));
-    // The same with a second argument: only the first one is looked at.
-    print_only_args("print-only-extra-argument", &["--print-only", "x"]);
-}
-
-fn print_only_args(name: &str, args: &'static [&'static str]) {
-    tag(
-        name,
-        &World::DEFAULT,
-        &Run {
-            args,
-            says: "About to create and push the signed tag for release 0.6.0 at ",
-            ..Run::DEFAULT
-        },
-    );
 }
 
 #[test]
@@ -305,16 +308,6 @@ fn typing_the_tag_creates_verifies_and_pushes_it() {
         &World::DEFAULT,
         &Run {
             stdin: "  \tv0.6.0 \t\n",
-            says: "Pushed v0.6.0.",
-            ..Run::DEFAULT
-        },
-    );
-    tag(
-        "interactive-no-argument-is-empty",
-        &World::DEFAULT,
-        &Run {
-            args: &[""],
-            stdin: "v0.6.0\n",
             says: "Pushed v0.6.0.",
             ..Run::DEFAULT
         },
@@ -440,6 +433,10 @@ fn the_arguments() {
         ("usage-two-words", &["--print-only --x"]),
         ("usage-version", &["v0.6.0"]),
         ("usage-then-print-only", &["x", "--print-only"]),
+        // The bash script looked at the first argument only, and `just` gave it an empty one when there
+        // were none; now each argument counts.
+        ("print-only-extra-argument", &["--print-only", "x"]),
+        ("interactive-empty-argument", &[""]),
     ] {
         tag(
             name,
@@ -447,7 +444,7 @@ fn the_arguments() {
             &Run {
                 args,
                 exit: 1,
-                says: "release-tag: usage: just release-tag [--print-only]",
+                says: "release-tag: usage: just release-tag [--print-only] [--tag TAG --commit COMMIT [--final]]",
                 ..Run::DEFAULT
             },
         );
@@ -596,7 +593,8 @@ fn the_version_must_be_a_release_version() {
         (
             "version-two-lines",
             "[workspace.package]\nversion = \"1.2.3\"\nversion = \"1.2.4\"\n",
-            "'1.2.3\n1.2.4'",
+            // Messages show printable text only: the line break is a `?` (the bash script printed it).
+            "'1.2.3?1.2.4'",
         ),
         ("version-none", "[package]\nversion = \"1.2.3\"\n", "''"),
     ] {
@@ -826,7 +824,7 @@ fn ssh_signing_must_be_set_up() {
 }
 
 /// The public key 1, as `ssh-ed25519 BODY` (no comment).
-fn key1() -> String {
+pub fn key1() -> String {
     let public = String::from_utf8_lossy(&keys()[0].1).into_owned();
     public.split(' ').take(2).collect::<Vec<_>>().join(" ")
 }
