@@ -377,6 +377,8 @@ Found a vulnerability? Please report it **privately**, as described in [SECURITY
 
 seraf is pre-1.0.
 
+The documentation is also online at [bahadirsahin.github.io/seraf](https://bahadirsahin.github.io/seraf/). It describes the current state of `main`, which can be newer than the release you run.
+
 | Milestone | Delivers | State |
 |---|---|---|
 | M1 | Encrypted store, `init` / `unseal` / `seal` / `status`, recovery key, `var` commands | done |
@@ -386,7 +388,8 @@ seraf is pre-1.0.
 | M5 · v0.3.0 | Variable expiry and reminders, the signed webhook, planned CA rotation | done |
 | v0.4.0 | Multiline and file variables | done |
 | v0.5.0 | Fuzzing, per-identity request limits, transparency-log monitoring, reproducible builds | done |
-| M6 · **v1.0.0** | Stable API and storage format, OIDC job tokens for GitHub Actions (other CI systems follow), a documentation site | planned |
+| v0.6.0 | OIDC job tokens for GitHub Actions (other CI systems follow), `.deb` and `.rpm` packages, a Homebrew tap | planned |
+| M6 · **v1.0.0** | Stable API and storage format, after real use of v0.6.0 | planned |
 
 
 -----

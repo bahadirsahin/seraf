@@ -18,6 +18,6 @@ The [README](https://github.com/bahadirsahin/seraf#readme) has the short version
 
 ## About these pages
 
-- They describe the latest release. The pages in the repository can be ahead of it between releases.
+- This site is built from the `main` branch and can describe changes that are not released yet. For a released version, read the `docs/` folder at its tag.
 - This site has no analytics, no cookies and loads nothing from other sites. Search runs in your browser. The host that serves the pages keeps its own access logs.
 - A mistake? The pages are Markdown files in the `docs` folder of the [repository](https://github.com/bahadirsahin/seraf). A pull request is welcome.
