@@ -2538,8 +2538,10 @@ async fn wait_for_a_new_cycle(
 ) -> CertificateDer<'static> {
     let end = Instant::now() + Duration::from_secs(20);
     loop {
-        if fx.control.status.get() == Listener::Listening
-            && let Some(now) = try_server_certificate(fx.addr()).await
+        // The address alone says whether the port is open. Asking for the state first and the
+        // address after it would fail when the old cycle closes the port in between.
+        if let Some(addr) = fx.control.status.local_addr()
+            && let Some(now) = try_server_certificate(addr).await
             && spki(&now) != spki(before)
         {
             return now;
