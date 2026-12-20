@@ -324,6 +324,30 @@ fn urls_that_could_send_the_token_elsewhere_are_refused() {
     }
 }
 
+/// The address comes from the job's environment, and a message names its host.
+#[test]
+fn a_host_that_is_not_safe_to_print_is_never_handed_on() {
+    for bad in [
+        "ho\x1b[31mst.example",
+        "ho\nst.example",
+        "ho\0st.example",
+        "ho\u{202e}st.example",
+        "h%1b.example",
+        "h`x`.example",
+        "h\"x.example",
+    ] {
+        let e = GithubUrl::parse(&format!("https://{bad}/")).err().unwrap();
+        assert!(matches!(e, UrlError::Form | UrlError::Host), "{bad:?}");
+    }
+    // 253 characters in labels of at most 63 are the most a message can show.
+    let longest = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "b".repeat(61));
+    assert!(longest.len() == 253);
+    let parse = |host: &str| GithubUrl::parse(&format!("https://{host}/")).err();
+    assert!(parse(&longest) == Some(suffix(&longest)));
+    assert!(parse(&format!("{longest}b")) == Some(UrlError::Host));
+    assert!(parse(&format!("{}.example", "a".repeat(64))) == Some(UrlError::Host));
+}
+
 #[test]
 fn the_url_may_have_2048_bytes_and_not_more() {
     let base = "https://a.actions.githubusercontent.com/";
@@ -474,7 +498,7 @@ async fn the_body_limit_is_16_kib() {
     let m = mock(vec![ok(&json_of_len(BODY_LIMIT))]).await;
     assert!(get(&m, &fast(0)).await.is_ok());
     let m = mock(vec![ok(&json_of_len(BODY_LIMIT + 1))]).await;
-    assert!(err(get(&m, &fast(0)).await) == FetchError::BodyTooLarge);
+    assert!(err(get(&m, &fast(0)).await) == FetchError::TooLarge);
 }
 
 #[tokio::test]
@@ -485,7 +509,7 @@ async fn a_declared_size_over_the_limit_is_refused_before_the_body() {
         BODY_LIMIT + 1
     );
     let m = mock(vec![raw(head.as_bytes())]).await;
-    assert!(err(get(&m, &fast(0)).await) == FetchError::BodyTooLarge);
+    assert!(err(get(&m, &fast(0)).await) == FetchError::TooLarge);
 }
 
 #[tokio::test]
@@ -494,7 +518,7 @@ async fn a_body_without_a_declared_size_is_limited_too() {
     let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
     let body = format!("{head}{:x}\r\n{data}\r\n0\r\n\r\n", data.len());
     let m = mock(vec![raw(body.as_bytes())]).await;
-    assert!(err(get(&m, &fast(0)).await) == FetchError::BodyTooLarge);
+    assert!(err(get(&m, &fast(0)).await) == FetchError::TooLarge);
 }
 
 #[tokio::test]
@@ -560,7 +584,7 @@ async fn an_oversized_head_is_refused() {
     let pad = "a".repeat(HEAD_LIMIT + 100);
     let head = format!("HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\n\r\n{{}}");
     let m = mock(vec![raw(head.as_bytes())]).await;
-    assert!(err(get(&m, &fast(0)).await) == FetchError::NotHttp);
+    assert!(err(get(&m, &fast(0)).await) == FetchError::TooLarge);
 }
 
 #[tokio::test]
@@ -673,7 +697,7 @@ fn all_variants() -> Vec<FetchError> {
         FetchError::Status(403),
         FetchError::NotHttp,
         FetchError::CutOff,
-        FetchError::BodyTooLarge,
+        FetchError::TooLarge,
         FetchError::NotJson,
         FetchError::TokenTooLong,
         FetchError::TokenMalformed,
@@ -690,7 +714,7 @@ fn all_variants() -> Vec<FetchError> {
             | FetchError::Status(_)
             | FetchError::NotHttp
             | FetchError::CutOff
-            | FetchError::BodyTooLarge
+            | FetchError::TooLarge
             | FetchError::NotJson
             | FetchError::TokenTooLong
             | FetchError::TokenMalformed
@@ -797,23 +821,22 @@ fn url_errors_show_nothing_of_the_address_except_the_host_of_the_suffix_error() 
 
 #[test]
 fn every_error_has_one_of_the_approved_reasons() {
-    const NAME: &str = "its name does not resolve";
     const CONNECT: &str = "the connection failed";
-    const TLS: &str = "the TLS handshake failed";
-    const ANSWER: &str = "its answer is not usable";
+    const BROKEN: &str = "its answer broke off or is not HTTP";
+    // In the order of `all_variants`.
     let expected = [
-        NAME,
+        "its name does not resolve",
         CONNECT,
         "no answer in time",
-        TLS,
-        TLS,
+        "its certificate is not trusted",
+        "the TLS handshake failed",
         "HTTP status 403",
-        ANSWER,
-        ANSWER,
-        ANSWER,
-        ANSWER,
-        ANSWER,
-        ANSWER,
+        BROKEN,
+        BROKEN,
+        "its answer is larger than 16 KiB",
+        "its answer is not JSON with one text field `value`",
+        "the token in its answer is larger than 8 KiB",
+        "the token in its answer does not have the form of a token",
         CONNECT,
         CONNECT,
     ];

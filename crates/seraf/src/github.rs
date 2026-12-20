@@ -202,9 +202,8 @@ fn check_host(host: &str) -> Result<(), UrlError> {
     }
 }
 
-/// Why the request gave no token. The variants are the causes a message may name; the
-/// words of [`FetchError::reason`] are fewer, so several share one. No variant holds
-/// anything from the request or the answer.
+/// Why the request gave no token. The variants are the causes a message may name
+/// ([`FetchError::reason`]). No variant holds anything from the request or the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchError {
     /// The name did not resolve.
@@ -221,12 +220,12 @@ pub enum FetchError {
     TlsFailed,
     /// Any status but 200, redirects included.
     Status(u16),
-    /// The answer is not HTTP, or its head is over the limit.
+    /// The answer is not HTTP.
     NotHttp,
     /// The body of a 200 was cut off.
     CutOff,
-    /// The body is over the limit.
-    BodyTooLarge,
+    /// The head or the body is over its limit.
+    TooLarge,
     /// The body is not JSON with a plain text field `value` (a missing, repeated, escaped or
     /// non-text one).
     NotJson,
@@ -242,7 +241,7 @@ pub enum FetchError {
 
 impl FetchError {
     /// The REASON of "cannot get a token from GitHub (REASON)": the words the user
-    /// approved (N7). Several causes share one.
+    /// approved. Causes on our own side share the words for a failed connection.
     #[must_use]
     pub fn reason(self) -> String {
         match self {
@@ -251,14 +250,16 @@ impl FetchError {
                 "the connection failed".to_owned()
             }
             Self::Timeout => "no answer in time".to_owned(),
-            Self::CertificateRefused | Self::TlsFailed => "the TLS handshake failed".to_owned(),
+            Self::CertificateRefused => "its certificate is not trusted".to_owned(),
+            Self::TlsFailed => "the TLS handshake failed".to_owned(),
             Self::Status(code) => format!("HTTP status {code}"),
-            Self::NotHttp
-            | Self::CutOff
-            | Self::BodyTooLarge
-            | Self::NotJson
-            | Self::TokenTooLong
-            | Self::TokenMalformed => "its answer is not usable".to_owned(),
+            Self::NotHttp | Self::CutOff => "its answer broke off or is not HTTP".to_owned(),
+            Self::TooLarge => "its answer is larger than 16 KiB".to_owned(),
+            Self::NotJson => "its answer is not JSON with one text field `value`".to_owned(),
+            Self::TokenTooLong => "the token in its answer is larger than 8 KiB".to_owned(),
+            Self::TokenMalformed => {
+                "the token in its answer does not have the form of a token".to_owned()
+            }
         }
     }
 
@@ -310,7 +311,10 @@ fn classify_handshake(error: &std::io::Error) -> FetchError {
 /// status line the connection is gone ([`FetchError::ConnectFailed`]); in the body the body
 /// is cut ([`FetchError::CutOff`]). Garbled HTTP is [`FetchError::NotHttp`] in both.
 fn classify_http(error: &hyper::Error, lost: FetchError) -> FetchError {
-    if error.is_parse() || error.is_parse_too_large() || error.is_parse_status() {
+    if error.is_parse_too_large() {
+        return FetchError::TooLarge;
+    }
+    if error.is_parse() || error.is_parse_status() {
         return FetchError::NotHttp;
     }
     if error.is_timeout() {
@@ -542,7 +546,7 @@ where
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         if declared.is_some_and(|n| n > BODY_LIMIT as u64) {
-            return Err(FetchError::BodyTooLarge);
+            return Err(FetchError::TooLarge);
         }
         let mut body = response.into_body();
         let mut collected = Zeroizing::new(Vec::with_capacity(BODY_LIMIT));
@@ -554,7 +558,7 @@ where
                 Ok(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
                         if data.len() > BODY_LIMIT - collected.len() {
-                            return Err(FetchError::BodyTooLarge);
+                            return Err(FetchError::TooLarge);
                         }
                         collected.extend_from_slice(data);
                     }
