@@ -32,3 +32,4 @@ Each file records one decision: the context, what was decided and what follows f
 | [0026](0026-multiline-and-file-variables.md) | Multiline and file variables | Accepted (amends 0010, 0015, 0019 and 0020) |
 | [0028](0028-a-note-on-each-variable.md) | A note on each variable | Accepted (amends 0015 and 0022) |
 | [0029](0029-remember-a-refused-older-copy.md) | Remember a refused older copy across seal and restart | Accepted (amends 0019 and 0023) |
+| [0031](0031-maintainer-tools-in-rust.md) | Maintainer tools in Rust | Accepted |

@@ -11,7 +11,7 @@ setup:
     prek install --install-hooks
 
 # Run everything CI runs
-check: fmt-check clippy clippy-linux test msrv deny machete typos workflows secrets image-lint image-check docs-check
+check: fmt-check clippy clippy-linux test xtask-check msrv deny machete typos workflows shellcheck secrets image-lint image-check docs-check
 
 # Format all code
 fmt:
@@ -43,8 +43,14 @@ msrv:
     rustup toolchain install "$msrv" --profile minimal >/dev/null; \
     cargo "+$msrv" check --workspace --all-targets --all-features --locked
 
+# Format, lint and test the maintainer tools (xtask/, their own workspace), as CI does (job "xtask")
+xtask-check:
+    cargo fmt --manifest-path xtask/Cargo.toml -- --check
+    cargo clippy --manifest-path xtask/Cargo.toml --all-targets --locked -- -D warnings
+    cargo test --manifest-path xtask/Cargo.toml --locked
+
 # Check dependencies: advisories, licenses, bans, sources
-deny: deny-fuzz
+deny: deny-fuzz deny-xtask
     cargo deny --all-features check
 
 # Names the repository's toolchain, as CI does: `cargo-deny` called directly, or cargo run inside
@@ -57,6 +63,14 @@ deny-fuzz:
     [ -n "$RUSTUP_TOOLCHAIN" ] || exit 1; \
     export RUSTUP_TOOLCHAIN; \
     cargo deny --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
+
+# Check the dependencies of the maintainer tools (xtask/, their own workspace)
+deny-xtask:
+    cargo deny --locked --manifest-path xtask/Cargo.toml --config deny.toml --all-features check
+
+# Lint all bash scripts, as CI does (job "shellcheck")
+shellcheck:
+    shellcheck -s bash scripts/*.sh scripts/run.sh.in fuzz/run.sh crates/seraf-store/tests/fixtures/generators/run.sh
 
 # Find unused dependencies
 machete:

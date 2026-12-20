@@ -1,0 +1,5 @@
+# Scripts that were ported from bash to cargo xtask, each with the git blob id the bash file had
+# when it was ported: <blob id>  <path>, two spaces between. A test (xtask/tests/it/guards.rs)
+# compares them with the working tree, so a change to a bash script that was already ported
+# cannot slip in unnoticed: port the change, then update the id here. Remove the line when the
+# bash script is deleted. Empty until the first script is ported.

@@ -1,0 +1,5 @@
+# Aliases only. scripts/release-macos.sh builds in this checkout, and `reproduce` builds old tags in
+# worktrees inside it, so both read this file: nothing here may change how the product is built.
+# (A test in xtask/tests/it/guards.rs enforces this.)
+[alias]
+xtask = "run --quiet --locked --manifest-path xtask/Cargo.toml --target-dir target/xtask --"

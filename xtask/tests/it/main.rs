@@ -1,0 +1,22 @@
+//! Integration tests: the binary, the helpers, the test sandbox and the parity harness.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod cli;
+mod commit_msg;
+mod guards;
+mod parity;
+mod sandbox;
+mod scratch;
+
+use std::path::{Path, PathBuf};
+
+/// The repository root (xtask/ is one level below).
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask has a parent folder")
+        .to_path_buf()
+}
+
+/// The built `xtask` binary.
+const XTASK: &str = env!("CARGO_BIN_EXE_xtask");

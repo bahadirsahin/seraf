@@ -13,7 +13,7 @@
       - any-glob-to-any-file: [proto/**, crates/seraf-proto/**]
 ci:
   - changed-files:
-      - any-glob-to-any-file: [.github/**, justfile, .pre-commit-config.yaml, scripts/**]
+      - any-glob-to-any-file: [.github/**, .cargo/**, xtask/**, justfile, .pre-commit-config.yaml, scripts/**]
 docs:
   - changed-files:
       - any-glob-to-any-file: ["**/*.md", docs/**]
