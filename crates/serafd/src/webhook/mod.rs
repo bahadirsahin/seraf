@@ -447,8 +447,17 @@ impl Service {
             }
         };
         let attempt = sent.attempt(|_| None);
-        if let Err(e) = store.record_test_as(acting, &event_id, &attempt) {
-            warn!("cannot record the webhook test: {e}: check free space on the database volume");
+        match store.record_test_as(acting, &event_id, &attempt) {
+            Ok(()) => {}
+            // Sealed meanwhile, for example because the process is stopping.
+            Err(e @ StoreError::Sealed) => {
+                debug!("the store was sealed before the webhook test was recorded: {e}");
+            }
+            Err(e) => {
+                warn!(
+                    "cannot record the webhook test: {e}: check free space on the database volume"
+                );
+            }
         }
         TestOutcome::Done {
             delivered: sent.failure().is_none(),

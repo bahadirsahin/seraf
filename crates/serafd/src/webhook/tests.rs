@@ -1725,7 +1725,12 @@ mod stopping {
     fn a_delivery_cut_off_by_a_stop_is_sent_again_with_the_same_id_after_the_unseal() {
         let (dir, db, store) = file_store();
         let open = Arc::new(AtomicBool::new(false));
-        let w = World::tls_on(store, Behavior::Gate(Arc::clone(&open)), limits());
+        // Far longer than the stop: the exchange must not time out by itself.
+        let long = Limits {
+            exchange: Duration::from_secs(30),
+            ..limits()
+        };
+        let w = World::tls_on(store, Behavior::Gate(Arc::clone(&open)), long);
         due(&w, 1);
         let notifier = start(&w);
         wait_for("the first request", || !w.receiver.seen().is_empty());

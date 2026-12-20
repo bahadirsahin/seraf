@@ -218,6 +218,12 @@ impl Store {
         self.keys.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Runs `op` while no seal can begin or finish.
+    pub(crate) fn holding_keys<T>(&self, op: impl FnOnce() -> T) -> T {
+        let _keys = self.keys_read();
+        op()
+    }
+
     fn keys_write(&self) -> RwLockWriteGuard<'_, KeyState> {
         self.keys.write().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1250,6 +1256,35 @@ const _: () = {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A flush that has emptied the queue but waits for the connection holds a seal back:
+    /// otherwise the seal finds an empty queue, and the entries are lost with the process.
+    #[test]
+    fn a_seal_waits_for_a_flush_that_has_taken_the_queue() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .initialize(
+                &Passphrase::from_bytes(b"the original passphrase").unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        let id = seraf_core::IdentityId::from_random([9; 16]);
+        store.queue_withheld_for_test(id, "variable:global:::ONE", 1_800_000_000);
+        let queue_is_empty = || store.withheld.lock().unwrap().len() == 0;
+        assert!(!queue_is_empty());
+        std::thread::scope(|s| {
+            let conn = lock(&store.conn);
+            let flush = s.spawn(|| store.flush_withheld());
+            while !queue_is_empty() {
+                std::thread::yield_now();
+            }
+            assert!(store.keys.try_write().is_err(), "a seal could pass it");
+            drop(conn);
+            flush.join().unwrap();
+        });
+        store.seal();
+    }
 
     #[test]
     fn change_passphrase_updates_the_stored_parameters() {
