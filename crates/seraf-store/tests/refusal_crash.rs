@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use common::{edit, new_db, params, pass, recovery, reopen};
 use seraf_core::{IdentityKind, IdentityName};
 use seraf_store::{
-    AccessStatus, CaKey, CaRecord, CaState, IntegrityReport, NewCertificate, RefusalFault,
-    RefusalKind, Store,
+    AccessStatus, CaKey, CaRecord, CaState, IntegrityReport, NewCertificate, OidcProof,
+    OidcRowState, RefusalFault, RefusalKind, Store,
 };
 
 const T0: i64 = 1_800_000_000;
@@ -36,7 +36,8 @@ fn file_in(db: &Path) -> bool {
 /// A database at an older generation (a CA and `r1`), and the same database with `r1`
 /// revoked, which is the current data. Returns the path of the database, of its older copy,
 /// the older generation and the current one.
-fn two_generations() -> (tempfile::TempDir, PathBuf, PathBuf, u64, u64) {
+/// [`two_generations`], with job-token rows in both copies if `rows` is set.
+fn two_generations_with(rows: bool) -> (tempfile::TempDir, PathBuf, PathBuf, u64, u64) {
     let (dir, path) = new_db();
     let store = Store::open(&path).unwrap();
     store.initialize(&pass(), &recovery(), params()).unwrap();
@@ -77,6 +78,10 @@ fn two_generations() -> (tempfile::TempDir, PathBuf, PathBuf, u64, u64) {
             "127.0.0.1:4000".parse().unwrap(),
         )
         .unwrap();
+    if rows {
+        let job = store.store_job_for_tests("ci-job");
+        store.store_job_token_rows_for_tests(job);
+    }
     let AccessStatus::Verified { generation: old } = store.access_status() else {
         panic!("not verified");
     };
@@ -148,6 +153,12 @@ fn refusal_abort_child() {
     let report = store.verify_access().unwrap();
     assert!(!report.is_ok());
     match step.as_str() {
+        "accept-entry" => {
+            // With job-token rows: the file names the data about to be accepted, and the
+            // process dies before the commit.
+            store.set_refusal_fault(Some(RefusalFault::BeforeAcceptCommit), true);
+            let _ = store.accept_access(report.generation.unwrap(), &report.fingerprint());
+        }
         "after-accept" => {
             store.set_refusal_fault(Some(RefusalFault::AfterAcceptCommit), true);
             let _ = store.accept_access(report.generation.unwrap(), &report.fingerprint());
@@ -162,7 +173,11 @@ fn refusal_abort_child() {
 }
 
 fn crash_at(step: &str) -> (tempfile::TempDir, PathBuf, u64, u64) {
-    let (dir, path, older, old, verified) = two_generations();
+    crash_at_with(step, false)
+}
+
+fn crash_at_with(step: &str, rows: bool) -> (tempfile::TempDir, PathBuf, u64, u64) {
+    let (dir, path, older, old, verified) = two_generations_with(rows);
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "refusal_abort_child", "--nocapture"])
         .env("SERAF_REFUSAL_CHILD_DB", &path)
@@ -282,4 +297,31 @@ fn a_crash_after_resets_commit_refuses_once_more_and_either_command_works_again(
             .create_identity(&iname("after"), IdentityKind::Runner)
             .is_ok()
     );
+}
+
+#[test]
+fn a_kill_before_accepts_commit_keeps_the_job_token_rows_for_a_second_accept() {
+    let (_dir, path, old, _) = crash_at_with("accept-entry", true);
+    // The file names the data that was about to be accepted, besides the finding.
+    let text = std::fs::read_to_string(refusal_file(&path)).unwrap();
+    assert!(text.starts_with("seraf-access-refused 2\n"), "{text}");
+    let store = reopen(&path);
+    let report = store.verify_access().unwrap();
+    assert!(report.refused && !report.is_ok());
+    assert_eq!(report.generation, Some(old));
+    // The stored data is the older copy, which the file names: its rows are proven.
+    assert_eq!(report.oidc_proof, OidcProof::StoredSet);
+    assert_eq!(report.oidc_rows.len(), 3);
+    assert!(
+        report
+            .oidc_rows
+            .iter()
+            .all(|r| r.state == OidcRowState::Current)
+    );
+    let generation = store
+        .accept_access(report.generation.unwrap(), &report.fingerprint())
+        .unwrap();
+    assert!(!file_in(&path));
+    assert_eq!(store.access_status(), AccessStatus::Verified { generation });
+    assert_eq!(store.verify_access().unwrap().oidc_rows.len(), 3);
 }

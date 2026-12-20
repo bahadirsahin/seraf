@@ -66,6 +66,7 @@ pub(crate) mod action {
     pub(crate) const ACCESS_ACCEPT: &str = "access.accept";
     pub(crate) const ACCESS_RESET: &str = "access.reset";
     pub(crate) const ACCESS_REFUSED: &str = "access.refused";
+    pub(crate) const ACCESS_OIDC_REMOVE: &str = "access.oidc_remove";
     pub(crate) const STORE_BACKUP: &str = "store.backup";
     pub(crate) const STORE_RESTORE: &str = "store.restore";
 }

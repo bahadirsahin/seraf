@@ -1631,6 +1631,159 @@ const COLUMNS: &[(&str, &str, &str)] = &[
         "recomputed: write_integrity, generation + 1",
     ),
     (
+        "access_integrity",
+        "restored_set_mac",
+        "evidence of a restore; cleared by every write (write_integrity), never a live set MAC",
+    ),
+    (
+        "oidc_issuers",
+        "id",
+        "identifier: not bound to the master key",
+    ),
+    (
+        "oidc_issuers",
+        "name",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "url",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "preset",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "audience",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "claim_repository",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "claim_owner",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "claim_ref",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "claim_environment",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "claim_pipeline",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "claim_step",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "claim_trigger",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "claim_display_name",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "triggers",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_issuers",
+        "pinned_keys",
+        "public key set; covered by the row MAC, which is recomputed",
+    ),
+    ("oidc_issuers", "mac", "re-MACed: rewrite_all_macs"),
+    (
+        "oidc_repositories",
+        "issuer_id",
+        "identifier: not bound to the master key",
+    ),
+    (
+        "oidc_repositories",
+        "external_id",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_repositories",
+        "owner_id",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_repositories",
+        "repository",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_repositories",
+        "seen_name",
+        "plain; outside the row MAC (last name seen in a token)",
+    ),
+    ("oidc_repositories", "mac", "re-MACed: rewrite_all_macs"),
+    (
+        "oidc_trust",
+        "id",
+        "identifier: not bound to the master key",
+    ),
+    (
+        "oidc_trust",
+        "issuer_id",
+        "identifier: not bound to the master key",
+    ),
+    (
+        "oidc_trust",
+        "identity_id",
+        "identifier: not bound to the master key",
+    ),
+    (
+        "oidc_trust",
+        "external_id",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_trust",
+        "ref_value",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_trust",
+        "environment_claim",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_trust",
+        "environment",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_trust",
+        "step_value",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    (
+        "oidc_trust",
+        "triggers",
+        "plain; covered by the row MAC, which is recomputed",
+    ),
+    ("oidc_trust", "mac", "re-MACed: rewrite_all_macs"),
+    (
         "operator_users",
         "username",
         "plain; bound into the credential context, which is rebuilt",
@@ -1802,10 +1955,10 @@ fn every_blob_text_and_untyped_column_is_known_to_rekey() {
     );
 }
 
-/// Every table that holds a MAC column is re-MACed by `rewrite_all_macs`: the seven access
-/// tables. An eighth needs `rewrite_all_macs` and this list.
+/// Every table that holds a MAC column is re-MACed by `rewrite_all_macs`: the ten access
+/// tables. An eleventh needs `rewrite_all_macs` and this list.
 #[test]
-fn every_table_with_a_mac_is_one_of_the_seven_access_tables() {
+fn every_table_with_a_mac_is_one_of_the_ten_access_tables() {
     let (_dir, path) = new_db();
     drop(Store::open(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
@@ -1828,6 +1981,9 @@ fn every_table_with_a_mac_is_one_of_the_seven_access_tables() {
             "certificates",
             "enrollment_tokens",
             "identities",
+            "oidc_issuers",
+            "oidc_repositories",
+            "oidc_trust",
             "protected_environments",
             "variable_lifecycle"
         ]

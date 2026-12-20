@@ -4,6 +4,7 @@
 
 mod ca;
 mod integrity;
+mod oidc;
 mod ops;
 mod policy;
 pub(crate) mod refusal;
@@ -31,6 +32,9 @@ pub use ca::{
     CaRotatePlan, ca_certificate_fingerprint, next_ca_ready_by,
 };
 pub use integrity::Table;
+pub use oidc::LinkRule;
+pub use oidc::proof::{InvalidRowId, OidcProof, OidcRowId, OidcRowInfo, OidcRowState};
+pub use ops::{OidcPlannedRow, OidcRemoval, OidcRemovalOutcome, OidcRemovalPlan};
 pub use policy::{DenyReason, Pattern, Rule};
 #[cfg(any(test, feature = "test-util"))]
 pub use refusal::RefusalFault;
@@ -211,6 +215,8 @@ impl fmt::Debug for TokenKey {
 }
 
 /// The state of the access data.
+// One value per call, and the failed report grows with every kind of row it lists.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccessStatus {
     /// The store is sealed or not initialized.
@@ -235,11 +241,49 @@ pub(crate) enum AccessState {
     /// A check failed. The copy that was verified last is kept, if there was one in this
     /// process, so that `accept` and `reset` can tell which CA rows changed since. After a
     /// restart there is none, and `note` says what the saved refusal (ADR 0029) knows.
+    /// `reference` is the OIDC reference that a removal leaves: the rows that were proven
+    /// current, minus the removed ones. It exists only here, so seal, restart, `accept`,
+    /// `reset` and every move to `Ready` drop it.
     Failed {
         report: IntegrityReport,
         last: Option<Arc<AccessSnapshot>>,
         note: refusal::Note,
+        reference: Option<Arc<oidc::proof::OidcReference>>,
     },
+}
+
+/// Why job-token rows were not removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum OidcRemovalError {
+    /// The access data has not failed its check.
+    #[error(
+        "the access data has not failed its check, so job-token rows are not removed this way: change them with the normal commands, or run `serafd access verify`"
+    )]
+    CheckNotFailed,
+    /// No row was named.
+    #[error("no job-token row was named: pass the ids that `serafd access verify` lists")]
+    NothingNamed,
+    /// No row has this id.
+    #[error(
+        "no job-token row has one of these ids: run `serafd access verify` for the current ids"
+    )]
+    UnknownRow,
+    /// Two rows have one id.
+    #[error(
+        "two job-token rows have the same id, so nothing was removed: run `serafd access reset`"
+    )]
+    AmbiguousRow,
+    /// The rows changed after the list was shown.
+    #[error(
+        "the job-token rows changed since the list was shown, so nothing was removed: run `serafd access verify`, then review the list again"
+    )]
+    PlanChanged,
+    /// Every row is proven current, so none is in doubt.
+    #[error(
+        "no job-token row is in doubt: remove single rows by the ids that `serafd access verify` lists"
+    )]
+    NoRowInDoubt,
 }
 
 /// What an identity looks like to an operator.
@@ -587,6 +631,26 @@ pub enum AccessError {
         "job identities are not supported by this version: use a runner or personal identity, see `serafd identity ls`"
     )]
     JobIdentity,
+    /// `access accept` never accepts OIDC rows that failed their check.
+    #[error(
+        "a job-token row (issuer, repository mapping or trust policy) failed its check, and `access accept` never accepts that: run `serafd access verify`, then remove the rows it lists as failed, or run `serafd access reset`"
+    )]
+    OidcRowsFailed,
+    /// `access accept` never accepts OIDC rows that differ from the last verified set or that
+    /// nothing proves current.
+    #[error(
+        "a job-token row (issuer, repository mapping or trust policy) differs from the data the server verified, or may be an old copy, and `access accept` never accepts that: run `serafd access verify`, then remove the rows it lists, or run `serafd access reset`"
+    )]
+    OidcRowsChanged,
+    /// A change would break a link rule of the job-token data.
+    #[error(
+        "this change would break a rule of the job-token data ({}): remove or change the job-token rows that use it first",
+        .0.text()
+    )]
+    OidcLink(LinkRule),
+    /// Removing job-token rows was refused.
+    #[error("{0}")]
+    OidcRemoval(OidcRemovalError),
     /// A CA with this number, or another active CA, exists.
     #[error("a CA already exists: nothing to do, or see `serafd ca show`")]
     CaExists,
@@ -708,6 +772,10 @@ impl fmt::Debug for AccessError {
             Self::IdentityExists => f.write_str("IdentityExists"),
             Self::IdentityInUse => f.write_str("IdentityInUse"),
             Self::JobIdentity => f.write_str("JobIdentity"),
+            Self::OidcRowsFailed => f.write_str("OidcRowsFailed"),
+            Self::OidcRowsChanged => f.write_str("OidcRowsChanged"),
+            Self::OidcLink(rule) => f.debug_tuple("OidcLink").field(rule).finish(),
+            Self::OidcRemoval(e) => f.debug_tuple("OidcRemoval").field(e).finish(),
             Self::CaExists => f.write_str("CaExists"),
             Self::NoCa => f.write_str("NoCa"),
             Self::CaPlanChanged => f.write_str("CaPlanChanged"),
@@ -803,6 +871,15 @@ pub(crate) fn derive_token_key(mk: &MasterKey) -> Result<TokenKey, StoreError> {
     Ok(TokenKey(mk.derive_key(integrity::TOKEN_KEY_LABEL)?))
 }
 
+/// The report of a load at unseal, with the proof of the OIDC rows that the database alone
+/// gives, decided by [`oidc::proof::assess`] together with the saved refusal (ADR 0029).
+fn with_stored_proof(mut loaded: snapshot::Loaded, note: &refusal::Note) -> IntegrityReport {
+    let assessed = oidc::proof::assess(&loaded, &oidc::proof::Held::Nothing, Some(note));
+    loaded.report.oidc_rows = assessed.rows;
+    loaded.report.oidc_proof = assessed.proof;
+    loaded.report
+}
+
 impl Store {
     /// Loads and checks the access data after the master key is available. Never
     /// fails: a failed check leaves the store unsealed with the access data
@@ -822,6 +899,7 @@ impl Store {
                     report,
                     last: None,
                     note: note.clone(),
+                    reference: None,
                 }
             };
             let loaded = integrity::AccessKey::derive(mk)
@@ -834,7 +912,7 @@ impl Store {
                         .macs(&key)
                         .and_then(|m| integrity::set_mac(&key, generation, &m))
                     {
-                        Ok(_) if note.is_refusal() => failed(loaded.report),
+                        Ok(_) if note.is_refusal() => failed(with_stored_proof(loaded, &note)),
                         Ok(set_mac) => {
                             let changed = snapshot::read_integrity_changed_at(conn)
                                 .ok()
@@ -856,7 +934,7 @@ impl Store {
                 }
                 Ok((_, loaded)) => {
                     log_failure(&loaded.report);
-                    failed(loaded.report)
+                    failed(with_stored_proof(loaded, &note))
                 }
                 Err(_) => {
                     tracing::error!(

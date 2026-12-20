@@ -22,7 +22,7 @@ use seraf_store::{
 use tracing::error;
 use zeroize::Zeroizing;
 
-use super::protocol::{MAX_BODY, Request, Response, Status, WireState};
+use super::protocol::{MAX_BODY, MAX_MESSAGE, Request, Response, Status, WireState};
 use super::records::{
     AccessWire, CaInfo, CaWire, EnvEntry, IdentityEntry, Listener, ListenerReason, RuleEntry,
     RuleReply, StatusInfo, TokenReply, encode_envs, encode_generation, encode_identities,
@@ -37,6 +37,17 @@ pub const TTL_MESSAGE: &str = "--ttl must be between 1m and 24h: for example --t
 
 /// The most failed rows the verify report lists; the rest are counted.
 const MAX_REPORT_ROWS: usize = 200;
+
+/// The bytes each list of `access verify` may take. The three lists and the rest stay below
+/// [`MAX_BODY`]; a longer body would not be sent, and the operator would get no next step.
+const MAX_LIST_BYTES: usize = MAX_BODY / 4;
+
+/// The tables of the job-token rows in the order they are shown.
+const OIDC_TABLES: [Table; 3] = [
+    Table::OidcTrust,
+    Table::OidcRepositories,
+    Table::OidcIssuers,
+];
 
 /// Whether `req` is handled here.
 pub(crate) const fn handles(req: &Request) -> bool {
@@ -153,9 +164,11 @@ fn refuse(store: &Store, err: &AccessError, identity: Option<&IdentityName>) -> 
         AccessError::FingerprintMismatch
         | AccessError::NothingToAccept
         | AccessError::Store(StoreError::File(_))
-        | AccessError::GenerationMismatch { .. } => {
-            Response::new(Status::Conflict, state, err.to_string())
-        }
+        | AccessError::GenerationMismatch { .. }
+        | AccessError::OidcRowsFailed
+        | AccessError::OidcRowsChanged
+        | AccessError::OidcLink(_)
+        | AccessError::OidcRemoval(_) => Response::new(Status::Conflict, state, err.to_string()),
         other => {
             error!("access request failed: {other}");
             Response::new(
@@ -554,38 +567,106 @@ fn report_text(report: &IntegrityReport) -> String {
     }
     if !report.failed_rows.is_empty() {
         let _ = writeln!(out, "rows that failed their check:");
-        for (i, (table, row_id)) in report.failed_rows.iter().enumerate().take(MAX_REPORT_ROWS) {
-            let _ = writeln!(out, "  {} {}", table.name(), one_line(row_id));
-            if let Some(detail) = report.failed_details.get(i) {
-                let _ = writeln!(out, "    {}", one_line(detail));
-            }
-        }
-        if report.failed_rows.len() > MAX_REPORT_ROWS {
-            let _ = writeln!(
-                out,
-                "  and {} more",
-                report.failed_rows.len() - MAX_REPORT_ROWS
-            );
-        }
+        let lines: Vec<String> = report
+            .failed_rows
+            .iter()
+            .enumerate()
+            .map(|(i, (table, row_id))| {
+                let mut line = format!("  {} {}\n", table.name(), one_line(row_id));
+                if let Some(detail) = report.failed_details.get(i) {
+                    let _ = writeln!(line, "    {}", one_line(detail));
+                }
+                line
+            })
+            .collect();
+        push_lines(&mut out, &lines);
     }
+    out.push_str(&oidc_rows_text(report));
     if let Some(differences) = report
         .differences_from_memory
         .as_ref()
         .filter(|d| !d.is_empty())
     {
         let _ = writeln!(out, "differences from the data the server verified:");
-        for line in differences.iter().take(MAX_REPORT_ROWS) {
-            let _ = writeln!(out, "  {}", one_line(line));
-        }
-        if differences.len() > MAX_REPORT_ROWS {
-            let _ = writeln!(out, "  and {} more", differences.len() - MAX_REPORT_ROWS);
-        }
+        let lines: Vec<String> = differences
+            .iter()
+            .map(|line| format!("  {}\n", one_line(line)))
+            .collect();
+        push_lines(&mut out, &lines);
     }
     if report.is_ok() {
         let _ = writeln!(out, "everything verifies");
     } else {
         let _ = writeln!(out, "next step: {}", report.advice());
         let _ = writeln!(out, "fingerprint: {}", report.fingerprint());
+    }
+    out
+}
+
+/// How many of the first `lines` fit into `bytes`, at most [`MAX_REPORT_ROWS`].
+fn fitting(lines: &[String], bytes: usize) -> usize {
+    let mut used = 0;
+    lines
+        .iter()
+        .take(MAX_REPORT_ROWS)
+        .take_while(|line| {
+            used += line.len();
+            used <= bytes
+        })
+        .count()
+}
+
+/// Appends the first lines of a list and how many more there are.
+fn push_lines(out: &mut String, lines: &[String]) {
+    let shown = fitting(lines, MAX_LIST_BYTES);
+    out.extend(lines[..shown].iter().map(String::as_str));
+    if lines.len() > shown {
+        let _ = writeln!(out, "  and {} more", lines.len() - shown);
+    }
+}
+
+/// The job-token rows in the order they are shown, each with its line: policies first, then
+/// mappings, then issuers.
+fn oidc_row_lines(report: &IntegrityReport) -> (Vec<Table>, Vec<String>) {
+    OIDC_TABLES
+        .iter()
+        .flat_map(|table| report.oidc_rows.iter().filter(move |r| r.table == *table))
+        .map(|r| {
+            let line = format!(
+                "  {} {}: {}\n",
+                r.safe_id,
+                r.state.text(),
+                one_line(&r.detail)
+            );
+            (r.table, line)
+        })
+        .unzip()
+}
+
+/// The job-token rows (issuers, repository mappings, trust policies) with the id that names
+/// each, and how far each can be trusted. Empty if there are none.
+fn oidc_rows_text(report: &IntegrityReport) -> String {
+    let mut out = String::new();
+    if report.oidc_rows.is_empty() {
+        return out;
+    }
+    let _ = writeln!(out, "job-token rows:");
+    let (tables, lines) = oidc_row_lines(report);
+    let shown = fitting(&lines, MAX_LIST_BYTES);
+    out.extend(lines[..shown].iter().map(String::as_str));
+    // For each table, so that nothing is hidden quietly.
+    for table in OIDC_TABLES {
+        let hidden = tables[shown..].iter().filter(|t| **t == table).count();
+        if hidden > 0 {
+            let _ = writeln!(
+                out,
+                "  and {hidden} more row(s) of {} not shown",
+                table.name()
+            );
+        }
+    }
+    if !report.is_ok() {
+        let _ = writeln!(out, "job-token rows: {}", report.oidc_proof.text());
     }
     out
 }
@@ -657,6 +738,12 @@ fn access_verify(store: &Store) -> Reply {
 }
 
 fn access_accept(store: &Store, generation: u64, fingerprint: &str) -> Reply {
+    // Read before the accept, because it ends the restored state. The rows listed are the ones
+    // the accept takes: it refuses if they changed since this was read (the fingerprint).
+    let restored_rows = store
+        .verify_access()
+        .ok()
+        .filter(|report| report.restored && !report.oidc_rows.is_empty());
     let new = store
         .accept_access(generation, fingerprint)
         .map_err(|e| match e {
@@ -672,6 +759,21 @@ fn access_accept(store: &Store, generation: u64, fingerprint: &str) -> Reply {
         })?;
     ca::refresh(store);
     let mut message = format!("access data accepted: generation {new}");
+    if let Some(report) = restored_rows {
+        message.push('\n');
+        message.push_str(RESTORED_RULES_NOTICE);
+        message.push('\n');
+        // A message is short: what does not fit is counted, and `access verify` shows it.
+        let (_, lines) = oidc_row_lines(&report);
+        let more = |n: usize| format!("  and {n} more: run `serafd access verify` to see them");
+        let room = MAX_MESSAGE.saturating_sub(message.len() + more(lines.len()).len());
+        let shown = fitting(&lines, room);
+        message.extend(lines[..shown].iter().map(String::as_str));
+        if lines.len() > shown {
+            message.push_str(&more(lines.len() - shown));
+        }
+        message.truncate(message.trim_end().len());
+    }
     // The data is accepted, but the saved refusal could not be deleted (ADR 0029).
     if let Some(warning) = store.take_refusal_file_warning() {
         message.push('\n');
@@ -679,6 +781,9 @@ fn access_accept(store: &Store, generation: u64, fingerprint: &str) -> Reply {
     }
     Ok(ok(store, message).with_body(encode_generation(new)))
 }
+
+/// Said after `access accept` when the data came from a restore and has job-token rows.
+const RESTORED_RULES_NOTICE: &str = "these job-token rules come from the restored backup and may include rules removed since; remove the ones you no longer want:";
 
 fn access_reset(store: &Store, generation: u64) -> Reply {
     let current = match access_wire(store, &store.access_status()) {
@@ -698,8 +803,8 @@ fn access_reset(store: &Store, generation: u64) -> Reply {
     let outcome = store.reset_access().map_err(|e| refuse(store, &e, None))?;
     ca::refresh(store);
     let mut message = format!(
-        "access data reset: all identities, rules, protected environments, certificates and \
-         tokens were deleted, the variables were kept; generation {}",
+        "access data reset: all identities, rules, protected environments, certificates, \
+         tokens and job-token issuers, mappings and policies were deleted, the variables were kept; generation {}",
         outcome.generation
     );
     if let Some(notice) = outcome.notice() {
@@ -1483,6 +1588,28 @@ mod tests {
         assert!(entries.iter().all(|e| e.name != name("ci-job")));
     }
 
+    // ---- a stored job identity ----
+
+    #[test]
+    fn a_token_is_refused_for_a_stored_active_job_and_nothing_is_written() {
+        let store = ready();
+        store.store_job_for_tests("ci-job");
+        let (generation_before, audits_before) =
+            (generation(&store), store.audit_events(1000).unwrap().len());
+        let resp = send(
+            &store,
+            Request::TokenCreate {
+                identity: name("ci-job"),
+                ttl_secs: 900,
+            },
+        );
+        assert!(resp.status == Status::NotFound, "{}", resp.message);
+        assert!(resp.message.contains("job identities"), "{}", resp.message);
+        assert_eq!(generation(&store), generation_before);
+        assert_eq!(store.audit_events(1000).unwrap().len(), audits_before);
+        assert!(store.enrollment_token([0; 10]).unwrap().is_none());
+    }
+
     // ---- test 38: audit entries carry the generation ----
 
     #[test]
@@ -1754,6 +1881,33 @@ mod tests {
         assert_eq!(text.matches(shown).count(), 3, "{text:?}");
     }
 
+    /// Planted rows with long names must not keep the next step and the fingerprint away.
+    #[test]
+    fn a_long_report_still_fits_and_ends_with_the_next_step() {
+        let store = ready();
+        let mut report = store.verify_access().unwrap();
+        report.refused = true;
+        let long = "\u{202e}".repeat(3000);
+        report.failed_rows = vec![(Table::ProtectedEnvironments, long.clone()); 300];
+        report.failed_details = vec![long.clone(); 300];
+        report.differences_from_memory = Some(vec![long.clone(); 300]);
+        report.oidc_rows = vec![
+            seraf_store::OidcRowInfo {
+                table: Table::OidcTrust,
+                key: "k".to_owned(),
+                safe_id: "oidc_trust:0011223344556677".to_owned(),
+                state: seraf_store::OidcRowState::Changed,
+                detail: long,
+            };
+            300
+        ];
+        let text = report_text(&report);
+        assert!(text.len() < MAX_BODY - 64 * 1024, "{}", text.len());
+        assert!(text.contains("next step: ") && text.contains("fingerprint: "));
+        assert_eq!(text.matches(" more\n").count(), 2);
+        assert!(text.contains(" more row(s) of oidc_trust not shown"));
+    }
+
     #[test]
     fn more_than_200_differences_end_with_the_number_left() {
         let store = ready();
@@ -1770,6 +1924,139 @@ mod tests {
         assert!(text.contains("  and 5 more"), "{text}");
         report.differences_from_memory = Some((0..200).map(|i| format!("row{i}")).collect());
         assert!(!report_text(&report).contains(" more"));
+    }
+
+    #[test]
+    fn accept_after_a_restore_lists_the_job_token_rows_it_took() {
+        use std::os::unix::fs::PermissionsExt;
+        let live = tempfile::tempdir().unwrap();
+        let store = Store::open(&live.path().join("seraf.db")).unwrap();
+        init(&store);
+        let job = store.store_job_for_tests("ci-job");
+        store.store_job_token_rows_for_tests(job);
+        let out =
+            tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (backup, _) = store.backup_into(out.path(), false).unwrap();
+        let restored = tempfile::tempdir().unwrap();
+        let db = restored.path().join("seraf.db");
+        seraf_store::restore(&mut std::fs::File::open(backup).unwrap(), &db).unwrap();
+        let store = Store::open(&db).unwrap();
+        send_ok(&store, Request::Unseal(Zeroizing::new(PW.to_vec())));
+        let (generation, fingerprint) = verify_numbers(&store);
+        let done = send_ok(
+            &store,
+            Request::AccessAccept {
+                generation,
+                fingerprint,
+            },
+        );
+        let lines: Vec<&str> = done.message.lines().collect();
+        assert!(
+            lines[0].starts_with("access data accepted: generation "),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            "these job-token rules come from the restored backup and may include rules removed since; remove the ones you no longer want:"
+        );
+        // The rows as `access verify` prints them: the policy first, then mapping and issuer.
+        assert!(
+            lines[2].contains("oidc_trust:") && lines[2].contains("refs/heads/main"),
+            "{lines:?}"
+        );
+        assert!(lines[3].contains("oidc_repositories:"), "{lines:?}");
+        assert!(lines[4].contains("oidc_issuers:"), "{lines:?}");
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(matches!(
+            store.access_status(),
+            AccessStatus::Verified { .. }
+        ));
+    }
+
+    /// A message is cut at [`MAX_MESSAGE`] when it is sent, so the list must fit.
+    #[test]
+    fn accept_after_a_restore_counts_the_job_token_rows_that_do_not_fit() {
+        use std::os::unix::fs::PermissionsExt;
+        let live = tempfile::tempdir().unwrap();
+        let store = Store::open(&live.path().join("seraf.db")).unwrap();
+        init(&store);
+        let job = store.store_job_for_tests("ci-job");
+        store.store_job_token_rows_for_tests(job);
+        store.store_more_policies_for_tests(job, 40);
+        let out =
+            tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (backup, _) = store.backup_into(out.path(), false).unwrap();
+        let restored = tempfile::tempdir().unwrap();
+        let db = restored.path().join("seraf.db");
+        seraf_store::restore(&mut std::fs::File::open(backup).unwrap(), &db).unwrap();
+        let store = Store::open(&db).unwrap();
+        send_ok(&store, Request::Unseal(Zeroizing::new(PW.to_vec())));
+        let (generation, fingerprint) = verify_numbers(&store);
+        let done = send_ok(
+            &store,
+            Request::AccessAccept {
+                generation,
+                fingerprint,
+            },
+        );
+        assert!(done.message.len() <= MAX_MESSAGE, "{}", done.message.len());
+        let listed = done.message.matches("oidc_trust:").count();
+        assert_ne!(listed, 0);
+        // 41 policies, a mapping and an issuer.
+        assert!(
+            done.message.ends_with(&format!(
+                "\n  and {} more: run `serafd access verify` to see them",
+                43 - listed
+            )),
+            "{}",
+            done.message
+        );
+    }
+
+    #[test]
+    fn the_job_token_list_shows_policies_first_and_counts_what_it_hides() {
+        let store = ready();
+        let job = store.store_job_for_tests("ci-job");
+        store.store_job_token_rows_for_tests(job);
+        store.store_more_policies_for_tests(job, 220);
+        let report = store.verify_access().unwrap();
+        let text = oidc_rows_text(&report);
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        // 221 policies, a mapping and an issuer: 200 lines of policies, then what is not shown.
+        assert!(
+            lines[..200].iter().all(|l| l.contains("oidc_trust:")),
+            "{text}"
+        );
+        assert!(
+            lines.contains(&"  and 21 more row(s) of oidc_trust not shown"),
+            "{text}"
+        );
+        assert!(
+            lines.contains(&"  and 1 more row(s) of oidc_repositories not shown"),
+            "{text}"
+        );
+        assert!(
+            lines.contains(&"  and 1 more row(s) of oidc_issuers not shown"),
+            "{text}"
+        );
+        assert_eq!(lines.len(), 203, "{text}");
+    }
+
+    #[test]
+    fn accept_without_a_restore_or_without_job_token_rows_says_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tampered(dir.path());
+        let (generation, fingerprint) = verify_numbers(&store);
+        let done = send_ok(
+            &store,
+            Request::AccessAccept {
+                generation,
+                fingerprint,
+            },
+        );
+        assert_eq!(done.message.lines().count(), 1, "{}", done.message);
     }
 
     #[test]

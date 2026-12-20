@@ -1241,7 +1241,7 @@ fn backup_and_restore_copy_notes_as_they_are_damaged_ones_too() {
     std::fs::create_dir(&backups).unwrap();
     std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (copy, summary) = store.backup_into(&backups, false).unwrap();
-    assert_eq!(summary.schema_version, 8);
+    assert_eq!(summary.schema_version, 9);
     let bytes = std::fs::read(copy).unwrap();
     assert!(
         !bytes
