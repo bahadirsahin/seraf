@@ -1675,6 +1675,8 @@ version = "0.5.0"
 dependencies = [
  "base64ct",
  "clap",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "nix",
  "proptest",
@@ -1696,6 +1698,7 @@ dependencies = [
  "toml",
  "tonic",
  "tower",
+ "webpki-roots",
  "zeroize",
 ]
 

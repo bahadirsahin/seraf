@@ -36,6 +36,7 @@ pub mod credentials;
 pub mod env;
 pub mod exit;
 pub mod files;
+pub mod github;
 pub mod harden;
 pub mod input;
 pub mod interrupt;
@@ -45,6 +46,7 @@ pub mod runfiles;
 pub mod session;
 pub mod tls;
 pub mod tofile;
+pub mod token;
 pub mod trust;
 #[cfg(unix)]
 pub mod ui;

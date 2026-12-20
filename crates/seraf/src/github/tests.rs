@@ -1,0 +1,668 @@
+//! The request to GitHub against a mock GitHub in this process.
+//!
+//! The mock listens on loopback with a certificate from a test CA. The test client
+//! differs from the real one in two things only: TCP goes to the mock's address, and the
+//! test CA is one more root. The URL check, the name check and everything else are the
+//! real code, so the URL names `test.actions.githubusercontent.com`.
+
+#![allow(clippy::too_many_lines)]
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rustls::ServerConfig;
+use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::version::{TLS12, TLS13};
+use rustls::{CertificateError, RootCertStore, SupportedProtocolVersion};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use seraf_pki::{Ca, PkiError, ServerRole};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use super::*;
+use crate::credentials::testing::{at, issue, new_ca, now_secs, write_dir};
+use crate::tls;
+
+const HOST: &str = "test.actions.githubusercontent.com";
+const REQUEST_TOKEN: &str = "req-token-SECRET-123";
+const GOOD_TOKEN: &str = "eyJhbGciOi.eyJzdWIiOi.c2ln";
+
+fn url() -> GithubUrl {
+    GithubUrl::parse(&format!("https://{HOST}/_apis/id?api-version=2.0"))
+        .unwrap()
+        .with_audience("seraf")
+}
+
+/// No pauses, so retries cost nothing.
+fn fast(delays: usize) -> RetryPolicy {
+    RetryPolicy {
+        delays: vec![Duration::from_millis(1); delays],
+    }
+}
+
+const LIMITS: Limits = Limits {
+    connect: Duration::from_secs(5),
+    exchange: Duration::from_secs(5),
+};
+
+/// One scripted answer: the bytes, then a pause before the connection is closed.
+#[derive(Clone)]
+struct Reply {
+    bytes: Vec<u8>,
+    hold: Duration,
+}
+
+fn raw(bytes: &[u8]) -> Reply {
+    Reply {
+        bytes: bytes.to_vec(),
+        hold: Duration::ZERO,
+    }
+}
+
+fn status(code: u16) -> Reply {
+    raw(format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+}
+
+fn ok(body: &str) -> Reply {
+    raw(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+}
+
+fn good() -> Reply {
+    ok(&format!(r#"{{"count":1,"value":"{GOOD_TOKEN}"}}"#))
+}
+
+struct Mock {
+    addr: SocketAddr,
+    /// The CA of the mock's certificate: the root the test client adds.
+    root: CertificateDer<'static>,
+    heads: Arc<Mutex<Vec<String>>>,
+    /// Every TCP connection, also one whose handshake failed.
+    connections: Arc<AtomicUsize>,
+}
+
+impl Mock {
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
+    }
+}
+
+fn server_config(
+    ca: &Ca,
+    name: &str,
+    versions: &[&'static SupportedProtocolVersion],
+) -> Arc<ServerConfig> {
+    let name = ServerName::try_from(name.to_owned()).unwrap();
+    let creds = ca
+        .issue_server(ServerRole::Grpc, &[name], UnixTime::now())
+        .unwrap();
+    Arc::new(
+        ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(creds.chain.clone(), creds.private_key())
+            .unwrap(),
+    )
+}
+
+/// Starts a mock GitHub. The nth request gets the nth reply, the last one repeats.
+async fn start(
+    config: Arc<ServerConfig>,
+    root: CertificateDer<'static>,
+    replies: Vec<Reply>,
+) -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let acceptor = TlsAcceptor::from(config);
+    let (log, count) = (Arc::clone(&heads), Arc::clone(&connections));
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (acceptor, log, replies) = (acceptor.clone(), Arc::clone(&log), replies.clone());
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut chunk = [0_u8; 1024];
+                    match tls.read(&mut chunk).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let reply = {
+                    let mut log = log.lock().unwrap();
+                    log.push(String::from_utf8_lossy(&buf).into_owned());
+                    replies[(log.len() - 1).min(replies.len() - 1)].clone()
+                };
+                if tls.write_all(&reply.bytes).await.is_err() {
+                    return;
+                }
+                let _ = tls.flush().await;
+                tokio::time::sleep(reply.hold).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    Mock {
+        addr,
+        root,
+        heads,
+        connections,
+    }
+}
+
+/// A mock with a good certificate for [`HOST`] from a fresh test CA.
+async fn mock(replies: Vec<Reply>) -> Mock {
+    mock_with(&[&TLS13, &TLS12], replies).await
+}
+
+async fn mock_with(versions: &[&'static SupportedProtocolVersion], replies: Vec<Reply>) -> Mock {
+    let ca = new_ca(now_secs());
+    let config = server_config(&ca, HOST, versions);
+    start(config, ca.certificate().der().clone(), replies).await
+}
+
+async fn get(mock: &Mock, policy: &RetryPolicy) -> Result<JobToken, FetchError> {
+    get_with(mock, LIMITS, policy).await
+}
+
+async fn get_with(
+    mock: &Mock,
+    limits: Limits,
+    policy: &RetryPolicy,
+) -> Result<JobToken, FetchError> {
+    Client::for_tests(mock.addr, mock.root.clone(), limits)
+        .fetch(&url(), REQUEST_TOKEN, policy)
+        .await
+}
+
+fn err(r: Result<JobToken, FetchError>) -> FetchError {
+    r.err().expect("the request should fail")
+}
+
+// ---- the URL ----
+
+#[test]
+fn a_github_url_is_accepted_and_normalised() {
+    let u =
+        GithubUrl::parse("https://pipelines.Actions.GitHubUserContent.com/a/b?x=1&y=2").unwrap();
+    assert!(u.host() == "pipelines.actions.githubusercontent.com");
+    assert!(u.path_and_query() == "/a/b?x=1&y=2");
+    assert!(
+        GithubUrl::parse("HTTPS://a.actions.githubusercontent.com")
+            .unwrap()
+            .path_and_query()
+            == "/"
+    );
+    assert!(
+        GithubUrl::parse("https://a.actions.githubusercontent.com?x=1")
+            .unwrap()
+            .path_and_query()
+            == "/?x=1"
+    );
+    assert!(GithubUrl::parse("https://a.b.actions.githubusercontent.com:443/p").is_ok());
+    assert!(format!("{u:?}") == "GithubUrl(pipelines.actions.githubusercontent.com)");
+}
+
+#[test]
+fn urls_that_could_send_the_token_elsewhere_are_refused() {
+    let cases: &[(&str, UrlError)] = &[
+        ("", UrlError::Form),
+        ("https://a.actions.githubusercontent.com/ x", UrlError::Form),
+        (
+            "https://a.actions.githubusercontent.com/\u{e9}",
+            UrlError::Form,
+        ),
+        ("http://a.actions.githubusercontent.com/", UrlError::Scheme),
+        ("ftp://a.actions.githubusercontent.com/", UrlError::Scheme),
+        ("//a.actions.githubusercontent.com/", UrlError::Scheme),
+        (
+            "https://a.actions.githubusercontent.com:8443/",
+            UrlError::Port,
+        ),
+        ("https://a.actions.githubusercontent.com:/", UrlError::Port),
+        (
+            "https://a.actions.githubusercontent.com:0443/",
+            UrlError::Port,
+        ),
+        (
+            "https://user@a.actions.githubusercontent.com/",
+            UrlError::UserInfo,
+        ),
+        (
+            "https://a.actions.githubusercontent.com@evil.example/",
+            UrlError::UserInfo,
+        ),
+        (
+            "https://a.actions.githubusercontent.com\\@evil.example/",
+            UrlError::Backslash,
+        ),
+        (
+            "https://a.actions.githubusercontent.com/a\\b",
+            UrlError::Backslash,
+        ),
+        (
+            "https://a.actions.githubusercontent.com/#x",
+            UrlError::Fragment,
+        ),
+        // The first dot of the suffix.
+        (
+            "https://evilactions.githubusercontent.com/",
+            UrlError::Suffix,
+        ),
+        ("https://actions.githubusercontent.com/", UrlError::Suffix),
+        (".actions.githubusercontent.com", UrlError::Scheme),
+        ("https://.actions.githubusercontent.com/", UrlError::Host),
+        (
+            "https://a.actions.githubusercontent.com.evil.example/",
+            UrlError::Suffix,
+        ),
+        ("https://a.actions.githubusercontent.org/", UrlError::Suffix),
+        ("https://a..actions.githubusercontent.com/", UrlError::Host),
+        ("https://-a.actions.githubusercontent.com/", UrlError::Host),
+        ("https://a_b.actions.githubusercontent.com/", UrlError::Host),
+        ("https://[::1]/", UrlError::Port),
+        ("https://127.0.0.1/", UrlError::Suffix),
+    ];
+    for (text, want) in cases {
+        assert!(GithubUrl::parse(text).err() == Some(*want), "{text:?}");
+    }
+}
+
+#[test]
+fn the_url_may_have_2048_bytes_and_not_more() {
+    let base = "https://a.actions.githubusercontent.com/";
+    let at_limit = format!("{base}{}", "p".repeat(MAX_URL_LEN - base.len()));
+    assert!(at_limit.len() == MAX_URL_LEN);
+    assert!(GithubUrl::parse(&at_limit).is_ok());
+    assert!(GithubUrl::parse(&format!("{at_limit}p")).err() == Some(UrlError::Form));
+}
+
+#[test]
+fn the_audience_is_appended_and_percent_encoded() {
+    let with_query =
+        GithubUrl::parse("https://a.actions.githubusercontent.com/p?api-version=2.0").unwrap();
+    assert!(
+        with_query.with_audience("seraf").path_and_query() == "/p?api-version=2.0&audience=seraf"
+    );
+    let without = GithubUrl::parse("https://a.actions.githubusercontent.com/p").unwrap();
+    assert!(without.with_audience("seraf").path_and_query() == "/p?audience=seraf");
+    let encoded = without.with_audience("https://x.example/a b&c=d#e~._-\u{e9}");
+    assert!(
+        encoded.path_and_query()
+            == "/p?audience=https%3A%2F%2Fx.example%2Fa%20b%26c%3Dd%23e~._-%C3%A9"
+    );
+    assert!(without.with_audience("").path_and_query() == "/p?audience=");
+}
+
+// ---- the request ----
+
+#[tokio::test]
+async fn a_good_answer_gives_the_token_and_the_request_has_the_expected_headers() {
+    let m = mock(vec![good()]).await;
+    let token = get(&m, &fast(2)).await.unwrap();
+    assert!(token.expose() == GOOD_TOKEN);
+    let heads = m.heads();
+    assert!(heads.len() == 1);
+    let mut lines = heads[0].split("\r\n");
+    assert!(lines.next() == Some("GET /_apis/id?api-version=2.0&audience=seraf HTTP/1.1"));
+    let mut names: Vec<String> = Vec::new();
+    for line in lines.take_while(|l| !l.is_empty()) {
+        let (name, value) = line.split_once(": ").unwrap();
+        let name = name.to_ascii_lowercase();
+        match name.as_str() {
+            "host" => assert!(value == HOST),
+            "authorization" => assert!(value == format!("Bearer {REQUEST_TOKEN}")),
+            "accept" => assert!(value == "application/json"),
+            "user-agent" => assert!(value == concat!("seraf/", env!("CARGO_PKG_VERSION"))),
+            _ => {}
+        }
+        names.push(name);
+    }
+    names.sort();
+    assert!(
+        names == ["accept", "authorization", "host", "user-agent"],
+        "{names:?}"
+    );
+}
+
+#[test]
+fn the_request_token_is_marked_sensitive() {
+    let r = request(&url(), REQUEST_TOKEN).unwrap();
+    assert!(r.headers()[AUTHORIZATION].is_sensitive());
+    assert!(!r.headers()[ACCEPT].is_sensitive());
+    // Not a header value: refused, not sent.
+    assert!(request(&url(), "bad\ntoken").err() == Some(FetchError::Internal));
+}
+
+#[tokio::test]
+async fn a_tls12_only_server_is_accepted() {
+    let m = mock_with(&[&TLS12], vec![good()]).await;
+    assert!(get(&m, &fast(0)).await.unwrap().expose() == GOOD_TOKEN);
+}
+
+#[tokio::test]
+async fn a_tls13_only_server_is_accepted() {
+    let m = mock_with(&[&TLS13], vec![good()]).await;
+    assert!(get(&m, &fast(0)).await.unwrap().expose() == GOOD_TOKEN);
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed() {
+    let reply =
+        raw(b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\n\r\n");
+    let m = mock(vec![reply, good()]).await;
+    assert!(err(get(&m, &fast(2)).await) == FetchError::Status(302));
+    assert!(m.heads().len() == 1, "no second request, to anywhere");
+    assert!(m.connections.load(Ordering::SeqCst) == 1);
+}
+
+#[tokio::test]
+async fn answers_that_cannot_change_are_not_retried() {
+    for code in [401, 403, 404, 400] {
+        let m = mock(vec![status(code), good()]).await;
+        assert!(err(get(&m, &fast(2)).await) == FetchError::Status(code));
+        assert!(m.heads().len() == 1, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn busy_and_broken_answers_are_retried_until_one_works() {
+    let m = mock(vec![status(429), status(500), good()]).await;
+    assert!(get(&m, &fast(2)).await.unwrap().expose() == GOOD_TOKEN);
+    assert!(m.heads().len() == 3);
+    let m = mock(vec![status(503), good()]).await;
+    assert!(get(&m, &fast(2)).await.is_ok());
+}
+
+#[tokio::test]
+async fn there_are_at_most_three_tries() {
+    let m = mock(vec![status(500)]).await;
+    // A policy with more pauses does not give more tries.
+    assert!(err(get(&m, &fast(5)).await) == FetchError::Status(500));
+    assert!(m.heads().len() == MAX_TRIES);
+    // The policy's own pauses count, too.
+    let m = mock(vec![status(500)]).await;
+    assert!(err(get(&m, &fast(1)).await) == FetchError::Status(500));
+    assert!(m.heads().len() == 2);
+    let m = mock(vec![status(500)]).await;
+    assert!(err(get(&m, &RetryPolicy::none()).await) == FetchError::Status(500));
+    assert!(m.heads().len() == 1);
+}
+
+#[tokio::test]
+async fn no_connection_is_retried_and_ends_as_connect_failed() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let ca = new_ca(now_secs());
+    let r = Client::for_tests(addr, ca.certificate().der().clone(), LIMITS)
+        .fetch(&url(), REQUEST_TOKEN, &fast(2))
+        .await;
+    assert!(err(r) == FetchError::ConnectFailed);
+}
+
+// ---- the answer ----
+
+fn json_of_len(len: usize) -> String {
+    let base = format!(r#"{{"value":"{GOOD_TOKEN}"}}"#);
+    format!("{base}{}", " ".repeat(len - base.len()))
+}
+
+#[tokio::test]
+async fn the_body_limit_is_16_kib() {
+    let m = mock(vec![ok(&json_of_len(BODY_LIMIT))]).await;
+    assert!(get(&m, &fast(0)).await.is_ok());
+    let m = mock(vec![ok(&json_of_len(BODY_LIMIT + 1))]).await;
+    assert!(err(get(&m, &fast(0)).await) == FetchError::BodyTooLarge);
+}
+
+#[tokio::test]
+async fn a_declared_size_over_the_limit_is_refused_before_the_body() {
+    // Only a few bytes follow: the size alone decides, not a cut body.
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{{",
+        BODY_LIMIT + 1
+    );
+    let m = mock(vec![raw(head.as_bytes())]).await;
+    assert!(err(get(&m, &fast(0)).await) == FetchError::BodyTooLarge);
+}
+
+#[tokio::test]
+async fn a_body_without_a_declared_size_is_limited_too() {
+    let data = "x".repeat(BODY_LIMIT + 1000);
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let body = format!("{head}{:x}\r\n{data}\r\n0\r\n\r\n", data.len());
+    let m = mock(vec![raw(body.as_bytes())]).await;
+    assert!(err(get(&m, &fast(0)).await) == FetchError::BodyTooLarge);
+}
+
+#[tokio::test]
+async fn a_cut_body_is_refused() {
+    let cut = raw(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"value\":");
+    let m = mock(vec![cut]).await;
+    assert!(err(get(&m, &fast(0)).await) == FetchError::BadResponse);
+}
+
+#[tokio::test]
+async fn a_slow_body_runs_into_the_time_limit_on_every_try() {
+    let mut slow = raw(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{");
+    slow.hold = Duration::from_secs(30);
+    let m = mock(vec![slow]).await;
+    let limits = Limits {
+        connect: Duration::from_secs(5),
+        exchange: Duration::from_millis(150),
+    };
+    assert!(err(get_with(&m, limits, &fast(2)).await) == FetchError::Timeout);
+    assert!(m.heads().len() == MAX_TRIES);
+}
+
+#[tokio::test]
+async fn an_oversized_head_is_refused() {
+    let pad = "a".repeat(HEAD_LIMIT + 100);
+    let head = format!("HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\n\r\n{{}}");
+    let m = mock(vec![raw(head.as_bytes())]).await;
+    assert!(err(get(&m, &fast(0)).await) == FetchError::BadResponse);
+}
+
+#[tokio::test]
+async fn something_that_is_not_http_is_refused() {
+    let m = mock(vec![raw(b"hello\r\n\r\n")]).await;
+    assert!(err(get(&m, &fast(2)).await) == FetchError::BadResponse);
+    assert!(m.heads().len() == 1);
+}
+
+#[tokio::test]
+async fn a_value_that_is_not_one_plain_token_is_refused() {
+    let big = format!("{}.b.c", "a".repeat(8192));
+    let cases = [
+        "{}".to_owned(),
+        "not json".to_owned(),
+        r#"{"value":1}"#.to_owned(),
+        r#"{"value":null}"#.to_owned(),
+        r#"{"value":""}"#.to_owned(),
+        r#"{"value":"not a token"}"#.to_owned(),
+        r#"{"value":"a.b"}"#.to_owned(),
+        // An escape: the borrowed text cannot hold it.
+        r#"{"value":"a\u002eb.c"}"#.to_owned(),
+        r#"{"value":"a.b\n.c"}"#.to_owned(),
+        // Repeated.
+        r#"{"value":"a.b.c","value":"d.e.f"}"#.to_owned(),
+        r#"{"value":"a.b.c"} {}"#.to_owned(),
+        format!(r#"{{"value":"{big}"}}"#),
+    ];
+    for body in cases {
+        let m = mock(vec![ok(&body)]).await;
+        assert!(
+            err(get(&m, &fast(2)).await) == FetchError::BadAnswer,
+            "{body:.60}"
+        );
+        assert!(m.heads().len() == 1, "no retry for an answer: {body:.60}");
+    }
+    // The largest token that is accepted, and one with spaces around it.
+    let largest = format!("{}.b.c", "a".repeat(8192 - 4));
+    let m = mock(vec![ok(&format!(r#"{{"value":"{largest}"}}"#))]).await;
+    assert!(get(&m, &fast(0)).await.unwrap().expose() == largest);
+    let m = mock(vec![ok(
+        r#"{"value":" a.b.c\t"}"#.replace("\\t", " ").as_str(),
+    )])
+    .await;
+    assert!(get(&m, &fast(0)).await.unwrap().expose() == "a.b.c");
+}
+
+// ---- certificates ----
+
+#[tokio::test]
+async fn a_certificate_for_another_name_is_refused_and_nothing_is_sent() {
+    let ca = new_ca(now_secs());
+    let config = server_config(
+        &ca,
+        "other.actions.githubusercontent.com",
+        &[&TLS13, &TLS12],
+    );
+    let m = start(config, ca.certificate().der().clone(), vec![good()]).await;
+    assert!(err(get(&m, &fast(2)).await) == FetchError::TlsFailed);
+    assert!(m.heads().is_empty(), "the request token was not sent");
+    assert!(m.connections.load(Ordering::SeqCst) == 1, "no retry");
+}
+
+#[tokio::test]
+async fn a_certificate_from_an_untrusted_ca_is_refused_and_nothing_is_sent() {
+    let ca = new_ca(now_secs());
+    let config = server_config(&ca, HOST, &[&TLS13, &TLS12]);
+    // The client trusts another test CA, not this one.
+    let other = new_ca(now_secs());
+    let m = start(config, other.certificate().der().clone(), vec![good()]).await;
+    assert!(err(get(&m, &fast(2)).await) == FetchError::TlsFailed);
+    assert!(m.heads().is_empty());
+}
+
+#[tokio::test]
+async fn a_server_that_is_not_tls_fails_the_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+        }
+    });
+    let ca = new_ca(now_secs());
+    let r = Client::for_tests(addr, ca.certificate().der().clone(), LIMITS)
+        .fetch(&url(), REQUEST_TOKEN, &fast(0))
+        .await;
+    assert!(err(r) == FetchError::TlsFailed);
+}
+
+// ---- what the errors show ----
+
+#[tokio::test]
+async fn no_error_shows_the_request_token() {
+    let mut errors = Vec::new();
+    for reply in [status(403), status(500), raw(b"junk\r\n\r\n"), ok("{}")] {
+        let m = mock(vec![reply]).await;
+        errors.push(err(get(&m, &fast(1)).await));
+    }
+    let ca = new_ca(now_secs());
+    let config = server_config(&ca, "other.actions.githubusercontent.com", &[&TLS13]);
+    let m = start(config, ca.certificate().der().clone(), vec![good()]).await;
+    errors.push(err(get(&m, &fast(0)).await));
+    for e in errors {
+        let shown = format!("{e:?} {e} {}", e.reason());
+        assert!(
+            !shown.contains("SECRET") && !shown.contains(REQUEST_TOKEN),
+            "{shown}"
+        );
+    }
+    assert!(!format!("{:?}", url()).contains("audience"));
+}
+
+#[test]
+fn every_error_has_one_of_the_approved_reasons() {
+    let all = [
+        (FetchError::DnsFailed, "its name does not resolve"),
+        (FetchError::ConnectFailed, "the connection failed"),
+        (FetchError::Timeout, "no answer in time"),
+        (FetchError::TlsFailed, "the TLS handshake failed"),
+        (FetchError::Status(403), "HTTP status 403"),
+        (FetchError::BadResponse, "its answer is not usable"),
+        (FetchError::BodyTooLarge, "its answer is not usable"),
+        (FetchError::BadAnswer, "its answer is not usable"),
+        (FetchError::Internal, "the connection failed"),
+    ];
+    for (e, words) in all {
+        assert!(e.reason() == words && e.to_string() == words);
+    }
+}
+
+// ---- condition 2: a publicly trusted chain does not reach serafd ----
+
+/// No recorded public chain is in the repository, so the case is built: the mock's chain
+/// comes from a test root that the GitHub client accepts, and its certificate is valid for
+/// a GitHub name, as a public chain is. The connection to `serafd` must refuse it twice,
+/// by the pin verifier (`seraf enroll` and `SERAF_CA_PIN`) and by the `ca.pem` verifier.
+/// The first half shows that the chain is good: the GitHub client takes it.
+#[tokio::test]
+async fn a_chain_that_github_trusts_is_refused_by_both_serafd_verifiers() {
+    let now = now_secs();
+    let github_ca = new_ca(now);
+    let config = server_config(&github_ca, HOST, &[&TLS13]);
+    let m = start(config, github_ca.certificate().der().clone(), vec![good()]).await;
+
+    // The GitHub verifier accepts it.
+    assert!(get(&m, &fast(0)).await.is_ok());
+    assert!(m.heads().len() == 1);
+
+    // The CA of serafd is another one.
+    let serafd_ca = new_ca(now);
+    let name = ServerName::try_from(HOST.to_owned()).unwrap();
+
+    // The pin verifier.
+    let (pin_config, handle) = tls::pinned_config(serafd_ca.certificate().pin()).unwrap();
+    let tcp = tokio::net::TcpStream::connect(m.addr).await.unwrap();
+    let result = TlsConnector::from(pin_config)
+        .connect(name.clone(), tcp)
+        .await;
+    assert!(result.is_err());
+    assert!(matches!(handle.refusal(), Some(PkiError::PinMismatch)));
+
+    // The `ca.pem` verifier.
+    let tmp = tempfile::tempdir().unwrap();
+    write_dir(tmp.path(), "localhost:8443", &issue(new_ca(now), now));
+    let (chain, key) = crate::credentials::load(tmp.path(), at(now))
+        .unwrap()
+        .into_tls();
+    let mut roots = RootCertStore::empty();
+    roots.add(serafd_ca.certificate().der().clone()).unwrap();
+    let machine = tls::machine_config(roots, chain, key).unwrap();
+    let tcp = tokio::net::TcpStream::connect(m.addr).await.unwrap();
+    let e = TlsConnector::from(machine)
+        .connect(name, tcp)
+        .await
+        .expect_err("refused");
+    let inner = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>());
+    assert!(
+        matches!(
+            inner,
+            Some(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer
+            ))
+        ),
+        "{e:?}"
+    );
+
+    // Neither connection got as far as a request.
+    assert!(m.heads().len() == 1, "only the GitHub client's request");
+}

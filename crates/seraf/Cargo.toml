@@ -14,18 +14,25 @@ seraf-pki.workspace = true
 seraf-proto.workspace = true
 base64ct.workspace = true
 clap.workspace = true
+# `client` for the one request to GitHub (`github.rs`); tonic links hyper already.
+hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
+http-body-util.workspace = true
 # `dir` lists a directory through its descriptor, `mount` gives macOS `MNT_LOCAL`.
 nix = { workspace = true, features = ["dir", "mount"] }
-rustls.workspace = true
+# `tls12` only for the request to GitHub, so that a host that speaks TLS 1.2 alone works. The
+# connection to serafd names TLS 1.3 alone, in `tls.rs`.
+rustls = { workspace = true, features = ["tls12"] }
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-rustls.workspace = true
 toml.workspace = true
 tonic = { workspace = true, features = ["channel"] }
 tower.workspace = true
+webpki-roots.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
@@ -35,10 +42,9 @@ serafd.workspace = true
 seraf-auth.workspace = true
 seraf-store = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
-# For a test server that speaks only TLS 1.2.
-rustls = { workspace = true, features = ["tls12"] }
-serde_json.workspace = true
 tempfile.workspace = true
+# The mock GitHub in `github/tests.rs` reads and writes raw bytes.
+tokio = { workspace = true, features = ["io-util"] }
 proptest.workspace = true
 
 [lints]
