@@ -1,0 +1,83 @@
+name: Docs site
+
+# Builds the docs site (mdBook) and publishes it to GitHub Pages. Pull requests only build and check it.
+# The build job runs the same command as `just docs-check` and has no right but reading the code. The
+# deploy job runs no code from this repository: it hands the finished artifact to GitHub Pages.
+# No other secret than github.token. The environment `github-pages` only accepts main.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "book.toml"
+      - "book-theme/**"
+      - "xtask/src/docs_check.rs"
+      - ".github/workflows/docs-site.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "book.toml"
+      - "book-theme/**"
+      # Wider than above: the check is part of xtask, and only this job runs it with the real tools.
+      - "xtask/**"
+      - ".cargo/config.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/docs-site.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+# One deployment at a time, and a running one is never cut off. Runs of a pull request replace each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build the docs site
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read   # check out the code
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Official mdBook and lychee binaries, checked against the SHA-256 pinned in xtask. It fails if
+      # the site loads anything from another origin or has a broken internal link.
+      - name: Build and check
+        run: cargo xtask docs-check --fetch
+      # The form that GitHub Pages expects: one artifact.tar in an artifact named github-pages. Same tar
+      # options as actions/upload-pages-artifact, but hidden files are kept (only mdBook's .nojekyll).
+      - name: Pack the site
+        if: github.event_name != 'pull_request'
+        run: tar --dereference --hard-dereference --directory target/book/seraf -cf "$RUNNER_TEMP/artifact.tar" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: github-pages
+          path: ${{ runner.temp }}/artifact.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    if: github.repository == 'bahadirsahin/seraf' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      pages: write   # create the Pages deployment
+      id-token: write   # GitHub Pages checks which workflow and branch the site comes from
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

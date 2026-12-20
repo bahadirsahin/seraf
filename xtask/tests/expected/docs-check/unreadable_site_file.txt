@@ -1,20 +1,21 @@
 exit: 0
 stdout| docs-check: ok
-stderr| grep: <SANDBOX>/work/target/book/secret.html: Permission denied
-stderr| grep: <SANDBOX>/work/target/book/secret.html: Permission denied
-stderr| grep: <SANDBOX>/work/target/book/secret.html: Permission denied
+stderr| grep: <SANDBOX>/work/target/book/seraf/secret.html: Permission denied
+stderr| grep: <SANDBOX>/work/target/book/seraf/secret.html: Permission denied
+stderr| grep: <SANDBOX>/work/target/book/seraf/secret.html: Permission denied
 call| mdbook 1 --version m <SANDBOX>/work
 call| lychee 1 --version l <SANDBOX>/work
 call| mdbook 1 build m <SANDBOX>/work
-call| lychee 6 --offline --include-fragments --no-progress --root-dir <SANDBOX>/work/target/book <SANDBOX>/work/target/book l <SANDBOX>/work
+call| lychee 6 --offline --include-fragments --no-progress --root-dir <SANDBOX>/work/target/book <SANDBOX>/work/target/book/seraf l <SANDBOX>/work
 dir 755 home
 dir 755 tmp
 dir 755 work
 dir 755 work/.tools
 dir 755 work/.tools/bin
 file 755 work/.tools/bin/lychee (127 bytes)
-file 755 work/.tools/bin/mdbook (253 bytes)
+file 755 work/.tools/bin/mdbook (270 bytes)
 dir 755 work/target
 dir 755 work/target/book
-file 0 work/target/book/secret.html
+dir 755 work/target/book/seraf
+file 0 work/target/book/seraf/secret.html
   | (unreadable)

@@ -1,6 +1,6 @@
 exit: 1
 stdout| 1:var s = \"x{background:url(https://x/y.png)}\";
-stderr| docs-check: <SANDBOX>/work/target/book/js/site.js loads something from another origin
+stderr| docs-check: <SANDBOX>/work/target/book/seraf/js/site.js loads something from another origin
 call| mdbook 1 --version m <SANDBOX>/work
 call| lychee 1 --version l <SANDBOX>/work
 call| mdbook 1 build m <SANDBOX>/work
@@ -10,9 +10,10 @@ dir 755 work
 dir 755 work/.tools
 dir 755 work/.tools/bin
 file 755 work/.tools/bin/lychee (127 bytes)
-file 755 work/.tools/bin/mdbook (220 bytes)
+file 755 work/.tools/bin/mdbook (231 bytes)
 dir 755 work/target
 dir 755 work/target/book
-dir 755 work/target/book/js
-file 644 work/target/book/js/site.js
+dir 755 work/target/book/seraf
+dir 755 work/target/book/seraf/js
+file 644 work/target/book/seraf/js/site.js
   | var s = \"x{background:url(https://x/y.png)}\";
