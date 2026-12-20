@@ -438,6 +438,178 @@ if make_bundle "$work/bundle-ok.json" 'https://github.com/o/r/actions/runs/123/a
 else
     echo "release-selftest: note: this openssl cannot add a custom extension; the run URI test was skipped" >&2
 fi
+# The environment of the signing certificate: extension 1.3.6.1.4.1.57264.1.23 must be exactly the
+# UTF8String `release`. rw_cert_environment returns 0 for that, 1 (with a reason) for a missing,
+# repeated or other name, 2 if the certificate cannot be read.
+env_cnf="$work/env.cnf"
+make_env_bundle() { # make_env_bundle OUT EXTENSION_LINES...: a bundle whose certificate has these extensions
+    local out="$1" line
+    shift
+    {
+        printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=selftest\n[ext]\nbasicConstraints=critical,CA:false\n'
+        for line in "$@"; do printf '%s\n' "$line"; done
+    } >"$env_cnf"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/k.pem" -out "$work/c.pem" \
+        -config "$env_cnf" -days 1 >/dev/null 2>&1 || return 1
+    jq -n --arg c "$(openssl x509 -in "$work/c.pem" -outform DER | openssl base64 -A)" '{verificationMaterial: {certificate: {rawBytes: $c}}}' >"$out"
+}
+env_check() { # env_check BUNDLE: "RC:reason"
+    local rc=0 why
+    why="$(rw_cert_environment "$1")" || rc=$?
+    printf '%s:%s\n' "$rc" "$why"
+}
+if make_env_bundle "$work/env-ok.json" '1.3.6.1.4.1.57264.1.23=ASN1:UTF8String:release'; then
+    [ "$(env_check "$work/env-ok.json")" = "0:" ] || fail "rw_cert_environment refused the environment release: $(env_check "$work/env-ok.json")"
+    # Another extension (the run URI) next to it changes nothing.
+    make_env_bundle "$work/env-two-ext.json" '1.3.6.1.4.1.57264.1.21=ASN1:UTF8String:https://github.com/o/r/actions/runs/1/attempts/1' \
+        '1.3.6.1.4.1.57264.1.23=ASN1:UTF8String:release' || fail "could not make a bundle"
+    [ "$(env_check "$work/env-two-ext.json")" = "0:" ] || fail "rw_cert_environment failed with another extension present"
+    # The bundle must have exactly the form the release job writes: another layout, extra keys or a second
+    # document are refused by every reader of the certificate (rc 2 here, failure for the others).
+    jq '{verificationMaterial: {x509CertificateChain: {certificates: [.verificationMaterial.certificate]}}}' "$work/env-ok.json" >"$work/env-form-1.json"
+    jq '. + {cert: .verificationMaterial.certificate.rawBytes}' "$work/env-ok.json" >"$work/env-form-2.json"
+    jq '.verificationMaterial.certificate.other = 1' "$work/env-ok.json" >"$work/env-form-3.json"
+    cat "$work/env-ok.json" "$work/env-ok.json" >"$work/env-form-4.json"
+    jq '.verificationMaterial.certificate.rawBytes |= "!" + .' "$work/env-ok.json" >"$work/env-form-5.json"
+    jq '.verificationMaterial.other = 1' "$work/env-ok.json" >"$work/env-form-6.json"
+    make_env_bundle "$work/env-dup-src.json" '1.3.6.1.4.1.57264.1.23=ASN1:UTF8String:staging' || fail "could not make a bundle"
+    printf '{"verificationMaterial":%s,"verificationMaterial":%s}\n' "$(jq -c .verificationMaterial "$work/env-dup-src.json")" "$(jq -c .verificationMaterial "$work/env-ok.json")" >"$work/env-form-7.json"
+    for n in 1 2 3 4 5 6 7; do
+        [ "$(env_check "$work/env-form-$n.json")" = "2:" ] || fail "rw_cert_environment accepted a bundle of another form ($n): $(env_check "$work/env-form-$n.json")"
+        if rw_bundle_cert "$work/env-form-$n.json" >/dev/null 2>&1; then fail "rw_bundle_cert accepted a bundle of another form ($n)"; fi
+        if rw_cert_not_before "$work/env-form-$n.json" >/dev/null 2>&1; then fail "rw_cert_not_before accepted a bundle of another form ($n)"; fi
+    done
+    rw_bundle_cert "$work/env-ok.json" >/dev/null 2>&1 || fail "rw_bundle_cert refused the exact form"
+    rw_cert_not_before "$work/env-ok.json" >/dev/null 2>&1 || fail "rw_cert_not_before refused the exact form"
+    if make_bundle "$work/bundle-form.json" 'https://github.com/o/r/actions/runs/123/attempts/2'; then
+        jq '. + {cert: .verificationMaterial.certificate.rawBytes}' "$work/bundle-form.json" >"$work/bundle-form-extra.json"
+        if rw_cert_run_uri "$work/bundle-form-extra.json" >/dev/null 2>&1; then fail "rw_cert_run_uri accepted a bundle of another form"; fi
+        jq '{verificationMaterial: {x509CertificateChain: {certificates: [.verificationMaterial.certificate]}}}' "$work/bundle-form.json" >"$work/bundle-form-chain.json"
+        if rw_cert_run_uri "$work/bundle-form-chain.json" >/dev/null 2>&1; then fail "rw_cert_run_uri accepted a certificate chain bundle"; fi
+    fi
+    # Text in a certificate that spills over into extra lines of the parser output, with lines that look
+    # like the environment extension, is refused.
+    inj_txt="$(printf 'x\n 99:d=5  hl=2 l=  10 prim: OBJECT            :1.3.6.1.4.1.57264.1.23\n 100:d=5  hl=2 l=   9 prim: OCTET STRING      [HEX DUMP]:0C0772656C65617365')"
+    inj_hex="$(printf '%s' "$inj_txt" | od -An -tx1 | tr -d ' \n')"
+    if make_env_bundle "$work/env-inj.json" "1.3.6.1.4.1.57264.1.4=DER:$inj_hex"; then
+        [ "$(env_check "$work/env-inj.json")" = "2:" ] || fail "rw_cert_environment accepted text with forged lines: $(env_check "$work/env-inj.json")"
+    else
+        fail "could not make a bundle"
+    fi
+    make_env_bundle "$work/env-none.json" '1.3.6.1.4.1.57264.1.21=ASN1:UTF8String:https://github.com/o/r/actions/runs/1/attempts/1' || fail "could not make a bundle"
+    [ "$(env_check "$work/env-none.json")" = "1:missing" ] || fail "rw_cert_environment: a certificate without the extension: $(env_check "$work/env-none.json")"
+    # Another name, and names that only contain `release` (or differ in case or by a character).
+    for name in staging production pre-release releases Release release2 xrelease; do
+        make_env_bundle "$work/env-other.json" "1.3.6.1.4.1.57264.1.23=ASN1:UTF8String:$name" || fail "could not make a bundle"
+        [ "$(env_check "$work/env-other.json")" = "1:other" ] || fail "rw_cert_environment accepted the name '$name': $(env_check "$work/env-other.json")"
+    done
+    # The same text as another string type, or as the bare text without the DER string, is not the value.
+    for ext in '1.3.6.1.4.1.57264.1.23=ASN1:IA5STRING:release' '1.3.6.1.4.1.57264.1.23=ASN1:PRINTABLESTRING:release' \
+        '1.3.6.1.4.1.57264.1.23=DER:72656C65617365'; do
+        make_env_bundle "$work/env-other.json" "$ext" || fail "could not make a bundle"
+        [ "$(env_check "$work/env-other.json")" = "1:other" ] || fail "rw_cert_environment accepted '$ext': $(env_check "$work/env-other.json")"
+    done
+    # A different extension whose number only starts like it is not the environment.
+    make_env_bundle "$work/env-near.json" '1.3.6.1.4.1.57264.1.23.1=ASN1:UTF8String:release' '1.3.6.1.4.1.57264.1.2=ASN1:UTF8String:release' || fail "could not make a bundle"
+    [ "$(env_check "$work/env-near.json")" = "1:missing" ] || fail "rw_cert_environment took a neighbouring extension: $(env_check "$work/env-near.json")"
+    # Twice (even with the right name both times, or the right name once): openssl will not write the same
+    # extension twice, so a second one is made by changing the last byte of the number of a neighbour.
+    if command -v perl >/dev/null 2>&1; then
+        for second in release staging; do
+            make_env_bundle "$work/env-twice-src.json" '1.3.6.1.4.1.57264.1.23=ASN1:UTF8String:release' "1.3.6.1.4.1.57264.1.24=ASN1:UTF8String:$second" || fail "could not make a bundle"
+            jq -r '.verificationMaterial.certificate.rawBytes' "$work/env-twice-src.json" | openssl base64 -d -A \
+                | perl -0777 -pe 's/(\x2b\x06\x01\x04\x01\x83\xbf\x30\x01)\x18/$1\x17/' >"$work/env-twice.der"
+            jq -n --arg c "$(openssl base64 -A <"$work/env-twice.der")" '{verificationMaterial: {certificate: {rawBytes: $c}}}' >"$work/env-twice.json"
+            [ "$(env_check "$work/env-twice.json")" = "1:repeated" ] || fail "rw_cert_environment accepted the extension twice ($second): $(env_check "$work/env-twice.json")"
+        done
+    else
+        echo "release-selftest: note: no perl; the repeated environment extension test was skipped" >&2
+    fi
+else
+    echo "release-selftest: note: this openssl cannot add a custom extension; the environment tests were skipped" >&2
+fi
+# Unreadable: not JSON, no certificate, text that is not base64 of a certificate, an empty certificate.
+printf 'not json' >"$work/env-bad.json"
+[ "$(env_check "$work/env-bad.json")" = "2:" ] || fail "rw_cert_environment on text that is not JSON: $(env_check "$work/env-bad.json")"
+printf '{}' >"$work/env-bad.json"
+[ "$(env_check "$work/env-bad.json")" = "2:" ] || fail "rw_cert_environment with no certificate: $(env_check "$work/env-bad.json")"
+printf '{"verificationMaterial":{"certificate":{"rawBytes":"bm90IGEgY2VydGlmaWNhdGU="}}}' >"$work/env-bad.json"
+[ "$(env_check "$work/env-bad.json")" = "2:" ] || fail "rw_cert_environment on bytes that are not a certificate: $(env_check "$work/env-bad.json")"
+printf '{"verificationMaterial":{"certificate":{"rawBytes":""}}}' >"$work/env-bad.json"
+[ "$(env_check "$work/env-bad.json")" = "2:" ] || fail "rw_cert_environment on an empty certificate: $(env_check "$work/env-bad.json")"
+[ "$(env_check "$work/no-such-bundle.json")" = "2:" ] || fail "rw_cert_environment on a missing file"
+
+# Section c of one release, with a stand-in for cosign that always succeeds and fixed downloads: a bundle
+# that is not in the exact form, or whose certificate does not name the environment `release`, is a PROBLEM
+# (never NOT CHECKED), the release is not trusted (`untrusted`, no `index`), and the checks after it still run.
+rw_flow() { # rw_flow BUNDLE [EXTRA_SUMS_LINE]: prints the output of rw_check_release 1.2.3, then the files it left
+    local fx="$work/flow-fixture" out
+    rm -rf "$work/flow" "$fx"
+    mkdir -p "$work/flow" "$fx"
+    printf "readonly RELEASE_VERSION='1.2.3'\nreadonly RELEASE_COMMIT='%s'\nreadonly IMAGE_DIGEST='sha256:%s'\n" "$(printf 'c%.0s' {1..40})" "$(printf 'd%.0s' {1..64})" >"$fx/run.sh"
+    printf '%s  run.sh\n' "$(rw_sha256 "$fx/run.sh")" >"$fx/SHA256SUMS"
+    if [ -n "${2:-}" ]; then printf '%s\n' "$2" >>"$fx/SHA256SUMS"; fi
+    cp "$1" "$fx/SHA256SUMS.sigstore.json"
+    : >"$work/assets.tsv"
+    for f in run.sh SHA256SUMS SHA256SUMS.sigstore.json; do
+        printf 'v1.2.3\t%s\tsha256:%s\n' "$f" "$(rw_sha256 "$fx/$f")" >>"$work/assets.tsv"
+    done
+    mkdir -p "$work/flow/r/1.2.3"
+    printf '%s\n' "$(printf 'c%.0s' {1..40})" >"$work/flow/r/1.2.3/commit"
+    local saved_tmp="$RW_TMP" saved_repo="$RW_REPO"
+    RW_TMP="$work/flow"
+    RW_REPO=o/r
+    cp "$work/assets.tsv" "$RW_TMP/assets.tsv"
+    out="$(
+        # shellcheck disable=SC2329 # called by rw_check_release
+        rw_get() { cp "$fx/${1##*/}" "$1"; }
+        # shellcheck disable=SC2329
+        rw_gh() { return 2; }
+        # shellcheck disable=SC2329
+        cosign() { return 0; }
+        rw_check_release 1.2.3 2>&1 || true
+    )"
+    RW_TMP="$saved_tmp"
+    RW_REPO="$saved_repo"
+    printf '%s\n' "$out"
+    if [ -e "$work/flow/r/1.2.3/untrusted" ]; then echo "FILE untrusted"; fi
+    if [ -s "$work/flow/r/1.2.3/index" ]; then echo "FILE index"; fi
+}
+if make_env_bundle "$work/flow-good.json" '1.3.6.1.4.1.57264.1.21=ASN1:UTF8String:https://github.com/o/r/actions/runs/1/attempts/1' \
+    '1.3.6.1.4.1.57264.1.23=ASN1:UTF8String:release'; then
+    flow="$(rw_flow "$work/flow-good.json")"
+    case "$flow" in *"PROBLEM"*) fail "section c: a good bundle gave a problem: $flow" ;; esac
+    case "$flow" in *"FILE index"*) ;; *) fail "section c: a good bundle left no index: $flow" ;; esac
+    case "$flow" in *"FILE untrusted"*) fail "section c: a good bundle was marked untrusted: $flow" ;; esac
+    # Another environment, and no environment: PROBLEM, untrusted, no index, and check d still runs.
+    for name in staging none; do
+        if [ "$name" = none ]; then
+            make_env_bundle "$work/flow-bad.json" '1.3.6.1.4.1.57264.1.21=ASN1:UTF8String:https://github.com/o/r/actions/runs/1/attempts/1' || fail "could not make a bundle"
+        else
+            make_env_bundle "$work/flow-bad.json" '1.3.6.1.4.1.57264.1.21=ASN1:UTF8String:https://github.com/o/r/actions/runs/1/attempts/1' \
+                "1.3.6.1.4.1.57264.1.23=ASN1:UTF8String:$name" || fail "could not make a bundle"
+        fi
+        flow="$(rw_flow "$work/flow-bad.json")"
+        case "$flow" in *"PROBLEM    c: v1.2.3: the signing certificate does not name the environment release ("*) ;; *) fail "section c ($name): no problem for the environment: $flow" ;; esac
+        case "$flow" in *"FILE untrusted"*) ;; *) fail "section c ($name): the release was not marked untrusted: $flow" ;; esac
+        case "$flow" in *"FILE index"*) fail "section c ($name): the release kept its index: $flow" ;; esac
+        case "$flow" in *"c: v1.2.3: SHA256SUMS verifies"*) fail "section c ($name): the release counted as good: $flow" ;; esac
+        case "$flow" in *"d: v1.2.3"*) ;; *) fail "section c ($name): check d did not run after the problem: $flow" ;; esac
+    done
+    # A finding of the asset checks is shown next to it.
+    flow="$(rw_flow "$work/flow-bad.json" "$(printf 'e%.0s' {1..64})  extra.txt")"
+    case "$flow" in *"listed in SHA256SUMS but missing"*) ;; *) fail "section c: the asset findings were not shown next to the environment problem: $flow" ;; esac
+    # A bundle of another form, and a certificate that cannot be read, after cosign said yes: PROBLEM, never NOT CHECKED.
+    jq '{verificationMaterial: {x509CertificateChain: {certificates: [.verificationMaterial.certificate]}}}' "$work/flow-good.json" >"$work/flow-form.json"
+    printf '{"verificationMaterial":{"certificate":{"rawBytes":"bm90IGEgY2VydGlmaWNhdGU="}}}' >"$work/flow-unreadable.json"
+    for b in flow-form flow-unreadable; do
+        flow="$(rw_flow "$work/$b.json")"
+        case "$flow" in *"PROBLEM    c: v1.2.3: the signing certificate cannot be read, or the bundle does not have exactly the form the release job writes"*) ;; *) fail "section c ($b): no problem: $flow" ;; esac
+        case "$flow" in *"NOT CHECKED c:"*) fail "section c ($b): reported as not checked: $flow" ;; esac
+        case "$flow" in *"FILE untrusted"*) ;; *) fail "section c ($b): not marked untrusted: $flow" ;; esac
+        case "$flow" in *"FILE index"*) fail "section c ($b): the release kept its index: $flow" ;; esac
+    done
+fi
 
 # --- release-watch.sh, the parts that decide what is a problem -------------------------------------
 # Rows of the release list: a release named like a row type is still a release, and a mutable one is a PROBLEM.
@@ -515,6 +687,31 @@ tag_d="sha256-$(printf 'd%.0s' {1..64})"
 [ "$(rw_fallback_verdict "$tag_d" "$work/index-digests" "$work/known-ok")" = unexpected ] || fail "an unexplained fallback tag"
 [ "$(rw_fallback_verdict "$tag_d" "$work/index-digests" "$work/known-unread")" = unknown ] || fail "a fallback tag next to an unread release is not 'not checked'"
 [ "$(rw_fallback_verdict "$tag_d" "$work/index-digests" "$work/known-bad")" = skip ] || fail "a fallback tag next to a release with a problem"
+# Check e never says "ok" for a tag it did not compare because the release already has a PROBLEM.
+rw_reg() { # rw_reg KNOWN_FILE DIGEST [TAG]: prints check e for GHCR with release 1.0.0 (and TAG), every tag at DIGEST
+    cp "$1" "$RW_TMP/known.txt"
+    cp "$work/index-digests" "$RW_TMP/index-digests.txt"
+    (
+        # shellcheck disable=SC2329 # called by rw_check_registry
+        rw_registry_setup() { return 0; }
+        # shellcheck disable=SC2329
+        rw_registry_tags() { printf '%s\n' 1.0 1.0.0 ${extra_tag:+"$extra_tag"} >"$RW_TMP/tags-$1.txt"; }
+        # shellcheck disable=SC2329
+        rw_tag_digest() { printf '%s\n' "$reg_digest"; }
+        extra_tag="${3:-}" reg_digest="$2"
+        rw_check_registry ghcr.io
+    )
+}
+printf '1.0.0 !\n' >"$work/known-problem"
+good_digest="$(cat "$work/index-digests")"
+reg="$(rw_reg "$work/known-ok" "$good_digest")"
+case "$reg" in "ok  "*"exactly the expected set, each at its release's digest") ;; *) fail "check e: good tags are not ok: $reg" ;; esac
+reg="$(rw_reg "$work/known-ok" "sha256:$(printf 'd%.0s' {1..64})")"
+case "$reg" in "PROBLEM    e: ghcr.io: tags at the wrong digest: 1.0 1.0.0") ;; *) fail "check e: a wrong digest: $reg" ;; esac
+reg="$(rw_reg "$work/known-problem" "sha256:$(printf 'd%.0s' {1..64})")"
+[ "$reg" = "note       e: ghcr.io: 2 tags not compared, because a release was reported above" ] || fail "check e: tags of a release with a problem: $reg"
+reg="$(rw_reg "$work/known-problem" "$good_digest" "$tag_d")"
+[ "$reg" = "note       e: ghcr.io: 3 tags not compared, because a release was reported above" ] || fail "check e: an attestation tag next to a release with a problem: $reg"
 # GitHub attestation tags are indexes of Sigstore bundles and nothing else.
 bundle='application/vnd.dev.sigstore.bundle.v0.3+json'
 idx() { jq -cn --arg t "$1" --arg m "$2" '{mediaType: $m, manifests: [{mediaType: "application/vnd.oci.image.manifest.v1+json", artifactType: $t}]}' >"$work/idx.json"; }

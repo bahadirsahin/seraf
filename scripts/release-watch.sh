@@ -124,11 +124,25 @@ rw_sha256() { # FILE: the hex digest
     else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
 
+# rw_bundle_cert BUNDLE: the base64 of the signing certificate in a Sigstore bundle, only if the bundle
+# has exactly the form the release job writes (one JSON document, no value given twice, the keys below and no
+# others, the certificate as plain base64). Every reading of the certificate goes through this one
+# function, so all of them read the certificate that was verified.
+RW_BUNDLE_JQ='if length == 1 and (.[0] | type == "object" and ((keys - ["mediaType","messageSignature","verificationMaterial"]) == [])
+  and (.verificationMaterial | type == "object" and ((keys - ["certificate","timestampVerificationData","tlogEntries"]) == [])
+  and (.certificate | type == "object" and keys == ["rawBytes"] and (.rawBytes | type == "string" and test("\\A[A-Za-z0-9+/]+={0,2}\\z")))))
+then .[0].verificationMaterial.certificate.rawBytes else error("form") end'
+rw_bundle_cert() {
+    # No value may be given twice.
+    jq -ne --stream '[inputs | select(length == 2) | .[0]] | length == (unique | length)' "$1" >/dev/null || return 1
+    jq -s -e -r "$RW_BUNDLE_JQ" "$1"
+}
+
 # rw_cert_run_uri BUNDLE: the run invocation URI (extension 1.3.6.1.4.1.57264.1.21) of the signing
 # certificate in a Sigstore bundle, only if it has exactly the form of a GitHub Actions run URL.
 rw_cert_run_uri() {
     local re='^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+/attempts/[0-9]+$' uri count
-    jq -er '.verificationMaterial.certificate.rawBytes // .verificationMaterial.x509CertificateChain.certificates[0].rawBytes' "$1" \
+    rw_bundle_cert "$1" \
         | openssl base64 -d -A \
         | openssl x509 -inform DER -noout -text \
         | awk '/1\.3\.6\.1\.4\.1\.57264\.1\.21:/ { getline; print }' \
@@ -138,6 +152,55 @@ rw_cert_run_uri() {
     uri="$(cat "$RW_TMP/uri.txt")"
     [[ "$uri" =~ $re ]] || return 1
     printf '%s\n' "$uri"
+}
+
+# rw_cert_environment BUNDLE: whether the signing certificate of a Sigstore bundle names the GitHub
+# environment `release` (extension 1.3.6.1.4.1.57264.1.23). One more check that the signature came from
+# the release job. The value is read exactly from the DER (the UTF8String `release`, bytes 0C 07 ...),
+# not from the text output of `openssl x509`. rc 0: exactly one such extension and it names `release`.
+# rc 1: it is missing, repeated, or names anything else (the reason is printed: missing, repeated, other).
+# rc 2: the certificate cannot be read, or the bundle does not have the exact form the release job writes.
+rw_cert_environment() {
+    local want='0C0772656C65617365' found
+    rw_bundle_cert "$1" 2>/dev/null \
+        | openssl base64 -d -A \
+        | openssl asn1parse -inform DER >"$RW_TMP/asn1.txt" 2>/dev/null || return 2
+    [ -s "$RW_TMP/asn1.txt" ] || return 2
+    # Every line must be a normal element line, and each must start exactly where the one before it ends
+    # (a header only for a constructed element, header and content for the rest). Text that spills over
+    # into extra lines cannot pass this. One output line per extension with this OID: the hex of its
+    # value, or `?` if the next line is not an octet string.
+    awk '
+        BEGIN { next_off = 0 }
+        {
+            if (!match($0, /^ *[0-9]+:d= *[0-9]+ +hl= *[0-9]+ +l= *[0-9]+ (prim|cons): /)) bad = 1
+            else {
+                head = substr($0, 1, RLENGTH)
+                n = split(head, p, /[^0-9]+/)    # "", offset, depth, header length, length
+                off = p[2] + 0; hl = p[4] + 0; len = p[5] + 0
+                if (off != next_off || hl < 2) bad = 1
+                next_off = (head ~ /cons: $/) ? off + hl : off + hl + len
+            }
+        }
+        /prim: OBJECT +:1\.3\.6\.1\.4\.1\.57264\.1\.23$/ { want = 1; next }
+        want && /prim: BOOLEAN/ { next }
+        want {
+            want = 0
+            if (match($0, /prim: OCTET STRING +\[HEX DUMP\]:[0-9A-Fa-f]+$/)) {
+                v = $0; sub(/.*\[HEX DUMP\]:/, "", v); print toupper(v)
+            } else print "?"
+        }
+        END { if (bad) exit 3 }
+    ' "$RW_TMP/asn1.txt" >"$RW_TMP/env.txt" || return 2
+    case "$(grep -c . "$RW_TMP/env.txt" || true)" in
+        0) echo missing; return 1 ;;
+        1) ;;
+        *) echo repeated; return 1 ;;
+    esac
+    found="$(cat "$RW_TMP/env.txt")"
+    if [ "$found" = "$want" ]; then return 0; fi
+    echo other
+    return 1
 }
 
 # rw_epoch Y M D h m s: seconds since 1970-01-01 UTC (no date(1) options differ between systems).
@@ -177,7 +240,7 @@ rw_openssl_epoch() {
 # certificate lives for minutes, so this is the time of the signing run.
 rw_cert_not_before() {
     local line
-    line="$(jq -er '.verificationMaterial.certificate.rawBytes // .verificationMaterial.x509CertificateChain.certificates[0].rawBytes' "$1" \
+    line="$(rw_bundle_cert "$1" \
         | openssl base64 -d -A \
         | openssl x509 -inform DER -noout -startdate | sed -n 's/^notBefore=//p')" || return 1
     rw_openssl_epoch "$line"
@@ -478,6 +541,7 @@ rw_check_release() {
         --certificate-identity "https://github.com/$RW_REPO/.github/workflows/release.yml@refs/tags/$tag" \
         --certificate-oidc-issuer "$RW_ISSUER" \
         --certificate-github-workflow-repository "$RW_REPO" \
+        --certificate-github-workflow-name Release \
         --certificate-github-workflow-trigger push \
         --certificate-github-workflow-sha "$commit" \
         --certificate-github-workflow-ref "refs/tags/$tag" >/dev/null 2>"$RW_TMP/cosign.err" || rc=$?
@@ -490,6 +554,25 @@ rw_check_release() {
         fi
         return 0
     fi
+
+    # One more check that the signature came from the release job: the bundle has exactly the form the
+    # release job writes, and its certificate names the `release` environment. A finding is a PROBLEM and
+    # the release is not trusted (no `index` below), but the checks that follow still run and show theirs.
+    local envwhy envrc=0 envbad=0
+    envwhy="$(rw_cert_environment "$d/SHA256SUMS.sigstore.json")" || envrc=$?
+    case "$envrc" in
+        0) ;;
+        1)
+            rw_problem "c: $tag: the signing certificate does not name the environment release ($envwhy)"
+            envbad=1
+            : >"$d/untrusted"
+            ;;
+        *)
+            rw_problem "c: $tag: the signing certificate cannot be read, or the bundle does not have exactly the form the release job writes"
+            envbad=1
+            : >"$d/untrusted"
+            ;;
+    esac
 
     local bad=""
     if ! rw_sums_valid "$d/SHA256SUMS"; then
@@ -534,7 +617,7 @@ rw_check_release() {
     if [ -n "$bad" ]; then
         rw_problem "c: $tag:$bad"
         : >"$d/untrusted"
-    else
+    elif [ "$envbad" = 0 ]; then
         rw_ok "c: $tag: SHA256SUMS verifies, run.sh and all $(grep -c . "$actual" || true) assets match it and GitHub's digests"
         echo "$rdigest" >"$d/index"
     fi
@@ -661,7 +744,7 @@ rw_tag_digest() {
 # $RW_TMP/known.txt: "VERSION DIGEST" for the releases whose index digest is trusted; "-" if it could not be
 # read, "!" if the release already has a PROBLEM.
 rw_check_registry() {
-    local name="$1" rc=0 tag t cls dg want unexpected="" missing="" wrong="" badcontent="" unknown=0 total=0 fallbacks=0 verdict
+    local name="$1" rc=0 tag t cls dg want unexpected="" missing="" wrong="" badcontent="" unknown=0 skipped=0 total=0 fallbacks=0 verdict
     rw_registry_setup "$name" || rc=$?
     if [ "$rc" != 0 ]; then
         if [ "$rc" = 1 ]; then rw_problem "e: $name: the registry refused an anonymous token"; else rw_unchecked "e: $name: could not get an anonymous token"; fi
@@ -690,7 +773,7 @@ rw_check_registry() {
                 case "$verdict" in
                     unexpected) unexpected="$unexpected $t"; continue ;;
                     unknown) unknown=$((unknown + 1)); continue ;;
-                    skip) continue ;;
+                    skip) skipped=$((skipped + 1)); continue ;;
                 esac
                 rc=0
                 rw_get "$RW_TMP/fallback.json" "https://$RW_API_HOST/v2/$RW_IMAGE/manifests/$t" -K "$RW_TMP/auth-$name.cfg" -H "Accept: application/vnd.oci.image.index.v1+json" || rc=$?
@@ -705,7 +788,7 @@ rw_check_registry() {
             missing="$missing $tag"
             continue
         fi
-        if [ "$want" = "!" ]; then continue; fi
+        if [ "$want" = "!" ]; then skipped=$((skipped + 1)); continue; fi
         if [ "$want" = "-" ]; then
             if [ "$RW_PARTIAL" = 0 ]; then unknown=$((unknown + 1)); fi
             continue
@@ -721,6 +804,8 @@ rw_check_registry() {
     if [ -n "$missing" ]; then rw_problem "e: $name: missing tags:$missing"; bad=1; fi
     if [ -n "$wrong" ]; then rw_problem "e: $name: tags at the wrong digest:$wrong"; bad=1; fi
     if [ "$unknown" -gt 0 ]; then rw_unchecked "e: $name: $unknown tags could not be compared (digest unknown or registry unreachable)"; bad=1; fi
+    # Never "ok" for a digest that was not compared.
+    if [ "$skipped" -gt 0 ]; then rw_note "e: $name: $skipped tags not compared, because a release was reported above"; bad=1; fi
     if [ "$bad" = 0 ]; then
         local extra=""
         if [ "$fallbacks" -gt 0 ]; then extra="; the $fallbacks sha256- tags are checked to be indexes of Sigstore bundles, their content is not verified"; fi
