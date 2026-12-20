@@ -1625,6 +1625,20 @@ fn run() {
             assert_eq!(seconds.1.as_deref(), Some(&b"seconds_seen: 300\n"[..]));
         }),
     );
+    for target in ["access_rows", "restore_input", "store_blob"] {
+        for (input, want) in [("", "1800"), ("600", "600")] {
+            cases.push(
+                run_case(&format!("run {target} with the input '{input}'"), target)
+                    .env(&format!("FUZZ_SECONDS_INPUT={input}"))
+                    .unrecorded()
+                    .check(move |o| {
+                        let seconds = &o.files[&format!("tmp/rt/fuzz-{target}/seconds")];
+                        let want = format!("seconds_seen: {want}\n");
+                        assert_eq!(seconds.1.as_deref(), Some(want.as_bytes()));
+                    }),
+            );
+        }
+    }
     check_group("run", &cases);
 }
 
