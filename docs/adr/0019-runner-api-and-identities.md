@@ -1,6 +1,6 @@
 # 19. Runner API and identities
 
-- Status: Accepted (amends [ADR 0003](0003-grpc-over-mutual-tls-for-the-runner-api.md), [ADR 0009](0009-runner-enrollment-with-one-time-tokens.md) and [ADR 0010](0010-a-cli-for-runners-secrets-stay-out-of-argv-and-files.md)); amended by [ADR 0022](0022-master-key-rotation-backup-and-restore.md)
+- Status: Accepted (amends [ADR 0003](0003-grpc-over-mutual-tls-for-the-runner-api.md), [ADR 0009](0009-runner-enrollment-with-one-time-tokens.md) and [ADR 0010](0010-a-cli-for-runners-secrets-stay-out-of-argv-and-files.md)); amended by [ADR 0022](0022-master-key-rotation-backup-and-restore.md) and [ADR 0027](0027-oidc-job-tokens.md)
 - Date: 2026-12-16
 
 ## Context

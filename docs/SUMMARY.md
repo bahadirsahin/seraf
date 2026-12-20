@@ -41,6 +41,7 @@
   - [24. Variable expiry, enable/disable and expiry notifications](adr/0024-variable-expiry-disable-and-notifications.md)
   - [25. Merge the editor and viewer roles into one user role](adr/0025-merge-editor-and-viewer-into-one-user-role.md)
   - [26. Multiline and file variables](adr/0026-multiline-and-file-variables.md)
+  - [27. OIDC job tokens](adr/0027-oidc-job-tokens.md)
   - [28. A note on each variable](adr/0028-a-note-on-each-variable.md)
   - [29. Remember a refused older copy across seal and restart](adr/0029-remember-a-refused-older-copy.md)
   - [31. Maintainer tools in Rust](adr/0031-maintainer-tools-in-rust.md)

@@ -1,6 +1,6 @@
 # 17. CI-neutral variables, scopes and platform presets
 
-- Status: Accepted
+- Status: Accepted (amended by [ADR 0027](0027-oidc-job-tokens.md))
 - Date: 2026-12-16
 - Supersedes [ADR 0008](0008-ci-style-variables-and-scopes.md)
 
