@@ -5,9 +5,11 @@ use crate::claims::Field;
 /// What the caller needs to do about a refused token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorClass {
-    /// The token is malformed, forged, for another audience or otherwise refused.
+    /// The token is malformed, forged, for another audience, not valid yet or otherwise
+    /// refused. A token that is not valid yet is in this class on purpose: the cause is a
+    /// wrong clock, so "start the step again" would not help.
     BadToken,
-    /// The token is expired, not valid yet or older than the issuer allows.
+    /// The token is expired or older than the issuer allows: a new one helps.
     Expired,
     /// The token names a key that is not in the key set. The caller may refetch the
     /// issuer's keys (rate limited) and verify again.
@@ -127,9 +129,7 @@ impl TokenError {
     #[must_use]
     pub fn class(&self) -> ErrorClass {
         match self {
-            TokenError::Expired | TokenError::NotYetValid | TokenError::TooOld => {
-                ErrorClass::Expired
-            }
+            TokenError::Expired | TokenError::TooOld => ErrorClass::Expired,
             TokenError::UnknownKey => ErrorClass::UnknownKey,
             _ => ErrorClass::BadToken,
         }

@@ -52,8 +52,8 @@ pub use access::{
     PresentedCertificate, Principal, PrincipalStatus, ProtectedEnvironmentInfo, ProtectedWhy,
     RefCondition, RefusalFacts, RefusalKind, ReinstatedPolicy, RepositoryRow, ResetOutcome, Rule,
     RuleChange, RuleInfo, StepCondition, StoredTokenRecord, Table, TokenIssuer, TokenKey,
-    TokenMatch, TokenRefusal, TokenVerifier, TrustConditions, TrustRow, ca_certificate_fingerprint,
-    next_ca_ready_by,
+    TokenMatch, TokenRefusal, TokenStatus, TokenVerifier, TrustConditions, TrustRow,
+    ca_certificate_fingerprint, next_ca_ready_by,
 };
 pub use audit::{Acting, AuditDetail, AuditDetailError, AuditEvent, AuditOutcome};
 pub use auth::AuthStore;

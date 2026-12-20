@@ -13,8 +13,8 @@ use std::fmt::Write as _;
 
 use seraf_core::format_utc;
 use seraf_pki::TokenError;
-use seraf_proto::{HEADER_REASON, HEADER_RETRY_AFTER, Reason};
-use seraf_store::{AccessError, AuthFailure, StoreError};
+use seraf_proto::{HEADER_IDENTITY, HEADER_REASON, HEADER_RETRY_AFTER, Reason};
+use seraf_store::{AccessError, AuthFailure, JobTokenRefusal, StoreError};
 use tonic::{Code, Status, metadata::MetadataValue};
 use tracing::error;
 
@@ -154,6 +154,29 @@ pub enum ApiError {
     /// The method is not part of this release. A caller sees the same text for every
     /// such method, and never learns anything about the server's data.
     NotAvailable,
+    /// J1: a job token was not accepted: its form, signature, issuer, audience or clock.
+    /// The answer never says which check failed; the log and the audit log do.
+    BadToken,
+    /// J2: a job token is expired or older than the issuer allows.
+    TokenExpired,
+    /// J3: no policy lets the job in, or the token may not do this (a protected
+    /// environment, a revoked or expired job identity, a call other than a read). One text
+    /// for all, so that nothing is revealed.
+    NoTrust,
+    /// J4: the request names another repository or environment than the token.
+    ContextMismatch,
+    /// J5: the issuer has no current keys.
+    IssuerUnavailable,
+    /// J6: a certificate and a job token in one request.
+    TwoCredentials,
+    /// J7: `Enroll` carries a job token.
+    EnrollWithToken,
+    /// J8: a job identity has too many requests in progress, and one waited too long.
+    TooManyJobRequests {
+        /// The job identity's name, also sent in the `seraf-identity` trailer: the caller
+        /// is signed in, so it may know it.
+        identity: String,
+    },
 }
 
 impl ApiError {
@@ -170,16 +193,23 @@ impl ApiError {
             | Self::Revoked { .. }
             | Self::Superseded { .. }
             | Self::IdentityExpired { .. }
-            | Self::EnrollmentRefused => Code::Unauthenticated,
-            Self::CsrRefused(_) | Self::SameKey | Self::BadRequest { .. } | Self::TooManyNames => {
-                Code::InvalidArgument
-            }
+            | Self::EnrollmentRefused
+            | Self::BadToken
+            | Self::TokenExpired => Code::Unauthenticated,
+            Self::NoTrust | Self::ContextMismatch => Code::PermissionDenied,
+            Self::CsrRefused(_)
+            | Self::SameKey
+            | Self::BadRequest { .. }
+            | Self::TooManyNames
+            | Self::TwoCredentials
+            | Self::EnrollWithToken => Code::InvalidArgument,
             Self::TooLarge
             | Self::RateLimited { .. }
             | Self::RenewRateLimited { .. }
-            | Self::TooManyRequests { .. } => Code::ResourceExhausted,
+            | Self::TooManyRequests { .. }
+            | Self::TooManyJobRequests { .. } => Code::ResourceExhausted,
             Self::ClientTooOld { .. } => Code::FailedPrecondition,
-            Self::Sealed => Code::Unavailable,
+            Self::Sealed | Self::IssuerUnavailable => Code::Unavailable,
             Self::AccessIntegrity | Self::Internal { .. } => Code::Internal,
             Self::NotAvailable => Code::Unimplemented,
         }
@@ -200,10 +230,20 @@ impl ApiError {
             Self::EnrollmentRefused => Reason::EnrollmentRefused,
             Self::CsrRefused(_) => Reason::CsrRefused,
             Self::SameKey => Reason::SameKey,
-            Self::BadRequest { .. } | Self::TooManyNames => Reason::BadRequest,
+            Self::BadRequest { .. } | Self::TooManyNames | Self::EnrollWithToken => {
+                Reason::BadRequest
+            }
             Self::TooLarge => Reason::TooLarge,
             Self::RateLimited { .. } | Self::RenewRateLimited { .. } => Reason::RateLimited,
-            Self::TooManyRequests { .. } => Reason::TooManyRequests,
+            Self::TooManyRequests { .. } | Self::TooManyJobRequests { .. } => {
+                Reason::TooManyRequests
+            }
+            Self::BadToken => Reason::BadToken,
+            Self::TokenExpired => Reason::TokenExpired,
+            Self::NoTrust => Reason::NoTrust,
+            Self::ContextMismatch => Reason::ContextMismatch,
+            Self::IssuerUnavailable => Reason::IssuerUnavailable,
+            Self::TwoCredentials => Reason::TwoCredentials,
             Self::ClientTooOld { .. } => Reason::ClientTooOld,
             Self::Sealed => Reason::Sealed,
             Self::AccessIntegrity => Reason::AccessIntegrity,
@@ -276,6 +316,20 @@ impl ApiError {
                 "this client uses API revision {client} and the server needs {needed} or later: upgrade seraf to {} or later",
                 env!("CARGO_PKG_VERSION")
             ),
+            Self::BadToken => "the server did not accept this job's token: check SERAF_AUDIENCE; if it is right, an operator finds the reason in the serafd log".into(),
+            Self::TokenExpired => {
+                "this job's token is too old: start the step again to get a new one".into()
+            }
+            Self::NoTrust => "no policy lets this job in: run `seraf claims` in the job and give its output to an operator, who can add one with `serafd oidc trust add`".into(),
+            Self::ContextMismatch => "this job's token is for another repository or environment: remove --repo, --env, SERAF_REPO and SERAF_ENV, or correct them".into(),
+            Self::IssuerUnavailable => "the server cannot check tokens right now because it has no current keys of the issuer: try again in a few minutes, or ask an operator to look at `serafd status`".into(),
+            Self::TwoCredentials => {
+                "a request may carry a certificate or a job token, not both: update seraf".into()
+            }
+            Self::EnrollWithToken => "enrolling takes an enrollment token, not a job token: send no seraf-id-token header, or update seraf".into(),
+            Self::TooManyJobRequests { identity } => format!(
+                "too many requests at once for job identity `{identity}`: run fewer jobs at the same time, or split them over several job identities"
+            ),
             Self::Sealed => "server sealed: ask an operator to run `serafd unseal`".into(),
             Self::AccessIntegrity => "the server's access data failed its integrity check: ask an operator to run `serafd access verify`".into(),
             Self::Internal { id } => format!(
@@ -305,6 +359,11 @@ impl ApiError {
         let mut status = Status::new(self.code(), self.message());
         if let Ok(value) = MetadataValue::try_from(self.reason().as_str()) {
             status.metadata_mut().insert(HEADER_REASON, value);
+        }
+        if let Self::TooManyJobRequests { identity } = self
+            && let Ok(value) = MetadataValue::try_from(identity.as_str())
+        {
+            status.metadata_mut().insert(HEADER_IDENTITY, value);
         }
         if let Some(seconds) = self.retry_after() {
             status
@@ -337,6 +396,11 @@ impl ApiError {
             AccessError::Sealed | AccessError::Store(StoreError::Sealed) => Self::Sealed,
             AccessError::AccessIntegrity => Self::AccessIntegrity,
             AccessError::Unauthenticated(failure) => Self::from_auth(*failure, identity),
+            // A job token asked for a context other than its own: its own answer, which says
+            // what to change in the job.
+            AccessError::ContextDenied(seraf_store::DenyReason::NotTheTokensContext) => {
+                Self::ContextMismatch
+            }
             AccessError::ContextDenied(_) => Self::ContextDenied {
                 identity: identity.to_owned(),
                 context: context.unwrap_or("the requested context").to_owned(),
@@ -346,6 +410,7 @@ impl ApiError {
                 expires_at: *expires_at,
             },
             AccessError::EnrollmentRefused(_) => Self::EnrollmentRefused,
+            AccessError::TokenRefused(refusal) => Self::from_token_refusal(refusal),
             other => Self::internal(method, &DebugOnly(other)),
         }
     }
@@ -358,6 +423,25 @@ impl ApiError {
     #[must_use]
     pub const fn from_token(_cause: &TokenError) -> Self {
         Self::EnrollmentRefused
+    }
+
+    /// Maps the store's refusal of a job token. The answer never says which check failed:
+    /// not yet valid (a wrong clock, so a new token would not help) and everything about the
+    /// issuer is `bad-token`, an expired or too old token is `token-expired`, and everything
+    /// else (no policy, an unmapped repository, a protected environment, a revoked or expired
+    /// job identity, a change since sign-in, a call other than a read) is `no-trust`. A
+    /// refusal this version does not know is `no-trust` too: it fails closed.
+    #[must_use]
+    pub const fn from_token_refusal(refusal: &JobTokenRefusal) -> Self {
+        match refusal {
+            JobTokenRefusal::TokenNotYetValid
+            | JobTokenRefusal::IssuerMismatch
+            | JobTokenRefusal::IssuerDisabled
+            | JobTokenRefusal::IssuerChanged
+            | JobTokenRefusal::PresetUnknown(_) => Self::BadToken,
+            JobTokenRefusal::TokenTooOld => Self::TokenExpired,
+            _ => Self::NoTrust,
+        }
     }
 
     /// Maps a failed authentication. The details are in the store's log.
@@ -423,6 +507,7 @@ fn error_id() -> String {
 #[allow(clippy::unwrap_used, clippy::manual_assert_eq)]
 mod tests {
     use super::*;
+    use seraf_core::IdentityId;
 
     const SECRET: &str = "s3cr3t-fixture-value-9f2c";
 
@@ -485,6 +570,16 @@ mod tests {
                 id: "0123456789ab".into(),
             },
             ApiError::NotAvailable,
+            ApiError::BadToken,
+            ApiError::TokenExpired,
+            ApiError::NoTrust,
+            ApiError::ContextMismatch,
+            ApiError::IssuerUnavailable,
+            ApiError::TwoCredentials,
+            ApiError::EnrollWithToken,
+            ApiError::TooManyJobRequests {
+                identity: "web-deploy".into(),
+            },
         ]
     }
 
@@ -519,25 +614,66 @@ mod tests {
         }
     }
 
-    // Every reason of the ADR table is used by some answer, except the ones for
-    // job tokens (ADR 0027), which this server does not send yet.
+    // Every reason of the ADR table is used by some answer.
     #[test]
     fn every_reason_has_an_answer() {
-        let not_sent_yet = [
-            Reason::BadToken,
-            Reason::TokenExpired,
-            Reason::NoTrust,
-            Reason::ContextMismatch,
-            Reason::IssuerUnavailable,
-            Reason::TwoCredentials,
-        ];
         let used: Vec<Reason> = samples().iter().map(ApiError::reason).collect();
         for reason in Reason::ALL {
+            assert!(used.contains(&reason), "a reason has no catalogue entry");
+        }
+    }
+
+    // The mapping of the store's refusals of a job token (ADR 0027).
+    #[test]
+    fn token_refusals_map_by_reason() {
+        use seraf_store::{IdentityRefusal, JobTokenRefusal as R};
+        let bad = [
+            R::TokenNotYetValid,
+            R::IssuerMismatch,
+            R::IssuerDisabled,
+            R::IssuerChanged,
+        ];
+        for refusal in bad {
             assert!(
-                used.contains(&reason) || not_sent_yet.contains(&reason),
-                "a reason has no catalogue entry"
+                ApiError::from_access(&AccessError::TokenRefused(refusal), "m", "n", None)
+                    == ApiError::BadToken
             );
         }
+        assert!(
+            ApiError::from_access(&AccessError::TokenRefused(R::TokenTooOld), "m", "n", None)
+                == ApiError::TokenExpired
+        );
+        let no_trust = [
+            R::OwnerMissing,
+            R::Ambiguous(Vec::new()),
+            R::NoPolicy(Vec::new()),
+            R::ChangedSinceSignIn,
+            R::ReadOnly,
+            R::Identity(IdentityRefusal::NotAJob(IdentityId::from_random([7; 16]))),
+        ];
+        for refusal in no_trust {
+            assert!(
+                ApiError::from_access(&AccessError::TokenRefused(refusal), "m", "n", None)
+                    == ApiError::NoTrust
+            );
+        }
+    }
+
+    #[test]
+    fn the_job_identity_name_is_in_the_trailer() {
+        let status = ApiError::TooManyJobRequests {
+            identity: "web-deploy".into(),
+        }
+        .to_status();
+        let sent = status.metadata().get(HEADER_IDENTITY).unwrap();
+        assert!(sent.to_str().unwrap() == "web-deploy");
+        assert!(status.code() == Code::ResourceExhausted);
+        // Only this answer has the trailer.
+        let other = ApiError::TooManyRequests {
+            identity: "x".into(),
+        }
+        .to_status();
+        assert!(other.metadata().get(HEADER_IDENTITY).is_none());
     }
 
     #[test]
@@ -585,6 +721,32 @@ mod tests {
         assert!(id.len() == 12);
         assert!(!err.message().contains(SECRET));
         assert!(err.message().contains(id.as_str()));
+    }
+
+    #[test]
+    fn a_context_that_is_not_the_tokens_is_context_mismatch_and_the_others_are_denied() {
+        let mismatch = AccessError::ContextDenied(seraf_store::DenyReason::NotTheTokensContext);
+        assert!(
+            ApiError::from_access(
+                &mismatch,
+                "GetVariable",
+                "web-deploy",
+                Some("repository `x`")
+            ) == ApiError::ContextMismatch
+        );
+        for reason in [
+            seraf_store::DenyReason::NoRule,
+            seraf_store::DenyReason::ProtectedNeedsAllow,
+            seraf_store::DenyReason::PersonalNeedsAllow,
+        ] {
+            let err = ApiError::from_access(
+                &AccessError::ContextDenied(reason),
+                "GetVariable",
+                "web-deploy",
+                None,
+            );
+            assert!(err != ApiError::ContextMismatch);
+        }
     }
 
     #[test]

@@ -1,19 +1,31 @@
 //! The authentication layer in front of every method (ADR 0019).
 //!
 //! In order:
+//! 0. the header `seraf-id-token` is taken out of the request, whatever happens next, so that
+//!    nothing behind the layer can see or print it ([`job_token`](super::job_token));
 //! 1. the API revision header: missing, unparsable or too low gives `client-too-old`;
 //! 2. the store: sealed gives `sealed`, a failed access check gives `access-integrity`
 //!    (for every method, `Enroll` included);
-//! 3. `Enroll` passes without a certificate, with its own small limit on calls in
+//! 3. the header, if there was one: not exactly one value of visible ASCII within 8 KiB gives
+//!    `bad-token`; with `Enroll` it gives `bad-request`, and with a verified client certificate
+//!    `two-credentials`;
+//! 4. `Enroll` passes without a certificate, with its own small limit on calls in
 //!    progress;
-//! 4. everything else needs a client certificate that rustls verified, which must follow
+//! 5. a request with a job token and no certificate is checked as
+//!    [`job_token`](super::job_token) says: it may only read, and it takes its permits after the
+//!    store's decision, because only then is its identity known;
+//! 6. everything else needs a client certificate that rustls verified, which must follow
 //!    the Seraf profile and be one the store knows and accepts. Such a call first takes a
 //!    permit of its identity (at most 16 at once, waiting up to 10 seconds, then
 //!    `too-many-requests`), then counts against the limit on calls in progress. Both are
 //!    applied only here, so callers without a certificate cannot use them up, and a call
 //!    that waits for its identity's permit holds no shared one;
-//! 5. the [`Principal`] goes into the request, and every response gets the server's
+//! 7. the [`Principal`] goes into the request, and every response gets the server's
 //!    version and revision headers.
+//!
+//! A request with neither a certificate nor the header is `no-certificate`, as before; one with
+//! the header is never `no-certificate`, also with no issuer set up, so that a client can tell an
+//! old server (which ignores the header) from a new one.
 //!
 //! A handler that finds no `Principal` answers `internal`, so a missing check fails closed.
 
@@ -37,6 +49,7 @@ use tower::{Layer, Service};
 use tracing::{error, warn};
 
 use super::errors::ApiError;
+use super::job_token::{Header, take_header};
 use super::listener::PeerInfo;
 use super::ratelimit::KeyPermit;
 use super::{IDENTITY_WAIT, MAX_IN_FLIGHT_PER_IDENTITY, Shared};
@@ -59,9 +72,9 @@ pub(super) fn current_permits() -> Option<Arc<Admitted>> {
 /// work of the request has ended, whichever comes last: a client that cancels, or the
 /// request timeout, drops the request but not the work that is queued or running for it.
 pub(super) struct Admitted {
-    _calls: OwnedSemaphorePermit,
+    pub(super) _calls: OwnedSemaphorePermit,
     // Dropped after the shared permit.
-    _identity: Option<KeyPermit<IdentityId>>,
+    pub(super) _identity: Option<KeyPermit<IdentityId>>,
 }
 
 /// The layer; it wraps the routes.
@@ -146,7 +159,7 @@ impl Shared {
     }
 
     /// Waits for a permit of `limit`.
-    async fn permit(limit: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    pub(super) async fn permit(limit: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
         Arc::clone(limit)
             .acquire_owned()
             .await
@@ -156,6 +169,8 @@ impl Shared {
     /// Applies steps 1 to 5 to a request. The permit it returns counts the request
     /// against the limit that applies to it.
     async fn admit(&self, req: &mut http::Request<Body>) -> Result<Arc<Admitted>, ApiError> {
+        // First of all, and for every way out below: nothing behind the layer sees the token.
+        let header = take_header(req.headers_mut());
         check_revision(req.headers())?;
         if self.store.state() != SealState::Unsealed {
             return Err(ApiError::Sealed);
@@ -163,7 +178,20 @@ impl Shared {
         if matches!(self.store.access_status(), AccessStatus::Failed(_)) {
             return Err(ApiError::AccessIntegrity);
         }
+        let token = match header {
+            Header::Absent => None,
+            Header::Present(token) => Some(token),
+            Header::Invalid => {
+                if let Some(peer) = req.extensions().get::<PeerInfo>() {
+                    self.log_unreadable_token("token-header", peer.addr);
+                }
+                return Err(ApiError::BadToken);
+            }
+        };
         if req.uri().path() == ENROLL_PATH {
+            if token.is_some() {
+                return Err(ApiError::EnrollWithToken);
+            }
             return Ok(Arc::new(Admitted {
                 _calls: Self::permit(&self.enrolls).await?,
                 _identity: None,
@@ -177,8 +205,11 @@ impl Shared {
                 &"a request without connection info",
             ));
         };
-        let Some(cert) = peer.client_cert.clone() else {
-            return Err(ApiError::NoCertificate);
+        let cert = match (peer.client_cert.clone(), token) {
+            (Some(_), Some(_)) => return Err(ApiError::TwoCredentials),
+            (None, Some(token)) => return self.admit_token(req, peer.addr, token).await,
+            (None, None) => return Err(ApiError::NoCertificate),
+            (Some(cert), None) => cert,
         };
         let identity = parse_client_certificate(&cert).map_err(|_| {
             error!(

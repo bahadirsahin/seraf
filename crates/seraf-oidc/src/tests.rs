@@ -1154,7 +1154,7 @@ fn nbf_edge_with_skew() {
     let c = Claims::base().set("nbf", &(NOW + 61).to_string());
     let err = check_claims(&c, NOW).unwrap_err();
     assert_eq!(err, TokenError::NotYetValid);
-    assert_eq!(err.class(), ErrorClass::Expired);
+    assert_eq!(err.class(), ErrorClass::BadToken);
     // nbf is optional and may be in the past or zero.
     assert!(check_claims(&Claims::base().set("nbf", "0"), NOW).is_ok());
     assert!(check_claims(&Claims::base().set("nbf", &NOW.to_string()), NOW).is_ok());
@@ -1428,9 +1428,7 @@ fn error_codes_are_unique_stable_words_and_classes_are_right() {
         );
         assert!(seen.insert(code), "duplicate code {code}");
         let expected = match e {
-            TokenError::Expired | TokenError::NotYetValid | TokenError::TooOld => {
-                ErrorClass::Expired
-            }
+            TokenError::Expired | TokenError::TooOld => ErrorClass::Expired,
             TokenError::UnknownKey => ErrorClass::UnknownKey,
             _ => ErrorClass::BadToken,
         };

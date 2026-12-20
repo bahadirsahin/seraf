@@ -12,6 +12,7 @@ use rustls_pki_types::ServerName;
 use seraf_store::{ExitGuard, KdfParams, RecoveryStatus, SealState, Store};
 use tracing::{debug, error, info, warn};
 
+use crate::api::issuers::IssuerHub;
 use crate::api::{self, ApiConfig};
 use crate::cli::ServeArgs;
 use crate::control::{ControlServer, ServeError};
@@ -96,6 +97,15 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
         "enrollment limits: {} a minute in total, {} a minute from one source",
         args.enroll_limit, args.enroll_limit_per_source
     );
+    // One key cache for the process, built where the runner API is built. It starts nothing
+    // until an issuer that fetches its keys is configured (after the unseal), so a server
+    // without an issuer makes no connection and runs no timer for it.
+    let issuers = IssuerHub::new(Arc::clone(&store)).map_err(|e| {
+        ServeError::Io(io::Error::other(format!(
+            "TLS setup for the issuers' keys failed: {e}"
+        )))
+    })?;
+    api_config.issuers = Some(Arc::clone(&issuers));
     let runner_api = api::start(Arc::clone(&store), api_config)?;
     let server = server.with_runner_api(runner_api.control());
     let (server, ui_stop) = ui_start(server, ui)?;
@@ -113,6 +123,7 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
         args.socket.clone(),
         ui_stop,
         Arc::clone(&notifier),
+        Arc::clone(&issuers),
     )?;
 
     info!(
@@ -129,8 +140,10 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
     warn_about_recovery_key(&store);
     // The runner API opens after the first unseal; nothing to poke before then.
     let result = server.serve();
-    notifier.stop();
+    // The runner API stops first (its drop forgets the issuers' keys without waiting for the
+    // network), then the scheduler.
     drop(runner_api);
+    notifier.stop();
     result
 }
 
@@ -176,6 +189,7 @@ fn spawn_signal_thread(
     socket: std::path::PathBuf,
     ui: UiStop,
     notifier: Arc<NotifyHandle>,
+    issuers: Arc<IssuerHub>,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("signals".into())
@@ -184,12 +198,12 @@ fn spawn_signal_thread(
                 info!("received {signal}, shutting down");
                 // Kept until the process ends: it holds the database connection, so nothing
                 // can write after the last seal.
-                let _exit_guard = stop_all(&store, &socket, ui, &notifier);
+                let _exit_guard = stop_all(&store, &socket, ui, &notifier, Some(&issuers));
                 std::process::exit(0);
             }
             Err(e) => {
                 error!("cannot wait for signals: {e}: shutting down; start serafd again");
-                let _exit_guard = stop_all(&store, &socket, ui, &notifier);
+                let _exit_guard = stop_all(&store, &socket, ui, &notifier, Some(&issuers));
                 std::process::exit(1);
             }
         })
@@ -220,7 +234,9 @@ fn remove_socket(socket: &Path) {
 const NOTIFIER_WAIT: Duration = Duration::from_secs(3);
 
 /// The whole shutdown, in this order:
-/// 0. ask the notification scheduler to stop, without waiting, and tell the store that the
+/// 0. forget the keys of the job-token issuers for good, without waiting for the network (a
+///    fetch or a name lookup that hangs must not delay the stop; the cache ends its own runtime
+///    in the background); ask the notification scheduler to stop, without waiting, and tell the store that the
 ///    process is stopping, so that a running backup is cancelled and the seal does not wait
 ///    for it;
 /// 1. wait for the scheduler until one deadline ([`NOTIFIER_WAIT`] from the start), so that
@@ -243,8 +259,12 @@ pub(crate) fn stop_all<'a>(
     socket: &Path,
     ui: UiStop,
     notifier: &NotifyHandle,
+    issuers: Option<&IssuerHub>,
 ) -> ExitGuard<'a> {
     let deadline = Instant::now() + NOTIFIER_WAIT;
+    if let Some(issuers) = issuers {
+        issuers.stop();
+    }
     notifier.request_stop();
     store.begin_stop();
     if !notifier.wait_until(deadline) {

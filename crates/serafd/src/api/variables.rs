@@ -94,6 +94,50 @@ fn parse_context(context: Option<v1::Context>) -> Result<Context, ApiError> {
     })
 }
 
+/// The context of a call. With a certificate it is the one the caller names (see
+/// [`parse_context`]). With a job token an empty repository means "take it from the token", and
+/// an empty environment with `environment_from_token` means the same; every field that is named
+/// is checked for syntax first, so a malformed one is `bad-request` whatever the token says.
+///
+/// The result is only what the caller asked for. **It is not compared with the token's context
+/// here**: the store does that when it authorizes the read, and refuses, throttles, logs and
+/// audits a context that is not the token's (`DenyReason::NotTheTokensContext`), which
+/// [`ApiError::from_access`] answers as `context-mismatch`. The flag `environment_from_token`
+/// is ignored for a certificate.
+fn resolve_context(
+    context: Option<v1::Context>,
+    principal: &seraf_store::Principal,
+) -> Result<Context, ApiError> {
+    let Some(own) = principal.token_context() else {
+        return parse_context(context);
+    };
+    let context = context.unwrap_or_default();
+    let repository = if context.repository.is_empty() {
+        own.repository.clone()
+    } else {
+        RepositorySlug::new(context.repository.as_str())
+            .map_err(|_| bad("repository", &context.repository, REPOSITORY_RULE))?
+    };
+    let named = if context.environment.is_empty() {
+        None
+    } else {
+        Some(
+            EnvironmentName::new(context.environment.as_str())
+                .map_err(|_| bad("environment", &context.environment, ENVIRONMENT_RULE))?,
+        )
+    };
+    // An environment that is not named means "none", unless the caller said to take it from the
+    // token.
+    let environment = match named {
+        None if context.environment_from_token => own.environment.clone(),
+        other => other,
+    };
+    Ok(Context {
+        repository,
+        environment,
+    })
+}
+
 fn parse_name(name: &str) -> Result<VariableName, ApiError> {
     VariableName::new(name).map_err(|_| bad("name", name, NAME_RULE))
 }
@@ -179,7 +223,7 @@ impl Variables {
         let principal = principal_of(&request)?;
         let peer = peer_addr(&request)?;
         let body = request.into_inner();
-        let context = parse_context(body.context)?;
+        let context = resolve_context(body.context, &principal)?;
         let name = parse_name(&body.name)?;
         if body.version == Some(0) {
             return Err(bad("version", "0", "versions start at 1"));
@@ -221,7 +265,7 @@ impl Variables {
         if body.names.len() > MAX_NAMES {
             return Err(ApiError::TooManyNames);
         }
-        let context = parse_context(body.context)?;
+        let context = resolve_context(body.context, &principal)?;
         let names = body
             .names
             .iter()
@@ -256,7 +300,7 @@ impl Variables {
         let principal = principal_of(&request)?;
         let peer = peer_addr(&request)?;
         let body = request.into_inner();
-        let context = parse_context(body.context)?;
+        let context = resolve_context(body.context, &principal)?;
         let (who, shown) = (principal.name().to_string(), context.to_string());
         let store = Arc::clone(&self.shared.store);
         let found = self

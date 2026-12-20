@@ -128,7 +128,16 @@ impl IdentityService for Identities {
             certificate_not_after: not_after,
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
             api_revision: API_REVISION,
-            job_token: None,
+            job_token: principal.token_status().map(|t| v1::JobTokenStatus {
+                issuer: t.issuer.to_string(),
+                valid_until: t.valid_until,
+                repository: t.context.repository.as_str().to_owned(),
+                environment: t
+                    .context
+                    .environment
+                    .as_ref()
+                    .map_or_else(String::new, |e| e.as_str().to_owned()),
+            }),
         }))
     }
 
