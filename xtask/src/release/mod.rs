@@ -1,6 +1,6 @@
 //! What the release scripts share: the Rust twin of `scripts/release-lib.sh` (which stays in bash,
 //! because `release-meta.sh` and the tag's own scripts source it), and the ports of
-//! `release-changelog.sh` and `release-prep.sh`.
+//! `release-changelog.sh`, `release-prep.sh` and `release-tag.sh`.
 //!
 //! The twin must never drift from the bash file. `xtask/tests/it/release_lib.rs` runs both against
 //! one table of cases, and `xtask __release-lib FUNCTION ARGS...` is how that test reaches this
@@ -8,6 +8,7 @@
 
 pub mod changelog;
 pub mod prep;
+pub mod tag;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -20,6 +21,33 @@ use crate::fail::{self, Fail};
 use crate::run::Cmd;
 
 pub use crate::text::is_release_version;
+
+/// `git ARGS`.
+pub(crate) fn git(args: &[&str]) -> Cmd {
+    Cmd::new("git").args(args.iter().copied())
+}
+
+/// The output of a command that may fail: what it printed, even if it failed afterwards, or nothing
+/// if it did not start. For the places where the bash script put a `$(...)` inside a test, which
+/// uses the output whatever the exit code.
+pub(crate) fn output_or_empty(cmd: &Cmd) -> String {
+    cmd.capture_partial().unwrap_or_default()
+}
+
+/// `owner/name` of the repository `gh` picks. The bash scripts asked `gh` to cut the field out with
+/// `--jq`; here the JSON is parsed in-process. `command` is the name the message starts with.
+pub(crate) fn repository_name(command: &str) -> Result<String, Fail> {
+    let json = gh_json()
+        .args(["repo", "view", "--json", "nameWithOwner"])
+        .capture()?;
+    let value: Value = serde_json::from_str(&json).map_err(|_| {
+        Fail::new(
+            1,
+            format!("{command}: cannot read the answer of 'gh repo view'"),
+        )
+    })?;
+    Ok(value["nameWithOwner"].as_str().unwrap_or("null").to_owned())
+}
 
 /// The marker of an SSH signature block in a tag object.
 const SSH_BLOCK: &str = "-----BEGIN SSH SIGNATURE-----";

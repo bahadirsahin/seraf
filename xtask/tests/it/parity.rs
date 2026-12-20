@@ -50,7 +50,7 @@ const WORK_ONLY: [(&str, &[&str]); 1] = [("worktrees", &["worktree", "list", "--
 type Files = BTreeMap<String, (u32, Option<Vec<u8>>)>;
 
 /// What a program did.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observed {
     pub code: i32,
     pub stdout: Vec<u8>,

@@ -22,7 +22,7 @@ fn no_command_is_a_usage_error() {
 
 #[test]
 fn an_unknown_command_is_a_usage_error() {
-    for name in ["build", "--help", "-h", "help", "", "release-tag"] {
+    for name in ["build", "--help", "-h", "help", "", "release-tags"] {
         let (code, stdout, stderr) = run(&[name]);
         assert_eq!((code, stdout.as_str()), (2, ""), "{name:?}");
         assert_eq!(

@@ -74,13 +74,22 @@ pub fn check(script: &Script, spec: &Spec) {
 /// A difference.
 pub fn check_case(script: &Script, name: &str, case: &Case) -> Observed {
     let b = observe_side(case, case.b);
-    check_text(script, name, &render_for(script, &b));
+    check_observed(script, name, &b);
     b
+}
+
+/// Check what a command did, when the test observed it itself.
+///
+/// # Panics
+/// A difference.
+pub fn check_observed(script: &Script, name: &str, o: &Observed) {
+    check_text(script, name, &render_for(script, o));
 }
 
 /// `render`, and for `release-*` also without the pseudo-refs (`HEAD`, `AUTO_MERGE`) in the log of
 /// ref updates: which of them a version of git writes is its own business. (The files of the other
-/// commands keep what they have.)
+/// commands keep what they have.) `release-tag` signs with a key that every test run makes anew, so for
+/// it the object ids and the key are written as placeholders (`hide_key`).
 fn render_for(script: &Script, o: &Observed) -> String {
     let text = render(o);
     if !script.command.starts_with("release-") {
@@ -99,7 +108,36 @@ fn render_for(script: &Script, o: &Observed) -> String {
         }
         out.push_str(line);
     }
-    out
+    // Only `release-tag` signs anything.
+    if script.command == "release-tag" {
+        hide_key(&out)
+    } else {
+        out
+    }
+}
+
+/// The text of a run with what depends on the signing key written as placeholders: the key's
+/// fingerprint (`SHA256:<KEY>`), its public key (`<PUBLIC-KEY>`, which is in `.github/allowed_signers`
+/// and so in the commit), and every object id (`<ID-1>`, `<ID-2>`, ... in the order they first
+/// appear: the same id always gets the same placeholder). The ids of commits depend on that file, and
+/// those of tags on the signature, and the key is made anew in every test run. The all-zero id stays.
+fn hide_key(text: &str) -> String {
+    let id = regex::Regex::new(r"(?-u:\b)[0-9a-f]{40}(?-u:\b)").unwrap();
+    let fingerprint = regex::Regex::new(r"SHA256:[A-Za-z0-9+/]{43}").unwrap();
+    let public = regex::Regex::new(r"AAAAC3NzaC1lZDI1NTE5AAAA[A-Za-z0-9+/]*").unwrap();
+    let mut order: Vec<String> = Vec::new();
+    for found in id.find_iter(text) {
+        let found = found.as_str();
+        if !found.bytes().all(|b| b == b'0') && !order.iter().any(|seen| seen == found) {
+            order.push(found.to_owned());
+        }
+    }
+    let mut out = text.to_owned();
+    for (n, found) in order.iter().enumerate() {
+        out = out.replace(found, &format!("<ID-{}>", n + 1));
+    }
+    let out = fingerprint.replace_all(&out, "SHA256:<KEY>");
+    public.replace_all(&out, "<PUBLIC-KEY>").into_owned()
 }
 
 fn check_text(script: &Script, name: &str, text: &str) {

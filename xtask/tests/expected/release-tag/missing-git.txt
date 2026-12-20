@@ -1,0 +1,28 @@
+exit: 1
+stderr| git: command not found
+stderr| release-tag: \'git\' is not installed
+dir 755 home
+file 644 ref-updates.log
+  | work refs/heads/main 0000000000000000000000000000000000000000 <ID-1>
+  | origin refs/heads/main 0000000000000000000000000000000000000000 <ID-1>
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 <ID-1>
+  | work refs/heads/main <ID-1> <ID-2>
+  | origin refs/heads/main <ID-1> <ID-2>
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 <ID-2>
+dir 755 tmp
+dir 755 work
+dir 755 work/.github
+file 644 work/.github/allowed_signers
+  | * namespaces=\"git\" ssh-ed25519 <PUBLIC-KEY>
+file 644 work/CHANGELOG.md
+  | # Changelog
+  | 
+  | ## [0.6.0] - 2026-02-01
+  | 
+  | - a change
+file 644 work/Cargo.toml
+  | [workspace]
+  | members = []
+  | 
+  | [workspace.package]
+  | version = \"0.6.0\"
