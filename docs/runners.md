@@ -326,7 +326,7 @@ Use `launchctl bootout` with the same domain and path to stop it.
 
 ## 14. Sign in with the job's own token
 
-Instead of an enrolled machine, a CI job can sign in with the identity token that its CI platform gives it (an OIDC token). The runner then needs no certificate and no enrollment: nothing is stored on it. It needs `serafd` 0.6.0 or later, and a policy that an operator set up for the job's repository (ask an operator; the server side is in [operations](operations.md)). The design is in [ADR 0027](adr/0027-oidc-job-tokens.md).
+Instead of an enrolled machine, a CI job can sign in with the identity token that its CI platform gives it (an OIDC token). The runner then needs no certificate and no enrollment: no credential is stored on it. It needs `serafd` 0.6.0 or later, and a policy that an operator set up for the job's repository (ask an operator). The design is in [ADR 0027](adr/0027-oidc-job-tokens.md).
 
 A job that signs in with a token can only read variables and show its own status. `seraf renew` and `seraf unenroll` are for enrolled machines and refuse `--auth job-token`. Version 0.6.0 has a preset for GitHub Actions. Runners of Bitbucket Pipelines use certificates, as described above.
 
@@ -343,7 +343,7 @@ None of these values is a secret, except the token itself. The first four can be
 | `SERAF_ID_TOKEN` | | The token itself, for a CI service that puts it into a variable |
 | `SERAF_ID_TOKEN_FILE` | | The path of a file that holds the token |
 
-Set `SERAF_SERVER` and `SERAF_CA_PIN` together. One of them alone is an error. `seraf` checks the pin and the server's name before it sends the token. It writes no file.
+Set `SERAF_SERVER` and `SERAF_CA_PIN` together. One of them alone is an error. `seraf` checks the pin and the server's name before it sends the token. Signing in writes no file.
 
 **How the method is chosen.** The option `--auth` comes first, then `SERAF_AUTH`, then `auto`. With `auto`:
 
@@ -445,7 +445,7 @@ To map this repository, an operator runs:
 
 - **Size.** A token can be at most 8 KiB (8192 bytes). A larger one is refused, not cut. White space at both ends does not count.
 - **Form.** A token has three parts, separated by dots, made of letters, digits, `-` and `_`.
-- **Nested `seraf`.** `seraf run` removes `SERAF_ID_TOKEN` from the environment of the command it starts, so a `seraf` inside that command cannot use that token. This does not keep the command from getting a job token: `SERAF_ID_TOKEN_FILE` stays set, and in GitHub Actions so do `SERAF_AUDIENCE` and GitHub's own request variables. The command can read the file or ask GitHub for a new token, as every step of the job can. `--only` limits what `seraf` hands over, not what the command can read with a token of its own. Run commands you do not trust in a separate job without `id-token: write`.
+- **Nested `seraf`.** `seraf run` removes `SERAF_ID_TOKEN` from the environment of the command it starts, so a `seraf` inside that command does not find the token there. This prevents accidents and is not a barrier: the command runs as the same user. `SERAF_ID_TOKEN_FILE` stays set, and in GitHub Actions so do `SERAF_AUDIENCE` and GitHub's own request variables. The command can read the file or ask GitHub for a new token, as every step of the job can. If your CI service keeps the token in a variable of its own, the command sees that variable too. Remove it in the step (`unset MY_CI_OIDC_TOKEN`) if the command should not have it. `--only` limits what `seraf` hands over, not what the command can read with a token of its own. Run commands you do not trust in a separate job that gets no token (in GitHub Actions: without `id-token: write`).
 - **Token file.** It must be a regular file (not a pipe), owned by the user that runs `seraf` or by root, and not changeable by the group or others. A file that others can only read is accepted, because CI systems often mount tokens like that. It can hold at most 16 KiB, and a newline at the end is fine.
 - **Check it.** `seraf status` shows how the job signed in and which context it has. You should see these lines, with your own values:
 
