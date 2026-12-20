@@ -1779,6 +1779,7 @@ version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "argon2",
+ "aws-lc-rs",
  "base64ct",
  "blake2",
  "getrandom 0.4.4",

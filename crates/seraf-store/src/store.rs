@@ -113,6 +113,9 @@ pub struct Store {
     pub(crate) access: RwLock<AccessState>,
     /// When a throttled audit entry was last written, per identity and reason.
     pub(crate) throttle: Mutex<HashMap<(IdentityId, &'static str), i64>>,
+    /// The same for the job-token entries (`oidc.denied`, `oidc.rename-seen`), with a count of
+    /// what was left out. Keyed by issuer and a fixed key: nothing from a token.
+    pub(crate) oidc_throttle: Mutex<HashMap<(IdentityId, &'static str), crate::access::OidcMark>>,
     /// `variable.withheld` entries waiting to be written (ADR 0024). Dropped at seal, after a flush.
     pub(crate) withheld: Mutex<crate::lifecycle::WithheldQueue>,
     /// The scheduler's note that the wall clock jumped (ADR 0024), until the next unseal.
@@ -188,6 +191,7 @@ impl Store {
             kdf_gate: Mutex::new(()),
             access: RwLock::new(AccessState::Sealed),
             throttle: Mutex::new(HashMap::new()),
+            oidc_throttle: Mutex::new(HashMap::new()),
             withheld: Mutex::new(crate::lifecycle::WithheldQueue::default()),
             note: Mutex::new(None),
             role_merge_report: Mutex::new(None),
@@ -428,6 +432,7 @@ impl Store {
         let _gate = lock(&self.kdf_gate);
         let mut keys = self.keys_write();
         // Queued refusals are written before the access data is forgotten.
+        self.flush_oidc_counts(true);
         self.flush_withheld_now();
         // The last look at the file before a restart may read it (ADR 0029).
         if let KeyState::Unsealed(mk) = &*keys {

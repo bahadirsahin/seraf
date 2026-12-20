@@ -82,6 +82,28 @@ impl Rule {
         }
     }
 
+    /// Whether [`decide`] would look at this rule for `ctx`: the global rule always; a
+    /// repository rule when `ctx` names no environment and the repository is covered; an
+    /// environment rule when its repository is covered and, if `ctx` names an environment, its
+    /// environment is covered too. A job token's status shows only these.
+    pub(crate) fn applies_to(&self, ctx: &Context) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Repository(p) => ctx.environment.is_none() && p.covers(&ctx.repository),
+            Self::Environment {
+                repository,
+                environment,
+                ..
+            } => {
+                repository.covers(&ctx.repository)
+                    && ctx
+                        .environment
+                        .as_ref()
+                        .is_none_or(|e| environment.covers(e))
+            }
+        }
+    }
+
     /// Reads stored columns back; `None` if they are not a valid rule.
     pub(crate) fn from_columns(
         kind: u8,
@@ -151,12 +173,14 @@ impl fmt::Display for Rule {
 pub enum DenyReason {
     /// No rule matches the context.
     NoRule,
-    /// A runner's rule has a `*` in it and is not marked `--allow-protected`, and the
-    /// environment is protected.
+    /// A runner's or job's rule has a `*` in it and is not marked `--allow-protected`, and
+    /// the environment is protected.
     ProtectedNeedsAllow,
     /// A personal identity's rule is not marked `--allow-protected`, and the
     /// environment is protected.
     PersonalNeedsAllow,
+    /// A job token asked for a context other than the one its claims fix (ADR 0027).
+    NotTheTokensContext,
 }
 
 impl DenyReason {
@@ -169,6 +193,7 @@ impl DenyReason {
                 "environment is protected and no rule has --allow-protected"
             }
             Self::PersonalNeedsAllow => "personal identities need --allow-protected",
+            Self::NotTheTokensContext => "a job token reads only the context its claims name",
         }
     }
 
@@ -178,6 +203,7 @@ impl DenyReason {
             Self::NoRule => "no-rule",
             Self::ProtectedNeedsAllow => "protected-needs-allow",
             Self::PersonalNeedsAllow => "personal-needs-allow",
+            Self::NotTheTokensContext => "not-the-tokens-context",
         }
     }
 }
@@ -194,8 +220,9 @@ pub(crate) struct Decision {
 /// - with no environment: a repository rule matches the repository, or the
 ///   repository part of an environment rule does;
 /// - with environment E: an environment rule matches the repository and E, and, if
-///   E is protected, the rule is marked `allow_protected` or (runners only) names
-///   both exactly.
+///   E is protected, the rule is marked `allow_protected` or (runners and jobs) names
+///   both exactly. A job is also held to its trust policy for a protected environment
+///   (ADR 0027), which is checked where the policy is matched, not here.
 pub(crate) fn decide(
     kind: IdentityKind,
     rules: &[Rule],
@@ -231,15 +258,17 @@ pub(crate) fn decide(
             continue;
         }
         matched = true;
-        let exact_runner =
-            kind == IdentityKind::Runner && repository.is_exact() && environment.is_exact();
-        if !protected || *allow_protected || exact_runner {
+        // A job rule that names both exactly reaches a protected environment as a runner's
+        // does (ADR 0027): the trust policy adds its own, stricter check on top.
+        let exact_machine = matches!(kind, IdentityKind::Runner | IdentityKind::Job)
+            && repository.is_exact()
+            && environment.is_exact();
+        if !protected || *allow_protected || exact_machine {
             return Ok(Decision { include_global });
         }
     }
     Err(match (matched, kind) {
         (false, _) => DenyReason::NoRule,
-        // A job is not a runner: it never takes the exact-rule shortcut until its own rules exist.
         (true, IdentityKind::Runner | IdentityKind::Job) => DenyReason::ProtectedNeedsAllow,
         (true, IdentityKind::Personal) => DenyReason::PersonalNeedsAllow,
     })
@@ -467,19 +496,77 @@ mod tests {
     }
 
     #[test]
-    fn a_job_does_not_get_the_exact_rule_shortcut_to_a_protected_environment() {
+    fn a_job_rule_that_names_both_exactly_reaches_a_protected_environment_like_a_runner() {
         let exact = [Rule::Environment {
             repository: Pattern::Exact(r("web")),
             environment: Pattern::Exact(e("prod")),
             allow_protected: false,
         }];
         let c = ctx("web", Some("prod"));
-        assert!(decide(IdentityKind::Runner, &exact, &c, &prod_protected).is_ok());
+        for kind in [IdentityKind::Runner, IdentityKind::Job] {
+            assert!(
+                decide(kind, &exact, &c, &prod_protected).is_ok(),
+                "{kind:?}"
+            );
+            assert!(
+                decide(kind, &exact, &c, &none_protected).is_ok(),
+                "{kind:?}"
+            );
+        }
+        // A `*` still stops at protection, for a job as for a runner.
+        for wide in [
+            env_rule(Some("web"), None, false),
+            env_rule(None, Some("prod"), false),
+        ] {
+            assert_eq!(
+                decide(IdentityKind::Job, &[wide], &c, &prod_protected).map(|_| ()),
+                Err(DenyReason::ProtectedNeedsAllow)
+            );
+        }
+        // Another environment's exact rule does not reach it.
+        let other = [env_rule(Some("web"), Some("dev"), false)];
         assert_eq!(
-            decide(IdentityKind::Job, &exact, &c, &prod_protected).map(|_| ()),
-            Err(DenyReason::ProtectedNeedsAllow)
+            decide(IdentityKind::Job, &other, &c, &prod_protected).map(|_| ()),
+            Err(DenyReason::NoRule)
         );
-        assert!(decide(IdentityKind::Job, &exact, &c, &none_protected).is_ok());
+    }
+
+    #[test]
+    fn a_rule_applies_to_a_context_exactly_when_the_decision_looks_at_it() {
+        let rules = [
+            Rule::Global,
+            repo_rule("web"),
+            repo_rule("api"),
+            env_rule(Some("web"), Some("prod"), false),
+            env_rule(Some("web"), Some("dev"), false),
+            env_rule(Some("api"), None, true),
+            env_rule(None, Some("prod"), false),
+        ];
+        let shown = |c: &Context| -> Vec<String> {
+            rules
+                .iter()
+                .filter(|r| r.applies_to(c))
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            shown(&ctx("web", None)),
+            [
+                "global",
+                "repository web",
+                "environment web/prod",
+                "environment web/dev",
+                "environment */prod",
+            ]
+        );
+        assert_eq!(
+            shown(&ctx("web", Some("prod"))),
+            ["global", "environment web/prod", "environment */prod"]
+        );
+        assert_eq!(
+            shown(&ctx("api", Some("x"))),
+            ["global", "environment api/* (allow protected)"]
+        );
     }
 
     #[test]

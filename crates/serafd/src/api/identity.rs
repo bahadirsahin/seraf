@@ -102,11 +102,18 @@ impl IdentityService for Identities {
             .map_err(|e| e.to_status())?
             .map_err(|e| ApiError::from_access(&e, "GetStatus", &who, None).to_status())?;
         let kind = wire_kind(status.kind);
-        let state = match status.certificate_state {
-            StoredState::Current => CertificateState::Current,
-            StoredState::Previous => CertificateState::Previous,
-            StoredState::Replaced | StoredState::Revoked => CertificateState::Unspecified,
-        };
+        // A job token has no certificate: its three fields stay empty.
+        let (serial, state, not_after) = status.certificate.map_or_else(
+            || (Vec::new(), CertificateState::Unspecified, 0),
+            |c| {
+                let state = match c.state {
+                    StoredState::Current => CertificateState::Current,
+                    StoredState::Previous => CertificateState::Previous,
+                    StoredState::Replaced | StoredState::Revoked => CertificateState::Unspecified,
+                };
+                (c.serial.to_vec(), state, c.not_after)
+            },
+        );
         Ok(Response::new(GetStatusResponse {
             identity: Some(Identity {
                 id: status.id.to_string(),
@@ -116,9 +123,9 @@ impl IdentityService for Identities {
                 expires_at: status.expires_at,
             }),
             rules: status.rules.iter().map(rule_text).collect(),
-            certificate_serial: status.serial.to_vec(),
+            certificate_serial: serial,
             certificate_state: state as i32,
-            certificate_not_after: status.certificate_not_after,
+            certificate_not_after: not_after,
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
             api_revision: API_REVISION,
             job_token: None,

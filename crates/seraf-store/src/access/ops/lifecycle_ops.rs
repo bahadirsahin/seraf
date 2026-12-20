@@ -454,8 +454,17 @@ impl Store {
         self.holding_keys(|| self.flush_withheld_now());
     }
 
+    /// [`Store::flush_withheld`] for shutdown: also writes every count of left-out job-token
+    /// entries, whatever the minute of its mark, since nothing runs after it.
+    pub fn flush_withheld_final(&self) {
+        self.flush_oidc_counts(true);
+        self.flush_withheld_now();
+    }
+
     /// [`Store::flush_withheld`] without the `keys` guard, for `seal`, which holds it.
     pub(crate) fn flush_withheld_now(&self) {
+        // The counts of job-token entries that the throttle left out, whose minute is over.
+        self.flush_oidc_counts(false);
         let now = wall_clock();
         let drained = self
             .withheld

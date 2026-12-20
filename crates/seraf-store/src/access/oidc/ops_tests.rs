@@ -2434,14 +2434,27 @@ fn env_rule(repository: &str, environment: &str, allow_protected: bool) -> Rule 
     }
 }
 
+/// A rule for every environment of a repository, without `allow-protected`.
+fn wide_rule(repository: &str) -> Rule {
+    Rule::Environment {
+        repository: crate::access::Pattern::Exact(slug(repository)),
+        environment: crate::access::Pattern::Any,
+        allow_protected: false,
+    }
+}
+
 #[test]
-fn a_policy_whose_rules_lack_allow_protected_is_affected_and_held_back() {
+fn a_policy_whose_rules_stop_at_protection_is_affected_and_held_back() {
     let w = world();
     let s = &w.store;
     let prod = || t::exact_env("Production", "production");
-    let strict = env_policy(
+    // A `*` in the rule stops at a protected environment without allow-protected.
+    let strict = env_policy(&w, "strict", "74", prod(), &[wide_rule("web")]);
+    // A rule that names the repository and the environment exactly reaches it, as a runner's
+    // does (ADR 0027): the policy adds its own check.
+    let exact_rule = env_policy(
         &w,
-        "strict",
+        "exact-rule",
         "74",
         prod(),
         &[env_rule("web", "production", false)],
@@ -2470,7 +2483,9 @@ fn a_policy_whose_rules_lack_allow_protected_is_affected_and_held_back() {
         .protect_environment_as(&c(), &slug("web"), &envname("production"), true)
         .unwrap();
     assert_eq!(ids(&on), vec![strict]);
-    assert!(!ids(&on).contains(&allowed) && !ids(&on).contains(&other));
+    for unaffected in [exact_rule, allowed, other] {
+        assert!(!ids(&on).contains(&unaffected));
+    }
     let off = s
         .protect_environment_as(&c(), &slug("web"), &envname("production"), false)
         .unwrap();
@@ -2480,6 +2495,7 @@ fn a_policy_whose_rules_lack_allow_protected_is_affected_and_held_back() {
         .unwrap();
     for (name, held) in [
         ("strict", vec![envname("production")]),
+        ("exact-rule", vec![]),
         ("allowed", vec![]),
         ("other", vec![]),
     ] {

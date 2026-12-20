@@ -180,9 +180,11 @@ pub struct EnvironmentProtection {
     pub changed: bool,
     /// The policies of the repository for which the protection of this environment makes a
     /// difference, found the same way whether it was just set or just lifted: those that allow
-    /// any environment; those that name this environment with something wider than one exact ref
-    /// or with extra triggers; and those that name it fine but whose identity has no
-    /// allow-protected rule for it. While it is protected such a policy does not let its identity
+    /// any environment; those that name this environment with something wider than one exact
+    /// branch or tag (`refs/heads/...` or `refs/tags/...`, not `refs/pull/...`) or with extra
+    /// triggers; and those that name it fine but whose identity's rules reach it only through a
+    /// `*` and have no allow-protected rule for it (a rule that names the repository and the
+    /// environment exactly reaches it). While it is protected such a policy does not let its identity
     /// in; once the protection is lifted it no longer holds it back. A policy can still be
     /// stopped by something else (a disabled issuer, a revoked identity).
     pub affected: Vec<OidcTrustInfo>,
@@ -200,7 +202,8 @@ pub struct ReinstatedPolicy {
     /// The Seraf repository of its mapping.
     pub repository: Option<RepositorySlug>,
     /// The protected environments of the repository that this policy does not reach now: it names
-    /// one without one exact ref (or with extra triggers), or it allows any environment.
+    /// one without one exact branch or tag (or with extra triggers), or it allows any environment,
+    /// or the rules of its identity reach it only through a `*`.
     pub held_back_by: Vec<EnvironmentName>,
 }
 

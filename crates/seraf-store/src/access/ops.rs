@@ -13,7 +13,7 @@ use subtle::ConstantTimeEq;
 
 use super::ca::{CaInvariant, ca_certificate_fingerprint, check_ca_set};
 use super::integrity::{AccessKey, Table, ca_mac, set_mac};
-use super::oidc::{self, proof::OidcProof};
+use super::oidc::{self, JobTokenRefusal, proof::OidcProof};
 use super::policy::{Decision, decide};
 use super::refusal::{self, Finding, Note, NoteKind, SavePoint, Unusable};
 use super::snapshot::{
@@ -23,11 +23,11 @@ use super::snapshot::{
 };
 use super::snapshot::{FileProblem, Loaded};
 use super::{
-    AccessError, AccessState, AuthFailure, CaKey, CaRecord, CaState, CertificateState, DenyReason,
-    GRACE_SECS, IdentityInfo, IdentityStatus, LAST_SEEN_SECS, NewCertificate,
-    PERSONAL_LIFETIME_SECS, PresentedCertificate, Principal, PrincipalStatus,
-    ProtectedEnvironmentInfo, RETENTION_SECS, ResetOutcome, Rule, RuleChange, RuleInfo, Standing,
-    StoredTokenRecord, TokenKey, TokenRefusal, derive_token_key,
+    AccessError, AccessState, AuthFailure, CaKey, CaRecord, CaState, CertificateState,
+    CertificateStatus, Credential, DenyReason, GRACE_SECS, IdentityInfo, IdentityStatus,
+    LAST_SEEN_SECS, NewCertificate, PERSONAL_LIFETIME_SECS, PresentedCertificate, Principal,
+    PrincipalStatus, ProtectedEnvironmentInfo, RETENTION_SECS, ResetOutcome, Rule, RuleChange,
+    RuleInfo, Standing, StoredTokenRecord, TokenKey, TokenRefusal, derive_token_key,
 };
 use seraf_auth::audit::Actor;
 
@@ -48,7 +48,9 @@ mod job_refusals;
 pub(crate) mod lifecycle_ops;
 mod oidc_ops;
 mod oidc_removal;
+mod oidc_token;
 pub use oidc_removal::{OidcPlannedRow, OidcRemoval, OidcRemovalOutcome, OidcRemovalPlan};
+pub(crate) use oidc_token::OidcMark;
 
 /// A throttled audit entry is written at most this often per identity and reason.
 const THROTTLE_SECS: i64 = 60;
@@ -90,6 +92,15 @@ fn peer_detail(peer: SocketAddr, serial: Option<&[u8; 16]>) -> String {
     match serial {
         Some(s) => format!("peer {peer}; serial {}", hex(s)),
         None => format!("peer {peer}"),
+    }
+}
+
+/// Who asked, for the log and the audit log: the peer and the serial of the certificate, or the
+/// peer and the issuer, subject, `jti`, run and fingerprint of the job token.
+fn who_detail(principal: &Principal, peer: SocketAddr) -> String {
+    match &principal.credential {
+        Credential::Certificate { serial, .. } => peer_detail(peer, Some(serial)),
+        Credential::Token(t) => format!("{}; peer {peer}", t.detail()),
     }
 }
 
@@ -2392,8 +2403,10 @@ impl Store {
                 identity: identity.id,
                 name: identity.name.clone(),
                 kind: identity.kind,
-                serial: cert.serial,
-                standing,
+                credential: Credential::Certificate {
+                    serial: cert.serial,
+                    standing,
+                },
             })
         })
     }
@@ -2442,10 +2455,14 @@ impl Store {
         principal: &Principal,
         now: i64,
     ) -> Result<(&'a CertRow, &'a IdentityRow, Standing), AccessError> {
+        // A job token may only read: every call that is not a read comes through here.
+        let Credential::Certificate { serial, .. } = &principal.credential else {
+            return Err(AccessError::TokenRefused(JobTokenRefusal::ReadOnly));
+        };
         let unknown = AccessError::Unauthenticated(AuthFailure::UnknownCertificate {
             recorded_mismatch: false,
         });
-        let cert = snap.data.certs.get(&principal.serial).ok_or(unknown)?;
+        let cert = snap.data.certs.get(serial).ok_or(unknown)?;
         let identity = snap
             .data
             .identities
@@ -2625,7 +2642,10 @@ impl Store {
     /// [`AccessError::ReenrollmentRequired`] if a personal identity has less than an hour
     /// left; the usual refusals for a principal that is no longer accepted.
     pub fn renewal_cap(&self, principal: &Principal, now: i64) -> Result<Option<i64>, AccessError> {
-        self.with_unsealed_as(|_, _| {
+        self.with_unsealed_as(|_, conn| {
+            if let Some(refused) = self.refuse_write(conn, principal, now, None) {
+                return Err(refused);
+            }
             let snap = self.ready()?;
             let (_, identity, _) = Self::recheck(&snap, principal, now)?;
             match identity.kind {
@@ -2658,6 +2678,9 @@ impl Store {
         peer: SocketAddr,
     ) -> Result<(), AccessError> {
         self.with_unsealed_as(|mk, conn| {
+            if let Some(refused) = self.refuse_write(conn, principal, now, Some(peer)) {
+                return Err(refused);
+            }
             let snap = self.ready()?;
             let (cert, identity, standing) = match Self::recheck(&snap, principal, now) {
                 Ok(found) => found,
@@ -2738,7 +2761,7 @@ impl Store {
                 &identity_actor(&principal.name),
                 action::CERTIFICATE_REUSE,
                 AuditOutcome::Denied,
-                &peer_detail(peer, Some(&principal.serial)),
+                &who_detail(principal, peer),
             );
         }
     }
@@ -2756,6 +2779,9 @@ impl Store {
         peer: SocketAddr,
     ) -> Result<(), AccessError> {
         self.with_unsealed_as(|mk, conn| {
+            if let Some(refused) = self.refuse_write(conn, principal, now, Some(peer)) {
+                return Err(refused);
+            }
             let snap = self.ready()?;
             Self::recheck(&snap, principal, now)?;
             self.change(mk, conn, now, |data| {
@@ -2766,7 +2792,7 @@ impl Store {
                     actor: identity_actor(&principal.name),
                     action: action::IDENTITY_UNENROLL,
                     outcome: AuditOutcome::Success,
-                    detail: peer_detail(peer, Some(&principal.serial)),
+                    detail: who_detail(principal, peer),
                     subject: None,
                 })
             })
@@ -2779,10 +2805,30 @@ impl Store {
     ///
     /// [`AccessError::Unauthenticated`] if the principal is no longer accepted.
     pub fn principal_status(&self, principal: &Principal) -> Result<PrincipalStatus, AccessError> {
-        self.with_unsealed_as(|_, _| {
+        self.with_unsealed_as(|_, conn| {
             let snap = self.ready()?;
-            let (cert, identity, _) = Self::recheck(&snap, principal, wall_clock())?;
-            let mut rules = rules_of(&snap.data, identity.id);
+            let now = wall_clock();
+            let mut rules = rules_of(&snap.data, principal.identity);
+            let (identity, certificate) = match &principal.credential {
+                Credential::Certificate { .. } => {
+                    let (cert, identity, _) = Self::recheck(&snap, principal, now)?;
+                    let certificate = CertificateStatus {
+                        serial: cert.serial,
+                        state: cert.state,
+                        not_after: cert.not_after,
+                    };
+                    (identity, Some(certificate))
+                }
+                Credential::Token(token) => {
+                    // The decision runs again, so a policy removed, an environment protected or
+                    // an identity revoked since sign-in refuses at once.
+                    let identity = self.recheck_token(conn, &snap, principal, token, now, None)?;
+                    // A job identity may be shared by several repositories: show only the rules
+                    // that apply to this token's context.
+                    rules.retain(|r| r.applies_to(&token.context));
+                    (identity, None)
+                }
+            };
             rules.sort();
             Ok(PrincipalStatus {
                 name: identity.name.clone(),
@@ -2791,9 +2837,7 @@ impl Store {
                 status: identity.status,
                 enrolled_at: identity.enrolled_at,
                 expires_at: identity.expires_at,
-                serial: cert.serial,
-                certificate_state: cert.state,
-                certificate_not_after: cert.not_after,
+                certificate,
                 rules,
             })
         })
@@ -2814,7 +2858,20 @@ impl Store {
         let now = wall_clock();
         // Closes the gap between authenticating and reading. It comes first, so that a
         // principal that is no longer accepted learns nothing about the rules.
-        Self::recheck(&snap, principal, now)?;
+        match &principal.credential {
+            Credential::Certificate { .. } => {
+                Self::recheck(&snap, principal, now)?;
+            }
+            Credential::Token(token) => {
+                self.recheck_token(conn, &snap, principal, token, now, Some(peer))?;
+                // The claims fix the context: the caller does not choose one.
+                if ctx != &token.context {
+                    let reason = DenyReason::NotTheTokensContext;
+                    self.note_denied(conn, principal, ctx, reason, now, peer);
+                    return Err(AccessError::ContextDenied(reason));
+                }
+            }
+        }
         let rules = rules_of(&snap.data, principal.identity);
         let protected = |repo: &RepositorySlug, env: &EnvironmentName| {
             snap.data.is_protected(repo.as_str(), env.as_str())
@@ -2837,6 +2894,10 @@ impl Store {
         now: i64,
         peer: SocketAddr,
     ) {
+        if matches!(principal.credential, Credential::Token(_)) {
+            self.note_token_denied(conn, principal, ctx, reason, now, peer);
+            return;
+        }
         tracing::warn!(
             "denied: identity {} asked for {ctx} ({}) from {peer}: if this access is intended, add a rule with `serafd rule add {} ...`",
             principal.name,
@@ -2852,7 +2913,7 @@ impl Store {
                 &format!(
                     "{ctx}; {}; {}",
                     reason.as_str(),
-                    peer_detail(peer, Some(&principal.serial))
+                    who_detail(principal, peer)
                 ),
             );
         }
@@ -2878,7 +2939,7 @@ impl Store {
         let detail = format!(
             "{ctx}; {}; {}",
             secured.join(", "),
-            peer_detail(peer, Some(&principal.serial))
+            who_detail(principal, peer)
         );
         // The entry names a variable only if it is about exactly one.
         let actor = identity_actor(&principal.name);
@@ -2955,7 +3016,7 @@ impl Store {
                 principal.identity,
                 &identity_actor(&principal.name),
                 ctx,
-                &peer_detail(peer, Some(&principal.serial)),
+                &who_detail(principal, peer),
                 &hits,
                 now,
             );
@@ -3004,7 +3065,7 @@ impl Store {
                 principal.identity,
                 &identity_actor(&principal.name),
                 ctx,
-                &peer_detail(peer, Some(&principal.serial)),
+                &who_detail(principal, peer),
                 &hits,
                 now,
             );

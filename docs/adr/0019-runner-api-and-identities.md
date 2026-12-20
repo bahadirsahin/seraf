@@ -272,7 +272,7 @@ Entries from the runner API name the peer address and the certificate serial. En
 | `access.denied` | a context is refused, with the exact reason |
 | `access.accept`, `access.reset` | the operator recovers from an integrity failure |
 
-A secured value is sent only after its audit entry has been committed. Answers with only plain values go to the container log, not the audit log. Every change shares a transaction with its entry, as in ADR 0016. `access.denied` and `certificate.reuse` are written at most once a minute per identity and reason; the container log has every refusal.
+A secured value is sent only after its audit entry has been committed. Answers with only plain values go to the container log, not the audit log. Every change shares a transaction with its entry, as in ADR 0016. `access.denied` and `certificate.reuse` are written at most once a minute per identity and reason; the container log has every refusal. For job tokens both logs get at most one line a minute per issuer or job identity and reason, and the number left out is recorded (ADR 0027).
 
 ### Administration in M2
 

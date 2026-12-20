@@ -23,6 +23,7 @@
 #[cfg(test)]
 mod accepting_tests;
 pub(crate) mod api;
+pub(crate) mod decide;
 pub(crate) mod links;
 #[cfg(test)]
 mod ops_tests;
@@ -39,6 +40,13 @@ pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text;
+pub(crate) mod token_auth;
+#[cfg(test)]
+mod token_output_tests;
+#[cfg(test)]
+mod token_testing;
+#[cfg(test)]
+mod token_tests;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -56,8 +64,13 @@ pub use api::{
     OidcRepositoryInfo, OidcRepositorySpec, OidcTrustId, OidcTrustInfo, OidcTrustSpec,
     ReinstatedPolicy, TrustConditions,
 };
+pub use decide::{
+    ClaimValue, IdentityRefusal, MissReason, PolicyMiss, ProtectedWhy, TokenMatch,
+    TokenRefusal as JobTokenRefusal,
+};
 pub use links::LinkRule;
 pub(crate) use links::check_links;
+pub use token_auth::TokenIssuer;
 
 /// The field codes of the claim map in the MAC: repository 1, owner 2, ref 3, environment 4,
 /// pipeline 5, step 6, trigger 7, display name 8. An exhaustive `match`, not `Field::index`,
@@ -98,6 +111,14 @@ pub(crate) const fn algorithm_bit(algorithm: Algorithm) -> u8 {
         Algorithm::Es256 => 2,
         Algorithm::Ps256 => 4,
     }
+}
+
+/// The algorithms of the bits of `oidc_issuers.algorithms`, in the order RS256, ES256, PS256.
+pub(crate) fn algorithms_of(bits: u8) -> Vec<Algorithm> {
+    [Algorithm::Rs256, Algorithm::Es256, Algorithm::Ps256]
+        .into_iter()
+        .filter(|a| bits & algorithm_bit(*a) != 0)
+        .collect()
 }
 
 /// Every algorithm bit together.
