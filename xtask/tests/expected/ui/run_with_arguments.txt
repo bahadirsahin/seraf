@@ -1,0 +1,65 @@
+exit: 0
+call| id 1 -u
+call| id 1 -g
+call| docker 30 [run] [--rm] [--init] [--platform] [linux/amd64] [--network] [none] [--user] [501:20] [--cap-drop] [ALL] [--security-opt] [no-new-privileges] [--shm-size] [1g] [--read-only] [--tmpfs] [/tmp] [--env] [HOME=/tmp] [--volume] [<SANDBOX>/work/crates/seraf-web/tests/ui:/ui/work:ro] [--volume] [<SANDBOX>/work/crates/seraf-web/tests/ui/baselines:/ui/work/baselines:ro] [--volume] [<SANDBOX>/work/target/ui-out:/out:rw] [seraf-ui:local] [--project=desktop-light] [-g] [login page]
+dir 755 home
+file 644 ref-updates.log
+  | work refs/heads/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9
+  | work AUTO_MERGE 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000
+  | origin refs/heads/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9
+dir 755 tmp
+dir 755 work
+dir 755 work/crates
+dir 755 work/crates/seraf-web
+dir 755 work/crates/seraf-web/tests
+dir 755 work/crates/seraf-web/tests/ui
+file 644 work/crates/seraf-web/tests/ui/Dockerfile
+  | FROM mirror.gcr.io/library/rust:1.100.1-trixie@sha256:abc AS fixture
+  | RUN build
+  | FROM mcr.microsoft.com/playwright:v1.55.0-noble@sha256:def
+  | COPY x /x
+dir 755 work/crates/seraf-web/tests/ui/baselines
+file 644 work/crates/seraf-web/tests/ui/baselines/a.png
+  | png
+file 644 work/crates/seraf-web/tests/ui/package.json
+  | {
+  |   \"devDependencies\": {
+  |     \"@playwright/test\": \"1.55.0\"
+  |   }
+  | }
+dir 755 work/docker
+file 644 work/docker/Dockerfile
+  | FROM mirror.gcr.io/library/rust:1.100.1-trixie@sha256:abc AS builder
+  | RUN build
+dir 755 work/target
+dir 755 work/target/ui-out
+repo origin head:
+  | exit 0
+  | refs/heads/main
+repo origin head id:
+  | exit 0
+  | 61b5f43af998ac75816669603c5d951a2d5e7cd9
+repo origin refs:
+  | exit 0
+  | refs/heads/main 61b5f43af998ac75816669603c5d951a2d5e7cd9 commit  
+repo work head:
+  | exit 0
+  | refs/heads/main
+repo work head id:
+  | exit 0
+  | 61b5f43af998ac75816669603c5d951a2d5e7cd9
+repo work refs:
+  | exit 0
+  | refs/heads/main 61b5f43af998ac75816669603c5d951a2d5e7cd9 commit  
+  | refs/remotes/origin/main 61b5f43af998ac75816669603c5d951a2d5e7cd9 commit  
+repo work status:
+  | exit 0
+  | ?? crates/
+  | ?? docker/
+repo work worktrees:
+  | exit 0
+  | worktree <SANDBOX>/work
+  | HEAD 61b5f43af998ac75816669603c5d951a2d5e7cd9
+  | branch refs/heads/main
+  | 

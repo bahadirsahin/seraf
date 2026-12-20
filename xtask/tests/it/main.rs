@@ -10,6 +10,7 @@ mod parity;
 mod ported;
 mod sandbox;
 mod scratch;
+mod ui;
 
 use std::path::{Path, PathBuf};
 

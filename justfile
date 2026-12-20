@@ -87,14 +87,14 @@ workflows:
     actionlint
 
 # Browser checks of the admin UI (axe, keyboard, screenshots), in the pinned Playwright image.
-# Needs Docker. Not part of `just check`; CI runs the same script (job "ui").
+# Needs Docker. Not part of `just check`; CI runs the same command (job "ui").
 ui:
-    scripts/ui.sh all
+    cargo xtask ui all
 
 # Rewrite the screenshot baselines (review the images before committing them)
 ui-update:
-    scripts/ui.sh build
-    scripts/ui.sh update
+    cargo xtask ui build
+    cargo xtask ui update
 
 # Scan the git history for leaked secrets
 secrets:
