@@ -208,6 +208,7 @@ These settings are already in place for this repository. The list records what t
 | 3. Tag | On `main`, after CI is green: `just release-tag` |
 | 4. Approve | In the Actions run, open the summary of the `assemble` job. Check the commit, the image index digest and `SHA256SUMS`. Then approve the `release` deployment of the `publish` job. |
 | 5. Verify | The `verify` job checks the finished release as an anonymous operator. Read its result. |
+| 6. Version tests | After a final release, add its checksums to `crates/seraf/tests/versions.txt` and its version to `crates/seraf/tests/versions.rs`. From then on, every pull request is also tested against it. |
 
 What the scripts do:
 
