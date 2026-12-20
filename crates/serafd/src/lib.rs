@@ -17,6 +17,7 @@ pub mod control;
 pub mod expiry;
 pub mod harden;
 pub mod interactive;
+mod logtext;
 pub mod notify;
 pub mod serve;
 pub mod tty;
@@ -171,7 +172,7 @@ pub fn run(cli: &Cli) -> ExitCode {
         Command::Serve(args) => match serve::serve(args) {
             Ok(()) => commands::EXIT_OK,
             Err(e) => {
-                eprintln!("serafd: {e}");
+                eprintln!("serafd: {}", logtext::one_line(&e.to_string()));
                 tracing::error!("{e}");
                 commands::EXIT_ERROR
             }
