@@ -13,7 +13,7 @@ use seraf_store::{
     Reminders, SecuredChoice, Store, Target, TargetName,
 };
 
-use super::{Clock, ClockJump, ClockWatch, Notifier, RecordOnly, Schedule, Sink, start_with};
+use super::{Clock, ClockJump, ClockWatch, Notifier, RecordOnly, Schedule, Sink, Stop, start_with};
 
 const DAY: i64 = 86_400;
 const PASS: &[u8] = b"a long enough test passphrase";
@@ -251,7 +251,7 @@ impl Sink for Recording {
         true
     }
 
-    fn deliver(&mut self, _store: &Store, plan: &NoticePlan, now: i64) {
+    fn deliver(&mut self, _store: &Store, plan: &NoticePlan, now: i64, _stop: &Stop) {
         self.calls.lock().unwrap().push((plan.recorded.len(), now));
     }
 }
@@ -357,4 +357,87 @@ fn stop_waits_for_the_thread_whoever_calls_it() {
     other.join().unwrap();
     // Both callers returned, so the thread has ended: its stop flag is set and it is gone.
     assert!(handle.join.lock().unwrap().is_none());
+}
+
+/// A sink that holds the thread in `deliver` until the test lets it go.
+struct Held {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl Sink for Held {
+    fn queues(&self) -> bool {
+        true
+    }
+
+    fn deliver(&mut self, _store: &Store, _plan: &NoticePlan, _now: i64, stop: &Stop) {
+        self.entered.send(()).unwrap();
+        self.release.recv().unwrap();
+        // The stop was asked for while this ran.
+        assert!(stop.is_set());
+    }
+}
+
+#[test]
+fn a_stop_request_does_not_wait_and_the_wait_ends_at_its_deadline_or_with_the_thread() {
+    let store = Arc::new(store());
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release_tx, release) = std::sync::mpsc::channel();
+    let handle = start_with(
+        Arc::clone(&store),
+        super::SystemClock::new(),
+        Held {
+            entered: entered_tx,
+            release,
+        },
+        Schedule {
+            poll: Duration::from_millis(5),
+            ..Schedule::default()
+        },
+    )
+    .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.request_stop();
+    // The thread is held in the sink: the wait gives up at its deadline.
+    assert!(!handle.wait_until(std::time::Instant::now() + Duration::from_millis(100)));
+    release_tx.send(()).unwrap();
+    assert!(handle.wait_until(std::time::Instant::now() + Duration::from_secs(30)));
+    // Asking again, and the blocking stop, are harmless.
+    assert!(handle.wait_until(std::time::Instant::now()));
+    handle.stop();
+}
+
+/// Takes a while to drop.
+struct SlowDrop;
+
+impl Drop for SlowDrop {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+impl Sink for SlowDrop {
+    fn queues(&self) -> bool {
+        false
+    }
+
+    fn deliver(&mut self, _store: &Store, _plan: &NoticePlan, _now: i64, _stop: &Stop) {}
+}
+
+#[test]
+fn the_bounded_wait_does_not_wait_for_a_sink_that_is_slow_to_drop() {
+    let handle = start_with(
+        Arc::new(store()),
+        super::SystemClock::new(),
+        SlowDrop,
+        Schedule {
+            poll: Duration::from_millis(5),
+            ..Schedule::default()
+        },
+    )
+    .unwrap();
+    handle.request_stop();
+    let now = std::time::Instant::now();
+    assert!(!handle.wait_until(now + Duration::from_millis(50)));
+    assert!(handle.wait_until(now + Duration::from_secs(10)));
 }

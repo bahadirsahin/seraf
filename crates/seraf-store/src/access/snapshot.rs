@@ -494,6 +494,14 @@ impl std::fmt::Display for FileProblem {
     }
 }
 
+/// What to do when the data is not the data verified last and its CA rows differ too, so that
+/// `accept` refuses it. The one place for this text.
+fn cas_differ_advice(verified_generation: u64) -> String {
+    format!(
+        "this is not the data this server verified last (generation {verified_generation}), and its CAs differ too, so `serafd access accept` refuses it. First stop whoever can write to the volume, then restore a newer backup into a new volume, or run `serafd access reset`, then `serafd ca init` if no CA is left; after a reset every machine must enroll again"
+    )
+}
+
 /// How many bytes of the fingerprint an operator sees and types: 16, or 32 hex
 /// characters.
 pub(crate) const FINGERPRINT_BYTES: usize = 16;
@@ -544,6 +552,14 @@ impl IntegrityReport {
                 (Some(d), Some(facts)) if !d.is_empty() && facts.is_finding() => {
                     if let Some(error) = &facts.save_error {
                         not_saved(error)
+                    } else if let RefusalKind::Finding {
+                        verified_generation,
+                        cas_differ: true,
+                        ..
+                    } = &facts.kind
+                    {
+                        // `accept` refuses CA rows that differ from the data verified last.
+                        cas_differ_advice(*verified_generation)
                     } else {
                         format!(
                             "the data verifies on its own, but it is not the data this server verified last, so it may be an older copy that someone put back. A seal or restart does not clear this, but the list of differences above is lost then, so save this output first. Stop whoever can write to the volume, then run `serafd access reset` (every machine must enroll again), or, only if you can explain the differences above, first block the runners' access to the port, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}` and then at once revoke again what was revoked since"
@@ -568,9 +584,7 @@ impl IntegrityReport {
                         verified_generation,
                         cas_differ: true,
                         ..
-                    } => format!(
-                        "this is not the data this server verified last (generation {verified_generation}), and its CAs differ too, so `serafd access accept` refuses it. First stop whoever can write to the volume, then restore a newer backup into a new volume, or run `serafd access reset`, then `serafd ca init` if no CA is left; after a reset every machine must enroll again"
-                    ),
+                    } => cas_differ_advice(*verified_generation),
                     RefusalKind::Finding {
                         verified_generation,
                         ..

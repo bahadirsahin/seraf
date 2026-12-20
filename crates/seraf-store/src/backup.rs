@@ -19,6 +19,9 @@ use crate::error::StoreError;
 use crate::keystore::{KeystoreRecord, now};
 use crate::recovery::RecoveryKeyId;
 use crate::restore::{Validated, validate};
+#[cfg(any(test, feature = "test-util"))]
+use crate::stop::BackupStage;
+use crate::stop::Cancellable;
 use crate::store::Store;
 
 /// Staging files of a backup start with this and end with [`TMP_SUFFIX`].
@@ -261,9 +264,14 @@ impl Store {
     /// verified with the access key. A `store.backup` audit entry goes into the live
     /// database.
     ///
+    /// While the process stops ([`Store::begin_stop`]) a backup is refused, and one that runs
+    /// is cancelled and removes its file, until the final name is linked. A seal without a
+    /// stop waits for it.
+    ///
     /// # Errors
     ///
-    /// [`StoreError::NotInitialized`]; [`StoreError::BackupDirMissing`] and
+    /// [`StoreError::NotInitialized`]; [`StoreError::BackupCancelled`] if the server is
+    /// stopping; [`StoreError::BackupDirMissing`] and
     /// [`StoreError::BackupDirUnsafe`] for the directory; [`StoreError::BackupCheckFailed`]
     /// if the copy does not pass; database and I/O errors (for example a full disk).
     pub fn backup_into(
@@ -271,8 +279,11 @@ impl Store {
         dir: &Path,
         staging: bool,
     ) -> Result<(PathBuf, BackupSummary), StoreError> {
+        self.stop.check()?;
         check_backup_dir(dir)?;
         self.with_conn_and_key(|mk, conn| {
+            // It may have waited for the locks while the stop began.
+            self.stop.check()?;
             // Unsealed, the copy must hold the data this server verified last.
             let baseline = if let Some(mk) = mk {
                 self.backup_baseline(mk, conn)?
@@ -284,7 +295,10 @@ impl Store {
             // files a client may still be streaming are young and stay.
             remove_leftovers(dir, BACKUP_PREFIX, &[TMP_SUFFIX], Some(STALE_AFTER));
             let tmp = random_name(dir, BACKUP_PREFIX, TMP_SUFFIX)?;
-            let result = write_backup(conn, mk, baseline.as_deref(), dir, &tmp, staging);
+            // From here a stop interrupts this connection's statements, which are the
+            // backup's alone: it holds the connection lock until it returns.
+            let cancel = self.stop.cancellable(conn.get_interrupt_handle())?;
+            let result = write_backup(conn, mk, baseline.as_deref(), dir, &tmp, staging, cancel);
             if result.is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -298,6 +312,8 @@ impl Store {
     }
 }
 
+/// Makes the copy, checks it and gives it its name. `cancel` is dropped before the final name
+/// is linked: after that a stop lets the backup finish.
 fn write_backup(
     conn: &Connection,
     mk: Option<&MasterKey>,
@@ -305,6 +321,7 @@ fn write_backup(
     dir: &Path,
     tmp: &Path,
     staging: bool,
+    cancel: Cancellable<'_>,
 ) -> Result<(PathBuf, BackupSummary), StoreError> {
     // `VACUUM INTO` accepts an existing empty file; creating it ourselves gives it
     // mode 0600 and refuses a planted file or symlink.
@@ -312,11 +329,19 @@ fn write_backup(
     let tmp_text = tmp
         .to_str()
         .ok_or_else(|| StoreError::BackupCheckFailed("the path is not valid UTF-8".to_owned()))?;
-    conn.execute("VACUUM INTO ?1", [tmp_text])?;
+    cancel.check()?;
+    #[cfg(any(test, feature = "test-util"))]
+    cancel.explain(cancel.stage(BackupStage::Vacuum, conn))?;
+    cancel.explain(conn.execute("VACUUM INTO ?1", [tmp_text]))?;
     std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o600))?;
 
-    let summary = check_copy(tmp, mk, baseline)?;
+    cancel.check()?;
+    let summary = cancel.explain(check_copy(tmp, mk, baseline, &cancel))?;
+    cancel.check()?;
     sync_file(tmp)?;
+    cancel.check()?;
+    // The point of no return: from here no stop cancels the backup.
+    drop(cancel);
 
     let path = if staging {
         tmp.to_path_buf()
@@ -376,6 +401,7 @@ fn check_copy(
     path: &Path,
     mk: Option<&MasterKey>,
     baseline: Option<&AccessSnapshot>,
+    cancel: &Cancellable<'_>,
 ) -> Result<BackupSummary, StoreError> {
     let failed = |e: StoreError| match e {
         StoreError::BackupInvalid(why) => StoreError::BackupCheckFailed(why.to_owned()),
@@ -383,6 +409,10 @@ fn check_copy(
         other => StoreError::BackupCheckFailed(other.to_string()),
     };
     let conn = db::open_readonly_immutable(path).map_err(failed)?;
+    // The checks run on this connection, so a stop interrupts it, not the live one.
+    cancel.retarget(conn.get_interrupt_handle());
+    #[cfg(any(test, feature = "test-util"))]
+    cancel.stage(BackupStage::Check, &conn)?;
     let Validated {
         version,
         master_key_id,

@@ -1075,6 +1075,31 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_while_the_server_stops_says_so_in_the_reply() {
+        let s = store();
+        s.begin_stop();
+        for (dir, staging, data_dir) in [
+            (Some(PathBuf::from("/backup")), false, None),
+            (None, true, Some(Path::new("/data"))),
+        ] {
+            let r = dispatch_with(
+                &s,
+                kdf(),
+                None,
+                None,
+                None,
+                data_dir,
+                Request::Backup { dir, staging },
+            );
+            assert_eq!(r.status, Status::Error);
+            assert_eq!(
+                r.message,
+                "the server is stopping, so this backup was cancelled and no backup file was made: start serafd again, then run the backup again"
+            );
+        }
+    }
+
+    #[test]
     fn dispatch_walks_the_whole_lifecycle() {
         let s = store();
         let kdf = kdf();

@@ -99,7 +99,7 @@ A plan call needs no secrets. It decrypts everything with the current master key
 One transaction, not a resumable process. A crash, a kill or a power loss before the commit leaves only uncommitted WAL frames, which SQLite rolls back. The old passphrase, the old recovery key and every value stay as they were. After the commit everything is new. There is never a mixed state and never two master keys on disk.
 
 - **A broken connection after the request was sent.** The client does not know the result. It says to run `serafd recovery status`. If that shows the new recovery key ID, the rekey finished. If not, discard the new key; the old credentials still work.
-- **`docker stop` during a rekey.** Shutdown waits for the gate. After 10 s Docker sends SIGKILL, and the transaction rolls back.
+- **`docker stop` during a rekey.** Shutdown waits for the gate. After the stop time (10 s by default, 30 s for a container started by `run.sh`) Docker sends SIGKILL, and the transaction rolls back.
 - **Disk.** The WAL grows to about the size of the database. The plan checks the free space before it asks for anything.
 
 ### Online behaviour

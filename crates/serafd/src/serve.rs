@@ -5,11 +5,12 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigSet, Signal};
 use rustls_pki_types::ServerName;
-use seraf_store::{KdfParams, RecoveryStatus, SealState, Store};
-use tracing::{error, info, warn};
+use seraf_store::{ExitGuard, KdfParams, RecoveryStatus, SealState, Store};
+use tracing::{debug, error, info, warn};
 
 use crate::api::{self, ApiConfig};
 use crate::cli::ServeArgs;
@@ -181,12 +182,14 @@ fn spawn_signal_thread(
         .spawn(move || match signals.wait() {
             Ok(signal) => {
                 info!("received {signal}, shutting down");
-                stop_all(&store, &socket, ui, &notifier);
+                // Kept until the process ends: it holds the database connection, so nothing
+                // can write after the last seal.
+                let _exit_guard = stop_all(&store, &socket, ui, &notifier);
                 std::process::exit(0);
             }
             Err(e) => {
                 error!("cannot wait for signals: {e}: shutting down; start serafd again");
-                stop_all(&store, &socket, ui, &notifier);
+                let _exit_guard = stop_all(&store, &socket, ui, &notifier);
                 std::process::exit(1);
             }
         })
@@ -210,26 +213,52 @@ fn remove_socket(socket: &Path) {
     }
 }
 
+/// How long a stop waits for the notification scheduler, counted from the start of the stop.
+/// A webhook delivery that is still running then is left behind: its notice stays pending and
+/// is sent again after the next unseal. With the UI's own wait of three seconds at most, the
+/// whole stop stays well under the ten seconds of `docker stop`.
+const NOTIFIER_WAIT: Duration = Duration::from_secs(3);
+
 /// The whole shutdown, in this order:
-/// 1. stop the notification scheduler, so that no pass runs during the seal;
+/// 0. ask the notification scheduler to stop, without waiting, and tell the store that the
+///    process is stopping, so that a running backup is cancelled and the seal does not wait
+///    for it;
+/// 1. wait for the scheduler until one deadline ([`NOTIFIER_WAIT`] from the start), so that
+///    this wait and the cancelling of a backup overlap. A delivery that is still sending then
+///    holds no store lock; it is left to end alone and finds the store sealed;
 /// 2. seal the store (which writes the queued withheld-name audit entries);
 /// 3. end the UI's sessions (after the seal, never before);
 /// 4. remove the UI socket;
 /// 5. stop the UI, waiting a few seconds at most;
 /// 6. remove the control socket;
-/// 7. seal once more: a command that ran during the steps above, such as a backup, may have
-///    written to the database's log, and the process ends without closing the database.
-fn stop_all(store: &Store, socket: &Path, ui: UiStop, notifier: &NotifyHandle) {
-    notifier.stop();
-    seal_around(store, socket, || ui_stop(ui));
+/// 7. seal once more, for the last time: a command that ran during the steps above, such as a
+///    backup, may have written to the database's log, and the process ends without closing
+///    the database. The returned guard keeps the database connection, so that no thread can
+///    write after this seal; the caller keeps it until the process exits.
+///
+/// Nothing after step 7 may need the database. The control server never returns from
+/// `serve`, so the main thread does not end the process before the signal thread does.
+pub(crate) fn stop_all<'a>(
+    store: &'a Store,
+    socket: &Path,
+    ui: UiStop,
+    notifier: &NotifyHandle,
+) -> ExitGuard<'a> {
+    let deadline = Instant::now() + NOTIFIER_WAIT;
+    notifier.request_stop();
+    store.begin_stop();
+    if !notifier.wait_until(deadline) {
+        debug!("the notification scheduler is still delivering: the seal does not wait for it");
+    }
+    seal_around(store, socket, || ui_stop(ui))
 }
 
 /// Steps 2 to 7 of [`stop_all`]; `stop_ui` is steps 3 to 5.
-fn seal_around(store: &Store, socket: &Path, stop_ui: impl FnOnce()) {
+fn seal_around<'a>(store: &'a Store, socket: &Path, stop_ui: impl FnOnce()) -> ExitGuard<'a> {
     store.seal();
     stop_ui();
     remove_socket(socket);
-    store.seal();
+    store.seal_for_exit()
 }
 
 // ---- the admin UI ----------------------------------------------------------------------
@@ -253,7 +282,7 @@ struct UiBound {
 
 /// What `stop_all` has to stop.
 #[cfg(feature = "ui")]
-struct UiRunning {
+pub(crate) struct UiRunning {
     socket: std::path::PathBuf,
     hook: crate::control::server::SealHook,
     handle: crate::ui::UiHandle,
@@ -263,10 +292,10 @@ struct UiRunning {
 #[cfg(not(feature = "ui"))]
 type UiParts = std::convert::Infallible;
 #[cfg(not(feature = "ui"))]
-type UiRunning = std::convert::Infallible;
+pub(crate) type UiRunning = std::convert::Infallible;
 
 type UiPrepared = Option<UiParts>;
-type UiStop = Option<UiRunning>;
+pub(crate) type UiStop = Option<UiRunning>;
 
 #[cfg(not(feature = "ui"))]
 fn ui_prepare(
@@ -426,7 +455,7 @@ mod tests {
         let log_len = || std::fs::metadata(&log).unwrap().len();
         let backups = private_dir();
 
-        seal_around(&store, &socket, || {
+        let guard = seal_around(&store, &socket, || {
             assert_eq!(log_len(), 0, "the first seal empties the log");
             store.backup_into(backups.path(), false).unwrap();
             assert!(log_len() > 0, "the backup writes to the log");
@@ -434,5 +463,6 @@ mod tests {
 
         assert_eq!(log_len(), 0);
         assert!(!socket.exists());
+        drop(guard);
     }
 }

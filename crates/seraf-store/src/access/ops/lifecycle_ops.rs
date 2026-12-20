@@ -447,8 +447,11 @@ impl Store {
     /// line for them. The serafd scheduler calls this every 10 seconds, and `seal` and
     /// shutdown call it before the queue is forgotten. Entries that cannot be written are
     /// dropped and counted in the log: nothing was disclosed.
+    ///
+    /// The `keys` guard is held throughout: the queue is emptied before the connection is
+    /// taken, and a seal in between would end the process with the entries in nobody's hands.
     pub fn flush_withheld(&self) {
-        self.flush_withheld_now();
+        self.holding_keys(|| self.flush_withheld_now());
     }
 
     /// [`Store::flush_withheld`] without the `keys` guard, for `seal`, which holds it.

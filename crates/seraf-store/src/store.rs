@@ -133,6 +133,8 @@ pub struct Store {
     pub(crate) refusal_pending_delete: Mutex<Option<std::path::PathBuf>>,
     /// The files this process opened, to notice one that was replaced (ADR 0029).
     pub(crate) open_files: crate::file_check::OpenFiles,
+    /// Whether the process is stopping, and the backup a stop can cancel.
+    pub(crate) stop: crate::stop::StopState,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -196,6 +198,7 @@ impl Store {
             refusal_fault: Mutex::new(None),
             refusal_file_warning: Mutex::new(None),
             refusal_pending_delete: Mutex::new(None),
+            stop: crate::stop::StopState::default(),
         })
     }
 
@@ -213,6 +216,12 @@ impl Store {
 
     fn keys_read(&self) -> RwLockReadGuard<'_, KeyState> {
         self.keys.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `op` while no seal can begin or finish.
+    pub(crate) fn holding_keys<T>(&self, op: impl FnOnce() -> T) -> T {
+        let _keys = self.keys_read();
+        op()
     }
 
     fn keys_write(&self) -> RwLockWriteGuard<'_, KeyState> {
@@ -409,6 +418,13 @@ impl Store {
     /// Seals the store: the master key is dropped (and zeroized). An
     /// uninitialized store stays uninitialized.
     pub fn seal(&self) -> SealState {
+        self.seal_then(|| self.with_conn_raw(checkpoint)).0
+    }
+
+    /// The steps of [`Store::seal`]; `last` is the final write and runs after the key is
+    /// dropped, while the `keys` write guard is still held. Returns the state and what `last`
+    /// returned, which may keep a lock.
+    pub(crate) fn seal_then<R>(&self, last: impl FnOnce() -> R) -> (SealState, R) {
         let _gate = lock(&self.kdf_gate);
         let mut keys = self.keys_write();
         // Queued refusals are written before the access data is forgotten.
@@ -419,15 +435,15 @@ impl Store {
         }
         // A finding that could not be saved is tried once more before the data is forgotten.
         self.save_refusal_before_seal();
-        // The last write, also if the store was sealed already (a backup writes then too): a log
-        // that is left would be played into whatever file is at the path at the next start, also
-        // one that replaced this database.
-        self.with_conn_raw(checkpoint);
         if matches!(*keys, KeyState::Unsealed(_)) {
             *keys = KeyState::Sealed;
         }
         self.clear_access();
-        keys.seal_state()
+        // The last write, also if the store was sealed already (a backup writes then too): a log
+        // that is left would be played into whatever file is at the path at the next start, also
+        // one that replaced this database.
+        let done = last();
+        (keys.seal_state(), done)
     }
 
     /// Re-wraps the master key under a new passphrase, salt and parameters.
@@ -1116,6 +1132,11 @@ impl Store {
         op(mk, &lock(&self.conn))
     }
 
+    /// The connection lock. Lock order: `kdf_gate`, `keys`, then this.
+    pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        lock(&self.conn)
+    }
+
     /// Runs `op` on the connection only, without the key. Lock order: `keys`, then this.
     pub(crate) fn with_conn_raw<T>(&self, op: impl FnOnce(&Connection) -> T) -> T {
         op(&lock(&self.conn))
@@ -1235,6 +1256,35 @@ const _: () = {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A flush that has emptied the queue but waits for the connection holds a seal back:
+    /// otherwise the seal finds an empty queue, and the entries are lost with the process.
+    #[test]
+    fn a_seal_waits_for_a_flush_that_has_taken_the_queue() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .initialize(
+                &Passphrase::from_bytes(b"the original passphrase").unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        let id = seraf_core::IdentityId::from_random([9; 16]);
+        store.queue_withheld_for_test(id, "variable:global:::ONE", 1_800_000_000);
+        let queue_is_empty = || store.withheld.lock().unwrap().len() == 0;
+        assert!(!queue_is_empty());
+        std::thread::scope(|s| {
+            let conn = lock(&store.conn);
+            let flush = s.spawn(|| store.flush_withheld());
+            while !queue_is_empty() {
+                std::thread::yield_now();
+            }
+            assert!(store.keys.try_write().is_err(), "a seal could pass it");
+            drop(conn);
+            flush.join().unwrap();
+        });
+        store.seal();
+    }
 
     #[test]
     fn change_passphrase_updates_the_stored_parameters() {
