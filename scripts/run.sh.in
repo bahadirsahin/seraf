@@ -19,7 +19,9 @@
 # Settings (all optional, validated): SERAF_REGISTRY (docker.io | ghcr.io), SERAF_CONTAINER_NAME,
 # SERAF_VOLUME, SERAF_PORT, SERAF_BIND (IPv4 address to publish on), SERAF_DEST (install-cli),
 # SERAF_SERVER_NAMES (deploy: comma-separated server names, required unless --server-name is given),
-# SERAF_UI (0 or 1), SERAF_UI_USERS (deploy --ui: comma-separated host account names).
+# SERAF_UI (0 or 1), SERAF_UI_USERS (deploy --ui: comma-separated host account names),
+# SERAF_ENROLL_LIMIT (1 to 600) and SERAF_ENROLL_LIMIT_PER_SOURCE (1 to 60): enrollments a minute,
+# in total and from one source address (deploy; unset: the server's defaults).
 # Nothing here can skip a check, select another release or change the expected signer.
 set -euo pipefail
 
@@ -72,6 +74,15 @@ case "$ui_env" in
     0 | 1) ;;
     *) die "SERAF_UI must be 0 or 1, got '$ui_env'" ;;
 esac
+# No leading zeros: the pattern leaves nothing that the shell could read as octal.
+enroll_limit="${SERAF_ENROLL_LIMIT:-}"
+if [ -n "$enroll_limit" ]; then
+    [[ "$enroll_limit" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$enroll_limit" -le 600 ] || die "SERAF_ENROLL_LIMIT must be a number from 1 to 600"
+fi
+enroll_limit_per_source="${SERAF_ENROLL_LIMIT_PER_SOURCE:-}"
+if [ -n "$enroll_limit_per_source" ]; then
+    [[ "$enroll_limit_per_source" =~ ^[1-9][0-9]?$ ]] && [ "$enroll_limit_per_source" -le 60 ] || die "SERAF_ENROLL_LIMIT_PER_SOURCE must be a number from 1 to 60"
+fi
 # Fixed on purpose: not read from the environment. One line each.
 ui_dir='/run/serafd-ui'
 ui_group='serafd-ui'
@@ -368,6 +379,10 @@ cmd_deploy() {
     fi
     local -a name_args=()
     for part in "${server_names[@]}"; do name_args+=(--server-name "$part"); done
+    # Only when set, so that a plain deploy keeps the server's own defaults.
+    local -a limit_args=()
+    [ -z "$enroll_limit" ] || limit_args+=(--enroll-limit "$enroll_limit")
+    [ -z "$enroll_limit_per_source" ] || limit_args+=(--enroll-limit-per-source "$enroll_limit_per_source")
     if [ "$ui_on" -eq 1 ]; then
         need getent "Install getent (libc-bin)."
         resolve_ui_users
@@ -389,11 +404,21 @@ cmd_deploy() {
     fi
     # Only now change anything. If a step above failed, the old container is still running.
     if docker container inspect "$container" >/dev/null 2>&1; then
+        local old_args
+        old_args="$(docker container inspect --format '{{join .Args " "}}' "$container" 2>/dev/null || true)"
         if [ "$ui_on" -ne 1 ]; then
-            local old_args
-            old_args="$(docker container inspect --format '{{join .Args " "}}' "$container" 2>/dev/null || true)"
             case " $old_args " in
                 *" --ui "*) echo "note: the previous container had the admin UI on; this deploy has it off (add --ui to keep it)" ;;
+            esac
+        fi
+        if [ -z "$enroll_limit" ]; then
+            case " $old_args " in
+                *" --enroll-limit "* | *" --enroll-limit="*) echo "note: the previous container had its own enrollment limit; this deploy uses the server's default (set SERAF_ENROLL_LIMIT to keep it)" ;;
+            esac
+        fi
+        if [ -z "$enroll_limit_per_source" ]; then
+            case " $old_args " in
+                *" --enroll-limit-per-source "* | *" --enroll-limit-per-source="*) echo "note: the previous container had its own enrollment limit per source address; this deploy uses the server's default (set SERAF_ENROLL_LIMIT_PER_SOURCE to keep it)" ;;
             esac
         fi
         docker rm -f "$container" >/dev/null
@@ -415,7 +440,7 @@ cmd_deploy() {
         -p "$bind$port:8443" \
         -v "$volume:/data" \
         ${ui_mount[@]+"${ui_mount[@]}"} \
-        "$image_ref" serve "${name_args[@]}" ${ui_serve[@]+"${ui_serve[@]}"} >/dev/null
+        "$image_ref" serve "${name_args[@]}" ${limit_args[@]+"${limit_args[@]}"} ${ui_serve[@]+"${ui_serve[@]}"} >/dev/null
     echo "started $container from $image_ref"
     # The next step depends on the volume: a new one needs init, an existing one unseal. Ask the
     # daemon with `health` (same state word as `status`, but a 3 s timeout and exit 0 in every seal
