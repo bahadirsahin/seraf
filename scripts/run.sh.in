@@ -413,12 +413,12 @@ cmd_deploy() {
         fi
         if [ -z "$enroll_limit" ]; then
             case " $old_args " in
-                *" --enroll-limit "*) echo "note: the previous container had its own enrollment limit; this deploy uses the server's default (set SERAF_ENROLL_LIMIT to keep it)" ;;
+                *" --enroll-limit "* | *" --enroll-limit="*) echo "note: the previous container had its own enrollment limit; this deploy uses the server's default (set SERAF_ENROLL_LIMIT to keep it)" ;;
             esac
         fi
         if [ -z "$enroll_limit_per_source" ]; then
             case " $old_args " in
-                *" --enroll-limit-per-source "*) echo "note: the previous container had its own enrollment limit per source address; this deploy uses the server's default (set SERAF_ENROLL_LIMIT_PER_SOURCE to keep it)" ;;
+                *" --enroll-limit-per-source "* | *" --enroll-limit-per-source="*) echo "note: the previous container had its own enrollment limit per source address; this deploy uses the server's default (set SERAF_ENROLL_LIMIT_PER_SOURCE to keep it)" ;;
             esac
         fi
         docker rm -f "$container" >/dev/null

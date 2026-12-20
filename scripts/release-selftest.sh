@@ -718,6 +718,8 @@ for bad in 0 -1 +5 010 1.5 abc ' 5' '5 --ui' '5;id' $'5\n6' 99999999999999999999
     done
 done
 [ ! -e "$work/fd-ok/calls" ] || fail "docker ran for an invalid enrollment limit"
+if SERAF_ENROLL_LIMIT=0 "$bash_bin" "$run" version >/dev/null 2>&1; then fail "version accepted a bad SERAF_ENROLL_LIMIT"; fi
+if SERAF_ENROLL_LIMIT_PER_SOURCE=0 "$bash_bin" "$run" version >/dev/null 2>&1; then fail "version accepted a bad SERAF_ENROLL_LIMIT_PER_SOURCE"; fi
 # A redeploy without a limit that the old container had says so, for each limit on its own.
 old='serve --server-name a.example --enroll-limit 50 --enroll-limit-per-source 20'
 deploy_old() { FAKE_OLD_ARGS="$1" PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example; }
@@ -725,6 +727,8 @@ out="$(deploy_old "$old")" || fail "redeploy without limits failed"
 case "$out" in *"set SERAF_ENROLL_LIMIT to keep it"*"set SERAF_ENROLL_LIMIT_PER_SOURCE to keep it"*) ;; *) fail "redeploy did not name the dropped limits: $out" ;; esac
 out="$(SERAF_ENROLL_LIMIT=50 deploy_old "$old")" || fail "redeploy with one limit failed"
 case "$out" in *"set SERAF_ENROLL_LIMIT to keep it"*) fail "redeploy named a limit that is set" ;; *"set SERAF_ENROLL_LIMIT_PER_SOURCE to keep it"*) ;; *) fail "redeploy did not name the one dropped limit: $out" ;; esac
+out="$(deploy_old 'serve --enroll-limit=50 --server-name a.example --enroll-limit-per-source=20')" || fail "redeploy failed"
+case "$out" in *"set SERAF_ENROLL_LIMIT to keep it"*"set SERAF_ENROLL_LIMIT_PER_SOURCE to keep it"*) ;; *) fail "redeploy missed limits written with '=': $out" ;; esac
 out="$(deploy_old 'serve --server-name a.example --enroll-limit-per-source 20')" || fail "redeploy failed"
 case "$out" in *"set SERAF_ENROLL_LIMIT to keep it"*) fail "redeploy named a limit the old container did not have" ;; esac
 out="$(deploy_old 'serve --server-name a.example')" || fail "redeploy failed"

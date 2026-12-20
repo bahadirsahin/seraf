@@ -90,7 +90,7 @@ Settings are optional environment variables. They cannot change the image digest
 | `SERAF_UI` | `0` | `1` is the same as `--ui` for `deploy` |
 | `SERAF_UI_USERS` | none | Comma-separated host accounts for `deploy --ui`; merged with `--ui-user USER` |
 | `SERAF_ENROLL_LIMIT` | the server's default, 10 | Most enrollments a minute over all machines, 1 to 600 (`serve --enroll-limit`). From v0.5.0 |
-| `SERAF_ENROLL_LIMIT_PER_SOURCE` | the server's default, 3 | Most enrollments a minute from one source address, 1 to 60 (`serve --enroll-limit-per-source`). From v0.5.0 |
+| `SERAF_ENROLL_LIMIT_PER_SOURCE` | the server's default, 3 | Most enrollments a minute from one source address (an IPv4 address or an IPv6 /56), 1 to 60 (`serve --enroll-limit-per-source`). From v0.5.0 |
 | `SERAF_DEST` | `/usr/local/bin` | Install directory for `install-cli` (same as `--dest`) |
 
 Example: `SERAF_REGISTRY=ghcr.io SERAF_BIND=127.0.0.1 SERAF_SERVER_NAMES=ci.example.org,10.0.0.7 bash run.sh deploy`.
