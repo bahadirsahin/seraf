@@ -332,7 +332,7 @@ Run it from a checkout of `main`, so that `.github/allowed_signers` and `CHANGEL
 
 You can rebuild a release from its source and compare the result with what was published. This checks that the published files came from the tagged source. The comparison trusts the signed tag, your own checkout (its scripts and `.github/allowed_signers`), the pinned base images and BuildKit (pulled by digest), and the crates in `Cargo.lock` (checked by their checksums). It does not trust the outputs of the release workflow.
 
-**Status.** v0.3.0 for `linux/arm64` was rebuilt on 2026-12-19 on an arm64 Mac, and the platform manifest and both binaries matched. `linux/amd64` has not been compared yet, and no claim is made that every build is reproducible. The build is designed for it (pinned tools, `SOURCE_DATE_EPOCH`, offline compile, no cache). Until more comparisons are green, treat a difference as a finding to investigate, not as proof of an attack, and not as proof of a clean build either.
+**Status.** v0.4.1 for `linux/amd64` and `linux/arm64` was rebuilt on GitHub's runners on 2026-12-20, and the platform manifests and both binaries matched. The macOS programs have not been compared yet, and no claim is made that every build is reproducible. The build is designed for it (pinned tools, `SOURCE_DATE_EPOCH`, offline compile, no cache). Until more comparisons are green, treat a difference as a finding to investigate, not as proof of an attack, and not as proof of a clean build either.
 
 ### Requirements
 
