@@ -5,9 +5,9 @@
 
 ## Context
 
-Machines authenticate with client certificates (ADRs 0003, 0018 and 0019). A CI job on a fresh or hosted runner has no enrolled machine and no place to keep a key, but its platform gives it a signed, short-lived identity token (OpenID Connect, OIDC). Version 1.0.0 accepts such tokens as a second credential next to certificates.
+Machines authenticate with client certificates (ADRs 0003, 0018 and 0019). A CI job on a fresh or hosted runner has no enrolled machine and no place to keep a key, but its platform gives it a signed, short-lived identity token (OpenID Connect, OIDC). From version 0.6.0 on, `serafd` accepts such tokens as a second credential next to certificates.
 
-The core names no platform; a platform is a preset (ADR 0017). Version 1.0.0 ships one OIDC preset, for GitHub Actions. The tokens of Bitbucket Pipelines are not yet verified here (self-hosted runners, claims of pull requests and tags, lifetime), so its runners keep using certificates and a preset follows in a later release. Adding it needs no change to the core, the storage or the API.
+The core names no platform; a platform is a preset (ADR 0017). Version 0.6.0 ships one OIDC preset, for GitHub Actions. The tokens of Bitbucket Pipelines are not yet verified here (self-hosted runners, claims of pull requests and tags, lifetime), so its runners keep using certificates and a preset follows in a later release. Adding it needs no change to the core, the storage or the API.
 
 ## Decision
 
@@ -63,11 +63,11 @@ Issuers, repository mappings and policies are part of the access data of ADR 001
 - `serafd` makes outbound connections once an issuer is configured. Operators must allow them or pin the keys. Which certificate authorities it trusts for them is compiled in and changes only with a release.
 - A key that a platform has revoked can stay trusted for up to 24 hours if refreshes fail.
 - Access is bound to immutable platform ids, so the operator maps an id when adding a repository. That the platforms never reuse these ids is an assumption: their documentation, as far as checked, does not promise it.
-- The admin UI has no OIDC pages in 1.0.0; the command line covers everything.
-- From version 1.0.0 on, the job-token commands and flags, their exit codes, and the protocol fields for job tokens don't break before 2.0. Log texts and admin pages may change. Only GitHub Actions is supported at first. Issuer presets, claim names and policies are data, not part of the protocol, so that another issuer can be added without breaking either.
+- The admin UI has no OIDC pages at first; the command line covers everything.
+- Job tokens come in 0.6.0, before 1.0.0, so that commands and formats can still change after real use. From version 1.0.0 on, the job-token commands and flags, their exit codes, and the protocol fields for job tokens don't break before 2.0. Log texts and admin pages may change. Only GitHub Actions is supported at first. Issuer presets, claim names and policies are data, not part of the protocol, so that another issuer can be added without breaking either.
 
 ## Amendments to other ADRs
 
-- **ADR 0017:** 1.0.0 supports both platforms with certificates, but OIDC only for GitHub Actions.
+- **ADR 0017:** both platforms are supported with certificates, but OIDC at first only for GitHub Actions.
 - **ADR 0018:** the third identity kind, `job`, has no certificate. The CA never issues one for it. "Authorization looks only at the identity, never at the method" no longer holds in full: rules are still written once and work the same, but a token is also bound to its policy (context, protected environments) and may only read.
 - **ADR 0019:** a second credential method, `oidc`. Without a certificate, a token opens the calls that read variables and the caller's own status.
