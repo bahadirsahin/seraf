@@ -145,6 +145,7 @@ fn network_seeds(out: &mut Vec<Seed>) {
     let context = Some(Context {
         repository: "myapp".to_owned(),
         environment: "production".to_owned(),
+        environment_from_token: false,
     });
     let get = GetVariableRequest {
         context: context.clone(),
@@ -176,6 +177,7 @@ fn network_seeds(out: &mut Vec<Seed>) {
         context: Some(Context {
             repository: "myapp".to_owned(),
             environment: String::new(),
+            environment_from_token: false,
         }),
         name: "API_HOST".to_owned(),
         version: None,

@@ -7,7 +7,8 @@ service EnrollmentService {
   rpc Enroll(EnrollRequest) returns (EnrollResponse);
 }
 
-// The caller's own identity. Every call needs a client certificate.
+// The caller's own identity. Every call needs a client certificate, or from
+// 0.6.0 on a job token (not Renew or Unenroll).
 service IdentityService {
   rpc Renew(RenewRequest) returns (RenewResponse);
   rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
@@ -18,6 +19,9 @@ enum IdentityKind {
   IDENTITY_KIND_UNSPECIFIED = 0;
   IDENTITY_KIND_RUNNER = 1;
   IDENTITY_KIND_PERSONAL = 2;
+  // A job that signs in with a job token. Never the kind of an enrolled
+  // identity with a certificate.
+  IDENTITY_KIND_JOB = 3;
 }
 
 enum CertificateState {
@@ -80,6 +84,21 @@ message GetStatusResponse {
   int64 certificate_not_after = 5;
   string server_version = 6;
   uint32 api_revision = 7;
+  // Callers with a job token only; the certificate fields above stay empty.
+  JobTokenStatus job_token = 8;
+}
+
+// What the server knows about the token of the caller.
+message JobTokenStatus {
+  // The configured name of the issuer, for example "github".
+  string issuer = 1;
+  // Unix time in seconds: the earlier of the token's expiry and its age limit.
+  // The server allows for a small clock difference, so it may accept the token
+  // slightly longer.
+  int64 valid_until = 2;
+  string repository = 3;
+  // Empty means none.
+  string environment = 4;
 }
 
 message UnenrollRequest {}

@@ -3,8 +3,9 @@ syntax = "proto3";
 package seraf.v1;
 
 // Read access to variables (ADR 0019). Every call needs a client certificate
-// issued by this server's CA. Rules on the server decide what a caller may
-// read; the context only chooses among the contexts those rules allow.
+// issued by this server's CA, or from 0.6.0 on a job token. Rules on the server
+// decide what a caller may read; the context only chooses among the contexts
+// those rules allow.
 service VariableService {
   // Returns one variable, after applying scope precedence
   // (environment > repository > global).
@@ -27,10 +28,14 @@ enum Scope {
 }
 
 // A claim by the caller. The repository is required; an empty environment
-// means none.
+// means none. A caller with a job token may leave the repository empty (take it
+// from the token).
 message Context {
   string repository = 1;
   string environment = 2;
+  // Callers with a job token only: the environment was not named, take it from
+  // the token. Ignored for callers with a client certificate.
+  bool environment_from_token = 3;
 }
 
 // How a value is stored and delivered (ADR 0026). Servers that predate formats

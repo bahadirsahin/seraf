@@ -486,6 +486,7 @@ fn web_context() -> Option<WireContext> {
     Some(WireContext {
         repository: "web".into(),
         environment: String::new(),
+        environment_from_token: false,
     })
 }
 
@@ -1313,6 +1314,7 @@ fn wire_context(repo: &str, env: &str) -> Option<WireContext> {
     Some(WireContext {
         repository: repo.into(),
         environment: env.into(),
+        environment_from_token: false,
     })
 }
 

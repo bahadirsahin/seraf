@@ -49,8 +49,9 @@ pub(super) const fn wire_kind(kind: IdentityKind) -> v1::IdentityKind {
     match kind {
         IdentityKind::Runner => v1::IdentityKind::Runner,
         IdentityKind::Personal => v1::IdentityKind::Personal,
-        // The wire format has no job kind until the API revision.
-        IdentityKind::Job => v1::IdentityKind::Unspecified,
+        // Only a caller with a job token has this kind on the wire, never one
+        // with a certificate.
+        IdentityKind::Job => v1::IdentityKind::Job,
     }
 }
 
@@ -120,6 +121,7 @@ impl IdentityService for Identities {
             certificate_not_after: status.certificate_not_after,
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
             api_revision: API_REVISION,
+            job_token: None,
         }))
     }
 
