@@ -208,4 +208,92 @@ impl Store {
             }
         });
     }
+
+    /// Stores a second mapping under the issuer of [`Store::store_job_token_rows_for_tests`]
+    /// (which must have been called first) whose external id holds a comma and a quote, a
+    /// policy under it, and a policy under the first mapping whose ref is written with the
+    /// pieces of the second mapping's external id: each must still be shown with the mapping
+    /// that it belongs to.
+    ///
+    /// # Panics
+    ///
+    /// If the store is not unsealed with verified access data.
+    pub fn store_job_token_lookalikes_for_tests(&self, job: IdentityId) {
+        const SECOND: &str = "9,\"9";
+        self.plant(|data| {
+            data.repositories
+                .insert((id(0x66), SECOND.to_owned()), mapping(id(0x66), SECOND));
+            data.trust.insert(
+                id(0x78),
+                policy(0x78, id(0x66), SECOND, job, "refs/heads/b"),
+            );
+            data.trust.insert(
+                id(0x79),
+                policy(0x79, id(0x66), "74", job, "refs/heads/9,\"9\",ref"),
+            );
+        });
+    }
+
+    /// Stores `count` more policies, each for a job identity of its own, under the issuer of
+    /// [`Store::store_job_token_rows_for_tests`] (which must have been called first): all
+    /// under its mapping if `per_mapping` is 0, else `per_mapping` under each of as many new
+    /// mappings as that takes. Every policy of a mapping can match the same token as every other,
+    /// so that they all break the overlap rule, unless `distinct_refs` gives each its own exact
+    /// ref. The store's limits do not apply: this is what someone who can write to the file
+    /// can make of a store.
+    ///
+    /// # Panics
+    ///
+    /// If the store is not unsealed with verified access data.
+    pub fn store_planted_policies_for_tests(
+        &self,
+        count: usize,
+        per_mapping: usize,
+        distinct_refs: bool,
+    ) {
+        let numbered = |kind: u8, n: usize| {
+            let mut bytes = [kind; 16];
+            bytes[..4].copy_from_slice(&u32::try_from(n).unwrap().to_be_bytes());
+            IdentityId::from_random(bytes)
+        };
+        self.plant(|data| {
+            for n in 0..count {
+                let job = numbered(0x31, n);
+                let mut identity = job_row(0x40, &format!("planted-{n}"));
+                identity.id = job;
+                data.identities.insert(job, identity);
+                let group = n.checked_div(per_mapping);
+                let external = group.map_or_else(|| "74".to_owned(), |g| format!("m{g}"));
+                if group.is_some() && n % per_mapping == 0 {
+                    data.repositories
+                        .insert((id(0x66), external.clone()), mapping(id(0x66), &external));
+                }
+                let mut row = policy(0x77, id(0x66), &external, job, "refs/heads/main");
+                row.id = numbered(0x32, n);
+                row.git_ref = if distinct_refs {
+                    RefCondition::Exact(format!("refs/heads/branch-{n}"))
+                } else {
+                    RefCondition::Any
+                };
+                data.trust.insert(row.id, row);
+            }
+        });
+    }
+
+    /// Stores `count` more mappings (without policies) under the issuer of
+    /// [`Store::store_job_token_rows_for_tests`], which must have been called first. The store's
+    /// limits do not apply.
+    ///
+    /// # Panics
+    ///
+    /// If the store is not unsealed with verified access data.
+    pub fn store_planted_mappings_for_tests(&self, count: usize) {
+        self.plant(|data| {
+            for n in 0..count {
+                let external = format!("planted-{n}");
+                data.repositories
+                    .insert((id(0x66), external.clone()), mapping(id(0x66), &external));
+            }
+        });
+    }
 }

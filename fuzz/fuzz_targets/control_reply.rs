@@ -13,6 +13,7 @@ use serafd::control::records::{
     TokenReply, decode_envs, decode_generation, decode_identities, decode_rules, encode_envs,
     encode_generation, encode_identities, encode_rules,
 };
+use serafd::control::rows_removal::RemovalPlanRecord;
 use serafd::control::webhook::SecretRecord;
 use serafd::control::{TempPasswordReply, decode_users, encode_users};
 
@@ -47,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((kind, body)) = data.split_first() else {
         return;
     };
-    match kind % 20 {
+    match kind % 21 {
         0 => {
             let mut input = body;
             if let Ok(response) = read_response(&mut input) {
@@ -99,6 +100,7 @@ fuzz_target!(|data: &[u8]| {
         16 => canonical!(CaActivateRecord, body),
         17 => canonical!(CaReplaceRecord, body),
         18 => canonical!(SecretRecord, body),
-        _ => canonical!(TempPasswordReply, body),
+        19 => canonical!(TempPasswordReply, body),
+        _ => canonical!(RemovalPlanRecord, body),
     }
 });

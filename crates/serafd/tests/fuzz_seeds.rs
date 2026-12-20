@@ -33,8 +33,8 @@ use seraf_proto::v1::{
     RenewRequest,
 };
 use seraf_store::{
-    ExpirySpec, IdentityStatus, KdfParams, LifecycleChange, Passphrase, Pattern, RecoveryKey, Rule,
-    SecuredChoice, Store, Target, restore,
+    ExpirySpec, IdentityStatus, KdfParams, LifecycleChange, OidcRemoval, OidcRowId, OidcRowState,
+    Passphrase, Pattern, RecoveryKey, Rule, SecuredChoice, Store, Target, restore,
 };
 use serafd::control::protocol::{
     CaAction, NoteAction, Request, Response, Secret, Selector, Status, VarEntry, WebhookRequest,
@@ -45,6 +45,7 @@ use serafd::control::records::{
     EnvEntry, IdentityEntry, RuleEntry, decode_envs, decode_generation, decode_identities,
     decode_rules, encode_envs, encode_generation, encode_identities, encode_rules,
 };
+use serafd::control::rows_removal::{PlanLine, RemovalPlanRecord};
 use serafd::control::{UserEntry, VarLifecycle, decode_users, encode_users};
 use tonic_prost::prost::Message;
 use zeroize::Zeroizing;
@@ -405,6 +406,28 @@ fn requests() -> Vec<(&'static str, Request)> {
         ),
         ("access-reset", Request::AccessReset { generation: 3 }),
         (
+            "access-remove-plan",
+            Request::AccessRemovePlan(OidcRemoval::Rows(row_ids())),
+        ),
+        (
+            "access-remove-plan-all",
+            Request::AccessRemovePlan(OidcRemoval::AllInDoubt),
+        ),
+        (
+            "access-remove",
+            Request::AccessRemove {
+                what: OidcRemoval::Rows(row_ids()),
+                digest: [0x5a; 32],
+            },
+        ),
+        (
+            "access-remove-all",
+            Request::AccessRemove {
+                what: OidcRemoval::AllInDoubt,
+                digest: [0xa5; 32],
+            },
+        ),
+        (
             "user-add",
             Request::UserAdd {
                 name: Username::parse("alice").unwrap(),
@@ -431,6 +454,17 @@ fn requests() -> Vec<(&'static str, Request)> {
     ]
 }
 
+fn row_ids() -> Vec<OidcRowId> {
+    [
+        "oidc_trust:0123456789abcdef",
+        "oidc_repositories:fedcba9876543210",
+        "oidc_issuers:00112233445566ff",
+    ]
+    .map(|id| id.parse().unwrap())
+    .to_vec()
+}
+
+#[allow(clippy::too_many_lines)]
 fn control_seeds(out: &mut Vec<Seed>) {
     for (name, request) in requests() {
         let mut bytes = Vec::new();
@@ -515,6 +549,46 @@ fn control_seeds(out: &mut Vec<Seed>) {
         "control_reply",
         "envs",
         with_prefix(3, &encode_envs(&[protected]).unwrap()),
+    ));
+    let plan = RemovalPlanRecord {
+        digest: [0x3c; 32],
+        rows_total: 5,
+        would_apply_total: 4,
+        rows_hidden_current: 1,
+        would_apply_hidden_current: 2,
+        rows: vec![
+            PlanLine {
+                id: "oidc_issuers:00112233445566ff".parse().unwrap(),
+                goes_along: false,
+                state: OidcRowState::Failed,
+                detail: "issuer example, url \"https://ci.example.com\", enabled".to_owned(),
+            },
+            PlanLine {
+                id: "oidc_repositories:fedcba9876543210".parse().unwrap(),
+                goes_along: true,
+                state: OidcRowState::Changed,
+                detail: "issuer 11111111-1111-4111-a111-111111111111, external id \"74\""
+                    .to_owned(),
+            },
+            PlanLine {
+                id: "oidc_trust:0123456789abcdef".parse().unwrap(),
+                goes_along: true,
+                state: OidcRowState::InDoubt,
+                detail: "issuer 11111111-1111-4111-a111-111111111111, ref \"refs/heads/main\""
+                    .to_owned(),
+            },
+        ],
+        would_apply: vec![PlanLine {
+            id: "oidc_trust:89abcdef01234567".parse().unwrap(),
+            goes_along: false,
+            state: OidcRowState::Current,
+            detail: "issuer 11111111-1111-4111-a111-111111111111, any ref".to_owned(),
+        }],
+    };
+    out.push(seed(
+        "control_reply",
+        "removal-plan",
+        with_prefix(20, &plan.encode().unwrap()),
     ));
     let user = UserEntry {
         name: Username::parse("alice").unwrap(),
@@ -897,6 +971,7 @@ fn decodes(target: &str, name: &str, bytes: &[u8]) -> bool {
             4 => decode_users(rest).is_ok_and(|v| !v.is_empty()),
             5 => decode_list(rest).is_ok_and(|l| !l.entries.is_empty()),
             8 => decode_generation(rest).is_ok(),
+            20 => RemovalPlanRecord::decode(rest).is_ok_and(|p| !p.rows.is_empty()),
             _ => false,
         },
         "store_blob" => match kind {

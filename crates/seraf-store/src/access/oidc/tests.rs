@@ -1275,7 +1275,7 @@ proptest::proptest! {
             .map(|(_, p)| {
                 r.oidc_rows
                     .iter()
-                    .find(|x| x.table == Table::OidcTrust && x.key == p.id.to_string())
+                    .find(|x| x.table == Table::OidcTrust && *x.key == p.id.to_string())
                     .unwrap()
                     .safe_id
                     .parse()

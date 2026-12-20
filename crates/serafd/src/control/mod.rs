@@ -9,6 +9,7 @@ mod notes;
 pub mod peer;
 pub mod protocol;
 pub mod records;
+pub mod rows_removal;
 pub mod server;
 mod users;
 mod vars;

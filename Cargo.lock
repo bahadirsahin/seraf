@@ -1849,6 +1849,7 @@ dependencies = [
  "seraf-store",
  "seraf-web",
  "sha2",
+ "subtle",
  "tempfile",
  "thiserror",
  "tokio",

@@ -471,10 +471,10 @@ fn read_table<T>(
         };
         scan.oidc.push(OidcRowInfo {
             table,
-            key: row_key,
-            safe_id,
+            key: row_key.into(),
+            safe_id: safe_id.into(),
             state,
-            detail,
+            detail: detail.into(),
         });
     }
     Ok(())
@@ -725,6 +725,68 @@ pub(crate) fn rewrite_macs(
 
 // ---- raw rows: what removal works on ----
 
+/// A key column as stored: the value and the storage class it has in the file. Text and a blob
+/// with the same bytes are two keys, as they are two keys to the database, so that a row is never
+/// taken for another one that happens to hold the same bytes in the other type.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Stored {
+    Null,
+    Integer(i64),
+    /// The bits of the number, so that the key can be compared and hashed.
+    Real(u64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+impl Stored {
+    fn of(value: rusqlite::types::ValueRef<'_>) -> Self {
+        use rusqlite::types::ValueRef;
+        match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Integer(v) => Self::Integer(v),
+            ValueRef::Real(v) => Self::Real(v.to_bits()),
+            ValueRef::Text(b) => Self::Text(b.to_vec()),
+            ValueRef::Blob(b) => Self::Blob(b.to_vec()),
+        }
+    }
+
+    /// The condition that matches `column` holding exactly this value in exactly this storage
+    /// class, and nothing else. The value is bound as the next parameter of `params`. All text
+    /// is compared as text, bytes as they are, so that the primary key finds it whether or not
+    /// it is valid UTF-8.
+    ///
+    /// A key stored as a number in a text column cannot be matched: SQLite converts a number
+    /// that is compared with that column to text, and the condition finds no row. Deleting it
+    /// ends with the integrity error and changes nothing.
+    fn condition(&self, column: &str, params: &mut Vec<Self>) -> String {
+        let class = match self {
+            Self::Null => return format!("typeof({column}) = 'null'"),
+            Self::Integer(_) => "integer",
+            Self::Real(_) => "real",
+            Self::Blob(_) => "blob",
+            Self::Text(_) => "text",
+        };
+        params.push(self.clone());
+        let n = params.len();
+        format!("{column} = ?{n} AND typeof({column}) = '{class}'")
+    }
+}
+
+impl rusqlite::ToSql for Stored {
+    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        use rusqlite::types::ValueRef;
+        match self {
+            Self::Null => ValueRef::Null,
+            Self::Integer(v) => ValueRef::Integer(*v),
+            Self::Real(bits) => ValueRef::Real(f64::from_bits(*bits)),
+            // The bytes as they are stored, whether or not they are valid UTF-8.
+            Self::Text(b) => ValueRef::Text(b),
+            Self::Blob(b) => ValueRef::Blob(b),
+        }
+        .to_sql(a)
+    }
+}
+
 /// One stored OIDC row as it is, whether or not it can be read into a typed row: its safe id, the
 /// columns that name it, and the columns that tie it to its parent. A removal works on these, so
 /// that a row that cannot be read can still be removed.
@@ -732,19 +794,11 @@ pub(crate) fn rewrite_macs(
 pub(crate) struct RawRow {
     pub id: OidcRowId,
     /// The id column of an issuer or a policy; the issuer's id of a mapping.
-    pub first: Vec<u8>,
+    pub first: Stored,
     /// The issuer's id of a policy.
-    pub issuer: Option<Vec<u8>>,
-    /// The external id of a mapping or a policy, as stored bytes.
-    pub external: Option<Vec<u8>>,
-}
-
-fn bytes_of(value: rusqlite::types::ValueRef<'_>) -> Vec<u8> {
-    use rusqlite::types::ValueRef;
-    match value {
-        ValueRef::Text(b) | ValueRef::Blob(b) => b.to_vec(),
-        _ => Vec::new(),
-    }
+    pub issuer: Option<Stored>,
+    /// The external id of a mapping or a policy.
+    pub external: Option<Stored>,
 }
 
 fn raw_table(
@@ -765,12 +819,15 @@ fn raw_table(
         let id = OidcRowId::from_hash(table, &hasher.finish());
         let (issuer, external) = match table {
             Table::OidcIssuers => (None, None),
-            Table::OidcRepositories => (None, Some(bytes_of(r.get_ref(1)?))),
-            _ => (Some(bytes_of(r.get_ref(1)?)), Some(bytes_of(r.get_ref(2)?))),
+            Table::OidcRepositories => (None, Some(Stored::of(r.get_ref(1)?))),
+            _ => (
+                Some(Stored::of(r.get_ref(1)?)),
+                Some(Stored::of(r.get_ref(2)?)),
+            ),
         };
         out.push(RawRow {
             id,
-            first: bytes_of(r.get_ref(0)?),
+            first: Stored::of(r.get_ref(0)?),
             issuer,
             external,
         });
@@ -808,19 +865,65 @@ pub(crate) fn read_raw(conn: &Connection, key: &AccessKey) -> Result<Vec<RawRow>
     Ok(out)
 }
 
-/// Deletes the stored row `row`, whatever it holds. Text is matched as bytes, so a text that is
-/// not valid UTF-8 is deleted too. It must delete exactly one row: anything else is an error, and
-/// the caller's transaction is rolled back.
-pub(crate) fn delete_raw(tx: &Transaction<'_>, row: &RawRow) -> Result<(), StoreError> {
-    let deleted = match row.id.table() {
-        Table::OidcIssuers => tx.execute("DELETE FROM oidc_issuers WHERE id = ?1", [&row.first])?,
-        Table::OidcRepositories => tx.execute(
-            "DELETE FROM oidc_repositories WHERE issuer_id = ?1 \
-             AND CAST(external_id AS BLOB) = ?2",
-            params![row.first, row.external],
-        )?,
-        _ => tx.execute("DELETE FROM oidc_trust WHERE id = ?1", [&row.first])?,
+/// The statement that deletes the stored row `row`, whatever it holds, and its parameters: the
+/// row whose key columns hold these values in these storage classes, and no other. A mapping or
+/// a policy of the same bytes in the other type is another row.
+pub(crate) fn delete_statement(row: &RawRow) -> (String, Vec<Stored>) {
+    let mut params = Vec::new();
+    let sql = match row.id.table() {
+        Table::OidcIssuers => format!(
+            "DELETE FROM oidc_issuers WHERE {}",
+            row.first.condition("id", &mut params)
+        ),
+        Table::OidcRepositories => {
+            let issuer = row.first.condition("issuer_id", &mut params);
+            let external = row
+                .external
+                .as_ref()
+                .unwrap_or(&Stored::Null)
+                .condition("external_id", &mut params);
+            format!("DELETE FROM oidc_repositories WHERE {issuer} AND {external}")
+        }
+        _ => format!(
+            "DELETE FROM oidc_trust WHERE {}",
+            row.first.condition("id", &mut params)
+        ),
     };
+    (sql, params)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: the next deletes remove a row other than the one asked for, to show that
+    /// the check after them notices.
+    pub(crate) static DELETE_THE_WRONG_ROW: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Deletes the stored row `row`, whatever it holds, by the storage class and value of its key
+/// columns. An external id stored as a number cannot be deleted: SQLite converts the key it is
+/// compared with, so the row is not found, and the removal ends with the integrity error and
+/// changes nothing. It must delete exactly one row: anything else is an error, and the caller's
+/// transaction is rolled back.
+pub(crate) fn delete_raw(tx: &Transaction<'_>, row: &RawRow) -> Result<(), StoreError> {
+    #[cfg(test)]
+    if row.id.table() == Table::OidcTrust && DELETE_THE_WRONG_ROW.with(std::cell::Cell::get) {
+        // Another policy than the one asked for, and still exactly one row.
+        let (condition, params) = delete_statement(row);
+        let condition = condition.replace("DELETE FROM oidc_trust WHERE ", "");
+        let sql = format!(
+            "DELETE FROM oidc_trust WHERE id IN \
+             (SELECT id FROM oidc_trust WHERE NOT ({condition}) ORDER BY id LIMIT 1)"
+        );
+        let n = tx.execute(&sql, rusqlite::params_from_iter(params))?;
+        return if n == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::Integrity)
+        };
+    }
+    let (sql, params) = delete_statement(row);
+    let deleted = tx.execute(&sql, rusqlite::params_from_iter(params))?;
     if deleted == 1 {
         Ok(())
     } else {

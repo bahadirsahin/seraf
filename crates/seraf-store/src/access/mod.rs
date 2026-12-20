@@ -639,13 +639,13 @@ pub enum AccessError {
     JobIdentity,
     /// `access accept` never accepts OIDC rows that failed their check.
     #[error(
-        "a job-token row (issuer, repository mapping or trust policy) failed its check, and `access accept` never accepts that: run `serafd access verify`, then remove the rows it lists as failed, or run `serafd access reset`"
+        "a job-token row (issuer, repository mapping or trust policy) failed its check, and `access accept` never accepts that: run `serafd access verify`, then remove the rows it lists as failed with `serafd access remove-rows ID...`, or run `serafd access reset`"
     )]
     OidcRowsFailed,
     /// `access accept` never accepts OIDC rows that differ from the last verified set or that
     /// nothing proves current.
     #[error(
-        "a job-token row (issuer, repository mapping or trust policy) differs from the data the server verified, or may be an old copy, and `access accept` never accepts that: run `serafd access verify`, then remove the rows it lists, or run `serafd access reset`"
+        "a job-token row (issuer, repository mapping or trust policy) differs from the data the server verified, or may be an old copy, and `access accept` never accepts that: run `serafd access verify`, then remove the rows it lists with `serafd access remove-rows ID...`, or run `serafd access reset`"
     )]
     OidcRowsChanged,
     /// A change would break a link rule of the job-token data.

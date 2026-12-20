@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use seraf_auth::{Role, Username};
 use seraf_core::{EnvironmentName, IdentityName, RepositorySlug, ValueFormat};
-use seraf_store::{Pattern, Rule};
+use seraf_store::{OidcRowId, Pattern, Rule};
 
 use crate::control::Selector;
 use crate::expiry::{self, ExpiryArg};
@@ -517,6 +517,36 @@ pub enum AccessCommand {
     Accept(AccessAcceptArgs),
     /// Delete all identities, rules, protections, certificates and tokens; variables are kept.
     Reset(AccessResetArgs),
+    /// Remove job-token rows (issuers, repository mappings, trust policies) after a failed
+    /// check: shows the rows, then asks `[y/N]`. Name the ids that `access verify` prints, or
+    /// pass --all-in-doubt.
+    RemoveRows(AccessRemoveRowsArgs),
+}
+
+/// Options of `access remove-rows`.
+#[derive(Debug, Args)]
+#[command(group = ArgGroup::new("rows").args(["ids", "all_in_doubt"]).required(true))]
+pub struct AccessRemoveRowsArgs {
+    /// The ids of the rows to remove, as `serafd access verify` prints them.
+    #[arg(value_name = "ID", value_parser = parse_row_id)]
+    pub ids: Vec<OidcRowId>,
+    /// Remove every job-token row, when nothing proves that any of them is current.
+    #[arg(long)]
+    pub all_in_doubt: bool,
+    /// Do not ask for confirmation. The rows are still shown.
+    #[arg(long)]
+    pub yes: bool,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+}
+
+fn parse_row_id(text: &str) -> Result<OidcRowId, String> {
+    text.parse().map_err(|_| {
+        "not an id of a job-token row: copy it from `serafd access verify`, for example \
+         oidc_trust:0123456789abcdef"
+            .to_owned()
+    })
 }
 
 /// Options of `access accept`.
@@ -1914,6 +1944,42 @@ mod tests {
         ));
     }
 
+    const ROW_ID: &str = "oidc_trust:0123456789abcdef";
+
+    #[test]
+    fn access_remove_rows_takes_ids_or_all_in_doubt() {
+        let Command::Access {
+            command: AccessCommand::RemoveRows(a),
+        } = parse(&[
+            "access",
+            "remove-rows",
+            ROW_ID,
+            "oidc_issuers:00112233445566ff",
+            "--yes",
+            "--socket",
+            "/tmp/c.sock",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not access remove-rows")
+        };
+        assert_eq!(a.ids.len(), 2);
+        assert_eq!(a.ids[0].to_string(), ROW_ID);
+        assert!(a.yes && !a.all_in_doubt);
+        assert_eq!(a.socket, PathBuf::from("/tmp/c.sock"));
+        let Command::Access {
+            command: AccessCommand::RemoveRows(a),
+        } = parse(&["access", "remove-rows", "--all-in-doubt"])
+            .unwrap()
+            .command
+        else {
+            panic!("not access remove-rows")
+        };
+        assert!(a.ids.is_empty() && a.all_in_doubt && !a.yes);
+        assert_eq!(a.socket, PathBuf::from(DEFAULT_SOCKET_PATH));
+    }
+
     #[test]
     fn access_usage_errors_exit_2() {
         for args in [
@@ -1979,6 +2045,23 @@ mod tests {
             &["access", "accept", "--generation", "1", "--fingerprint", ""],
             &["access", "verify", "--yes"],
             &["access", "reset", "--generation", "1"],
+            // Rows to remove: ids or --all-in-doubt, one of them and not both, and real ids.
+            &["access", "remove-rows"],
+            &["access", "remove-rows", "--yes"],
+            &["access", "remove-rows", "--all-in-doubt", ROW_ID],
+            &["access", "remove-rows", "bad"],
+            &["access", "remove-rows", "oidc_trust:0123456789ABCDEF"],
+            &["access", "remove-rows", "oidc_trust:0123"],
+            &["access", "remove-rows", "ca:0123456789abcdef"],
+            &["access", "remove-rows", ROW_ID, "bad"],
+            &["access", "remove-rows", ROW_ID, "--socket"],
+            &[
+                "access",
+                "remove-rows",
+                "--all-in-doubt",
+                "--generation",
+                "1",
+            ],
         ] {
             let err = parse(args).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{args:?}");

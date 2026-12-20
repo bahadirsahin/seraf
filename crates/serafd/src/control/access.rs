@@ -9,6 +9,7 @@
 //! Errors reach the operator through `Display` of [`AccessError`] or through the
 //! messages written here, never through `{:?}`, and each one says what to do next.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -16,8 +17,8 @@ use seraf_auth::audit::Actor;
 use seraf_core::{EnvironmentName, IdentityKind, IdentityName, RepositorySlug, format_utc};
 use seraf_pki::{EnrollmentToken, TokenMacKey};
 use seraf_store::{
-    AccessError, AccessStatus, Acting, IdentityInfo, IntegrityReport, Pattern, RefusalKind, Rule,
-    RuleChange, SealState, Store, StoreError, Table,
+    AccessError, AccessStatus, Acting, IdentityInfo, IntegrityReport, OidcRowId, OidcRowInfo,
+    OidcRowState, Pattern, RefusalKind, Rule, RuleChange, SealState, Store, StoreError, Table,
 };
 use tracing::error;
 use zeroize::Zeroizing;
@@ -28,6 +29,7 @@ use super::records::{
     RuleReply, StatusInfo, TokenReply, encode_envs, encode_generation, encode_identities,
     encode_rules,
 };
+use super::rows_removal;
 use crate::api::ListenerStatus;
 use crate::ca::{self, CaState};
 use crate::logtext::one_line;
@@ -67,6 +69,8 @@ pub(crate) const fn handles(req: &Request) -> bool {
             | Request::AccessVerify
             | Request::AccessAccept { .. }
             | Request::AccessReset { .. }
+            | Request::AccessRemovePlan(_)
+            | Request::AccessRemove { .. }
     )
 }
 
@@ -109,6 +113,8 @@ pub(crate) fn handle_with(
             fingerprint,
         } => access_accept(store, generation, &fingerprint),
         Request::AccessReset { generation } => access_reset(store, generation),
+        Request::AccessRemovePlan(what) => rows_removal::plan(store, &what),
+        Request::AccessRemove { what, digest } => rows_removal::remove(store, &what, &digest),
         _ => Err(Response::new(
             Status::BadRequest,
             state,
@@ -121,14 +127,18 @@ pub(crate) fn handle_with(
 /// An answer: `Ok` on success, `Err` for a refusal, both ready to send.
 pub(crate) type Reply = Result<Response, Response>;
 
-fn ok(store: &Store, message: impl Into<String>) -> Response {
+pub(super) fn ok(store: &Store, message: impl Into<String>) -> Response {
     Response::new(Status::Ok, WireState::from(store.state()), message)
 }
 
 /// Maps a store refusal to a response, naming the identity the operator typed where the
 /// refusal is about it. The text is the error's `Display` or a fixed text that says what
 /// to do next; the store's details go to the log.
-fn refuse(store: &Store, err: &AccessError, identity: Option<&IdentityName>) -> Response {
+pub(super) fn refuse(
+    store: &Store,
+    err: &AccessError,
+    identity: Option<&IdentityName>,
+) -> Response {
     let state = WireState::from(store.state());
     match err {
         AccessError::Sealed | AccessError::Store(StoreError::Sealed) => {
@@ -519,7 +529,13 @@ pub(crate) fn token_create<'a>(
 
 /// The text `access verify` prints: what the check found and, if it failed, the rows
 /// to review and the next step.
+#[cfg(test)]
 fn report_text(report: &IntegrityReport) -> String {
+    report_text_with(report, &[])
+}
+
+/// [`report_text`] with the mappings and issuers of the rows shown listed after them.
+fn report_text_with(report: &IntegrityReport, parents: &[OidcRowId]) -> String {
     let mut out = String::new();
     let _ = match report.generation {
         Some(g) => writeln!(out, "generation in the database: {g}"),
@@ -581,7 +597,7 @@ fn report_text(report: &IntegrityReport) -> String {
             .collect();
         push_lines(&mut out, &lines);
     }
-    out.push_str(&oidc_rows_text(report));
+    out.push_str(&oidc_rows_text(report, parents));
     if let Some(differences) = report
         .differences_from_memory
         .as_ref()
@@ -621,42 +637,111 @@ fn push_lines(out: &mut String, lines: &[String]) {
     let shown = fitting(lines, MAX_LIST_BYTES);
     out.extend(lines[..shown].iter().map(String::as_str));
     if lines.len() > shown {
-        let _ = writeln!(out, "  and {} more", lines.len() - shown);
+        out.push_str(&rows_removal::more_line(lines.len() - shown));
     }
 }
 
-/// The job-token rows in the order they are shown, each with its line: policies first, then
-/// mappings, then issuers.
-fn oidc_row_lines(report: &IntegrityReport) -> (Vec<Table>, Vec<String>) {
-    OIDC_TABLES
+/// The job-token rows in the order they are shown: the rows that are not current first, so that
+/// the cap hides one of them only when more than [`MAX_REPORT_ROWS`] are not current (the
+/// operator then removes what is shown and runs the check again), then policies, mappings and
+/// issuers, each as the report lists them.
+fn oidc_sorted(report: &IntegrityReport) -> Vec<&OidcRowInfo> {
+    let mut rows: Vec<&OidcRowInfo> = OIDC_TABLES
         .iter()
         .flat_map(|table| report.oidc_rows.iter().filter(move |r| r.table == *table))
-        .map(|r| {
-            let line = format!(
-                "  {} {}: {}\n",
-                r.safe_id,
-                r.state.text(),
-                one_line(&r.detail)
-            );
-            (r.table, line)
-        })
-        .unzip()
+        .collect();
+    // Stable: the order inside each group stays as it was.
+    rows.sort_by_key(|r| r.state == OidcRowState::Current);
+    rows
+}
+
+fn oidc_line(row: &OidcRowInfo) -> String {
+    rows_removal::row_line(&row.safe_id, row.state, &row.detail, false)
+}
+
+/// The job-token rows in the order they are shown, each with its line. The table of every row,
+/// and the lines of the first [`MAX_REPORT_ROWS`] (no more can be shown, so no more are written
+/// out).
+fn oidc_row_lines(report: &IntegrityReport) -> (Vec<Table>, Vec<String>) {
+    let rows = oidc_sorted(report);
+    let tables = rows.iter().map(|r| r.table).collect();
+    let lines = rows
+        .iter()
+        .take(MAX_REPORT_ROWS)
+        .map(|r| oidc_line(r))
+        .collect();
+    (tables, lines)
+}
+
+/// The most mappings and issuers listed after the rows shown, because a row shown belongs to
+/// them.
+const MAX_PARENT_ROWS: usize = 100;
+
+/// The mappings and issuers of the rows that `access verify` shows, found by the store: the
+/// parents are what a person names to remove many rows at once. None if everything is shown or
+/// the store cannot say; the list is then as it was.
+fn oidc_parents(store: &Store, report: &IntegrityReport) -> Vec<OidcRowId> {
+    let rows = oidc_sorted(report);
+    let lines: Vec<String> = rows
+        .iter()
+        .take(MAX_REPORT_ROWS)
+        .map(|r| oidc_line(r))
+        .collect();
+    let shown = fitting(&lines, MAX_LIST_BYTES);
+    if rows.len() <= shown {
+        return Vec::new();
+    }
+    let ids: Vec<OidcRowId> = rows[..shown]
+        .iter()
+        .filter_map(|r| r.safe_id.parse().ok())
+        .collect();
+    store.oidc_row_parents(&ids).unwrap_or_default()
 }
 
 /// The job-token rows (issuers, repository mappings, trust policies) with the id that names
-/// each, and how far each can be trusted. Empty if there are none.
-fn oidc_rows_text(report: &IntegrityReport) -> String {
+/// each, and how far each can be trusted. Empty if there are none. After the rows shown, the
+/// mappings and issuers `parents` that are not shown themselves, at most [`MAX_PARENT_ROWS`],
+/// with the same lines.
+fn oidc_rows_text(report: &IntegrityReport, parents: &[OidcRowId]) -> String {
     let mut out = String::new();
     if report.oidc_rows.is_empty() {
         return out;
     }
     let _ = writeln!(out, "job-token rows:");
-    let (tables, lines) = oidc_row_lines(report);
+    let rows = oidc_sorted(report);
+    let lines: Vec<String> = rows
+        .iter()
+        .take(MAX_REPORT_ROWS)
+        .map(|r| oidc_line(r))
+        .collect();
     let shown = fitting(&lines, MAX_LIST_BYTES);
     out.extend(lines[..shown].iter().map(String::as_str));
+    // The parents that are not shown, in the order given.
+    let mut listed: Vec<Table> = Vec::new();
+    if !parents.is_empty() {
+        let hidden_at: HashMap<&str, usize> = rows[shown..]
+            .iter()
+            .enumerate()
+            .map(|(at, r)| (&*r.safe_id, shown + at))
+            .collect();
+        let mut used: usize = lines[..shown].iter().map(String::len).sum();
+        for parent in parents {
+            let Some(&at) = hidden_at.get(parent.to_string().as_str()) else {
+                continue;
+            };
+            let line = oidc_line(rows[at]);
+            used += line.len();
+            if listed.len() == MAX_PARENT_ROWS || used > MAX_LIST_BYTES {
+                break;
+            }
+            out.push_str(&line);
+            listed.push(rows[at].table);
+        }
+    }
     // For each table, so that nothing is hidden quietly.
     for table in OIDC_TABLES {
-        let hidden = tables[shown..].iter().filter(|t| **t == table).count();
+        let hidden = rows[shown..].iter().filter(|r| r.table == table).count()
+            - listed.iter().filter(|t| **t == table).count();
         if hidden > 0 {
             let _ = writeln!(
                 out,
@@ -710,7 +795,7 @@ fn ca_state_word(state: seraf_store::CaState) -> &'static str {
 
 fn access_verify(store: &Store) -> Reply {
     let report = store.verify_access().map_err(|e| refuse_store(store, e))?;
-    let mut text = report_text(&report);
+    let mut text = report_text_with(&report, &oidc_parents(store, &report));
     text.push_str(&ca_rows_text(store, report.is_ok()));
     let body = text.into_bytes();
     if report.is_ok() {
@@ -764,13 +849,14 @@ fn access_accept(store: &Store, generation: u64, fingerprint: &str) -> Reply {
         message.push_str(RESTORED_RULES_NOTICE);
         message.push('\n');
         // A message is short: what does not fit is counted, and `access verify` shows it.
-        let (_, lines) = oidc_row_lines(&report);
+        let (tables, lines) = oidc_row_lines(&report);
+        let total = tables.len();
         let more = |n: usize| format!("  and {n} more: run `serafd access verify` to see them");
-        let room = MAX_MESSAGE.saturating_sub(message.len() + more(lines.len()).len());
+        let room = MAX_MESSAGE.saturating_sub(message.len() + more(total).len());
         let shown = fitting(&lines, room);
         message.extend(lines[..shown].iter().map(String::as_str));
-        if lines.len() > shown {
-            message.push_str(&more(lines.len() - shown));
+        if total > shown {
+            message.push_str(&more(total - shown));
         }
         message.truncate(message.trim_end().len());
     }
@@ -783,7 +869,7 @@ fn access_accept(store: &Store, generation: u64, fingerprint: &str) -> Reply {
 }
 
 /// Said after `access accept` when the data came from a restore and has job-token rows.
-const RESTORED_RULES_NOTICE: &str = "these job-token rules come from the restored backup and may include rules removed since; remove the ones you no longer want:";
+const RESTORED_RULES_NOTICE: &str = "these job-token rules come from the restored backup and may include rules removed since; remove the ones you no longer want with `serafd oidc trust rm ID`; `serafd oidc trust ls` shows their ids:";
 
 fn access_reset(store: &Store, generation: u64) -> Reply {
     let current = match access_wire(store, &store.access_status()) {
@@ -1894,10 +1980,10 @@ mod tests {
         report.oidc_rows = vec![
             seraf_store::OidcRowInfo {
                 table: Table::OidcTrust,
-                key: "k".to_owned(),
-                safe_id: "oidc_trust:0011223344556677".to_owned(),
+                key: "k".into(),
+                safe_id: "oidc_trust:0011223344556677".into(),
                 state: seraf_store::OidcRowState::Changed,
-                detail: long,
+                detail: long.into(),
             };
             300
         ];
@@ -1958,15 +2044,19 @@ mod tests {
         );
         assert_eq!(
             lines[1],
-            "these job-token rules come from the restored backup and may include rules removed since; remove the ones you no longer want:"
+            "these job-token rules come from the restored backup and may include rules removed since; remove the ones you no longer want with `serafd oidc trust rm ID`; `serafd oidc trust ls` shows their ids:"
         );
         // The rows as `access verify` prints them: the policy first, then mapping and issuer.
+        // The notice takes so much of the 1 KiB message that the issuer is only counted.
         assert!(
             lines[2].contains("oidc_trust:") && lines[2].contains("refs/heads/main"),
             "{lines:?}"
         );
         assert!(lines[3].contains("oidc_repositories:"), "{lines:?}");
-        assert!(lines[4].contains("oidc_issuers:"), "{lines:?}");
+        assert_eq!(
+            lines[4],
+            "  and 1 more: run `serafd access verify` to see them"
+        );
         assert_eq!(lines.len(), 5, "{lines:?}");
         assert!(matches!(
             store.access_status(),
@@ -2022,7 +2112,7 @@ mod tests {
         store.store_job_token_rows_for_tests(job);
         store.store_more_policies_for_tests(job, 220);
         let report = store.verify_access().unwrap();
-        let text = oidc_rows_text(&report);
+        let text = oidc_rows_text(&report, &[]);
         let lines: Vec<&str> = text.lines().skip(1).collect();
         // 221 policies, a mapping and an issuer: 200 lines of policies, then what is not shown.
         assert!(
@@ -2042,6 +2132,129 @@ mod tests {
             "{text}"
         );
         assert_eq!(lines.len(), 203, "{text}");
+    }
+
+    #[test]
+    fn the_mapping_and_the_issuer_of_the_rows_shown_are_listed_after_them() {
+        let store = ready();
+        let job = store.store_job_for_tests("ci-job");
+        store.store_job_token_rows_for_tests(job);
+        store.store_more_policies_for_tests(job, 220);
+        let report = store.verify_access().unwrap();
+        let parents = oidc_parents(&store, &report);
+        assert_eq!(parents.len(), 2, "{parents:?}");
+        let text = oidc_rows_text(&report, &parents);
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        // 200 policies as before, then the issuer and the mapping with the same lines, and the
+        // counts of what is still not shown.
+        assert!(
+            lines[..200].iter().all(|l| l.contains("oidc_trust:")),
+            "{text}"
+        );
+        assert!(lines[200].contains("oidc_issuers:"), "{text}");
+        assert!(lines[201].contains("oidc_repositories:"), "{text}");
+        assert_eq!(lines[202], "  and 21 more row(s) of oidc_trust not shown");
+        assert_eq!(lines.len(), 203, "{text}");
+        // The same lines as they are anywhere else.
+        for id in &parents {
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|l| l.starts_with(&format!("  {id} ")))
+                    .count(),
+                1
+            );
+        }
+        // Everything shown: nothing is added.
+        let few = ready();
+        let job = few.store_job_for_tests("ci-job");
+        few.store_job_token_rows_for_tests(job);
+        let report = few.verify_access().unwrap();
+        assert!(oidc_parents(&few, &report).is_empty());
+    }
+
+    #[test]
+    fn the_issuer_is_listed_even_if_every_policy_has_a_mapping_of_its_own() {
+        let store = ready();
+        let job = store.store_job_for_tests("ci-job");
+        store.store_job_token_rows_for_tests(job);
+        // 1,000 policies, one under each of 1,000 new mappings: 200 are shown, with 200 mappings
+        // behind them, and only 100 parents are listed.
+        store.store_planted_policies_for_tests(1_000, 1, false);
+        let report = store.verify_access().unwrap();
+        let parents = oidc_parents(&store, &report);
+        assert!(parents.len() > MAX_PARENT_ROWS, "{}", parents.len());
+        let text = oidc_rows_text(&report, &parents);
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert!(lines[200].contains("oidc_issuers:"), "{}", lines[200]);
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("  oidc_")).count(),
+            200 + MAX_PARENT_ROWS
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("  oidc_issuers:"))
+                .count(),
+            1
+        );
+        // Every row is listed or counted.
+        let more: usize = lines
+            .iter()
+            .filter_map(|l| {
+                l.strip_prefix("  and ")?
+                    .split(' ')
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .sum();
+        assert_eq!(more + 200 + MAX_PARENT_ROWS, report.oidc_rows.len());
+    }
+
+    #[test]
+    fn a_row_that_is_not_current_is_listed_first_whatever_its_table() {
+        let store = ready();
+        let job = store.store_job_for_tests("ci-job");
+        store.store_job_token_rows_for_tests(job);
+        store.store_more_policies_for_tests(job, 220);
+        let report = store.verify_access().unwrap();
+        let untouched = oidc_rows_text(&report, &[]);
+        for table in OIDC_TABLES {
+            for state in [OidcRowState::Failed, OidcRowState::InDoubt] {
+                let mut report = report.clone();
+                // The row of the table that is listed last.
+                let at = report
+                    .oidc_rows
+                    .iter()
+                    .rposition(|r| r.table == table)
+                    .unwrap();
+                report.oidc_rows[at].state = state;
+                let id = report.oidc_rows[at].safe_id.clone();
+                let text = oidc_rows_text(&report, &[]);
+                let lines: Vec<&str> = text.lines().skip(1).collect();
+                assert!(
+                    lines[0].starts_with(&format!("  {id} ")),
+                    "{table:?}: {text}"
+                );
+                // Every row is still listed or counted: 223 in all, 200 lines shown.
+                let counted: usize = lines
+                    .iter()
+                    .filter_map(|l| {
+                        l.strip_prefix("  and ")?
+                            .split(' ')
+                            .next()?
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .sum();
+                let shown = lines.iter().filter(|l| l.starts_with("  oidc_")).count();
+                assert_eq!((shown, counted), (200, 23), "{table:?}: {text}");
+            }
+        }
+        // Nothing wrong: the order is the one of the table, as before.
+        let lines: Vec<&str> = untouched.lines().skip(1).collect();
+        assert!(lines[..200].iter().all(|l| l.contains("oidc_trust:")));
     }
 
     #[test]

@@ -600,14 +600,14 @@ impl IntegrityReport {
         // `accept` refuses such a row in every state, so it is never the next step here.
         if unproven && !rows_apart {
             return if self.failed_rows.is_empty() && self.set_mac_ok {
-                "the data verifies on its own, but nothing proves that every job-token row is current, so `serafd access accept` refuses it: do not seal or restart the server, because it would then use these rows; first stop whoever can write to the volume, then remove the job-token rows above that are not marked as current, or run `serafd access reset` (every machine must enroll again)"
+                "the data verifies on its own, but nothing proves that every job-token row is current, so `serafd access accept` refuses it: do not seal or restart the server, because it would then use these rows; first stop whoever can write to the volume, then remove the job-token rows above that are not marked as current with `serafd access remove-rows ID...`, or run `serafd access reset` (every machine must enroll again)"
             } else {
-                "nothing proves that every job-token row is current, so `serafd access accept` refuses the data: remove the job-token rows above that are not marked as current, then run `serafd access verify` again, or run `serafd access reset` (every machine must enroll again)"
+                "nothing proves that every job-token row is current, so `serafd access accept` refuses the data: remove the job-token rows above that are not marked as current with `serafd access remove-rows ID...`, then run `serafd access verify` again, or run `serafd access reset` (every machine must enroll again)"
             }
             .to_owned();
         }
         let in_front = if unproven {
-            "nothing proves that every job-token row is current, so `serafd access accept` refuses the data. Remove the job-token rows above that are not marked as current, then run `serafd access verify` again and follow what it says then: an `accept` command shown below no longer fits after the removal. About the refusal itself: "
+            "nothing proves that every job-token row is current, so `serafd access accept` refuses the data. Remove the job-token rows above that are not marked as current with `serafd access remove-rows ID...`, then run `serafd access verify` again and follow what it says then: an `accept` command shown below no longer fits after the removal. About the refusal itself: "
         } else {
             ""
         };
