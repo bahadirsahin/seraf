@@ -17,6 +17,7 @@ use super::integrity::{
     protected_mac, rule_mac, set_mac, token_mac,
 };
 use super::policy::Rule;
+use super::refusal::{RefusalFacts, RefusalKind};
 use super::{CaState, CertificateState, IdentityStatus};
 use crate::error::StoreError;
 
@@ -447,8 +448,50 @@ pub struct IntegrityReport {
     /// complete older copy that someone put back verifies on its own, so the rows and the set
     /// MAC alone cannot tell.
     pub refused: bool,
+    /// What the saved refusal (ADR 0029) says, if the server keeps one for this database.
+    pub refusal: Option<Box<RefusalFacts>>,
+    /// Why the database file itself is not what this server works with, if it is not.
+    pub file_problem: Option<FileProblem>,
     /// The set MAC over the rows as they are in the database, under the access key.
     pub(crate) fingerprint_mac: Mac,
+}
+
+/// What is wrong with the files of the database as a whole (ADR 0029). Displays as what
+/// happened and what to do next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileProblem {
+    /// This file is no longer the one the server opened: replaced, moved or deleted.
+    Replaced(String),
+    /// The same, for the write-ahead log.
+    LogReplaced(String),
+    /// A rollback journal appeared, which the next start would play back.
+    Journal(String),
+    /// The access data cannot be read from the file: the error.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for FileProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const BACKUP: &str = "First make a backup with `serafd backup`: it holds the access data this server verified last, and the variables as they are in the file it opened. Stop whoever can write to the volume.";
+        match self {
+            Self::Replaced(path) => write!(
+                f,
+                "{path} is not the file this server opened: it was replaced, moved or deleted while the server runs, so nothing this server writes reaches it. {BACKUP} Then restore that backup into a new volume. Do not restart the server on this volume: it could damage the file now at that path"
+            ),
+            Self::LogReplaced(path) => write!(
+                f,
+                "{path} is not the write-ahead log this server opened: it was replaced, moved or deleted while the server runs, so a restart can lose changes or read other data. {BACKUP} Then restore that backup into a new volume"
+            ),
+            Self::Journal(path) => write!(
+                f,
+                "{path} appeared while the server runs. The server never makes this file, and the next start would write its contents into the database, so someone may be putting older data back: do not restart the server on this volume. {BACKUP} Then restore that backup into a new volume"
+            ),
+            Self::Unreadable(error) => write!(
+                f,
+                "the access data cannot be read from the database file ({error}): the file or its write-ahead log is damaged, or someone wrote over it while the server runs. Stop whoever can write to the volume, then restore a backup into a new volume"
+            ),
+        }
+    }
 }
 
 /// How many bytes of the fingerprint an operator sees and types: 16, or 32 hex
@@ -466,23 +509,99 @@ impl IntegrityReport {
 
     /// What to do next, in words an operator can act on.
     #[must_use]
+    #[allow(clippy::too_many_lines)] // one text per case
     pub fn advice(&self) -> String {
+        // Before everything else, also when rows fail: what is in the database now may be
+        // half of an older copy, and the other half may follow.
+        if let Some(facts) = &self.refusal
+            && let Some(error) = &facts.save_error
+            && !(facts.is_finding()
+                && self.file_problem.is_none()
+                && self.failed_rows.is_empty()
+                && self.set_mac_ok)
+        {
+            return format!(
+                "this server refused its access data, but that refusal could not be saved ({error}), so do not seal or restart the server: it could then use data that nobody checked. Free disk space or repair the data volume, then run `serafd access verify` again"
+            );
+        }
+        if let Some(problem) = &self.file_problem {
+            return problem.to_string();
+        }
         if self.refused && self.failed_rows.is_empty() && self.set_mac_ok {
             let (generation, fingerprint) = (self.generation.unwrap_or(0), self.fingerprint());
-            match &self.differences_from_memory {
-                Some(d) if !d.is_empty() => format!(
+            let again = format!(
+                "the data is again the data this server verified last, but it was changed in between: find out who can write to the volume, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}`"
+            );
+            let accept = format!(
+                "`serafd access accept --generation {generation} --fingerprint {fingerprint}`"
+            );
+            let not_saved = |error: &str| {
+                format!(
+                    "the data verifies on its own, but it is not the data this server verified last, so it may be an older copy that someone put back. This finding could not be saved ({error}), so do not seal or restart the server: it would then use this data. Free disk space or repair the data volume, then run `serafd access verify` again"
+                )
+            };
+            match (&self.differences_from_memory, &self.refusal) {
+                (Some(d), Some(facts)) if !d.is_empty() && facts.is_finding() => {
+                    if let Some(error) = &facts.save_error {
+                        not_saved(error)
+                    } else {
+                        format!(
+                            "the data verifies on its own, but it is not the data this server verified last, so it may be an older copy that someone put back. A seal or restart does not clear this, but the list of differences above is lost then, so save this output first. Stop whoever can write to the volume, then run `serafd access reset` (every machine must enroll again), or, only if you can explain the differences above, first block the runners' access to the port, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}` and then at once revoke again what was revoked since"
+                        )
+                    }
+                }
+                (Some(d), _) if !d.is_empty() => format!(
                     "the data verifies on its own, but it is not the data this server verified last, so it may be an older copy that someone put back: do not seal or restart the server, because it would then use this data; first stop whoever can write to the volume, then run `serafd access reset` (every machine must enroll again), or, only if you can explain the differences above, first block the runners' access to the port, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}` and then at once revoke again what was revoked since"
                 ),
-                Some(_) => format!(
-                    "the data is again the data this server verified last, but it was changed in between: find out who can write to the volume, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}`"
-                ),
-                None => format!(
+                (Some(_), _) => again,
+                (None, Some(facts)) => match &facts.kind {
+                    RefusalKind::Finding {
+                        is_verified_data: true,
+                        ..
+                    } => format!(
+                        "{again}. The saved finding can be an older one that someone put back, so first compare the generation with the highest one in the server's log"
+                    ),
+                    RefusalKind::Finding { .. } if facts.save_error.is_some() => {
+                        not_saved(facts.save_error.as_deref().unwrap_or_default())
+                    }
+                    RefusalKind::Finding {
+                        verified_generation,
+                        cas_differ: true,
+                        ..
+                    } => format!(
+                        "this is not the data this server verified last (generation {verified_generation}), and its CAs differ too, so `serafd access accept` refuses it. First stop whoever can write to the volume, then restore a newer backup into a new volume, or run `serafd access reset`, then `serafd ca init` if no CA is left; after a reset every machine must enroll again"
+                    ),
+                    RefusalKind::Finding {
+                        verified_generation,
+                        ..
+                    } if generation > *verified_generation => format!(
+                        "the data has a higher generation than the data this server verified last (generation {verified_generation}). That happens if the server stopped while `serafd access accept` or `serafd access reset` was finishing: then run {accept}. If you ran neither, someone changed the database: run `serafd access reset`"
+                    ),
+                    RefusalKind::Finding {
+                        verified_generation,
+                        ..
+                    } => format!(
+                        "this is not the data this server verified last (generation {verified_generation}), so it may be an older copy that someone put back. The list of differences was lost at the last seal or restart: review the data with `serafd identity ls` and `serafd rule ls`. First stop whoever can write to the volume, then run `serafd access reset` (every machine must enroll again), or, only if you know why the data is older, first block the runners' access to the port, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}` and then at once revoke again what was revoked since"
+                    ),
+                    RefusalKind::Unusable {
+                        later_key: Some((file, database)),
+                        ..
+                    } => format!(
+                        "{} says that this server last ran with master key {file}, but the database uses master key {database}. If you ran `serafd rekey`, the database is from before it: do not accept it, and restore a backup made after the rekey into a new volume. If there is none, run `serafd access reset`, then `serafd rekey`, then `serafd ca init`. If you never ran `serafd rekey`, someone damaged or planted the file: stop whoever can write to the volume, compare the generation with the highest one in the server's log, and review the data with `serafd identity ls` and `serafd rule ls`. If it is right, run {accept}; if not, run `serafd access reset`, then `serafd ca init`",
+                        facts.path
+                    ),
+                    RefusalKind::Unusable { reason, .. } => format!(
+                        "this server refused its access data earlier, but {} cannot be used ({reason}), so there is nothing to compare the data with. Compare the generation with the highest one in the server's log and review the data with `serafd identity ls` and `serafd rule ls`. If it is right, run {accept}. If it is not, or you are not sure, run `serafd access reset`, then `serafd ca init`; every machine must then enroll again",
+                        facts.path
+                    ),
+                },
+                (None, None) => format!(
                     "the data verifies now, but it did not when the server was unsealed, and there is no verified copy to compare it with: review it with `serafd identity ls` and `serafd rule ls`, compare the generation with the highest one in the server's log, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}` if it is right, or `serafd access reset` if it is not"
                 ),
             }
-        } else if self.restored && !self.failed_rows.is_empty() {
+        } else if self.restored && self.refusal.is_none() && !self.failed_rows.is_empty() {
             "the access data looks restored from a backup, but some rows fail their check: a verified backup has no failing rows, so either the backup was taken as stored while sealed and already failed, or the database was changed afterwards; prefer `serafd access reset`, and do not accept these rows unless you know why they differ".to_owned()
-        } else if self.restored {
+        } else if self.restored && self.refusal.is_none() {
             format!(
                 "restored from a backup: review the rows above with `serafd identity ls` and `serafd rule ls`; if something was revoked or removed after the backup, first block the runners' access to the port, because accepting opens the runner API; then run `serafd access accept --generation {} --fingerprint {}`, and revoke and remove again what was revoked or removed after the backup; if you did not run `serafd restore`, someone changed the database: prefer `serafd access reset`",
                 self.generation.unwrap_or(0),
@@ -528,6 +647,8 @@ impl IntegrityReport {
             failed_details: Vec::new(),
             restored: false,
             refused: false,
+            refusal: None,
+            file_problem: None,
             fingerprint_mac: [0; 32],
         }
     }
@@ -960,6 +1081,8 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
             failed_details: details,
             restored: integrity.is_some_and(|(_, stored)| stored == [0_u8; 32]),
             refused: false,
+            refusal: None,
+            file_problem: None,
             fingerprint_mac,
         },
         has_unreadable_rows: unreadable,

@@ -12,14 +12,16 @@ use seraf_core::{
 use subtle::ConstantTimeEq;
 
 use super::ca::{CaInvariant, ca_certificate_fingerprint, check_ca_set};
-use super::integrity::{AccessKey, Table, set_mac};
+use super::integrity::{AccessKey, Table, ca_mac, set_mac};
 use super::policy::{Decision, decide};
+use super::refusal::{self, Finding, Note, NoteKind, SavePoint, Unusable};
 use super::snapshot::{
     AccessData, AccessSnapshot, CaRow, CertRow, FINGERPRINT_BYTES, IdentityRow, IntegrityReport,
     LifecycleKey, LifecycleRow, ProtectedRow, RuleRow, TokenRow, TokenVerifier, hex,
     insert_lifecycle, load, read_integrity, rewrite_all_macs, rule_key, write_diff,
     write_integrity,
 };
+use super::snapshot::{FileProblem, Loaded};
 use super::{
     AccessError, AccessState, AuthFailure, CaKey, CaRecord, CaState, CertificateState, DenyReason,
     GRACE_SECS, IdentityInfo, IdentityStatus, LAST_SEEN_SECS, NewCertificate,
@@ -29,9 +31,10 @@ use super::{
 };
 use seraf_auth::audit::Actor;
 
-use crate::audit::{self, Acting, AuditOutcome, action};
+use crate::audit::{self, ACTOR_SYSTEM, Acting, AuditOutcome, action};
 use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
+use crate::file_check;
 use crate::keystore::now as wall_clock;
 use crate::store::Store;
 use crate::variables::{
@@ -174,6 +177,8 @@ struct LifecycleReset {
     disabled: Vec<String>,
     /// Rows that could never match a variable and were deleted.
     removed: Vec<String>,
+    /// Whether nothing proves which rows there were, so that a deleted one went unseen.
+    unproven: bool,
 }
 
 /// Every stored lifecycle row's key, also for a row that could not be read into a typed row:
@@ -214,7 +219,10 @@ fn stored_lifecycle_keys(
 /// again, a later or no expiry). Reset therefore fails closed:
 ///
 /// - Only if there is no verified copy (a fresh unseal) and the set MAC verifies with no row
-///   failed is every row authentic as of the current generation and kept as it is.
+///   failed is every row authentic as of the current generation and kept as it is. With a
+///   saved refusal (ADR 0029) the set MAC alone does not vouch for the rows, since a
+///   complete older copy has a valid one: they are kept only if the data is exactly the
+///   generation and the set MAC the file records, and never if the file cannot be used.
 /// - Otherwise, with a verified copy at hand (the one held while the check has failed, or the
 ///   copy in memory while it has not), a row that is the same as in that copy
 ///   is kept; any other row is disabled (its expiry kept), and a row the copy had that the
@@ -232,6 +240,7 @@ fn reset_lifecycle(
     report: &IntegrityReport,
     key: &AccessKey,
     verified: Option<&AccessSnapshot>,
+    set_may_vouch: bool,
     now: i64,
 ) -> Result<LifecycleReset, StoreError> {
     let failed: HashSet<&str> = report
@@ -242,13 +251,14 @@ fn reset_lifecycle(
         .collect();
     // With a verified copy at hand, always compare against it: a consistent older copy of
     // every table and the integrity row has a valid set MAC too.
-    let set_ok = verified.is_none() && report.set_mac_ok && failed.is_empty();
+    let set_ok = verified.is_none() && report.set_mac_ok && failed.is_empty() && set_may_vouch;
     let stored = stored_lifecycle_keys(tx)?;
     let mut out = LifecycleReset {
         rows: BTreeMap::new(),
         kept: Vec::new(),
         disabled: Vec::new(),
         removed: Vec::new(),
+        unproven: !set_ok && verified.is_none(),
     };
     // The expiry of a disabled row comes from the verified copy when it has the key (the row
     // in the database may be the attacker's), else from the row that passed its check.
@@ -464,7 +474,7 @@ impl Store {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             AccessState::Ready(s) => Ok(Arc::clone(s)),
-            AccessState::Failed(..) => Err(AccessError::AccessIntegrity),
+            AccessState::Failed { .. } => Err(AccessError::AccessIntegrity),
             AccessState::Sealed => Err(AccessError::Sealed),
         }
     }
@@ -475,11 +485,108 @@ impl Store {
     /// # Errors
     ///
     /// [`StoreError::BackupAccessUnverified`] while the access data has failed its check.
-    pub(crate) fn backup_baseline(&self) -> Result<Option<Arc<AccessSnapshot>>, StoreError> {
+    pub(crate) fn backup_baseline(
+        &self,
+        mk: &MasterKey,
+        conn: &Connection,
+    ) -> Result<Option<Arc<AccessSnapshot>>, StoreError> {
+        self.compare_with_file(mk, conn)?;
+        // If the file was replaced, the open one still holds the right data and may be its
+        // only copy. The backup is compared with the data verified last like any other.
+        if self.open_files.problem()?.is_some()
+            && let Some(last) = self.last_verified()
+        {
+            return Ok(Some(last));
+        }
         match self.ready() {
             Ok(snap) => Ok(Some(snap)),
             Err(AccessError::AccessIntegrity) => Err(StoreError::BackupAccessUnverified),
             Err(_) => Ok(None),
+        }
+    }
+
+    /// Compares the access data in the file with the verified copy, and refuses it from now
+    /// on if the file holds other data, cannot be read, or is no longer the file that was
+    /// opened. Returns whether the data is in use afterwards. Reads the file, not SQLite's
+    /// cache, so the caller must not be in a transaction. Does nothing if the data is
+    /// already refused.
+    ///
+    /// # Errors
+    ///
+    /// An error that says nothing about the data, for example an I/O error.
+    pub(crate) fn compare_with_file(
+        &self,
+        mk: &MasterKey,
+        conn: &Connection,
+    ) -> Result<bool, StoreError> {
+        let Ok(snap) = self.ready() else {
+            return Ok(false);
+        };
+        if let Some(problem) = self.open_files.problem()? {
+            tracing::error!("{problem}");
+            self.fail_from_database(mk, conn, &snap);
+            // See `Store::seal`: nothing of this database may be left in the log.
+            crate::store::checkpoint(conn);
+            return Ok(false);
+        }
+        file_check::read_from_disk(conn)?;
+        let key = AccessKey::derive(mk)?;
+        match load(conn, &key) {
+            Ok(loaded) if loaded.report.is_snapshot(&snap) => Ok(true),
+            Ok(_) => {
+                self.fail_from_database(mk, conn, &snap);
+                Ok(false)
+            }
+            Err(e) if file_check::is_transient(&e) => Err(e),
+            Err(e) => {
+                tracing::error!("{}", FileProblem::Unreadable(e.to_string()));
+                self.fail_from_database(mk, conn, &snap);
+                Ok(false)
+            }
+        }
+    }
+
+    /// For `status`: compares the access data with the database file now, so that it never
+    /// says "verified" from memory alone. Returns whether the data in use is the data in the
+    /// file; nothing to compare (sealed, or refused already) is `true`.
+    ///
+    /// # Errors
+    ///
+    /// An error that says nothing about the data, for example an I/O error.
+    pub fn check_access_file(&self) -> Result<bool, StoreError> {
+        match self.with_unsealed(|mk, conn| {
+            Ok(self.ready().is_err() || self.compare_with_file(mk, conn)?)
+        }) {
+            Err(StoreError::Sealed | StoreError::NotInitialized) => Ok(true),
+            other => other,
+        }
+    }
+
+    /// At seal: the last look at the file before a restart may read it. A seal is never held
+    /// up by an error.
+    pub(crate) fn compare_before_seal(&self, mk: &MasterKey) {
+        if let Err(e) = self.with_conn_raw(|conn| self.compare_with_file(mk, conn)) {
+            tracing::error!(
+                "could not compare the access data with the database file before the seal ({e}): check the data volume, and after the next unseal run `serafd access verify` and compare the generation with the highest one in this log"
+            );
+        }
+    }
+
+    /// At seal: tries once more to save a finding that is not in its file (it could not be
+    /// written, or the file was deleted), and says so in the log if that fails too. A seal
+    /// is never held up by it.
+    pub(crate) fn save_refusal_before_seal(&self) {
+        self.with_conn_raw(|_| {
+            self.retry_refusal_save();
+            self.retry_refusal_delete();
+        });
+        if let Some(note) = self.failed_note()
+            && let (Some(path), Some(error)) = (&note.path, note.save_error())
+        {
+            tracing::error!(
+                "the refusal of the access data could not be saved in {} ({error}): after a restart this server will use this data; free disk space or repair the data volume before it restarts",
+                path.display()
+            );
         }
     }
 
@@ -490,8 +597,22 @@ impl Store {
         conn: &Connection,
         snap: &Arc<AccessSnapshot>,
     ) {
-        if let Ok(key) = AccessKey::derive(mk) {
-            self.fail_from_database(conn, &key, snap);
+        // Not again for data that is refused already.
+        if self.ready().is_ok() {
+            self.fail_from_database(mk, conn, snap);
+        }
+    }
+
+    /// After a failed rekey: stops using the access data if the database no longer matches
+    /// the verified copy (the rekey found that and refused). Runs outside the rolled-back
+    /// transaction; the caller holds the connection lock.
+    pub(crate) fn refuse_if_changed(&self, mk: &MasterKey, conn: &Connection) {
+        if let Ok(snap) = self.ready()
+            && snap.generation != 0
+            && read_integrity(conn)
+                .is_ok_and(|stored| stored != Some((snap.generation, snap.set_mac)))
+        {
+            self.fail_from_database(mk, conn, &snap);
         }
     }
 
@@ -503,9 +624,184 @@ impl Store {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            AccessState::Failed(_, last) => last.clone(),
+            AccessState::Failed { last, .. } => last.clone(),
             _ => None,
         }
+    }
+
+    /// What the failed state knows about the saved refusal, if the state is failed.
+    pub(super) fn failed_note(&self) -> Option<Note> {
+        match &*self
+            .access
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            AccessState::Failed { note, .. } => Some(note.clone()),
+            _ => None,
+        }
+    }
+
+    /// Changes what the failed state knows about the file, if the state is failed.
+    fn set_note_kind(&self, kind: NoteKind) {
+        if let AccessState::Failed { note, .. } = &mut *self
+            .access
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            note.kind = kind;
+        }
+    }
+
+    /// Notes whether an unusable file that had disappeared could be made again.
+    fn set_rewrite_error(&self, error: Option<String>) {
+        if let AccessState::Failed { note, .. } = &mut *self
+            .access
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            note.rewrite_error = error;
+        }
+    }
+
+    /// The step of a save, where a test may inject a fault.
+    #[cfg(any(test, feature = "test-util"))]
+    fn refusal_save_hook(&self, point: SavePoint) -> std::io::Result<()> {
+        self.refusal_fault_hits(|fault| fault.hits(point))
+    }
+
+    #[cfg(not(any(test, feature = "test-util")))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    fn refusal_save_hook(&self, _point: SavePoint) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Stops the process after a commit, where a test asked for it. Tests only.
+    #[cfg(any(test, feature = "test-util"))]
+    fn refusal_commit_hook(&self, fault: refusal::RefusalFault) {
+        let _ = self.refusal_fault_hits(|f| f == fault);
+    }
+
+    /// Writes the saved refusal again if it could not be written, or if its file was deleted
+    /// or changed. Called by `access verify` and at seal, never by a runner call, so a
+    /// request can neither write the file twice nor loop on a full disk. Callers hold the
+    /// connection lock.
+    pub(crate) fn retry_refusal_save(&self) {
+        let Some(Note {
+            path: Some(path),
+            kind,
+            unusable_bytes,
+            ..
+        }) = self.failed_note()
+        else {
+            return;
+        };
+        let (bytes, unsaved) = match kind {
+            NoteKind::Unsaved { bytes, .. } => (bytes, true),
+            NoteKind::Saved { bytes, .. } => (bytes, false),
+            NoteKind::Unusable(_) => {
+                // Its presence is what counts, so it comes back even if it was empty.
+                let error = matches!(refusal::read_bytes(&path), Ok(None))
+                    .then(|| {
+                        refusal::save(&path, &unusable_bytes, &|p| self.refusal_save_hook(p)).err()
+                    })
+                    .flatten();
+                self.set_rewrite_error(error.map(|e| e.to_string()));
+                return;
+            }
+            NoteKind::None => return,
+        };
+        // A file that someone deleted or changed is written again: a damaged one still refuses,
+        // but after a restart there would be nothing left to compare the CAs with.
+        if !unsaved && refusal::read_bytes(&path).is_ok_and(|b| b.as_ref() == Some(&bytes)) {
+            return;
+        }
+        let result = refusal::save(&path, &bytes, &|p| self.refusal_save_hook(p));
+        self.record_save(&path, &bytes, result, false);
+    }
+
+    /// Notes in the failed state whether the save worked, and says so in the log.
+    fn record_save(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+        result: std::io::Result<()>,
+        first: bool,
+    ) {
+        let finding = self.failed_note().and_then(|n| n.finding().cloned());
+        let Some(finding) = finding else { return };
+        match result {
+            Ok(()) => {
+                self.set_note_kind(NoteKind::Saved {
+                    finding,
+                    bytes: bytes.to_vec(),
+                });
+                if !first {
+                    tracing::info!(
+                        "the refusal of the access data is now saved in {}",
+                        path.display()
+                    );
+                }
+            }
+            Err(e) => self.set_note_kind(NoteKind::Unsaved {
+                finding,
+                bytes: bytes.to_vec(),
+                error: e.to_string(),
+            }),
+        }
+    }
+
+    /// Deletes the saved refusal after the access data was accepted or reset. A file that
+    /// cannot be deleted leaves a warning for [`Store::take_refusal_file_warning`]: the data
+    /// is accepted, and the server will refuse it again after the next unseal.
+    fn delete_refusal(&self, note: Option<&Note>) {
+        let Some(path) = note.and_then(|n| n.path.as_ref()) else {
+            return;
+        };
+        if let Err(e) = refusal::remove(path) {
+            let text = format!(
+                "warning: {} could not be deleted ({e}), so the server will refuse this data again after the next unseal. Repair the data volume; if it happens, run `serafd access verify` and then `serafd access accept` again",
+                path.display()
+            );
+            tracing::error!("{text}");
+            *self
+                .refusal_file_warning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+            self.set_pending_delete(Some(path.clone()));
+        }
+    }
+
+    fn set_pending_delete(&self, path: Option<std::path::PathBuf>) {
+        *self
+            .refusal_pending_delete
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+    }
+
+    /// Deletes the file that the last `accept` or `reset` could not delete, as long as the
+    /// data it accepted is still in use. Called by `access verify`, `access reset` and at
+    /// seal. Callers hold the connection lock.
+    fn retry_refusal_delete(&self) {
+        if self.ready().is_err() {
+            return;
+        }
+        let pending = self
+            .refusal_pending_delete
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if pending.is_some_and(|path| refusal::remove(&path).is_ok()) {
+            self.set_pending_delete(None);
+        }
+    }
+
+    /// The warning that the last `accept` or `reset` could not delete the saved refusal,
+    /// once. The caller adds it to its answer.
+    pub fn take_refusal_file_warning(&self) -> Option<String> {
+        self.refusal_file_warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn set_state(&self, state: AccessState) {
@@ -559,12 +855,17 @@ impl Store {
         extra: impl FnOnce(&Transaction<'_>) -> Result<(), AccessError>,
     ) -> Result<T, AccessError> {
         let snap = self.ready()?;
+        // A change written to a file that was replaced would be lost at the next restart.
+        if self.open_files.problem()?.is_some() {
+            self.compare_with_file(mk, conn)?;
+            return Err(AccessError::AccessIntegrity);
+        }
         let key = AccessKey::derive(mk)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expected = (snap.generation != 0).then_some((snap.generation, snap.set_mac));
         if read_integrity(&tx)? != expected {
             drop(tx);
-            self.fail_from_database(conn, &key, &snap);
+            self.fail_from_database(mk, conn, &snap);
             return Err(AccessError::AccessIntegrity);
         }
         let mut data = snap.data.clone();
@@ -614,13 +915,30 @@ impl Store {
 
     /// Re-reads the database after the integrity row no longer matched the copy in
     /// memory, and stops using the access data.
+    ///
+    /// The failed state is set first, so that nothing the save does or fails to do can
+    /// leave the data in use. Then the finding is saved beside the database (ADR 0029), the
+    /// log says so, and one best-effort audit entry is written. A failed save keeps the
+    /// bytes and the error for a retry by `access verify` or at seal. Callers hold the
+    /// connection lock, and only a verified state gets here, so this runs once per change
+    /// to the failed state.
     pub(super) fn fail_from_database(
         &self,
+        mk: &MasterKey,
         conn: &Connection,
-        key: &AccessKey,
         snap: &Arc<AccessSnapshot>,
     ) {
-        let report = match load(conn, key) {
+        // From here on the file is a new finding's, not one left behind by an accept.
+        self.set_pending_delete(None);
+        let Ok(key) = AccessKey::derive(mk) else {
+            self.set_state(AccessState::Failed {
+                report: IntegrityReport::unreadable(),
+                last: Some(Arc::clone(snap)),
+                note: Note::none(),
+            });
+            return;
+        };
+        let report = match load(conn, &key) {
             Ok(mut loaded) => {
                 loaded.report.differences_from_memory = Some(loaded.data.differences(&snap.data));
                 if loaded.report.is_ok() {
@@ -631,15 +949,73 @@ impl Store {
             }
             Err(_) => IntegrityReport::unreadable(),
         };
-        tracing::error!(
-            "access data changed behind the server's back (set MAC {}): the runner API refuses every call; run `serafd access verify`",
-            if report.set_mac_ok {
-                "matches"
-            } else {
-                "does not match"
+        let generation_in_database = report.generation;
+        let path = self.open_files.db_path().map(refusal::path_for);
+        let built = Finding::of(&key, mk.id(), wall_clock(), snap)
+            .and_then(|finding| finding.encode(&key).map(|bytes| (finding, bytes)));
+        // If the finding cannot be built (it always can), an empty file still refuses.
+        let (bytes, kind) = match built {
+            Ok((finding, bytes)) => (
+                bytes.clone(),
+                path.is_some().then(|| NoteKind::Unsaved {
+                    finding,
+                    bytes,
+                    error: "not written yet".to_owned(),
+                }),
+            ),
+            Err(_) => (
+                Vec::new(),
+                path.is_some()
+                    .then_some(NoteKind::Unusable(Unusable::Damaged)),
+            ),
+        };
+        let kind = kind.unwrap_or(NoteKind::None);
+        let pending = matches!(kind, NoteKind::Unsaved { .. });
+        self.set_state(AccessState::Failed {
+            report,
+            last: Some(Arc::clone(snap)),
+            note: Note {
+                path: path.clone(),
+                kind,
+                unusable_bytes: Vec::new(),
+                rewrite_error: None,
+            },
+        });
+        let mut save_error = None;
+        if let Some(path) = &path {
+            let result = refusal::save(path, &bytes, &|p| self.refusal_save_hook(p));
+            if let Err(e) = &result {
+                save_error = Some(e.to_string());
             }
+            if pending {
+                self.record_save(path, &bytes, result, true);
+            } else {
+                self.set_rewrite_error(save_error.clone());
+            }
+        }
+        let verified = snap.generation;
+        match (&path, &save_error) {
+            (Some(path), None) => tracing::error!(
+                "access data changed behind the server's back: the runner API refuses every call; generation {verified} was verified last; this is saved in {}, so a restart does not clear it; run serafd access verify",
+                path.display()
+            ),
+            (Some(_), Some(error)) => tracing::error!(
+                "access data changed behind the server's back: the runner API refuses every call; generation {verified} was verified last; this could not be saved ({error}): do not seal or restart the server; free disk space or repair the data volume, then run serafd access verify"
+            ),
+            (None, _) => tracing::error!(
+                "access data changed behind the server's back: the runner API refuses every call; generation {verified} was verified last; run serafd access verify"
+            ),
+        }
+        audit::record_best_effort_as(
+            conn,
+            ACTOR_SYSTEM,
+            action::ACCESS_REFUSED,
+            AuditOutcome::Error,
+            &format!(
+                "the access data is not the data this server verified last: generation {} in the database, generation {verified} verified last",
+                generation_in_database.map_or_else(|| "none".to_owned(), |g| g.to_string())
+            ),
         );
-        self.set_state(AccessState::Failed(report, Some(Arc::clone(snap))));
     }
 
     /// A change made by `actor`. The builder answers `Ok(Ok(..))` with
@@ -814,24 +1190,40 @@ impl Store {
     pub fn verify_access(&self) -> Result<IntegrityReport, StoreError> {
         self.with_unsealed(|mk, conn| {
             let key = AccessKey::derive(mk)?;
-            let mut loaded = load(conn, &key)?;
-            if let Ok(snap) = self.ready()
-                && !loaded.report.is_snapshot(&snap)
-            {
-                self.fail_from_database(conn, &key, &snap);
+            if !self.compare_with_file(mk, conn)? {
+                file_check::read_from_disk(conn)?;
             }
-            let (refused, verified) = match &*self
+            let problem = self.open_files.problem()?;
+            let (mut loaded, unreadable) = match load(conn, &key) {
+                Ok(loaded) => (loaded, None),
+                Err(e) if file_check::is_transient(&e) => return Err(e),
+                Err(e) => (
+                    Loaded {
+                        data: AccessData::default(),
+                        report: IntegrityReport::unreadable(),
+                        has_unreadable_rows: true,
+                    },
+                    Some(FileProblem::Unreadable(e.to_string())),
+                ),
+            };
+            loaded.report.file_problem = problem.or(unreadable);
+            // The one place besides seal where a finding that could not be saved is tried again.
+            self.retry_refusal_save();
+            self.retry_refusal_delete();
+            let (refused, verified, note) = match &*self
                 .access
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
             {
-                AccessState::Ready(s) => (false, Some(Arc::clone(s))),
-                AccessState::Failed(_, last) => (true, last.clone()),
-                AccessState::Sealed => (true, None),
+                AccessState::Ready(s) => (false, Some(Arc::clone(s)), None),
+                AccessState::Failed { last, note, .. } => (true, last.clone(), Some(note.clone())),
+                AccessState::Sealed => (true, None, None),
             };
             loaded.report.refused = refused;
             loaded.report.differences_from_memory =
                 verified.map(|v| loaded.data.differences(&v.data));
+            loaded.report.refusal =
+                note.and_then(|n| n.facts(Some((&loaded.report, &loaded.data, &key))));
             Ok(loaded.report)
         })
     }
@@ -871,18 +1263,21 @@ impl Store {
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
         let reviewed_fingerprint = parse_fingerprint(fingerprint)?;
         self.with_unsealed_as(|mk, conn| {
+            // It would write to a file that a restart does not read, and delete the saved
+            // refusal that still guards the one at the path.
+            self.open_files.check()?;
+            file_check::read_from_disk(conn)?;
             let key = AccessKey::derive(mk)?;
             let now = wall_clock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !matches!(
-                &*self
-                    .access
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                AccessState::Failed(..)
-            ) {
-                return Err(AccessError::NothingToAccept);
-            }
+            let (last, note) = match &*self
+                .access
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                AccessState::Failed { last, note, .. } => (last.clone(), note.clone()),
+                _ => return Err(AccessError::NothingToAccept),
+            };
             let loaded = load(&tx, &key)?;
             let current = loaded.report.generation.unwrap_or(0);
             if current != reviewed_generation {
@@ -905,33 +1300,42 @@ impl Store {
             if ca_row_failed {
                 return Err(AccessError::CaRowsFailed);
             }
-            // While this process holds the copy that was verified last, any CA row that was
-            // added, removed or changed since (even with a valid MAC) is refused.
-            if self
-                .last_verified()
-                .is_some_and(|last| last.data.cas != loaded.data.cas)
-            {
+            // Any CA row that was added, removed or changed since the data was verified last
+            // (even with a valid MAC) is refused: against the copy this process holds, or
+            // after a restart against the row MACs in the saved refusal. With a file that
+            // cannot be used there is nothing to compare with.
+            let cas_unchanged = match (&last, note.finding()) {
+                (Some(last), _) => last.data.cas == loaded.data.cas,
+                (None, Some(finding)) => finding.same_cas(&key, &loaded.data),
+                (None, None) => true,
+            };
+            if !cas_unchanged {
                 return Err(AccessError::CaRowsChanged);
             }
             check_ca_set(&loaded.data.cas).map_err(AccessError::CaSetDamaged)?;
-            // Above the generation this process verified last too, so that accepting an older
-            // copy never repeats a generation.
+            // Above the generation verified last too (in memory, or in the saved refusal), so
+            // that accepting an older copy never repeats a generation.
+            let verified_generation = last
+                .as_ref()
+                .map(|v| v.generation)
+                .or_else(|| note.finding().map(|f| f.generation));
             let generation = current
-                .max(self.last_verified().map_or(0, |v| v.generation))
+                .max(verified_generation.unwrap_or(0))
                 .checked_add(1)
                 .ok_or(AccessError::AccessIntegrity)?;
             let set = set_mac(&key, generation, &loaded.data.macs(&key)?)?;
             rewrite_all_macs(&tx, &loaded.data, &key)?;
             write_integrity(&tx, generation, &set, now)?;
-            let below = self
-                .last_verified()
-                .filter(|v| reviewed_generation < v.generation)
+            let mut below = verified_generation
+                .filter(|v| reviewed_generation < *v)
                 .map_or_else(String::new, |v| {
                     format!(
-                        "; the accepted generation is below generation {}, which this server verified last",
-                        v.generation
+                        "; the accepted generation is below generation {v}, which this server verified last"
                     )
                 });
+            if matches!(note.kind, NoteKind::Unusable(_)) {
+                below.push_str("; the saved finding could not be used");
+            }
             audit::record_as(
                 &tx,
                 &actor,
@@ -943,6 +1347,11 @@ impl Store {
                 ),
             )?;
             tx.commit()?;
+            // The commit comes first and the delete second: a crash in between leaves the
+            // file, so the server refuses once more and the operator accepts again.
+            #[cfg(any(test, feature = "test-util"))]
+            self.refusal_commit_hook(refusal::RefusalFault::AfterAcceptCommit);
+            self.delete_refusal(Some(&note));
             self.set_state(AccessState::Ready(Arc::new(AccessSnapshot {
                 data: loaded.data,
                 generation,
@@ -982,6 +1391,10 @@ impl Store {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed_as(|mk, conn| {
+            // It would write to a file that a restart does not read, and delete the saved
+            // refusal that still guards the one at the path.
+            self.open_files.check()?;
+            file_check::read_from_disk(conn)?;
             let key = AccessKey::derive(mk)?;
             let now = wall_clock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -990,6 +1403,21 @@ impl Store {
             // copy in memory (a consistent older set written back while the process was
             // running verifies on its own, but is not the copy this process verified).
             let verified = self.last_verified().or_else(|| self.ready().ok());
+            // What the saved refusal says, if the state is failed (ADR 0029).
+            let note = self.failed_note();
+            let finding = note.as_ref().and_then(|n| n.finding());
+            let file_unusable = note
+                .as_ref()
+                .is_some_and(|n| matches!(n.kind, NoteKind::Unusable(_)));
+            // With a saved refusal and no verified copy in memory, the stored set may vouch
+            // for the rows only if the data is exactly the data the file records.
+            // Data that failed at unseal and has a matching set now was changed since, so it
+            // does not vouch for itself either.
+            let set_may_vouch = match (&note, finding) {
+                (Some(_), Some(finding)) => finding.is_verified_data(&loaded.report),
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
             // A generation read from a database whose set MAC failed is not trusted when a
             // verified copy exists.
             let current = if verified.is_some() && !loaded.report.set_mac_ok {
@@ -1002,6 +1430,7 @@ impl Store {
             let generation = current
                 .max(self.memory_generation())
                 .max(verified.as_ref().map_or(0, |v| v.generation))
+                .max(finding.map_or(0, |f| f.generation))
                 .checked_add(1)
                 .ok_or(AccessError::AccessIntegrity)?;
             for table in [
@@ -1018,12 +1447,14 @@ impl Store {
                 kept: lifecycle_kept,
                 disabled: lifecycle_disabled,
                 removed: lifecycle_removed,
+                unproven: lifecycle_unproven,
             } = reset_lifecycle(
                 &tx,
                 &loaded.data,
                 &loaded.report,
                 &key,
                 verified.as_deref(),
+                set_may_vouch,
                 now,
             )?;
             let mut failed_cas: HashSet<String> = loaded
@@ -1040,6 +1471,17 @@ impl Store {
                         failed_cas.insert(format!("ca {id}"));
                     }
                 }
+            } else if let Some(finding) = finding {
+                // After a restart: a CA whose row MAC is not in the saved refusal may be an
+                // older copy or a replaced one.
+                for (id, row) in &loaded.data.cas {
+                    if !ca_mac(&key, row).is_ok_and(|mac| finding.has_ca(*id, &mac)) {
+                        failed_cas.insert(format!("ca {id}"));
+                    }
+                }
+            } else if file_unusable {
+                // Nothing to compare with: no CA can be told from an older copy.
+                failed_cas.extend(loaded.data.cas.keys().map(|id| format!("ca {id}")));
             }
             let (mut kept, mut dropped): (BTreeMap<u32, CaRow>, BTreeMap<u32, CaRow>) = loaded
                 .data
@@ -1051,6 +1493,8 @@ impl Store {
             if check_ca_set(&kept).is_err() {
                 dropped.append(&mut kept);
             }
+            let cas_unproven =
+                note.is_some() && verified.is_none() && finding.is_none() && !kept.is_empty();
             // Rows that could not be read into a typed row are not in `loaded.data`.
             let stored: Vec<i64> = {
                 let mut stmt = tx.prepare("SELECT ca_id FROM certificate_authorities")?;
@@ -1091,11 +1535,17 @@ impl Store {
                 ),
             )?;
             tx.commit()?;
+            // Commit first, delete second, as in `accept`.
+            #[cfg(any(test, feature = "test-util"))]
+            self.refusal_commit_hook(refusal::RefusalFault::AfterResetCommit);
+            self.delete_refusal(note.as_ref());
             self.set_state(AccessState::Ready(Arc::new(AccessSnapshot {
                 data,
                 generation,
                 set_mac: set,
             })));
+            // A file that an earlier accept could not delete.
+            self.retry_refusal_delete();
             tracing::info!("access data changed, generation {generation}");
             let outcome = ResetOutcome {
                 generation,
@@ -1103,6 +1553,8 @@ impl Store {
                 lifecycle_kept,
                 lifecycle_disabled,
                 lifecycle_removed,
+                lifecycle_unproven,
+                cas_unproven,
             };
             if let Some(notice) = outcome.notice() {
                 tracing::warn!("{notice}");

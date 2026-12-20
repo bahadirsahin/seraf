@@ -6,6 +6,7 @@ mod ca;
 mod integrity;
 mod ops;
 mod policy;
+pub(crate) mod refusal;
 mod rekey;
 mod snapshot;
 #[cfg(test)]
@@ -31,7 +32,10 @@ pub use ca::{
 };
 pub use integrity::Table;
 pub use policy::{DenyReason, Pattern, Rule};
-pub use snapshot::{IntegrityReport, TokenVerifier};
+#[cfg(any(test, feature = "test-util"))]
+pub use refusal::RefusalFault;
+pub use refusal::{RefusalFacts, RefusalKind};
+pub use snapshot::{FileProblem, IntegrityReport, TokenVerifier};
 
 use crate::crypto::MasterKey;
 use crate::error::StoreError;
@@ -223,12 +227,19 @@ pub enum AccessStatus {
 }
 
 /// The in-memory state behind [`AccessStatus`]. `Ready` with generation 0 is `Empty`.
+// One value per store, behind a lock: the size of the failed state does not matter.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AccessState {
     Sealed,
     Ready(Arc<AccessSnapshot>),
     /// A check failed. The copy that was verified last is kept, if there was one in this
-    /// process, so that `accept` and `reset` can tell which CA rows changed since.
-    Failed(IntegrityReport, Option<Arc<AccessSnapshot>>),
+    /// process, so that `accept` and `reset` can tell which CA rows changed since. After a
+    /// restart there is none, and `note` says what the saved refusal (ADR 0029) knows.
+    Failed {
+        report: IntegrityReport,
+        last: Option<Arc<AccessSnapshot>>,
+        note: refusal::Note,
+    },
 }
 
 /// What an identity looks like to an operator.
@@ -297,6 +308,12 @@ pub struct ResetOutcome {
     /// Lifecycle rows that named no possible variable and were deleted (unreadable), as
     /// audit subjects.
     pub lifecycle_removed: Vec<String>,
+    /// Whether there was no verified data to compare the lifecycle rows with, so that a
+    /// deleted row went unseen.
+    pub lifecycle_unproven: bool,
+    /// Whether there was no verified data to compare the kept CAs with: one whose row passes
+    /// its check can still be from an older copy.
+    pub cas_unproven: bool,
 }
 
 impl ResetOutcome {
@@ -306,7 +323,7 @@ impl ResetOutcome {
         let mut parts = Vec::new();
         if !self.dropped_cas.is_empty() {
             parts.push(format!(
-                "{} CA(s) failed their integrity check and were deleted: run `serafd ca init` to create a new CA, then enroll the machines again",
+                "{} CA(s) failed their integrity check, or may be older copies, and were deleted: run `serafd ca init` to create a new CA, then enroll the machines again",
                 self.dropped_cas.len()
             ));
         }
@@ -316,6 +333,12 @@ impl ResetOutcome {
                 self.lifecycle_disabled.len(),
                 self.lifecycle_disabled.join(", ")
             ));
+        }
+        if self.lifecycle_unproven {
+            parts.push("the reset had no verified data to compare with, so a variable that was disabled or got an expiry may have lost that setting: check every variable before you enroll the machines again".to_owned());
+        }
+        if self.cas_unproven {
+            parts.push("the CAs could not be compared either: check with `serafd ca show` that the pin is the one you expect before you enroll a machine, and run `serafd ca replace` if it is not".to_owned());
         }
         if !self.lifecycle_removed.is_empty() {
             parts.push(format!(
@@ -780,6 +803,21 @@ impl Store {
     /// [`AccessStatus::Failed`], so that an operator can work.
     pub(crate) fn load_access(&self, mk: &MasterKey) {
         let state = self.with_conn_raw(|conn| {
+            // The saved refusal (ADR 0029) decides first: with it the data is refused even
+            // if the database verifies on its own.
+            let note = refusal::read_note(self.open_files.db_path(), mk);
+            log_refusal(&note);
+            let failed = |mut report: IntegrityReport| {
+                if note.is_refusal() {
+                    report.refused = true;
+                }
+                report.refusal = note.facts(None);
+                AccessState::Failed {
+                    report,
+                    last: None,
+                    note: note.clone(),
+                }
+            };
             let loaded = integrity::AccessKey::derive(mk)
                 .and_then(|key| snapshot::load(conn, &key).map(|l| (key, l)));
             match loaded {
@@ -790,6 +828,7 @@ impl Store {
                         .macs(&key)
                         .and_then(|m| integrity::set_mac(&key, generation, &m))
                     {
+                        Ok(_) if note.is_refusal() => failed(loaded.report),
                         Ok(set_mac) => {
                             let changed = snapshot::read_integrity_changed_at(conn)
                                 .ok()
@@ -806,18 +845,18 @@ impl Store {
                                 set_mac,
                             }))
                         }
-                        Err(_) => AccessState::Failed(IntegrityReport::unreadable(), None),
+                        Err(_) => failed(IntegrityReport::unreadable()),
                     }
                 }
                 Ok((_, loaded)) => {
                     log_failure(&loaded.report);
-                    AccessState::Failed(loaded.report, None)
+                    failed(loaded.report)
                 }
                 Err(_) => {
                     tracing::error!(
                         "cannot read the access data: the runner API refuses every call; run `serafd access verify`"
                     );
-                    AccessState::Failed(IntegrityReport::unreadable(), None)
+                    failed(IntegrityReport::unreadable())
                 }
             }
         });
@@ -869,8 +908,33 @@ impl Store {
             AccessState::Ready(s) => AccessStatus::Verified {
                 generation: s.generation,
             },
-            AccessState::Failed(r, _) => AccessStatus::Failed(r.clone()),
+            AccessState::Failed { report, note, .. } => {
+                let mut report = report.clone();
+                report.refusal = note.facts(None);
+                AccessStatus::Failed(report)
+            }
         }
+    }
+}
+
+/// The log line of a saved refusal found at unseal.
+fn log_refusal(note: &refusal::Note) {
+    let Some(facts) = note.facts(None) else {
+        return;
+    };
+    match facts.kind {
+        RefusalKind::Finding {
+            noticed_at,
+            verified_generation,
+            ..
+        } => tracing::error!(
+            "access data refused: on {} UTC this server noticed that it was not the data it verified last (generation {verified_generation}): the runner API refuses every call; run serafd access verify",
+            format_utc(noticed_at)
+        ),
+        RefusalKind::Unusable { reason, .. } => tracing::error!(
+            "access data refused: {} exists but cannot be used ({reason}): the runner API refuses every call; run serafd access verify",
+            facts.path
+        ),
     }
 }
 

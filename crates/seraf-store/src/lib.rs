@@ -13,6 +13,7 @@ mod backup;
 mod crypto;
 mod db;
 mod error;
+mod file_check;
 #[cfg(fuzzing)]
 pub mod fuzzing;
 mod kdf;
@@ -33,14 +34,17 @@ mod v6_upgrade_tests;
 mod variables;
 mod webhook;
 
+#[cfg(any(test, feature = "test-util"))]
+pub use access::RefusalFault;
 pub use access::{
     AccessError, AccessStatus, AuthFailure, CaActivateOutcome, CaActivatePins, CaActivatePlan,
     CaBlocker, CaInvariant, CaKey, CaNextView, CaRecord, CaReplaceOutcome, CaReplacePins,
     CaReplacePlan, CaRetiredView, CaRolloverView, CaRotateOutcome, CaRotatePlan, CaState,
-    CertificateState, DenyReason, IdentityInfo, IdentityStatus, IntegrityReport, NewCertificate,
-    PERSONAL_LIFETIME_SECS, Pattern, PresentedCertificate, Principal, PrincipalStatus,
-    ProtectedEnvironmentInfo, ResetOutcome, Rule, RuleChange, RuleInfo, StoredTokenRecord, Table,
-    TokenKey, TokenRefusal, TokenVerifier, ca_certificate_fingerprint, next_ca_ready_by,
+    CertificateState, DenyReason, FileProblem, IdentityInfo, IdentityStatus, IntegrityReport,
+    NewCertificate, PERSONAL_LIFETIME_SECS, Pattern, PresentedCertificate, Principal,
+    PrincipalStatus, ProtectedEnvironmentInfo, RefusalFacts, RefusalKind, ResetOutcome, Rule,
+    RuleChange, RuleInfo, StoredTokenRecord, Table, TokenKey, TokenRefusal, TokenVerifier,
+    ca_certificate_fingerprint, next_ca_ready_by,
 };
 pub use audit::{Acting, AuditDetail, AuditDetailError, AuditEvent, AuditOutcome};
 pub use auth::AuthStore;

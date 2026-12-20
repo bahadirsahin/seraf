@@ -216,12 +216,20 @@ fn remove_socket(socket: &Path) {
 /// 3. end the UI's sessions (after the seal, never before);
 /// 4. remove the UI socket;
 /// 5. stop the UI, waiting a few seconds at most;
-/// 6. remove the control socket.
+/// 6. remove the control socket;
+/// 7. seal once more: a command that ran during the steps above, such as a backup, may have
+///    written to the database's log, and the process ends without closing the database.
 fn stop_all(store: &Store, socket: &Path, ui: UiStop, notifier: &NotifyHandle) {
     notifier.stop();
+    seal_around(store, socket, || ui_stop(ui));
+}
+
+/// Steps 2 to 7 of [`stop_all`]; `stop_ui` is steps 3 to 5.
+fn seal_around(store: &Store, socket: &Path, stop_ui: impl FnOnce()) {
     store.seal();
-    ui_stop(ui);
+    stop_ui();
     remove_socket(socket);
+    store.seal();
 }
 
 // ---- the admin UI ----------------------------------------------------------------------
@@ -380,5 +388,51 @@ fn ui_stop(ui: UiStop) {
     remove_socket(&ui.socket);
     if !ui.handle.stop(crate::ui::STOP_WAIT) {
         warn!("the admin UI did not stop in time; exiting anyway");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use seraf_store::{KdfParams, Passphrase, RecoveryKey};
+
+    use super::*;
+
+    fn private_dir() -> tempfile::TempDir {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = tempfile::tempdir_in(base).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    // ADR 0029: a log that is left is played into whatever file is at the path at the next
+    // start. The process ends without closing the database, so the last step must empty it.
+    #[test]
+    fn a_backup_during_the_stop_leaves_no_log() {
+        let dir = private_dir();
+        let db = dir.path().join("seraf.db");
+        let socket = dir.path().join("control.sock");
+        std::fs::write(&socket, b"").unwrap();
+        let store = Store::open(&db).unwrap();
+        store
+            .initialize(
+                &Passphrase::from_bytes(b"a throwaway test passphrase").unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        let log = dir.path().join("seraf.db-wal");
+        let log_len = || std::fs::metadata(&log).unwrap().len();
+        let backups = private_dir();
+
+        seal_around(&store, &socket, || {
+            assert_eq!(log_len(), 0, "the first seal empties the log");
+            store.backup_into(backups.path(), false).unwrap();
+            assert!(log_len() > 0, "the backup writes to the log");
+        });
+
+        assert_eq!(log_len(), 0);
+        assert!(!socket.exists());
     }
 }

@@ -789,6 +789,7 @@ impl Store {
     /// [`StoreError::Sealed`] or [`StoreError::NotInitialized`] unless unsealed.
     pub fn ensure_repository(&self, slug: &RepositorySlug) -> Result<RepositoryId, StoreError> {
         self.with_unsealed(|_, conn| {
+            self.open_files.check()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO repositories (slug, created_at) VALUES (?1, ?2)",
@@ -840,6 +841,7 @@ impl Store {
         name: &EnvironmentName,
     ) -> Result<EnvironmentId, StoreError> {
         self.with_unsealed(|_, conn| {
+            self.open_files.check()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO environments (repository_id, name, created_at) \

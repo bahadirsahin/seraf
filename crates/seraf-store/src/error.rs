@@ -183,6 +183,15 @@ pub enum StoreError {
         .0.display()
     )]
     DataDirUnusable(PathBuf),
+    /// The database path is a symbolic link.
+    #[error(
+        "{} is a symbolic link, and serafd opens only the database file itself, because a link can be pointed at an older copy: move the real file to this path, together with its `-wal` and `-access-refused` files if there are any; if you did not make the link, someone changed the volume, so restore a backup into a new volume instead",
+        .0.display()
+    )]
+    DatabaseIsLink(PathBuf),
+    /// A restart would not read the files this process has open.
+    #[error("{0}")]
+    File(crate::access::FileProblem),
     /// The input is not a usable backup.
     #[error("the backup is not usable ({0}): check the file, or use another backup")]
     BackupInvalid(&'static str),
@@ -243,6 +252,7 @@ impl From<rusqlite::types::FromSqlError> for StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::FileProblem;
 
     /// Every variant, built with an exhaustive match so that a new one cannot be forgotten.
     #[allow(clippy::too_many_lines, reason = "one case per variant")]
@@ -285,6 +295,8 @@ mod tests {
             | StoreError::BackupInvalid(_)
             | StoreError::BackupAccessUnverified
             | StoreError::DataDirUnusable(_)
+            | StoreError::DatabaseIsLink(_)
+            | StoreError::File(_)
             | StoreError::BackupTooNew { .. }
             | StoreError::BackupCheckFailed(_)
             | StoreError::Random
@@ -358,6 +370,11 @@ mod tests {
             StoreError::BackupInvalid("it is not a Seraf database"),
             StoreError::BackupAccessUnverified,
             StoreError::DataDirUnusable("/data".into()),
+            StoreError::DatabaseIsLink("/data/seraf.db".into()),
+            StoreError::File(FileProblem::Replaced("/data/seraf.db".into())),
+            StoreError::File(FileProblem::LogReplaced("/data/seraf.db-wal".into())),
+            StoreError::File(FileProblem::Journal("/data/seraf.db-journal".into())),
+            StoreError::File(FileProblem::Unreadable("x".into())),
             StoreError::BackupTooNew {
                 found: 99,
                 supported: 4,

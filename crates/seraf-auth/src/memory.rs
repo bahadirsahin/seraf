@@ -88,6 +88,7 @@ pub struct MemoryUserStore {
     state: Mutex<State>,
     audit: Arc<MemoryAudit>,
     sealed: AtomicBool,
+    refuse_changes: AtomicBool,
     /// Random per store, like the real store's subkey: hashes from elsewhere do not match.
     code_key: Zeroizing<[u8; 32]>,
 }
@@ -105,6 +106,7 @@ impl MemoryUserStore {
             }),
             audit,
             sealed: AtomicBool::new(false),
+            refuse_changes: AtomicBool::new(false),
             code_key: Zeroizing::new(
                 *crate::rand::bytes::<32>().unwrap_or_else(|_| unreachable!("random bytes")),
             ),
@@ -121,6 +123,19 @@ impl MemoryUserStore {
     /// Makes every method fail with `Sealed` (or lets them work again).
     pub fn set_sealed(&self, sealed: bool) {
         self.sealed.store(sealed, Ordering::SeqCst);
+    }
+
+    /// Makes the changes of an administrator fail while reads work, as the real store does when
+    /// a restart would lose them.
+    pub fn set_refuse_changes(&self, refuse: bool) {
+        self.refuse_changes.store(refuse, Ordering::SeqCst);
+    }
+
+    fn lock_for_change(&self) -> Result<MutexGuard<'_, State>, StorageError> {
+        if self.refuse_changes.load(Ordering::SeqCst) {
+            return Err(StorageError::Backend("refused".to_owned()));
+        }
+        self.lock()
     }
 
     fn hashes(&self, id: UserId, codes: &RecoveryCodes) -> Vec<RecoveryCodeHash> {
@@ -413,7 +428,7 @@ impl UserStore for MemoryUserStore {
         temp: &TempCredential,
         audit: &AuditRecord,
     ) -> Result<u32, StorageError> {
-        let mut s = self.lock()?;
+        let mut s = self.lock_for_change()?;
         let r = row(&mut s, id)?;
         r.creds = Credentials {
             password_hash: temp.hash.clone(),
@@ -430,7 +445,7 @@ impl UserStore for MemoryUserStore {
     }
 
     fn set_role(&self, id: UserId, role: Role, audit: &AuditRecord) -> Result<u32, StorageError> {
-        let mut s = self.lock()?;
+        let mut s = self.lock_for_change()?;
         let r = row(&mut s, id)?;
         r.user.role = role;
         let e = bump(r);
@@ -444,7 +459,7 @@ impl UserStore for MemoryUserStore {
         disabled: bool,
         audit: &AuditRecord,
     ) -> Result<u32, StorageError> {
-        let mut s = self.lock()?;
+        let mut s = self.lock_for_change()?;
         let r = row(&mut s, id)?;
         r.user.disabled = disabled;
         let e = bump(r);
@@ -453,7 +468,7 @@ impl UserStore for MemoryUserStore {
     }
 
     fn remove(&self, id: UserId, audit: &AuditRecord) -> Result<bool, StorageError> {
-        let mut s = self.lock()?;
+        let mut s = self.lock_for_change()?;
         let existed = s.rows.remove(&id).is_some();
         if existed {
             self.audit.push(audit);

@@ -464,6 +464,9 @@ pub fn restore(input: &mut impl Read, db: &Path) -> Result<RestoreSummary, Store
             return Err(StoreError::RestoreTargetNotEmpty(db));
         }
     }
+    // A refusal saved for an earlier database must not refuse the restored one; the restored
+    // access data is reviewed anyway (ADR 0029).
+    crate::access::refusal::remove_leftover(&db)?;
     std::fs::rename(&output, &db)?;
     sync_dir(&dir)?;
     let bytes = std::fs::metadata(&db)?.len();

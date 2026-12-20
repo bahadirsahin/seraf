@@ -26,6 +26,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 
 /// Opens (creating if needed) the database file and migrates it.
 pub(crate) fn open(path: &Path) -> Result<Connection, StoreError> {
+    crate::file_check::refuse_link(path)?;
     create_private_file(path)?;
     // Before SQLite creates the WAL, which copies the main file's mode.
     set_private_mode(path)?;

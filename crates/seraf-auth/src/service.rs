@@ -1350,8 +1350,10 @@ impl Authenticator {
             AuditOutcome::Success,
             Detail::new().kv("user", name.as_str()).build(),
         );
-        self.users.reset(user.id, &cred, &audit)?;
+        let written = self.users.reset(user.id, &cred, &audit);
+        // Also if the write was refused: a session must not outlive the attempt to end it.
         self.sessions.remove_user(user.id, None)?;
+        written?;
         Ok((temp, expires_at))
     }
 
@@ -1367,8 +1369,10 @@ impl Authenticator {
                 .kv("role", role.as_str())
                 .build(),
         );
-        self.users.set_role(user.id, role, &audit)?;
+        let written = self.users.set_role(user.id, role, &audit);
+        // Also if the write was refused: a session must not outlive the attempt to end it.
         self.sessions.remove_user(user.id, None)?;
+        written?;
         Ok(())
     }
 
@@ -1386,8 +1390,10 @@ impl Authenticator {
             AuditOutcome::Success,
             Detail::new().kv("user", name.as_str()).build(),
         );
-        self.users.set_disabled(user.id, disabled, &audit)?;
+        let written = self.users.set_disabled(user.id, disabled, &audit);
+        // Also if the write was refused: a session must not outlive the attempt to end it.
         self.sessions.remove_user(user.id, None)?;
+        written?;
         Ok(())
     }
 
@@ -1400,8 +1406,10 @@ impl Authenticator {
             AuditOutcome::Success,
             Detail::new().kv("user", name.as_str()).build(),
         );
-        let existed = self.users.remove(user.id, &audit)?;
+        let written = self.users.remove(user.id, &audit);
+        // Also if the write was refused: a session must not outlive the attempt to end it.
         self.sessions.remove_user(user.id, None)?;
+        let existed = written?;
         Ok(existed)
     }
 

@@ -120,7 +120,7 @@ impl Store {
         let change = change.filter(|c| !c.is_empty());
         if mode == Mode::Update && change.is_none() {
             return Ok((
-                Self::write_alone(conn, work)?,
+                self.write_alone(conn, work)?,
                 Lifecycle::DEFAULT,
                 Lifecycle::DEFAULT,
             ));
@@ -141,7 +141,7 @@ impl Store {
             None => new.is_default(),
         };
         if unchanged {
-            return Ok((Self::write_alone(conn, work)?, old, new));
+            return Ok((self.write_alone(conn, work)?, old, new));
         }
         let mut result = None;
         let mut steps = entries(old, new, mode).into_iter();
@@ -207,9 +207,11 @@ impl Store {
 
     /// Runs `work` in its own transaction.
     fn write_alone<R>(
+        &self,
         conn: &mut Connection,
         work: impl FnOnce(&Transaction<'_>) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
+        self.open_files.check()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = work(&tx)?;
         tx.commit()?;

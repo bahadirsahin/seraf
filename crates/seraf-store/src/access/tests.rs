@@ -30,6 +30,7 @@ use crate::recovery::RecoveryKey;
 use crate::variables::{Target, Variable};
 
 mod lifecycle_cases;
+mod refusal_cases;
 
 const T0: i64 = 1_800_000_000;
 const DAY: i64 = 86_400;
@@ -2471,7 +2472,12 @@ fn resetting_keeps_the_cas_and_the_variables() {
     let new = outcome.generation;
     assert!(new > generation_before);
     assert!(outcome.dropped_cas.is_empty());
-    assert_eq!(outcome.notice(), None);
+    // Nothing proves that no lifecycle row was deleted.
+    let notice = outcome.notice().unwrap();
+    assert!(
+        notice.starts_with("the reset had no verified data"),
+        "{notice}"
+    );
     assert_eq!(
         store.access_status(),
         AccessStatus::Verified { generation: new }

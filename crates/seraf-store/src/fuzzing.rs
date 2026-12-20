@@ -14,7 +14,7 @@ use rusqlite::types::Value;
 use seraf_core::{Scope, ValueFormat, VariableName};
 
 use crate::aad::{VariableContext, variable_context_for};
-use crate::access::summary_facts;
+use crate::access::{refusal, summary_facts};
 use crate::crypto::{
     MasterKey, open_value, seal_value, unwrap_master_key, unwrap_master_key_for_recovery,
 };
@@ -95,6 +95,15 @@ pub fn value_blob(blob: &[u8], plaintext: &[u8], flip: usize) {
 pub fn wrapped_key(blob: &[u8], key_id: u32) {
     let _ = unwrap_master_key(passphrase_kek(), key_id, params(), &SALT, blob);
     let _ = unwrap_master_key_for_recovery(recovery_kek(), key_id, blob);
+}
+
+/// Reads `bytes` as the file of a saved refusal (ADR 0029) under the fixed key.
+///
+/// # Panics
+///
+/// When a property of the format breaks: that is what the fuzzer looks for.
+pub fn refusal_file(bytes: &[u8]) {
+    refusal::fuzz_file(bytes, &master_key());
 }
 
 /// The kind of value the table needs for the next column. `Blob` carries the length that a

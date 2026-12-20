@@ -463,6 +463,7 @@ impl Store {
         }
         let (who, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed_as(|mk, conn| {
+            self.open_files.check()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
@@ -539,6 +540,7 @@ impl Store {
         let actor: Acting<'_> = actor.into();
         let (who, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed_as(|mk, conn| {
+            self.open_files.check()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
@@ -580,6 +582,7 @@ impl Store {
         let actor: Acting<'_> = actor.into();
         let (who, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed_as(|mk, conn| {
+            self.open_files.check()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
@@ -610,6 +613,7 @@ impl Store {
         let actor: Acting<'_> = actor.into();
         let (who, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed_as(|mk, conn| {
+            self.open_files.check()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;

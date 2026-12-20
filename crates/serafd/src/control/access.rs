@@ -16,8 +16,8 @@ use seraf_auth::audit::Actor;
 use seraf_core::{EnvironmentName, IdentityKind, IdentityName, RepositorySlug, format_utc};
 use seraf_pki::{EnrollmentToken, TokenMacKey};
 use seraf_store::{
-    AccessError, AccessStatus, Acting, IdentityInfo, IntegrityReport, Pattern, Rule, RuleChange,
-    SealState, Store, StoreError, Table,
+    AccessError, AccessStatus, Acting, IdentityInfo, IntegrityReport, Pattern, RefusalKind, Rule,
+    RuleChange, SealState, Store, StoreError, Table,
 };
 use tracing::error;
 use zeroize::Zeroizing;
@@ -152,6 +152,7 @@ fn refuse(store: &Store, err: &AccessError, identity: Option<&IdentityName>) -> 
         }
         AccessError::FingerprintMismatch
         | AccessError::NothingToAccept
+        | AccessError::Store(StoreError::File(_))
         | AccessError::GenerationMismatch { .. } => {
             Response::new(Status::Conflict, state, err.to_string())
         }
@@ -520,6 +521,31 @@ fn report_text(report: &IntegrityReport) -> String {
             "does not match"
         }
     );
+    // What the saved refusal (ADR 0029) says; a finding that could not be saved is told in
+    // the next step instead.
+    if let Some(facts) = &report.refusal {
+        match &facts.kind {
+            RefusalKind::Finding {
+                noticed_at,
+                verified_generation,
+                ..
+            } if facts.save_error.is_none() => {
+                let _ = writeln!(
+                    out,
+                    "saved finding: noticed on {} UTC; generation {verified_generation} was verified last",
+                    format_utc(*noticed_at)
+                );
+            }
+            RefusalKind::Unusable { reason, .. } => {
+                let _ = writeln!(
+                    out,
+                    "saved finding: {} exists but cannot be used ({reason})",
+                    facts.path
+                );
+            }
+            RefusalKind::Finding { .. } => {}
+        }
+    }
     if !report.failed_rows.is_empty() {
         let _ = writeln!(out, "rows that failed their check:");
         for (i, (table, row_id)) in report.failed_rows.iter().enumerate().take(MAX_REPORT_ROWS) {
@@ -639,8 +665,13 @@ fn access_accept(store: &Store, generation: u64, fingerprint: &str) -> Reply {
             other => refuse(store, &other, None),
         })?;
     ca::refresh(store);
-    Ok(ok(store, format!("access data accepted: generation {new}"))
-        .with_body(encode_generation(new)))
+    let mut message = format!("access data accepted: generation {new}");
+    // The data is accepted, but the saved refusal could not be deleted (ADR 0029).
+    if let Some(warning) = store.take_refusal_file_warning() {
+        message.push('\n');
+        message.push_str(&warning);
+    }
+    Ok(ok(store, message).with_body(encode_generation(new)))
 }
 
 fn access_reset(store: &Store, generation: u64) -> Reply {
@@ -668,6 +699,10 @@ fn access_reset(store: &Store, generation: u64) -> Reply {
     if let Some(notice) = outcome.notice() {
         message.push('\n');
         message.push_str(&notice);
+    }
+    if let Some(warning) = store.take_refusal_file_warning() {
+        message.push('\n');
+        message.push_str(&warning);
     }
     Ok(ok(store, message).with_body(encode_generation(outcome.generation)))
 }
@@ -728,12 +763,22 @@ fn listener(
 }
 
 /// The status answer: "ok", and the record of what `status` shows beyond the seal state.
-/// It reads what the store and the CA check keep in memory and decrypts nothing.
+/// It compares the access data with the database file and decrypts nothing.
 /// [`status`] with the state of the runner API.
 pub(crate) fn status_with(store: &Store, api: Option<&ListenerStatus>) -> Response {
-    let access = access_wire(store, &store.access_status());
+    // Compared with the file first, so "verified" is never said from memory alone (ADR 0029).
+    let checked = store.check_access_file();
+    let in_use = access_wire(store, &store.access_status());
+    let access = match (checked, in_use) {
+        // The data stays in use, but nothing confirms it now: `access verify` tells the error.
+        (Err(e), AccessWire::Verified { generation, .. }) => {
+            error!("status could not compare the access data with the database file: {e}");
+            AccessWire::Failed(generation)
+        }
+        (_, access) => access,
+    };
     let ca = ca_wire(store);
-    let listener = listener(store, api, access, &ca);
+    let listener = listener(store, api, in_use, &ca);
     // The list of CAs is read from the stored certificates; no key is decrypted.
     let cas = if store.state() == SealState::Unsealed {
         ca::list(store, ca::now_secs()).unwrap_or_else(|e| {

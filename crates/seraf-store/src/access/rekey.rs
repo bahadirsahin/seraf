@@ -103,10 +103,10 @@ pub(crate) fn rekey_access(
     if snap.generation == 0 {
         return Ok((None, AccessRekey::default()));
     }
-    let old_key = AccessKey::derive(old)?;
     let new_key = AccessKey::derive(new)?;
+    // A mismatch is noticed by `Store::rekey` after this transaction is rolled back, so that
+    // the finding and its audit entry are not rolled back with it.
     if read_integrity(tx)? != Some((snap.generation, snap.set_mac)) {
-        store.fail_from_database(tx, &old_key, &snap);
         return Err(AccessError::AccessIntegrity);
     }
 

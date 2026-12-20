@@ -740,6 +740,20 @@ fn with_role_merge_note(base: &str, store: &Store) -> String {
     message
 }
 
+/// `base` with a line that says the runner API stays closed, if the unseal found a saved
+/// refusal of the access data (ADR 0029). It comes second, before the other notes.
+fn with_access_note(base: &str, store: &Store) -> String {
+    let mut message = base.to_owned();
+    if let seraf_store::AccessStatus::Failed(report) = store.access_status()
+        && report.refusal.is_some()
+    {
+        message.push_str(
+            "\nwarning: the runner API stays closed: this server noticed earlier that its access data was not the data it verified last. Run `serafd access verify` and do what it says.",
+        );
+    }
+    message
+}
+
 /// Adds the clock warning to an unseal answer if the wall clock is behind the audit log.
 fn with_clock_note(mut message: String, store: &Store) -> String {
     if let Some(warning) = store.check_clock_at_unseal(ca::now_secs()) {
@@ -777,7 +791,7 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
             store.unseal(&Passphrase::from_bytes(&raw)?)?;
             ca::check_after_unseal(store);
             Ok(with_clock_note(
-                with_role_merge_note("unsealed", store),
+                with_role_merge_note(&with_access_note("unsealed", store), store),
                 store,
             ))
         }
@@ -796,7 +810,10 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
                     ca::check_after_unseal(store);
                     with_clock_note(
                         with_role_merge_note(
-                            "unsealed with the recovery key; the passphrase was replaced",
+                            &with_access_note(
+                                "unsealed with the recovery key; the passphrase was replaced",
+                                store,
+                            ),
                             store,
                         ),
                         store,
