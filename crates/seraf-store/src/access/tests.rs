@@ -1391,8 +1391,8 @@ fn unenroll_revokes_the_caller() {
     let principal = store.authenticate(&cert, T0 + 1, peer()).unwrap();
     let status = store.principal_status(&principal).unwrap();
     assert_eq!(
-        (status.certificate_state, status.status),
-        (CertificateState::Current, IdentityStatus::Active)
+        (status.certificate.map(|c| c.state), status.status),
+        (Some(CertificateState::Current), IdentityStatus::Active)
     );
     store.unenroll(&principal, T0 + 2, peer()).unwrap();
     assert!(matches!(

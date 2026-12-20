@@ -46,6 +46,8 @@ pub(crate) mod action {
     pub(crate) const OIDC_MAP_REMOVE: &str = "oidc.map.rm";
     pub(crate) const OIDC_TRUST_ADD: &str = "oidc.trust.add";
     pub(crate) const OIDC_TRUST_REMOVE: &str = "oidc.trust.rm";
+    pub(crate) const OIDC_DENIED: &str = "oidc.denied";
+    pub(crate) const OIDC_RENAME_SEEN: &str = "oidc.rename-seen";
     pub(crate) const IDENTITY_UNENROLL: &str = "identity.unenroll";
     pub(crate) const IDENTITY_ENROLL: &str = "identity.enroll";
     pub(crate) const CERTIFICATE_RENEW: &str = "certificate.renew";

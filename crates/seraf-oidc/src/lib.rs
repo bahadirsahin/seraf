@@ -38,7 +38,10 @@ pub use rules::{
     IssuerRules, MAX_AGE_LIMIT_SECS, MAX_SKEW_SECS, MAX_TEXT_BYTES,
 };
 pub use sanitize::{CUT_MARK, MAX_DISPLAY_CHARS, sanitize_claim};
-pub use token::{MAX_TOKEN_BYTES, UnverifiedToken, VerifiedToken};
+pub use token::{
+    MAX_TOKEN_BYTES, UnverifiedToken, VerifiedToken, check_not_expired, check_not_too_old,
+    check_not_yet_valid,
+};
 
 #[cfg(test)]
 mod tests;

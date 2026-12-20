@@ -284,7 +284,7 @@ impl<C: Clock, S: Sink> Notifier<C, S> {
 
     /// Writes what is still queued. The thread calls it once more before it ends.
     pub fn finish(&mut self, store: &Store) {
-        store.flush_withheld();
+        store.flush_withheld_final();
     }
 
     fn plan(&mut self, store: &Store, now: i64) {

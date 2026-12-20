@@ -248,18 +248,52 @@ fn check_times(payload: &Object, rules: &IssuerRules, now: u64) -> Result<(u64, 
     }
     // All values are at most i64::MAX and the skew at most 300, so only `now` can be
     // large; saturating keeps every input safe.
-    let latest_now = now.saturating_sub(rules.skew());
-    if latest_now >= exp {
+    check_not_expired(exp, rules.skew(), now)?;
+    if let Some(nbf) = nbf {
+        check_not_yet_valid(nbf, rules.skew(), now)?;
+    }
+    check_not_yet_valid(iat, rules.skew(), now)?;
+    check_not_too_old(iat, rules.max_token_age(), now)?;
+    Ok((exp, iat))
+}
+
+/// The expiry rule of [`UnverifiedToken::verify`]: a token is expired once `now` minus the skew
+/// reaches `exp`. The same function is used again when a token is checked at a later time.
+///
+/// # Errors
+///
+/// [`TokenError::Expired`].
+pub fn check_not_expired(exp: u64, skew: u64, now: u64) -> Result<(), TokenError> {
+    if now.saturating_sub(skew) >= exp {
         return Err(TokenError::Expired);
     }
-    let horizon = now.saturating_add(rules.skew());
-    if nbf.is_some_and(|nbf| nbf > horizon) || iat > horizon {
+    Ok(())
+}
+
+/// The "not yet valid" rule of [`UnverifiedToken::verify`], for `iat` and `nbf`: a time later than
+/// `now` plus the skew is in the future.
+///
+/// # Errors
+///
+/// [`TokenError::NotYetValid`].
+pub fn check_not_yet_valid(time: u64, skew: u64, now: u64) -> Result<(), TokenError> {
+    if time > now.saturating_add(skew) {
         return Err(TokenError::NotYetValid);
     }
-    if now.saturating_sub(iat) > rules.max_token_age() {
+    Ok(())
+}
+
+/// The age rule of [`UnverifiedToken::verify`]: a token is too old when it was issued more than
+/// `max_token_age` seconds before `now`.
+///
+/// # Errors
+///
+/// [`TokenError::TooOld`].
+pub fn check_not_too_old(iat: u64, max_token_age: u64, now: u64) -> Result<(), TokenError> {
+    if now.saturating_sub(iat) > max_token_age {
         return Err(TokenError::TooOld);
     }
-    Ok((exp, iat))
+    Ok(())
 }
 
 /// A token whose signature and claims passed [`UnverifiedToken::verify`].

@@ -6,6 +6,7 @@ mod ca;
 mod integrity;
 mod oidc;
 mod ops;
+pub(crate) use ops::OidcMark;
 mod policy;
 pub(crate) mod refusal;
 mod rekey;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use secrecy::{ExposeSecret, SecretBox};
 use seraf_core::{
-    EnvironmentName, IdentityId, IdentityKind, IdentityName, RepositorySlug, format_utc,
+    Context, EnvironmentName, IdentityId, IdentityKind, IdentityName, RepositorySlug, format_utc,
 };
 use zeroize::Zeroizing;
 
@@ -34,11 +35,13 @@ pub use ca::{
 pub use integrity::Table;
 pub use oidc::proof::{InvalidRowId, OidcProof, OidcRowId, OidcRowInfo, OidcRowState};
 pub use oidc::{
-    ClaimSpec, ClaimSpecs, EnvironmentCondition, EnvironmentProtection, IssuerKeys, IssuerRow,
-    JobReinstatement, LinkRule, MAX_OIDC_ISSUERS, MAX_OIDC_POLICIES, MAX_OIDC_REPOSITORIES,
-    OidcError, OidcIssuerChange, OidcIssuerInfo, OidcIssuerSpec, OidcRepositoryInfo,
-    OidcRepositorySpec, OidcTrustId, OidcTrustInfo, OidcTrustSpec, PinnedKeys, RefCondition,
-    ReinstatedPolicy, RepositoryRow, StepCondition, TrustConditions, TrustRow,
+    ClaimSpec, ClaimSpecs, ClaimValue, EnvironmentCondition, EnvironmentProtection,
+    IdentityRefusal, IssuerKeys, IssuerRow, JobReinstatement, JobTokenRefusal, LinkRule,
+    MAX_OIDC_ISSUERS, MAX_OIDC_POLICIES, MAX_OIDC_REPOSITORIES, MissReason, OidcError,
+    OidcIssuerChange, OidcIssuerInfo, OidcIssuerSpec, OidcRepositoryInfo, OidcRepositorySpec,
+    OidcTrustId, OidcTrustInfo, OidcTrustSpec, PinnedKeys, PolicyMiss, ProtectedWhy, RefCondition,
+    ReinstatedPolicy, RepositoryRow, StepCondition, TokenIssuer, TokenMatch, TrustConditions,
+    TrustRow,
 };
 pub use ops::{OidcPlannedRow, OidcRemoval, OidcRemovalOutcome, OidcRemovalPlan};
 pub use policy::{DenyReason, Pattern, Rule};
@@ -450,14 +453,26 @@ pub(crate) enum Standing {
     PreviousInGrace,
 }
 
+/// What proved a request's identity: a client certificate, or a verified job token.
+///
+/// A certificate has a serial and a standing; a token has neither, and has the issuer, the
+/// token and what the decision gave at sign-in. The two cannot be mixed.
+#[derive(Clone, Debug)]
+pub(crate) enum Credential {
+    Certificate {
+        serial: [u8; 16],
+        standing: Standing,
+    },
+    Token(oidc::token_auth::TokenCredential),
+}
+
 /// An authenticated request's identity and the credential that proved it.
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub(crate) identity: IdentityId,
     pub(crate) name: IdentityName,
     pub(crate) kind: IdentityKind,
-    pub(crate) serial: [u8; 16],
-    pub(crate) standing: Standing,
+    pub(crate) credential: Credential,
 }
 
 impl Principal {
@@ -479,17 +494,48 @@ impl Principal {
         self.kind
     }
 
-    /// The serial of the certificate it presented.
+    /// The serial of the certificate it presented; `None` for a job token.
     #[must_use]
-    pub const fn serial(&self) -> [u8; 16] {
-        self.serial
+    pub const fn serial(&self) -> Option<[u8; 16]> {
+        match &self.credential {
+            Credential::Certificate { serial, .. } => Some(*serial),
+            Credential::Token(_) => None,
+        }
     }
 
-    /// Whether the certificate was replaced and is only working in its grace period.
+    /// Whether the certificate was replaced and is only working in its grace period. Always
+    /// `false` for a job token.
     #[must_use]
     pub const fn is_in_grace(&self) -> bool {
-        matches!(self.standing, Standing::PreviousInGrace)
+        matches!(
+            self.credential,
+            Credential::Certificate {
+                standing: Standing::PreviousInGrace,
+                ..
+            }
+        )
     }
+
+    /// The only context a job token may read: the repository of its mapping and the environment
+    /// of its policy. `None` for a certificate, whose context the caller chooses among its rules.
+    #[must_use]
+    pub const fn token_context(&self) -> Option<&Context> {
+        match &self.credential {
+            Credential::Token(t) => Some(&t.context),
+            Credential::Certificate { .. } => None,
+        }
+    }
+}
+
+/// What `GetStatus` says about the caller's certificate. A job token has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CertificateStatus {
+    /// The serial of the certificate presented.
+    pub serial: [u8; 16],
+    /// Its state.
+    pub state: CertificateState,
+    /// Its end of validity.
+    pub not_after: i64,
 }
 
 /// What `GetStatus` reports about the caller.
@@ -507,13 +553,10 @@ pub struct PrincipalStatus {
     pub enrolled_at: Option<i64>,
     /// When it expires, if it does.
     pub expires_at: Option<i64>,
-    /// The serial of the certificate presented.
-    pub serial: [u8; 16],
-    /// That certificate's state.
-    pub certificate_state: CertificateState,
-    /// That certificate's end of validity.
-    pub certificate_not_after: i64,
-    /// The identity's rules, sorted.
+    /// The certificate presented; `None` for a job token.
+    pub certificate: Option<CertificateStatus>,
+    /// The identity's rules, sorted. For a job token only those that apply to its context: a
+    /// job identity shared by several repositories shows nothing about the others.
     pub rules: Vec<Rule>,
 }
 
@@ -632,6 +675,13 @@ pub enum AccessError {
         "the identity changed or is in use, so it was not deleted: see `serafd identity ls` and `serafd rule ls`"
     )]
     IdentityInUse,
+    /// A job token is not accepted. The reason is for the log, never for the caller: the text is
+    /// the same whether the repository is not mapped, no policy matches, several do, the
+    /// environment is protected, the identity is revoked, or the call is not one a token may make.
+    #[error(
+        "no policy lets this job in: run `seraf claims` in the job and give its output to an operator, who can add one with `serafd oidc trust add`"
+    )]
+    TokenRefused(JobTokenRefusal),
     /// A job identity was asked to do something only certificate identities do.
     #[error(
         "job identities are not supported by this version: use a runner or personal identity, see `serafd identity ls`"
@@ -780,6 +830,7 @@ impl fmt::Debug for AccessError {
             Self::NoSuchIdentity => f.write_str("NoSuchIdentity"),
             Self::IdentityExists => f.write_str("IdentityExists"),
             Self::IdentityInUse => f.write_str("IdentityInUse"),
+            Self::TokenRefused(_) => f.write_str("TokenRefused"),
             Self::JobIdentity => f.write_str("JobIdentity"),
             Self::OidcRowsFailed => f.write_str("OidcRowsFailed"),
             Self::OidcRowsChanged => f.write_str("OidcRowsChanged"),
@@ -971,6 +1022,10 @@ impl Store {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.throttle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.oidc_throttle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();

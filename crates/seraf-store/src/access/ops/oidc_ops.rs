@@ -34,6 +34,7 @@ use crate::access::oidc::api::{
     OidcRepositoryInfo, OidcRepositorySpec, OidcTrustId, OidcTrustInfo, OidcTrustSpec,
     ReinstatedPolicy, TrustConditions,
 };
+use crate::access::oidc::decide::reaches_protected_environment;
 use crate::access::oidc::links::{policies_overlap, same_result};
 use crate::access::oidc::proof::OidcRowState;
 use crate::access::oidc::rows::{describe_issuer, show};
@@ -43,7 +44,7 @@ use crate::access::oidc::text::{
 };
 use crate::access::oidc::{
     ClaimSpec, ClaimSpecs, EnvironmentCondition, IssuerKeys, IssuerRow, RefCondition,
-    RepositoryRow, StepCondition, TrustRow, algorithm_bit, field_code,
+    RepositoryRow, StepCondition, TrustRow, algorithm_bit, algorithms_of, field_code,
 };
 use crate::access::policy::decide;
 use crate::access::snapshot::ProtectedRow;
@@ -80,13 +81,6 @@ fn to_u32(value: u64) -> Result<u32, OidcError> {
 
 fn algorithm_bits(list: &[Algorithm]) -> u8 {
     list.iter().fold(0, |bits, a| bits | algorithm_bit(*a))
-}
-
-fn algorithms_of(bits: u8) -> Vec<Algorithm> {
-    [Algorithm::Rs256, Algorithm::Es256, Algorithm::Ps256]
-        .into_iter()
-        .filter(|a| bits & algorithm_bit(*a) != 0)
-        .collect()
 }
 
 /// The row of a new issuer, with every text rule checked.
@@ -225,9 +219,13 @@ fn check_conditions(c: &TrustConditions) -> Result<(), OidcError> {
 }
 
 /// Whether a policy that names a protected environment is too wide for it: a protected
-/// environment is reached only by one exact ref, with no extra triggers.
+/// environment is reached only by one exact branch or tag (`refs/heads/...` or `refs/tags/...`,
+/// never `refs/pull/...`), with no extra triggers. It is the question [`decide_token`] asks of
+/// the matching policies, so that adding a policy and using it can never disagree.
+///
+/// [`decide_token`]: crate::access::oidc::decide::decide_token
 fn too_wide_for_protection(row: &TrustRow) -> bool {
-    !matches!(row.git_ref, RefCondition::Exact(_)) || !row.triggers.is_empty()
+    !reaches_protected_environment(row)
 }
 
 // ---- lookups in the data ----
@@ -319,8 +317,9 @@ fn rules_depend_on_protection(
 
 /// Whether the protection of `environment` of `repository` matters for `row`, whose identity has
 /// `rules`: the policy allows any environment, or it names that environment and is too wide for
-/// it (not one exact ref, or extra triggers), or the rules of its identity answer differently
-/// with the protection than without it (they lack allow-protected).
+/// it (not one exact branch or tag, or extra triggers), or the rules of its identity answer
+/// differently with the protection than without it (a `*` in them, and no allow-protected: a rule
+/// that names the repository and the environment exactly reaches it, as a runner's does).
 fn protection_matters(
     row: &TrustRow,
     repository: &RepositorySlug,
