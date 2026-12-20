@@ -1,0 +1,27 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Maintainer tools for the seraf repository (`cargo xtask`). Not part of the main workspace."
+
+# Its own workspace with its own Cargo.lock, like fuzz/: the product's Cargo.lock, the Docker build
+# context and the SBOMs stay as they are, and `cargo build --workspace` never builds it.
+# Lints are copied from the root Cargo.toml, because lints are not inherited across workspaces.
+[workspace]
+
+[dependencies]
+regex = { version = "1.13.2", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

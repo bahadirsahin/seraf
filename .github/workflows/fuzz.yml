@@ -58,7 +58,7 @@ env:
 
 jobs:
   deny:
-    name: Dependencies (cargo deny, fuzz)
+    name: Dependencies (cargo deny, fuzz and xtask)
     # On pull requests the same check is the `deny` job of ci.yml.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-26.04
@@ -95,6 +95,9 @@ jobs:
           [ -n "$RUSTUP_TOOLCHAIN" ] || exit 1
           export RUSTUP_TOOLCHAIN
           cargo-deny --log-level warn --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
+      # The maintainer tools (xtask/) are checked the same way: new advisories appear without any commit.
+      - name: Check the xtask crates
+        run: cargo-deny --log-level warn --locked --manifest-path xtask/Cargo.toml --config deny.toml --all-features check
 
   check:
     name: Harness (compile check, target list)

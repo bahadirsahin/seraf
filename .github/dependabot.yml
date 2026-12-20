@@ -32,6 +32,22 @@ updates:
       cargo-fuzz:
         update-types: [minor, patch]
 
+  # The maintainer tools (xtask/) are their own workspace with their own Cargo.lock too.
+  - package-ecosystem: cargo
+    directory: /xtask
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    labels: [dependencies]
+    groups:
+      cargo-xtask:
+        update-types: [minor, patch]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

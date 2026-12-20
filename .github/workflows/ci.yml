@@ -139,6 +139,35 @@ jobs:
           test -x "$bin"
           sudo "$bin" --include-ignored root_
 
+  # The maintainer tools (xtask/, a workspace of its own: neither `fmt --all`, `clippy --workspace` nor
+  # the jobs above see it). Also on macOS, because maintainers use Macs. Nothing here is released.
+  xtask:
+    name: xtask (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26]
+    steps:
+      # harden-runner supports Linux runners only.
+      - if: runner.os == 'Linux'
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: xtask
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --manifest-path xtask/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path xtask/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path xtask/Cargo.toml --locked
+
   msrv:
     name: MSRV
     runs-on: ubuntu-26.04
@@ -197,6 +226,9 @@ jobs:
           [ -n "$RUSTUP_TOOLCHAIN" ] || exit 1
           export RUSTUP_TOOLCHAIN
           cargo-deny --log-level warn --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
+      # The maintainer tools (xtask/) are a workspace of their own too, with their own Cargo.lock.
+      - name: Check the xtask crates
+        run: cargo-deny --log-level warn --locked --manifest-path xtask/Cargo.toml --config deny.toml --all-features check
 
   machete:
     name: Unused dependencies
@@ -214,6 +246,22 @@ jobs:
         with:
           tool: cargo-machete
       - run: cargo machete
+
+  # Every bash file, on every pull request (the release workflow lints only its own scripts, and only
+  # when release files change). shellcheck comes with the runner image.
+  shellcheck:
+    name: Shell scripts (shellcheck)
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck -s bash scripts/*.sh scripts/run.sh.in fuzz/run.sh crates/seraf-store/tests/fixtures/generators/run.sh
 
   typos:
     name: Spelling
@@ -389,7 +437,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [fmt, clippy, test, test-macos, root-tests, msrv, deny, machete, typos, workflows, dockerfile, image, ui, secrets]
+    needs: [fmt, clippy, test, test-macos, root-tests, xtask, msrv, deny, machete, typos, workflows, shellcheck, dockerfile, image, ui, secrets]
     runs-on: ubuntu-26.04
     permissions: {}
     steps:
