@@ -282,17 +282,14 @@ fn every_change_adds_one_entry_and_one_generation() {
     one_entry(&w, "oidc.map.add", |s| {
         s.add_oidc_repository_as(&c(), &repo_spec("github", "74", "web"))
     });
+    let at = now() + 86_400;
     one_entry(&w, "identity.create", |s| {
-        s.create_job_identity_as(&c(), &ident("web-deploy"), None)
+        s.create_job_identity_as(&c(), &ident("web-deploy"), Some(at))
     });
     let id = one_entry(&w, "oidc.trust.add", |s| {
         s.add_oidc_trust_as(&c(), &spec("web-deploy", exact("refs/heads/main")))
     })
     .0;
-    let at = now() + 86_400;
-    one_entry(&w, "identity.expiry", |s| {
-        s.set_job_identity_expiry_as(&c(), &ident("web-deploy"), Some(at))
-    });
     s.revoke_identity_as(&c(), &ident("web-deploy")).unwrap();
     let plan = s
         .plan_job_identity_reinstatement(&ident("web-deploy"))
@@ -326,11 +323,7 @@ fn every_change_adds_one_entry_and_one_generation() {
 #[test]
 fn a_request_that_changes_nothing_writes_nothing() {
     let w = world();
-    let s = &w.store;
     add_policy(&w, "web-deploy", exact("refs/heads/main"));
-    let at = now() + 86_400;
-    s.set_job_identity_expiry_as(&c(), &ident("web-deploy"), Some(at))
-        .unwrap();
     assert!(!nothing_changes(&w, |s| s.add_oidc_repository_as(
         &c(),
         &repo_spec("github", "74", "web")
@@ -348,11 +341,6 @@ fn a_request_that_changes_nothing_writes_nothing() {
         &c(),
         &issuer("github"),
         true
-    )));
-    assert!(!nothing_changes(&w, |s| s.set_job_identity_expiry_as(
-        &c(),
-        &ident("web-deploy"),
-        Some(at)
     )));
     assert!(!nothing_changes(&w, |s| s
         .protect_environment_as(&c(), &slug("web"), &envname("production"), false)
@@ -593,6 +581,10 @@ fn repository_mapping_rules() {
             external_id: "74".to_owned(),
             repository: slug("web"),
         }
+    );
+    assert_eq!(
+        e.to_string(),
+        "id 74 of issuer github is mapped to web already: if that is wrong, remove it with `serafd oidc repo rm web --issuer github` and add it again"
     );
     let mut other_owner = repo_spec("github", "74", "web");
     other_owner.owner_id = Some("66".to_owned());
@@ -879,7 +871,7 @@ fn a_protected_environment_needs_one_exact_ref_and_no_extra_trigger() {
 }
 
 #[test]
-fn protecting_still_works_and_returns_the_policies_that_became_too_wide() {
+fn protecting_and_unprotecting_return_the_policies_it_matters_for() {
     let w = world();
     let s = &w.store;
     let prod_ref = |r: &str| TrustConditions {
@@ -907,14 +899,14 @@ fn protecting_still_works_and_returns_the_policies_that_became_too_wide() {
         s.protect_environment_as(&c(), &slug("web"), &envname("production"), true)
     });
     assert!(outcome.changed);
-    let mut ids: Vec<OidcTrustId> = outcome.too_wide.iter().map(|p| p.id).collect();
+    let mut ids: Vec<OidcTrustId> = outcome.affected.iter().map(|p| p.id).collect();
     ids.sort();
     let mut want = vec![trigger, prefix, any];
     want.sort();
     assert_eq!(ids, want);
     assert!(!ids.contains(&fine));
-    assert_eq!(outcome.too_wide[0].repository, Some(slug("web")));
-    assert_eq!(outcome.too_wide[0].identity, Some(ident("web-deploy")));
+    assert_eq!(outcome.affected[0].repository, Some(slug("web")));
+    assert_eq!(outcome.affected[0].identity, Some(ident("web-deploy")));
     let entry = last_audit(s);
     assert!(
         entry.detail.contains(&trigger.to_string()),
@@ -933,12 +925,22 @@ fn protecting_still_works_and_returns_the_policies_that_became_too_wide() {
         s.protect_environment_as(&c(), &slug("web"), &envname("production"), true)
     });
     assert!(!again.changed);
-    assert_eq!(again.too_wide.len(), 3);
-    // Lifting the protection returns nothing.
-    let off = s
-        .protect_environment_as(&c(), &slug("web"), &envname("production"), false)
-        .unwrap();
-    assert!(off.changed && off.too_wide.is_empty());
+    assert_eq!(again.affected.len(), 3);
+    // Lifting the protection returns them again: they reach production again. The entry names
+    // them.
+    let off = one_entry(&w, "environment.unprotect", |s| {
+        s.protect_environment_as(&c(), &slug("web"), &envname("production"), false)
+    });
+    let mut off_ids: Vec<OidcTrustId> = off.affected.iter().map(|p| p.id).collect();
+    off_ids.sort();
+    assert!(off.changed);
+    assert_eq!(off_ids, want);
+    let entry = last_audit(s);
+    assert!(entry.detail.contains("reach it again"), "{}", entry.detail);
+    for id in &want {
+        assert!(entry.detail.contains(&id.to_string()));
+    }
+    assert!(!entry.detail.contains(&fine.to_string()));
     assert!(report(s).is_ok());
 }
 
@@ -1079,45 +1081,18 @@ fn a_job_identity_has_a_valid_expiry_or_none() {
     ));
     // The limit is the same as for every other expiry.
     let at_max = t0 + MAX_EXPIRY_SECS - 5;
-    assert!(
-        s.set_job_identity_expiry_as(&c(), &ident("j"), Some(at_max))
-            .unwrap()
-    );
-    for bad in [t0 - 1, t0 + MAX_EXPIRY_SECS + 100] {
-        let e = oidc_error(&w, |s| {
-            s.set_job_identity_expiry_as(&c(), &ident("j"), Some(bad))
-        });
-        assert_eq!(e, OidcError::InvalidExpiry);
-    }
-    // An expiry can be cleared.
-    assert!(
-        s.set_job_identity_expiry_as(&c(), &ident("j"), None)
-            .unwrap()
-    );
-    let info = s.list_identities().unwrap().remove(0);
-    assert_eq!(
-        (info.expires_at, info.status),
-        (None, IdentityStatus::Active)
-    );
-    // Only a job identity has this expiry.
-    s.create_identity_as(&c(), &ident("r"), IdentityKind::Runner)
+    s.create_job_identity_as(&c(), &ident("far"), Some(at_max))
+        .unwrap();
+    let info = s
+        .list_identities()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name.as_str() == "far")
         .unwrap();
     assert_eq!(
-        oidc_error(&w, |s| s.set_job_identity_expiry_as(
-            &c(),
-            &ident("r"),
-            Some(near)
-        )),
-        OidcError::NotAJobIdentity(ident("r"))
+        (info.expires_at, info.status),
+        (Some(at_max), IdentityStatus::Active)
     );
-    assert!(matches!(
-        refused(&w, |s| s.set_job_identity_expiry_as(
-            &c(),
-            &ident("ghost"),
-            None
-        )),
-        AccessError::NoSuchIdentity
-    ));
 }
 
 #[test]
@@ -1155,6 +1130,18 @@ fn the_other_paths_still_refuse_a_job_made_with_the_operations() {
     assert!(report(s).is_ok());
 }
 
+/// Sets the expiry of a job identity directly: no operation does it, an old or damaged row can
+/// hold any value.
+fn set_expiry(w: &World, name: &str, at: Option<i64>) {
+    w.store.plant(|d| {
+        for row in d.identities.values_mut() {
+            if row.name.as_str() == name {
+                row.expires_at = at;
+            }
+        }
+    });
+}
+
 fn revoked_job_with_two_policies_and_two_rules() -> (World, OidcTrustId, OidcTrustId) {
     let w = world();
     let s = &w.store;
@@ -1168,8 +1155,7 @@ fn revoked_job_with_two_policies_and_two_rules() -> (World, OidcTrustId, OidcTru
         &Rule::Repository(crate::access::Pattern::Exact(slug("web"))),
     )
     .unwrap();
-    s.set_job_identity_expiry_as(&c(), &ident("web-deploy"), Some(now() + 86_400))
-        .unwrap();
+    set_expiry(&w, "web-deploy", Some(now() + 86_400));
     s.revoke_identity_as(&c(), &ident("web-deploy")).unwrap();
     (w, a, b)
 }
@@ -1192,9 +1178,12 @@ fn reinstating_shows_everything_that_becomes_live_and_is_audited() {
     assert_eq!(ids, want);
     assert_eq!(plan.rules.len(), 2);
     assert!(plan.expires_at.is_some());
-    assert!(plan.policies.iter().all(|p| p.issuer_enabled
-        && p.issuer == Some(issuer("github"))
-        && p.repository == Some(slug("web"))));
+    assert!(plan.policies.iter().all(|p| {
+        p.issuer
+            .as_ref()
+            .is_some_and(|i| i.enabled && i.name == issuer("github"))
+            && p.repository == Some(slug("web"))
+    }));
     // The plan itself writes nothing.
     nothing_changes(&w, |s| {
         s.plan_job_identity_reinstatement(&ident("web-deploy"))
@@ -1208,6 +1197,10 @@ fn reinstating_shows_everything_that_becomes_live_and_is_audited() {
         "{detail}"
     );
     assert!(detail.contains("2 rule(s)"), "{detail}");
+    // Every rule is named, not only counted.
+    for rule in s.list_rules(None).unwrap() {
+        assert!(detail.contains(&rule.rule.to_string()), "{detail}");
+    }
     let info = s.list_identities().unwrap().remove(0);
     assert_eq!(info.status, IdentityStatus::Active);
     assert_eq!(info.expires_at, plan.expires_at);
@@ -1263,8 +1256,11 @@ fn a_review_that_is_no_longer_exact_refuses_and_changes_nothing() {
         (
             "the expiry changed",
             Box::new(|s, _| {
-                s.set_job_identity_expiry_as(&c(), &ident("web-deploy"), None)
-                    .unwrap();
+                s.plant(|d| {
+                    for row in d.identities.values_mut() {
+                        row.expires_at = None;
+                    }
+                });
             }),
         ),
         (
@@ -1771,13 +1767,6 @@ fn every_change(job: IdentityId) -> Vec<(&'static str, Op)> {
             }),
         ),
         (
-            "set expiry",
-            Box::new(|s| {
-                s.set_job_identity_expiry_as(&c(), &ident("web-deploy"), Some(now() + 99_999))
-                    .map(drop)
-            }),
-        ),
-        (
             "plan reinstatement",
             Box::new(|s| {
                 s.plan_job_identity_reinstatement(&ident("web-deploy"))
@@ -1813,6 +1802,7 @@ impl Default for JobPlan {
             expires_at: None,
             policies: Vec::new(),
             rules: Vec::new(),
+            protected: Vec::new(),
         })
     }
 }
@@ -1877,7 +1867,9 @@ fn nothing_changes_after_a_failed_check_but_the_lists_still_show() {
         let verified = !at_rest_start;
         assert_eq!(issuers[0].verified, verified);
         assert_eq!(repositories[0].verified, verified);
-        assert_eq!(policies[0].verified, verified);
+        // A policy also needs its identity row verified. The set MAC does not match here, so no
+        // identity row is, in either start.
+        assert!(!policies[0].verified);
         assert_eq!(marks(&w.store), before);
     }
 }
@@ -2031,4 +2023,377 @@ fn the_helpers_notice_a_write() {
         .set_oidc_issuer_enabled_as(&c(), &issuer("github"), false)
         .unwrap();
     assert_ne!(marks(&w.store), before);
+}
+
+// ---- the review of a reinstatement: issuer, protection, held-back policies ----
+
+#[test]
+fn a_wider_issuer_or_a_changed_protection_refuses_the_review() {
+    type Change = Box<dyn Fn(&Store)>;
+    let up = |change: OidcIssuerChange| -> Change {
+        Box::new(move |s| {
+            s.update_oidc_issuer_as(&c(), &issuer("github"), &change)
+                .unwrap();
+        })
+    };
+    let changes: Vec<(&str, Change)> = vec![
+        (
+            "audience",
+            up(OidcIssuerChange {
+                audience: Some("https://wider.example".to_owned()),
+                ..OidcIssuerChange::default()
+            }),
+        ),
+        (
+            "algorithms",
+            up(OidcIssuerChange {
+                algorithms: Some(vec![Algorithm::Rs256, Algorithm::Ps256]),
+                ..OidcIssuerChange::default()
+            }),
+        ),
+        (
+            "skew",
+            up(OidcIssuerChange {
+                skew: Some(200),
+                ..OidcIssuerChange::default()
+            }),
+        ),
+        (
+            "token age",
+            up(OidcIssuerChange {
+                max_token_age: Some(86_400),
+                ..OidcIssuerChange::default()
+            }),
+        ),
+        (
+            "lifetime",
+            up(OidcIssuerChange {
+                max_lifetime: Some(3600),
+                ..OidcIssuerChange::default()
+            }),
+        ),
+        (
+            "keys",
+            up(OidcIssuerChange {
+                keys: Some(IssuerKeys::Pinned(PinnedKeys::new(&jwks()))),
+                ..OidcIssuerChange::default()
+            }),
+        ),
+        (
+            "protection",
+            Box::new(|s| {
+                s.protect_environment_as(&c(), &slug("web"), &envname("production"), true)
+                    .unwrap();
+            }),
+        ),
+    ];
+    for (what, change) in changes {
+        let (w, _, _) = revoked_job_with_two_policies_and_two_rules();
+        let s = &w.store;
+        let plan = s
+            .plan_job_identity_reinstatement(&ident("web-deploy"))
+            .unwrap();
+        change(s);
+        let e = oidc_error(&w, |s| {
+            s.reinstate_job_identity_as(&c(), &ident("web-deploy"), &plan)
+        });
+        assert_eq!(e, OidcError::ReviewChanged(ident("web-deploy")), "{what}");
+    }
+    // A protection that was lifted after the review.
+    let (w, _, _) = revoked_job_with_two_policies_and_two_rules();
+    let s = &w.store;
+    s.protect_environment_as(&c(), &slug("web"), &envname("production"), true)
+        .unwrap();
+    let plan = s
+        .plan_job_identity_reinstatement(&ident("web-deploy"))
+        .unwrap();
+    assert_eq!(plan.protected, vec![(slug("web"), envname("production"))]);
+    s.protect_environment_as(&c(), &slug("web"), &envname("production"), false)
+        .unwrap();
+    assert_eq!(
+        oidc_error(&w, |s| s.reinstate_job_identity_as(
+            &c(),
+            &ident("web-deploy"),
+            &plan
+        )),
+        OidcError::ReviewChanged(ident("web-deploy"))
+    );
+}
+
+#[test]
+fn the_plan_says_which_policies_protection_holds_back() {
+    let w = world();
+    let s = &w.store;
+    let prod = |git_ref: RefCondition, environment: EnvironmentCondition| TrustConditions {
+        git_ref,
+        environment,
+        step: None,
+        extra_triggers: BTreeSet::new(),
+    };
+    let exact_main = RefCondition::Exact("refs/heads/main".to_owned());
+    let fine = add_policy(
+        &w,
+        "web-deploy",
+        prod(exact_main.clone(), t::exact_env("Production", "production")),
+    );
+    let wide = add_policy(
+        &w,
+        "web-deploy",
+        prod(
+            RefCondition::Prefix("refs/heads/feat/".to_owned()),
+            t::exact_env("Production", "production"),
+        ),
+    );
+    let any_env = add_policy(
+        &w,
+        "web-deploy",
+        prod(
+            RefCondition::Exact("refs/heads/nightly".to_owned()),
+            EnvironmentCondition::Any,
+        ),
+    );
+    let none = add_policy(
+        &w,
+        "web-deploy",
+        prod(
+            RefCondition::Exact("refs/heads/none".to_owned()),
+            EnvironmentCondition::Absent,
+        ),
+    );
+    s.protect_environment_as(&c(), &slug("web"), &envname("production"), true)
+        .unwrap();
+    // A pinned key set must not show in the plan's Debug output.
+    s.update_oidc_issuer_as(
+        &c(),
+        &issuer("github"),
+        &OidcIssuerChange {
+            keys: Some(IssuerKeys::Pinned(PinnedKeys::new(&jwks()))),
+            ..OidcIssuerChange::default()
+        },
+    )
+    .unwrap();
+    s.revoke_identity_as(&c(), &ident("web-deploy")).unwrap();
+    let plan = s
+        .plan_job_identity_reinstatement(&ident("web-deploy"))
+        .unwrap();
+    let held = |id: OidcTrustId| {
+        plan.policies
+            .iter()
+            .find(|p| OidcTrustId::new(p.policy.id) == id)
+            .unwrap()
+            .held_back_by
+            .clone()
+    };
+    assert_eq!(held(fine), Vec::<EnvironmentName>::new());
+    assert_eq!(held(wide), vec![envname("production")]);
+    assert_eq!(held(any_env), vec![envname("production")]);
+    assert_eq!(held(none), Vec::<EnvironmentName>::new());
+    let shown = format!("{plan:?}");
+    assert!(!shown.contains(KID) && !shown.contains(X), "{shown}");
+    assert!(shown.contains(&PinnedKeys::new(&jwks()).fingerprint()));
+}
+
+#[test]
+fn reinstating_an_expired_identity_leaves_it_unusable() {
+    // No operation changes an expiry, so an expired identity stays expired: allowing it again
+    // makes it active, and it is still expired.
+    let w = world();
+    let s = &w.store;
+    add_policy(&w, "web-deploy", exact("refs/heads/main"));
+    let past = now() - 100;
+    set_expiry(&w, "web-deploy", Some(past));
+    s.revoke_identity_as(&c(), &ident("web-deploy")).unwrap();
+    let plan = s
+        .plan_job_identity_reinstatement(&ident("web-deploy"))
+        .unwrap();
+    assert_eq!(plan.expires_at, Some(past));
+    s.reinstate_job_identity_as(&c(), &ident("web-deploy"), &plan)
+        .unwrap();
+    let info = s.list_identities().unwrap().remove(0);
+    assert_eq!(info.status, IdentityStatus::Active);
+    assert!(info.expires_at.is_some_and(|at| at <= now()));
+    assert!(last_audit(s).detail.contains("expires"));
+}
+
+// ---- names in the lists ----
+
+#[test]
+fn a_tampered_name_is_not_shown_and_nothing_that_joins_it_is_verified() {
+    for restart in [false, true] {
+        for tamper in ["identity", "issuer", "mapping"] {
+            let w = world();
+            add_policy(&w, "web-deploy", exact("refs/heads/main"));
+            w.store
+                .add_rule_as(&c(), &ident("web-deploy"), &Rule::Global)
+                .unwrap();
+            let sql = match tamper {
+                "identity" => "UPDATE identities SET name = 'forged' WHERE name = 'web-deploy'",
+                "issuer" => "UPDATE oidc_issuers SET name = 'forged'",
+                _ => "UPDATE oidc_repositories SET repository = 'forged'",
+            };
+            let w = if restart {
+                at_rest(
+                    w,
+                    &format!("{sql}; UPDATE access_integrity SET generation = generation + 5"),
+                )
+            } else {
+                super::tests::live(&w, sql);
+                super::tests::fail(&w);
+                w
+            };
+            let what = format!("{tamper}, restart {restart}");
+            let policy = w.store.list_oidc_trust(None).unwrap().remove(0);
+            let repository = w.store.list_oidc_repositories().unwrap().remove(0);
+            assert!(!policy.verified, "{what}");
+            let names = [
+                policy.issuer.as_ref().map(OidcIssuerName::as_str),
+                policy.repository.as_ref().map(RepositorySlug::as_str),
+                policy.identity.as_ref().map(IdentityName::as_str),
+                repository.issuer.as_ref().map(OidcIssuerName::as_str),
+            ];
+            // The set MAC does not match, so no identity row is verified; the name of a row
+            // nothing proves is never shown.
+            assert!(names.iter().flatten().all(|n| *n != "forged"), "{what}");
+            assert!(policy.identity.is_none(), "{what}");
+            match (restart, tamper) {
+                (false, "issuer") => {
+                    assert!(
+                        policy.issuer.is_none() && policy.repository.is_some(),
+                        "{what}"
+                    );
+                    assert!(
+                        repository.issuer.is_none() && !repository.verified,
+                        "{what}"
+                    );
+                }
+                (false, "mapping") => {
+                    assert!(
+                        policy.repository.is_none() && policy.issuer.is_some(),
+                        "{what}"
+                    );
+                }
+                (false, _) => assert!(policy.issuer.is_some(), "{what}"),
+                (true, _) => assert!(
+                    policy.issuer.is_none() && policy.repository.is_none() && !repository.verified,
+                    "{what}"
+                ),
+            }
+            if tamper == "identity" {
+                assert!(!w.store.list_rules(None).unwrap()[0].verified, "{what}");
+            }
+        }
+    }
+}
+
+// ---- how text is shown ----
+
+#[test]
+fn a_quote_in_a_name_cannot_end_its_quotes() {
+    let w = world();
+    let s = &w.store;
+    let mut conditions = exact("refs/heads/a\"b");
+    conditions.step = Some(StepCondition::Exact("w\"x".to_owned()));
+    add_policy(&w, "web-deploy", conditions);
+    let entry = last_audit(s).detail;
+    assert!(entry.contains("refs/heads/a\\u{22}b"), "{entry}");
+    assert!(
+        !entry.contains("a\"b") && !entry.contains("w\"x"),
+        "{entry}"
+    );
+    // The description of `access verify` is built the same way.
+    let rows = report(s).oidc_rows;
+    let policy = rows
+        .iter()
+        .find(|r| r.table == crate::access::Table::OidcTrust)
+        .unwrap();
+    assert!(policy.detail.contains("a\\u{22}b"), "{}", policy.detail);
+    assert!(!policy.detail.contains("a\"b"), "{}", policy.detail);
+    // The quote and the backslash are each one unambiguous escape.
+    assert_eq!(super::rows::show("a\"b\\c"), "\"a\\u{22}b\\u{5c}c\"");
+}
+
+#[test]
+fn a_validated_text_is_never_cut_but_an_unchecked_one_says_how_long_it_was() {
+    let w = fresh();
+    let s = &w.store;
+    let long_url = format!("https://{}.example", "u".repeat(1900));
+    let long_audience = format!("https://{}", "a".repeat(2000));
+    let map = rules("https://x.example").claim_map().clone();
+    let rules = IssuerRules::new(&long_url, &long_audience, &[Algorithm::Rs256], map).unwrap();
+    let mut spec_issuer = issuer_spec("github", GITHUB);
+    spec_issuer.rules = rules;
+    s.add_oidc_issuer_as(&c(), &spec_issuer).unwrap();
+    s.add_oidc_repository_as(&c(), &repo_spec("github", "74", "web"))
+        .unwrap();
+    s.create_job_identity_as(&c(), &ident("web-deploy"), None)
+        .unwrap();
+    let git_ref = format!("refs/heads/{}END-OF-REF", "r".repeat(480));
+    let step = format!("{}END-OF-STEP/", "s".repeat(480));
+    let mut conditions = exact(&git_ref);
+    conditions.step = Some(StepCondition::Prefix(step));
+    s.add_oidc_trust_as(&c(), &spec("web-deploy", conditions))
+        .unwrap();
+    let issuer_entry = s
+        .audit_events(100)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.action == "oidc.issuer.add")
+        .unwrap()
+        .detail;
+    assert!(issuer_entry.contains(".example\""), "{issuer_entry}");
+    assert!(
+        issuer_entry.contains(&format!("{}\"", "a".repeat(40))),
+        "{issuer_entry}"
+    );
+    assert!(last_audit(s).detail.contains("END-OF-REF"));
+    assert!(last_audit(s).detail.contains("END-OF-STEP/"));
+    let rows = report(s).oidc_rows;
+    let all: String = rows.iter().map(|r| r.detail.clone()).collect();
+    for end in ["END-OF-REF", "END-OF-STEP/", ".example\""] {
+        assert!(all.contains(end), "{end}");
+    }
+    assert!(!all.contains("[cut]"));
+    // A text that nobody checked is cut, with its length and a digest, so that two long texts
+    // are not taken for one.
+    let long = "x".repeat(300);
+    let shown = super::rows::show_untrusted(&long);
+    assert!(shown.contains("(300 bytes, sha256 "), "{shown}");
+    assert!(shown.starts_with(&"x".repeat(256)));
+    let other = super::rows::show_untrusted(&format!("{}y", "x".repeat(299)));
+    assert_ne!(shown, other);
+    let digest = shown
+        .rsplit("sha256 ")
+        .next()
+        .unwrap()
+        .trim_end_matches(')');
+    assert_eq!(digest.len(), 16);
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(super::rows::show_untrusted("short\"x"), "short\\u{22}x");
+}
+
+// ---- triggers and the trigger claim ----
+
+#[test]
+fn triggers_and_the_trigger_claim_go_together() {
+    let w = fresh();
+    let mut no_triggers = issuer_spec("a", "https://a.example");
+    no_triggers.triggers = BTreeSet::new();
+    let mut no_claim = narrow_spec("b", "https://b.example", true);
+    no_claim.triggers = t::triggers(&["push"]);
+    for spec_issuer in [no_triggers, no_claim] {
+        let e = oidc_error(&w, |s| s.add_oidc_issuer_as(&c(), &spec_issuer));
+        assert_eq!(
+            e,
+            OidcError::InvalidIssuer {
+                field: "list of triggers",
+                reason: "does not fit the trigger claim"
+            }
+        );
+    }
+    w.store
+        .add_oidc_issuer_as(&c(), &issuer_spec("ok", "https://ok.example"))
+        .unwrap();
+    w.store
+        .add_oidc_issuer_as(&c(), &narrow_spec("plain", "https://plain.example", true))
+        .unwrap();
 }

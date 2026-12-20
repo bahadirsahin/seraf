@@ -111,6 +111,14 @@ fn issuer_row(id: IdentityId, spec: &OidcIssuerSpec, now: i64) -> Result<IssuerR
             });
         }
     }
+    // A trigger claim needs triggers to let anything in, and triggers need the claim to be
+    // tested against: either alone is a mistake.
+    if claims.mapped(Field::Trigger) == spec.triggers.is_empty() {
+        return Err(OidcError::InvalidIssuer {
+            field: "list of triggers",
+            reason: "does not fit the trigger claim",
+        });
+    }
     if spec.triggers.len() > MAX_TRIGGERS {
         return Err(OidcError::InvalidIssuer {
             field: "list of triggers",
@@ -236,23 +244,61 @@ fn mapping_of<'a>(data: &'a AccessData, row: &TrustRow) -> Option<&'a Repository
         .get(&(row.issuer_id, row.external_id.clone()))
 }
 
-fn trust_info(data: &AccessData, row: &TrustRow, verified: bool) -> OidcTrustInfo {
+/// A policy with the names of what it points to. `unverified` holds the rows that nothing proves
+/// current: such a policy is not verified, and a name that comes from a row in it is left out,
+/// so that the caller shows the id. A policy is verified only if it, its mapping, its issuer and
+/// its identity all are.
+fn trust_info(
+    data: &AccessData,
+    row: &TrustRow,
+    unverified: &HashSet<(Table, String)>,
+) -> OidcTrustInfo {
+    let good = |table: Table, key: String| !unverified.contains(&(table, key));
+    let issuer = data
+        .issuers
+        .get(&row.issuer_id)
+        .filter(|i| good(Table::OidcIssuers, i.key()));
+    let mapping = mapping_of(data, row).filter(|m| good(Table::OidcRepositories, m.key()));
+    let identity = data
+        .identities
+        .get(&row.identity_id)
+        .filter(|i| good(Table::Identities, i.id.to_string()));
     OidcTrustInfo {
         id: OidcTrustId::new(row.id),
         policy: row.clone(),
-        issuer: data.issuers.get(&row.issuer_id).map(|i| i.name.clone()),
-        repository: mapping_of(data, row).map(|m| m.repository.clone()),
-        identity: data
-            .identities
-            .get(&row.identity_id)
-            .map(|i| i.name.clone()),
-        verified,
+        verified: good(Table::OidcTrust, row.key())
+            && issuer.is_some()
+            && mapping.is_some()
+            && identity.is_some(),
+        issuer: issuer.map(|i| i.name.clone()),
+        repository: mapping.map(|m| m.repository.clone()),
+        identity: identity.map(|i| i.name.clone()),
     }
 }
 
-/// The policies of `repository` that reach `environment` only while it is not protected: they name
-/// it but are too wide, or they allow any environment.
-fn too_wide_policies(
+/// The protected environments of `repository`.
+fn protected_of(data: &AccessData, repository: &RepositorySlug) -> Vec<EnvironmentName> {
+    data.protected
+        .values()
+        .filter(|p| p.repository == repository.as_str())
+        .filter_map(|p| EnvironmentName::new(p.environment.as_str()).ok())
+        .collect()
+}
+
+/// Whether the protection of `environment` matters for `row`: it names that environment (and is
+/// too wide for it while it is protected), or it allows any environment.
+fn protection_matters(row: &TrustRow, environment: &EnvironmentName) -> bool {
+    match &row.environment {
+        EnvironmentCondition::Exact { environment: e, .. } => {
+            e == environment && too_wide_for_protection(row)
+        }
+        EnvironmentCondition::Any => true,
+        EnvironmentCondition::Absent => false,
+    }
+}
+
+/// The policies of `repository` for which the protection of `environment` matters.
+fn affected_policies(
     data: &AccessData,
     repository: &RepositorySlug,
     environment: &EnvironmentName,
@@ -260,16 +306,10 @@ fn too_wide_policies(
     data.trust
         .values()
         .filter(|t| {
-            let cut_off = match &t.environment {
-                EnvironmentCondition::Exact { environment: e, .. } => {
-                    e == environment && too_wide_for_protection(t)
-                }
-                EnvironmentCondition::Any => true,
-                EnvironmentCondition::Absent => false,
-            };
-            cut_off && mapping_of(data, t).is_some_and(|m| &m.repository == repository)
+            protection_matters(t, environment)
+                && mapping_of(data, t).is_some_and(|m| &m.repository == repository)
         })
-        .map(|t| trust_info(data, t, true))
+        .map(|t| trust_info(data, t, &HashSet::new()))
         .collect()
 }
 
@@ -285,31 +325,47 @@ fn reinstatement_of(
     if row.status != IdentityStatus::Revoked {
         return Err(OidcError::NotRevoked(name.clone()).into());
     }
+    let mut protected: Vec<(RepositorySlug, EnvironmentName)> = Vec::new();
     let policies = data
         .trust
         .values()
         .filter(|t| t.identity_id == row.id)
         .map(|t| {
-            let issuer = data.issuers.get(&t.issuer_id);
+            let repository = mapping_of(data, t).map(|m| m.repository.clone());
+            let held_back_by = repository.as_ref().map_or_else(Vec::new, |repo| {
+                let all = protected_of(data, repo);
+                for environment in &all {
+                    if !protected.contains(&(repo.clone(), environment.clone())) {
+                        protected.push((repo.clone(), environment.clone()));
+                    }
+                }
+                all.into_iter()
+                    .filter(|e| protection_matters(t, e))
+                    .collect()
+            });
             ReinstatedPolicy {
                 policy: t.clone(),
-                issuer: issuer.map(|i| i.name.clone()),
-                issuer_enabled: issuer.is_some_and(|i| i.enabled),
-                repository: mapping_of(data, t).map(|m| m.repository.clone()),
+                issuer: data.issuers.get(&t.issuer_id).cloned(),
+                repository,
+                held_back_by,
             }
         })
         .collect();
+    protected.sort();
     Ok(JobReinstatement {
         identity: row.id,
         name: row.name.clone(),
         expires_at: row.expires_at,
         policies,
         rules: rules_of(data, row.id),
+        protected,
     })
 }
 
+/// Every rule, by its own text, with how many there are.
 fn rules_text(rules: &[Rule]) -> String {
-    format!("{} rule(s)", rules.len())
+    let each: Vec<String> = rules.iter().map(ToString::to_string).collect();
+    format!("{} rule(s) [{}]", rules.len(), each.join(" | "))
 }
 
 impl Store {
@@ -793,7 +849,7 @@ impl Store {
             let Some(row) = data.trust.remove(&id.id()) else {
                 return Err(OidcError::NoSuchPolicy(id).into());
             };
-            let info = trust_info(data, &row, true);
+            let info = trust_info(data, &row, &HashSet::new());
             let detail = format!(
                 "policy {id} issuer {} repository id {} identity {}: {}",
                 info.issuer
@@ -851,44 +907,6 @@ impl Store {
         })
     }
 
-    /// Changes or clears the expiry of a job identity. Returns whether it changed. The identity's
-    /// status stays as it is.
-    ///
-    /// # Errors
-    ///
-    /// [`AccessError::NoSuchIdentity`]; [`OidcError::NotAJobIdentity`]; [`OidcError::InvalidExpiry`];
-    /// the usual refusals.
-    pub fn set_job_identity_expiry_as<'a>(
-        &self,
-        actor: impl Into<Acting<'a>>,
-        name: &IdentityName,
-        expires_at: Option<i64>,
-    ) -> Result<bool, AccessError> {
-        self.container_change(actor, |data, now| {
-            let row = find_identity(data, name)?;
-            if row.kind != IdentityKind::Job {
-                return Err(OidcError::NotAJobIdentity(name.clone()).into());
-            }
-            check_expiry(expires_at, now)?;
-            if row.expires_at == expires_at {
-                return Ok(Err(false));
-            }
-            let (id, was) = (row.id, row.expires_at);
-            if let Some(row) = data.identities.get_mut(&id) {
-                row.expires_at = expires_at;
-            }
-            Ok(Ok((
-                true,
-                action::IDENTITY_EXPIRY,
-                format!(
-                    "identity {name}: expires {} (was {})",
-                    expiry_text(expires_at),
-                    expiry_text(was)
-                ),
-            )))
-        })
-    }
-
     /// What allowing a revoked job identity again would make live: all its policies and all its
     /// rules, with the issuer state and the expiry. Writes nothing.
     ///
@@ -906,7 +924,7 @@ impl Store {
     /// Allows a revoked job identity again. `reviewed` must be exactly what
     /// [`Store::plan_job_identity_reinstatement`] gives now: a policy, a rule, an issuer state or
     /// the expiry that changed since refuses the call and changes nothing. The entry in the
-    /// audit log names the policy ids and the number of rules.
+    /// audit log names the policy ids and every rule.
     ///
     /// # Errors
     ///
@@ -946,9 +964,9 @@ impl Store {
 
     // ---- environments ----
 
-    /// Protects an environment or lifts its protection. Protecting works even when policies exist
-    /// that are too wide for it; they are returned, so that the caller can warn: they no longer
-    /// reach the environment.
+    /// Protects an environment or lifts its protection. It works even when policies exist for which
+    /// it matters; they are returned both ways (see [`EnvironmentProtection::affected`]), so that
+    /// the caller can warn, and the audit entry names them.
     ///
     /// # Errors
     ///
@@ -960,11 +978,9 @@ impl Store {
         environment: &EnvironmentName,
         protected: bool,
     ) -> Result<EnvironmentProtection, AccessError> {
-        let mut too_wide = Vec::new();
+        let mut affected = Vec::new();
         let changed = self.container_change(actor, |data, now| {
-            if protected {
-                too_wide = too_wide_policies(data, repository, environment);
-            }
+            affected = affected_policies(data, repository, environment);
             let key = (repository.to_string(), environment.to_string());
             if data.protected.contains_key(&key) == protected {
                 return Ok(Err(false));
@@ -986,24 +1002,31 @@ impl Store {
             } else {
                 action::ENVIRONMENT_UNPROTECT
             };
-            let ids: Vec<String> = too_wide.iter().map(|t| t.id.to_string()).collect();
+            let ids: Vec<String> = affected.iter().map(|t| t.id.to_string()).collect();
             let detail = if ids.is_empty() {
                 format!("{repository}/{environment}")
+            } else if protected {
+                format!(
+                    "{repository}/{environment}; policies that no longer reach it: [{}]",
+                    ids.join(",")
+                )
             } else {
                 format!(
-                    "{repository}/{environment}; policies too wide for it: [{}]",
+                    "{repository}/{environment}; policies that reach it again: [{}]",
                     ids.join(",")
                 )
             };
             Ok(Ok((true, act, detail)))
         })?;
-        Ok(EnvironmentProtection { changed, too_wide })
+        Ok(EnvironmentProtection { changed, affected })
     }
 
     // ---- lists ----
 
-    /// The OIDC data to show an operator: the verified copy, or after a failed check the rows as
-    /// they are in the database, with the keys of those that the proofs do not show to be current.
+    /// The data to show an operator: the verified copy, or after a failed check the rows as they
+    /// are in the database. The second part holds the rows that are not shown to be current: for
+    /// the tables of the job-token data, those the proofs do not cover; for the others, those that
+    /// failed or differ from the copy verified last.
     fn oidc_review(
         &self,
         mk: &crate::crypto::MasterKey,
@@ -1012,15 +1035,22 @@ impl Store {
         match self.ready() {
             Ok(snap) => Ok((snap.data.clone(), HashSet::new())),
             Err(AccessError::AccessIntegrity) => {
+                let (data, mut unverified) = self.data_for_review(mk, conn)?;
                 let loaded = load(conn, &AccessKey::derive(mk)?)?;
-                let assessed = self.oidc_assess(&loaded);
-                let unverified = assessed
-                    .rows
-                    .iter()
-                    .filter(|r| r.state != OidcRowState::Current)
-                    .map(|r| (r.table, r.key.clone()))
-                    .collect();
-                Ok((loaded.data, unverified))
+                unverified.retain(|(table, _)| {
+                    !matches!(
+                        table,
+                        Table::OidcIssuers | Table::OidcRepositories | Table::OidcTrust
+                    )
+                });
+                unverified.extend(
+                    self.oidc_assess(&loaded)
+                        .rows
+                        .iter()
+                        .filter(|r| r.state != OidcRowState::Current)
+                        .map(|r| (r.table, r.key.clone())),
+                );
+                Ok((data, unverified))
             }
             Err(e) => Err(e),
         }
@@ -1066,9 +1096,14 @@ impl Store {
                         .get(&(row.issuer_id.to_bytes(), row.external_id.clone()))
                         .cloned()
                         .unwrap_or((None, None));
+                    let issuer = data
+                        .issuers
+                        .get(&row.issuer_id)
+                        .filter(|i| !unverified.contains(&(Table::OidcIssuers, i.key())));
                     OidcRepositoryInfo {
-                        issuer: data.issuers.get(&row.issuer_id).map(|i| i.name.clone()),
-                        verified: !unverified.contains(&(Table::OidcRepositories, row.key())),
+                        verified: issuer.is_some()
+                            && !unverified.contains(&(Table::OidcRepositories, row.key())),
+                        issuer: issuer.map(|i| i.name.clone()),
                         mapping: row.clone(),
                         seen_name: name.map(|n| sanitize_claim(&n)),
                         seen_at: at,
@@ -1099,7 +1134,7 @@ impl Store {
                 .trust
                 .values()
                 .filter(|t| only.is_none_or(|i| i.id == t.identity_id))
-                .map(|t| trust_info(&data, t, !unverified.contains(&(Table::OidcTrust, t.key()))))
+                .map(|t| trust_info(&data, t, &unverified))
                 .collect();
             out.sort_by(|a, b| (&a.identity, a.id).cmp(&(&b.identity, b.id)));
             Ok(out)

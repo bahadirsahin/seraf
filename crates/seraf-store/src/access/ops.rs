@@ -2072,7 +2072,7 @@ impl Store {
                         verified: !bad.contains(&(
                             Table::AccessRules,
                             format!("{} {} {} {}", k.0, k.1, k.2, k.3),
-                        )),
+                        )) && !bad.contains(&(Table::Identities, i.id.to_string())),
                     })
                 })
                 .collect();

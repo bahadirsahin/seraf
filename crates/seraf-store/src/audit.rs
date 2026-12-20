@@ -38,7 +38,6 @@ pub(crate) mod action {
     pub(crate) const IDENTITY_CREATE: &str = "identity.create";
     pub(crate) const IDENTITY_DELETE: &str = "identity.delete";
     pub(crate) const IDENTITY_REVOKE: &str = "identity.revoke";
-    pub(crate) const IDENTITY_EXPIRY: &str = "identity.expiry";
     pub(crate) const IDENTITY_REINSTATE: &str = "identity.reinstate";
     pub(crate) const OIDC_ISSUER_ADD: &str = "oidc.issuer.add";
     pub(crate) const OIDC_ISSUER_UPDATE: &str = "oidc.issuer.update";

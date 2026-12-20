@@ -9,7 +9,7 @@ use seraf_core::{
     EnvironmentName, IdentityError, IdentityId, IdentityName, OidcIssuerName, OidcPresetName,
     OidcTrigger, RepositorySlug,
 };
-use seraf_oidc::{Algorithm, Field, IssuerRules, KeySetError, RulesError, sanitize_claim};
+use seraf_oidc::{Algorithm, Field, IssuerRules, KeySetError, RulesError};
 
 use super::{
     EnvironmentCondition, IssuerKeys, IssuerRow, RefCondition, RepositoryRow, StepCondition,
@@ -178,9 +178,12 @@ pub struct OidcTrustInfo {
 pub struct EnvironmentProtection {
     /// Whether the protection changed.
     pub changed: bool,
-    /// Policies that no longer reach the environment: they allow any environment, or they name it
-    /// without one exact ref or with extra triggers. Empty when the environment is not protected.
-    pub too_wide: Vec<OidcTrustInfo>,
+    /// The policies for which the protection of this environment matters: those that allow any
+    /// environment, and those that name it. While it is protected they reach it only if they name
+    /// it with one exact ref and no extra trigger; the others do not reach it. After the
+    /// protection is lifted they all reach it again. Returned both ways, so that a caller can
+    /// warn both ways.
+    pub affected: Vec<OidcTrustInfo>,
 }
 
 /// One policy that becomes live again with a job identity.
@@ -188,12 +191,15 @@ pub struct EnvironmentProtection {
 pub struct ReinstatedPolicy {
     /// The policy.
     pub policy: TrustRow,
-    /// The name of its issuer.
-    pub issuer: Option<OidcIssuerName>,
-    /// Whether the issuer is on. A policy of a disabled issuer lets no job in.
-    pub issuer_enabled: bool,
+    /// The whole row of its issuer: its audience, keys, algorithms, time limits and whether it is
+    /// on. A policy of a disabled issuer lets no job in. `Debug` shows a pinned key set only by
+    /// its length and fingerprint.
+    pub issuer: Option<IssuerRow>,
     /// The Seraf repository of its mapping.
     pub repository: Option<RepositorySlug>,
+    /// The protected environments of the repository that this policy does not reach now: it names
+    /// one without one exact ref (or with extra triggers), or it allows any environment.
+    pub held_back_by: Vec<EnvironmentName>,
 }
 
 /// Everything that becomes live again when a revoked job identity is allowed again. It is
@@ -211,6 +217,8 @@ pub struct JobReinstatement {
     pub policies: Vec<ReinstatedPolicy>,
     /// All its rules.
     pub rules: Vec<Rule>,
+    /// The protected environments of every repository its policies map, by repository and name.
+    pub protected: Vec<(RepositorySlug, EnvironmentName)>,
 }
 
 /// Why a job-token operation was refused. Every message says what to do next.
@@ -402,8 +410,8 @@ impl fmt::Display for OidcError {
                 repository,
             } => write!(
                 f,
-                "id {} of issuer {issuer} is mapped to {repository} already: if that is wrong, remove it with `serafd oidc repo rm` and add it again",
-                sanitize_claim(external_id)
+                "id {} of issuer {issuer} is mapped to {repository} already: if that is wrong, remove it with `serafd oidc repo rm {repository} --issuer {issuer}` and add it again",
+                super::rows::show_untrusted(external_id)
             ),
             Self::NoSuchRepository {
                 issuer,
@@ -411,7 +419,7 @@ impl fmt::Display for OidcError {
             } => write!(
                 f,
                 "issuer {issuer} has no repository with id {}: see `serafd oidc repo ls`",
-                sanitize_claim(external_id)
+                super::rows::show_untrusted(external_id)
             ),
             Self::RepositoryNotMapped {
                 issuer,
@@ -419,7 +427,7 @@ impl fmt::Display for OidcError {
             } => write!(
                 f,
                 "id {id} is not mapped for issuer {issuer}: run `serafd oidc repo add REPO --issuer {issuer} --id {id} --owner-id ID` first",
-                id = sanitize_claim(external_id)
+                id = super::rows::show_untrusted(external_id)
             ),
             Self::RepositoryInUse {
                 repository,
@@ -447,7 +455,7 @@ impl fmt::Display for OidcError {
             } => write!(
                 f,
                 "policies of this repository already say that {} means {environment}: use `--env {environment}`, or see `serafd oidc trust ls`",
-                sanitize_claim(claim)
+                super::rows::show_untrusted(claim)
             ),
             Self::ProtectedEnvironment {
                 repository,

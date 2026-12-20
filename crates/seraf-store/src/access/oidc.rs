@@ -323,5 +323,5 @@ impl TrustRow {
 }
 
 pub(crate) fn repository_key(issuer: IdentityId, external_id: &str) -> String {
-    format!("{issuer}/{}", seraf_oidc::sanitize_claim(external_id))
+    format!("{issuer}/{}", rows::show_untrusted(external_id))
 }

@@ -10,7 +10,8 @@ use seraf_core::{
     EnvironmentName, IdentityId, OidcIssuerName, OidcPresetName, OidcTrigger, RepositorySlug,
     format_utc,
 };
-use seraf_oidc::{MAX_KEY_SET_BYTES, MAX_SKEW_SECS, sanitize_claim};
+use seraf_oidc::{CUT_MARK, MAX_DISPLAY_CHARS, MAX_KEY_SET_BYTES, MAX_SKEW_SECS};
+use sha2::Digest;
 
 use super::proof::{OidcRowId, OidcRowInfo, OidcRowState};
 use super::text;
@@ -55,7 +56,7 @@ fn flag_of(r: &Row<'_>, i: usize) -> Option<bool> {
 /// The text of a column for a key in a report, with anything unprintable escaped.
 fn key_text(r: &Row<'_>, i: usize) -> String {
     match r.get_ref(i) {
-        Ok(rusqlite::types::ValueRef::Text(t)) => sanitize_claim(&String::from_utf8_lossy(t)),
+        Ok(rusqlite::types::ValueRef::Text(t)) => show_untrusted(&String::from_utf8_lossy(t)),
         _ => "?".to_owned(),
     }
 }
@@ -271,8 +272,49 @@ fn parse_trust(r: &Row<'_>) -> rusqlite::Result<Parsed<TrustRow>> {
 
 // ---- descriptions: the decoded row, for a person who reviews it ----
 
+/// A validated text (its length is limited by the text rules already) as it is shown in a
+/// description or an audit entry: in quotes, every character that is not printable ASCII, the
+/// quote and the backslash written as a `\u{..}` escape. Nothing is cut, and the text cannot end
+/// its quotes or imitate a field.
 pub(crate) fn show(text: &str) -> String {
-    format!("\"{}\"", sanitize_claim(text))
+    format!("\"{}\"", escape_all(text))
+}
+
+fn escape_all(text: &str) -> String {
+    escape_chars(text.chars())
+}
+
+fn escape_chars(chars: impl Iterator<Item = char>) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for c in chars {
+        if matches!(c, ' '..='~') && c != '\\' && c != '"' {
+            out.push(c);
+        } else {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+        }
+    }
+    out
+}
+
+/// A text whose length nobody checked (a column of a row that failed its checks), escaped as
+/// [`show`] does, but without quotes, and cut after [`MAX_DISPLAY_CHARS`] characters. A cut text
+/// ends with the total length in bytes and the first 16 hex digits of its SHA-256, so that
+/// two long texts are not taken for one.
+pub(crate) fn show_untrusted(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut chars = text.chars();
+    let mut out = escape_chars(chars.by_ref().take(MAX_DISPLAY_CHARS));
+    if chars.next().is_some() {
+        let digest = sha2::Sha256::digest(text.as_bytes());
+        let _ = write!(
+            out,
+            "{CUT_MARK} ({} bytes, sha256 {})",
+            text.len(),
+            crate::access::snapshot::hex(&digest[..8])
+        );
+    }
+    out
 }
 
 pub(crate) fn describe_issuer(r: &IssuerRow) -> String {
