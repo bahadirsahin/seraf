@@ -378,7 +378,7 @@ pub enum ListenerReason {
     AccessFailed,
     /// The CA cannot be used.
     CaDamaged,
-    /// This version of serafd does not start the runner API.
+    /// It is about to open: just after an unseal, or while it opens again with a changed CA.
     NotStarted,
     /// The port could not be bound.
     BindFailed,
@@ -418,7 +418,9 @@ impl ListenerReason {
                 "access data failed its integrity check: run `serafd access verify`"
             }
             Self::CaDamaged => "the CA cannot be used: see `serafd ca show`",
-            Self::NotStarted => "this serafd does not run the runner API yet",
+            Self::NotStarted => {
+                "it is starting or restarting: run `serafd status` again in a few seconds; if it stays closed, check the serafd log"
+            }
             Self::BindFailed => {
                 "cannot listen on the configured address: free the port or choose another address with `serafd serve --listen`, then check the serafd log"
             }
