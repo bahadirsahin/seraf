@@ -214,6 +214,7 @@ What the scripts do:
 
 - `just release-prep` checks a clean tree, branch `main` equal to `origin/main`, and a green "CI OK" on that commit. It runs `release-plz` on a new branch (the version comes from the Conventional Commits, or from the version you give), updates `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md`, runs `cargo check`, and commits. It does not push.
 - `just release-tag` (interactive) checks `main`, the clean tree, the release commit `chore(release): vX.Y.Z`, the version and changelog, that the tag does not exist yet, "CI OK", and that your SSH key is in `.github/allowed_signers`. It prints the `git tag -s` and `git push` commands, and runs them only after you type the tag. `just release-tag --print-only` prints and exits 0 without tagging.
+- `just release-tag --tag vX.Y.Z-rc.N --commit COMMIT` (automatic) runs the same checks, and the tag and commit you name must be the ones found. After a second look at the checkout and `origin` it runs the commands at once, with a 60-second limit for signing. A final version also needs `--final`, by rule only after the maintainer said yes, which the tool cannot check. The `release` environment still needs the maintainer's approval in either mode.
 
 ### Release candidates and the first final release
 

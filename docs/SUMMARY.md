@@ -44,4 +44,5 @@
   - [27. OIDC job tokens](adr/0027-oidc-job-tokens.md)
   - [28. A note on each variable](adr/0028-a-note-on-each-variable.md)
   - [29. Remember a refused older copy across seal and restart](adr/0029-remember-a-refused-older-copy.md)
+  - [30. Who creates release tags](adr/0030-who-creates-release-tags.md)
   - [31. Maintainer tools in Rust](adr/0031-maintainer-tools-in-rust.md)

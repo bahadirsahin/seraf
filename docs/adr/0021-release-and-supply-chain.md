@@ -1,6 +1,6 @@
 # 21. Release and supply chain
 
-- Status: Accepted (amends [ADR 0011](0011-distribution-and-signing.md))
+- Status: Accepted (amends [ADR 0011](0011-distribution-and-signing.md); amended by [ADR 0030](0030-who-creates-release-tags.md))
 - Date: 2026-12-16
 
 ## Context
@@ -70,7 +70,7 @@ ADR 0011's rule "no `curl | sh` installer" stays. `run.sh` is not one:
 ### Release preparation
 
 - `just release-prep` stays as ADR 0013 describes it: it checks for a clean tree and a green "CI OK" on `main`, then runs `release-plz update` on a `release/vX.Y.Z` branch. That bumps the workspace version, refreshes `Cargo.lock` and updates `CHANGELOG.md` with release-plz's built-in git-cliff support, from the Conventional Commits on `main`. The branch goes through the normal pull request flow.
-- `just release-tag` checks the branch, the version, the changelog, "CI OK" and the signing setup. It prints the exact `git tag -s` and `git push` commands and runs them only after the maintainer types the version.
+- `just release-tag` checks the branch, the version, the changelog, "CI OK" and the signing setup. It prints the exact `git tag -s` and `git push` commands and runs them only after the maintainer types the version, or at once with `--tag` and `--commit` (ADR 0030).
 
 ### Reproducibility
 

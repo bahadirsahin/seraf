@@ -1,0 +1,59 @@
+exit: 1
+stdout| About to create and push the signed tag for release 0.6.0-rc.2 at <ID-1>:
+stdout|   git tag -s -a v0.6.0-rc.2 -m \"seraf v0.6.0-rc.2\" <ID-1>
+stdout|   git push --no-follow-tags origin v0.6.0-rc.2
+stdout| Tag and commit are as expected. Running these commands now.
+stderr| Good \"git\" signature for * with ED25519 key SHA256:<KEY>
+stderr| error: cannot lock ref \'refs/tags/v0.6.0-rc.2\': is at <ID-2> but expected <ID-3>
+stderr| release-tag: the new tag is not what was expected or does not verify. It was not pushed, but it could not be deleted here: check refs/tags/v0.6.0-rc.2.
+call| gh repo view --json nameWithOwner
+call| gh api repos/o/r/commits/<ID-1>/check-runs?check_name=CI%20OK&per_page=100
+call| gh api repos/o/r/actions/runs/42
+dir 755 home
+file 644 ref-updates.log
+  | work refs/heads/main 0000000000000000000000000000000000000000 <ID-2>
+  | origin refs/heads/main 0000000000000000000000000000000000000000 <ID-2>
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 <ID-2>
+  | work refs/heads/main <ID-2> <ID-1>
+  | origin refs/heads/main <ID-2> <ID-1>
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 <ID-1>
+  | work refs/tags/v0.6.0-rc.2 0000000000000000000000000000000000000000 <ID-3>
+  | work refs/tags/v0.6.0-rc.2 0000000000000000000000000000000000000000 <ID-2>
+dir 755 tmp
+dir 755 work
+dir 755 work/.github
+file 644 work/.github/allowed_signers
+  | * namespaces=\"git\" ssh-ed25519 <PUBLIC-KEY>
+file 644 work/CHANGELOG.md
+  | ## [0.6.0-rc.2] - 2026-02-01
+file 644 work/Cargo.toml
+  | [workspace.package]
+  | version = \"0.6.0-rc.2\"
+repo origin head:
+  | exit 0
+  | refs/heads/main
+repo origin head id:
+  | exit 0
+  | <ID-1>
+repo origin refs:
+  | exit 0
+  | refs/heads/main <ID-1> commit  
+repo work head:
+  | exit 0
+  | refs/heads/main
+repo work head id:
+  | exit 0
+  | <ID-1>
+repo work refs:
+  | exit 0
+  | refs/heads/main <ID-1> commit  
+  | refs/remotes/origin/main <ID-1> commit  
+  | refs/tags/v0.6.0-rc.2 <ID-2> commit  
+repo work status:
+  | exit 0
+repo work worktrees:
+  | exit 0
+  | worktree <SANDBOX>/work
+  | HEAD <ID-1>
+  | branch refs/heads/main
+  | 

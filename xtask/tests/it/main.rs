@@ -13,6 +13,7 @@ mod release_changelog;
 mod release_lib;
 mod release_prep;
 mod release_tag;
+mod release_tag_auto;
 mod sandbox;
 mod scratch;
 mod ui;
