@@ -1683,6 +1683,7 @@ dependencies = [
  "seraf-proto",
  "seraf-store",
  "sha2",
+ "subtle",
  "thiserror",
  "tokio",
  "tokio-rustls",

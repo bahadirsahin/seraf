@@ -872,6 +872,8 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         | Request::AccessVerify
         | Request::AccessAccept { .. }
         | Request::AccessReset { .. }
+        | Request::AccessRemovePlan(_)
+        | Request::AccessRemove { .. }
         | Request::UserAdd { .. }
         | Request::UserList
         | Request::UserReset { .. }

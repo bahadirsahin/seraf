@@ -82,7 +82,7 @@ pub(super) fn id_of_gone(store: &Store) -> super::proof::OidcRowId {
     report(store)
         .oidc_rows
         .iter()
-        .find(|r| r.table == Table::OidcTrust && r.key == id(GONE).to_string())
+        .find(|r| r.table == Table::OidcTrust && *r.key == id(GONE).to_string())
         .unwrap()
         .safe_id
         .parse()

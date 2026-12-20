@@ -32,7 +32,7 @@ const STEPS: [RefusalFault; 7] = [
     RefusalFault::AfterAcceptCommit,
 ];
 
-const T1: &str = "nothing proves that every job-token row is current, so `serafd access accept` refuses the data. Remove the job-token rows above that are not marked as current, then run `serafd access verify` again and follow what it says then: an `accept` command shown below no longer fits after the removal. About the refusal itself: ";
+const T1: &str = "nothing proves that every job-token row is current, so `serafd access accept` refuses the data. Remove the job-token rows above that are not marked as current with `serafd access remove-rows ID...`, then run `serafd access verify` again and follow what it says then: an `accept` command shown below no longer fits after the removal. About the refusal itself: ";
 
 /// The text for a set that does not match, which comes first when the refusal file cannot be used.
 const T3: &str = "every row verifies but the set does not match: rows may have been deleted or rolled back, which accepting would make permanent; prefer `serafd access reset`, and use `serafd access accept` only if you know why the data changed. In addition, ";

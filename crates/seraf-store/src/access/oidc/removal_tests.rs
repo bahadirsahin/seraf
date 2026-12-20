@@ -17,8 +17,8 @@ use seraf_core::{IdentityKind, IdentityName};
 use super::proof::{OidcProof, OidcRowId, OidcRowState};
 use super::testing::{self as t, id};
 use super::tests::{
-    ISSUER, JOB, POLICY, World, add_other_data, at_rest, fail, integrity_row, is_failed, live,
-    open, pass, plan, report, row_id, row_sql, rows_sql, world,
+    ISSUER, JOB, POLICY, World, add_other_data, at_rest, edit, fail, integrity_row, is_failed,
+    live, open, pass, plan, report, row_id, row_sql, rows_sql, world,
 };
 use super::*;
 use crate::access::ca::ca_certificate_fingerprint;
@@ -155,7 +155,7 @@ fn state_of(store: &Store, seed: u8) -> Option<OidcRowState> {
     report(store)
         .oidc_rows
         .iter()
-        .find(|r| r.table == Table::OidcTrust && r.key == id(seed).to_string())
+        .find(|r| r.table == Table::OidcTrust && *r.key == id(seed).to_string())
         .map(|r| r.state)
 }
 
@@ -167,7 +167,7 @@ fn ids_of(store: &Store, seeds: &[u8]) -> Vec<OidcRowId> {
         .filter(|r| {
             seeds
                 .iter()
-                .any(|s| r.table == Table::OidcTrust && r.key == id(*s).to_string())
+                .any(|s| r.table == Table::OidcTrust && *r.key == id(*s).to_string())
         })
         .map(|r| r.safe_id.parse().unwrap())
         .collect()
@@ -507,7 +507,7 @@ fn swapped_mac_columns_then_one_removal_then_the_genuine_row_put_back() {
     let what = OidcRemoval::Rows(vec![
         r.oidc_rows
             .iter()
-            .find(|x| x.key == id(A).to_string())
+            .find(|x| *x.key == id(A).to_string())
             .unwrap()
             .safe_id
             .parse()
@@ -1125,6 +1125,669 @@ fn removing_an_unreadable_row_leaves_the_others_current() {
     assert_eq!(refs_in_memory(&s.w.store).len(), 4);
 }
 
+/// A mapping is deleted through its primary key when its external id is text, and by its bytes
+/// when it is not valid UTF-8; in both cases exactly that mapping goes and no other.
+#[test]
+fn a_mapping_is_removed_by_its_text_or_by_its_bytes_and_only_that_one() {
+    let s = scene(Start::Verified);
+    let mappings = |store: &Store| -> Vec<String> {
+        report(store)
+            .oidc_rows
+            .iter()
+            .filter(|r| r.table == Table::OidcRepositories)
+            .map(|r| r.safe_id.to_string())
+            .collect()
+    };
+    let before = mappings(&s.w.store);
+    assert_eq!(before.len(), 1);
+    // The second one is not valid UTF-8: it cannot be read as a row, only removed.
+    live(
+        &s.w,
+        "INSERT INTO oidc_repositories (issuer_id, external_id, owner_id, repository, created_at, mac) \
+         SELECT issuer_id, 'plain', owner_id, repository, created_at, mac FROM oidc_repositories; \
+         INSERT INTO oidc_repositories (issuer_id, external_id, owner_id, repository, created_at, mac) \
+         SELECT issuer_id, CAST(x'66ff67' AS TEXT), owner_id, repository, created_at, mac \
+         FROM oidc_repositories WHERE external_id = '74';",
+    );
+    let after = mappings(&s.w.store);
+    assert_eq!(after.len(), 3);
+    let added: Vec<String> = after
+        .iter()
+        .filter(|id| !before.contains(id))
+        .cloned()
+        .collect();
+    assert_eq!(added.len(), 2);
+    for added_id in &added {
+        let what = OidcRemoval::Rows(vec![added_id.parse().unwrap()]);
+        let p = plan(&s.w.store, &what);
+        assert_eq!(p.rows.len(), 1, "only the named mapping is in the plan");
+        let done = s.w.store.remove_oidc_rows(&what, &p).unwrap();
+        assert_eq!(done.removed, 1);
+        assert!(!mappings(&s.w.store).contains(added_id));
+    }
+    // The genuine mapping and its policies are still there.
+    assert_eq!(mappings(&s.w.store), before);
+    let policies = report(&s.w.store)
+        .oidc_rows
+        .iter()
+        .filter(|r| r.table == Table::OidcTrust)
+        .count();
+    assert_eq!(policies, 5);
+}
+
+/// The statements that delete a mapping by its text, or by bytes that are not valid text, search
+/// the primary key; a policy and an issuer are found by their key.
+#[test]
+fn deleting_a_row_searches_the_primary_key() {
+    let w = world();
+    let plans = |row: &rows::RawRow| -> String {
+        let (sql, params) = rows::delete_statement(row);
+        w.store.with_conn_raw(|c| {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map(rusqlite::params_from_iter(params), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ")
+        })
+    };
+    let hash = OidcRowId::from_hash(Table::OidcRepositories, &[7; 32]);
+    let mapping = |external: rows::Stored| rows::RawRow {
+        id: hash,
+        first: rows::Stored::Blob(vec![0; 16]),
+        issuer: None,
+        external: Some(external),
+    };
+    for external in [
+        rows::Stored::Text(b"74".to_vec()),
+        rows::Stored::Text(b"f\xffg".to_vec()),
+        rows::Stored::Blob(b"74".to_vec()),
+    ] {
+        let plan = plans(&mapping(external));
+        assert!(
+            plan.contains("SEARCH") && plan.contains("issuer_id=? AND external_id=?"),
+            "{plan}"
+        );
+    }
+    let policy = rows::RawRow {
+        id: OidcRowId::from_hash(Table::OidcTrust, &[7; 32]),
+        first: rows::Stored::Blob(vec![0; 16]),
+        issuer: Some(rows::Stored::Blob(vec![0; 16])),
+        external: Some(rows::Stored::Text(b"74".to_vec())),
+    };
+    let plan = plans(&policy);
+    assert!(plan.contains("SEARCH") && !plan.contains("SCAN"), "{plan}");
+}
+
+/// The storage class a key column is stored in, as `typeof` says.
+const GENUINE_KEY_COUNT: &str = "SELECT count(*) FROM oidc_repositories \
+     WHERE typeof(external_id) = 'text' AND typeof(issuer_id) = 'blob'";
+
+/// Plants rows the way someone who can write the file would: the check that every column has the
+/// type of its table is taken off, the rows are written, and the table's text is put back, so
+/// that the store still opens.
+fn plant(w: World, sql: &str) -> World {
+    drop(w.store);
+    let schema = |path: &std::path::Path| schema_text(&rusqlite::Connection::open(path).unwrap());
+    let before = schema(&w.path);
+    edit(&w.path, &strictness(false));
+    assert_ne!(schema(&w.path), before, "the tables were not changed");
+    edit(
+        &w.path,
+        &format!("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON; {sql}"),
+    );
+    edit(&w.path, &strictness(true));
+    assert_eq!(schema(&w.path), before, "the schema text was not put back");
+    let store = open(&w.path);
+    World { store, ..w }
+}
+
+/// The same as [`plant`], through the connection of a server that holds its verified copy: the
+/// change is one that was made behind its back. The connection's defensive mode is switched off
+/// for it, so that the schema text can be changed.
+fn plant_live(w: &World, sql: &str) {
+    use rusqlite::config::DbConfig;
+    let reload = |c: &rusqlite::Connection, on: bool| {
+        c.execute_batch(&strictness(on)).unwrap();
+        let version: i64 = c
+            .query_row("PRAGMA schema_version", [], |r| r.get(0))
+            .unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA writable_schema = ON; PRAGMA schema_version = {}; PRAGMA writable_schema = OFF;",
+            version + 1
+        ))
+        .unwrap();
+    };
+    w.store.with_conn_raw(|c| {
+        c.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)
+            .unwrap();
+        let before = schema_text(c);
+        reload(c, false);
+        c.execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON; {sql} \
+             PRAGMA ignore_check_constraints = OFF; PRAGMA foreign_keys = ON;"
+        ))
+        .unwrap();
+        reload(c, true);
+        assert_eq!(schema_text(c), before, "the schema text was not put back");
+        c.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .unwrap();
+    });
+}
+
+fn schema_text(c: &rusqlite::Connection) -> Vec<String> {
+    let mut stmt = c
+        .prepare("SELECT sql FROM sqlite_schema ORDER BY name")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, Option<String>>(0))
+        .unwrap()
+        .map(|r| r.unwrap().unwrap_or_default())
+        .collect()
+}
+
+/// The statements that take the check that every column has the type of its table off the
+/// three tables (`on` false), or put it back (`on` true): only the end of each table's text
+/// changes.
+fn strictness(on: bool) -> String {
+    let tables = [
+        ("oidc_issuers", ") STRICT", ")"),
+        (
+            "oidc_repositories",
+            ") STRICT, WITHOUT ROWID",
+            ") WITHOUT ROWID",
+        ),
+        ("oidc_trust", ") STRICT, WITHOUT ROWID", ") WITHOUT ROWID"),
+    ];
+    let mut batch = String::from("PRAGMA writable_schema = ON; ");
+    for (name, strict, loose) in tables {
+        let (from, to) = if on { (loose, strict) } else { (strict, loose) };
+        write!(
+            batch,
+            "UPDATE sqlite_schema SET sql = substr(sql, 1, length(sql) - length('{from}')) || '{to}' \
+             WHERE name = '{name}' AND substr(sql, -length('{from}')) = '{from}'; "
+        )
+        .unwrap();
+    }
+    batch
+}
+
+fn count(store: &Store, sql: &str) -> i64 {
+    store.with_conn_raw(|c| c.query_row(sql, [], |r| r.get(0)).unwrap())
+}
+
+/// The detail of the last removal in the audit log.
+fn last_removal_entry(store: &Store) -> String {
+    store.with_conn_raw(|c| {
+        c.query_row(
+            "SELECT detail FROM audit_log WHERE action = 'access.oidc_remove' \
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    })
+}
+
+fn safe_ids(store: &Store, table: Table) -> Vec<String> {
+    let mut ids: Vec<String> = report(store)
+        .oidc_rows
+        .iter()
+        .filter(|r| r.table == table)
+        .map(|r| r.safe_id.to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A mapping whose external id is the same bytes as a genuine mapping's, stored as a blob, and a
+/// policy whose id is the same bytes as a genuine policy's, stored as text: naming the planted
+/// row removes that row, and the genuine one stays.
+#[test]
+fn naming_a_planted_row_removes_that_row_and_never_the_genuine_one() {
+    for planted_kind in ["mapping", "policy", "issuer"] {
+        let s = scene(Start::Stored);
+        let tables = |t: Table| safe_ids(&s.w.store, t);
+        let (table, genuine) = match planted_kind {
+            "mapping" => (Table::OidcRepositories, tables(Table::OidcRepositories)),
+            "policy" => (Table::OidcTrust, tables(Table::OidcTrust)),
+            _ => (Table::OidcIssuers, tables(Table::OidcIssuers)),
+        };
+        let (policies, mappings, issuers) = (
+            tables(Table::OidcTrust),
+            tables(Table::OidcRepositories),
+            tables(Table::OidcIssuers),
+        );
+        let sql = match planted_kind {
+            "mapping" => "INSERT INTO oidc_repositories SELECT issuer_id, \
+                 CAST(external_id AS BLOB), owner_id, repository, created_at, seen_name, \
+                 seen_at, mac FROM oidc_repositories;"
+                .to_owned(),
+            "policy" => format!(
+                "CREATE TEMP TABLE p AS SELECT * FROM oidc_trust WHERE id = {}; \
+                 UPDATE p SET id = CAST(id AS TEXT); INSERT INTO oidc_trust SELECT * FROM p;",
+                hexid(A)
+            ),
+            _ => "CREATE TEMP TABLE i AS SELECT * FROM oidc_issuers; \
+                 UPDATE i SET id = CAST(id AS TEXT), name = name || 'x', url = url || 'x'; \
+                 INSERT INTO oidc_issuers SELECT * FROM i;"
+                .to_owned(),
+        };
+        let w = plant(s.w, &sql);
+        let now = safe_ids(&w.store, table);
+        let added: Vec<&String> = now.iter().filter(|id| !genuine.contains(id)).collect();
+        assert_eq!(added.len(), 1, "{planted_kind}: {now:?}");
+        let what = OidcRemoval::Rows(vec![added[0].parse().unwrap()]);
+        let p = plan(&w.store, &what);
+        assert_eq!(
+            p.rows.len(),
+            1,
+            "{planted_kind}: only the planted row is in the plan: {:?}",
+            p.rows
+        );
+        w.store.remove_oidc_rows(&what, &p).unwrap();
+        // The genuine rows are all still there, and the planted one is gone.
+        assert_eq!(
+            safe_ids(&w.store, Table::OidcTrust),
+            policies,
+            "{planted_kind}"
+        );
+        assert_eq!(
+            safe_ids(&w.store, Table::OidcRepositories),
+            mappings,
+            "{planted_kind}"
+        );
+        assert_eq!(
+            safe_ids(&w.store, Table::OidcIssuers),
+            issuers,
+            "{planted_kind}"
+        );
+        assert_eq!(
+            count(&w.store, GENUINE_KEY_COUNT),
+            1,
+            "{planted_kind}: the genuine mapping"
+        );
+        assert_eq!(
+            count(
+                &w.store,
+                "SELECT count(*) FROM oidc_repositories WHERE typeof(external_id) <> 'text'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &w.store,
+                "SELECT count(*) FROM oidc_trust WHERE typeof(id) <> 'blob'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &w.store,
+                "SELECT count(*) FROM oidc_issuers WHERE typeof(id) <> 'blob'"
+            ),
+            0
+        );
+        // The audit entry names the planted row, and no genuine one.
+        let entry = last_removal_entry(&w.store);
+        assert!(entry.contains(added[0].as_str()), "{planted_kind}: {entry}");
+        for genuine_id in &genuine {
+            assert!(
+                !entry.contains(genuine_id.as_str()),
+                "{planted_kind}: {entry}"
+            );
+        }
+        assert!(entry.contains("removed 1 OIDC row(s)"), "{entry}");
+        assert!(is_failed(&w.store));
+    }
+}
+
+/// A planted issuer, stored as text: it has a mapping and a policy that name it as text.
+const PLANTED_ISSUER: &str = "CREATE TEMP TABLE i AS SELECT * FROM oidc_issuers; \
+     UPDATE i SET id = CAST(id AS TEXT), name = name || 'x', url = url || 'x'; \
+     INSERT INTO oidc_issuers SELECT * FROM i; \
+     INSERT INTO oidc_repositories SELECT CAST(issuer_id AS TEXT), external_id, owner_id, \
+       repository, created_at, seen_name, seen_at, mac FROM oidc_repositories \
+       WHERE typeof(issuer_id) = 'blob' AND typeof(external_id) = 'text'; ";
+
+/// A planted mapping of the genuine issuer with the external id stored as a blob.
+const PLANTED_BLOB_MAPPING: &str = "INSERT INTO oidc_repositories SELECT issuer_id, \
+     CAST(external_id AS BLOB), owner_id, repository, created_at, seen_name, seen_at, mac \
+     FROM oidc_repositories WHERE typeof(issuer_id) = 'blob' AND typeof(external_id) = 'text'; ";
+
+/// A row takes along only the rows that name it with the same type and the same bytes: an issuer
+/// stored as text takes the mappings and policies that name it as text, and a mapping whose
+/// external id is a blob takes the policies that name it as a blob. Rows with the same bytes in
+/// the other type are not its children, and the genuine rows are not touched by the planted ones.
+#[test]
+fn a_row_takes_along_only_the_rows_that_name_it_in_the_same_type() {
+    let text_policy = |of: u8, issuer: &str, external: &str, n: u8| {
+        format!(
+            "CREATE TEMP TABLE p{n} AS SELECT * FROM oidc_trust WHERE id = {}; \
+             UPDATE p{n} SET id = CAST(id AS TEXT){issuer}{external}; \
+             INSERT INTO oidc_trust SELECT * FROM p{n}; ",
+            hexid(of)
+        )
+    };
+    // The policy that names the planted issuer and its mapping; the policy that names the
+    // genuine issuer and the planted blob mapping.
+    let names_planted = text_policy(A, ", issuer_id = CAST(issuer_id AS TEXT)", "", 1);
+    let names_blob = text_policy(B, "", ", external_id = CAST(external_id AS BLOB)", 2);
+    let all = format!("{PLANTED_ISSUER}{PLANTED_BLOB_MAPPING}{names_planted}{names_blob}");
+    let remaining = |w: &World| {
+        (
+            count(&w.store, "SELECT count(*) FROM oidc_issuers"),
+            count(&w.store, "SELECT count(*) FROM oidc_repositories"),
+            count(&w.store, "SELECT count(*) FROM oidc_trust"),
+        )
+    };
+    // (what is planted, which row is named, rows in the plan, rows left: issuers, mappings,
+    // policies)
+    let cases: [(&str, String, Table, bool, usize, (i64, i64, i64)); 4] = [
+        (
+            "the planted issuer",
+            all.clone(),
+            Table::OidcIssuers,
+            true,
+            3,
+            (1, 2, 6),
+        ),
+        (
+            "the mapping of the planted issuer",
+            format!("{PLANTED_ISSUER}{names_planted}"),
+            Table::OidcRepositories,
+            true,
+            2,
+            (2, 1, 5),
+        ),
+        (
+            "the mapping whose external id is a blob",
+            format!("{PLANTED_BLOB_MAPPING}{names_blob}"),
+            Table::OidcRepositories,
+            true,
+            2,
+            (1, 1, 5),
+        ),
+        // The genuine issuer takes its mapping, the planted blob mapping and both their
+        // policies, and not what names the planted issuer.
+        (
+            "the genuine issuer",
+            all,
+            Table::OidcIssuers,
+            false,
+            9,
+            (1, 1, 1),
+        ),
+    ];
+    for (what, sql, table, planted, in_plan, left) in cases {
+        let s = scene(Start::Stored);
+        let genuine = safe_ids(&s.w.store, table);
+        let w = plant(s.w, &sql);
+        let now = safe_ids(&w.store, table);
+        let named: Vec<&String> = now
+            .iter()
+            .filter(|id| genuine.contains(id) != planted)
+            .collect();
+        // For the mapping of the planted issuer there is one planted issuer; the mapping that is
+        // named is the one that is not genuine.
+        assert_eq!(named.len(), 1, "{what}: {now:?} against {genuine:?}");
+        let rows = OidcRemoval::Rows(vec![named[0].parse().unwrap()]);
+        let p = plan(&w.store, &rows);
+        assert_eq!(p.rows.len(), in_plan, "{what}: {:?}", p.rows);
+        w.store.remove_oidc_rows(&rows, &p).unwrap();
+        assert_eq!(remaining(&w), left, "{what}");
+    }
+}
+
+/// The mapping and the issuer of a row are the ones that hold its key in the same type: a
+/// policy that names the planted issuer and mapping has those as parents, and never the genuine
+/// ones with the same bytes; and a genuine policy has only the genuine ones.
+#[test]
+fn the_parents_of_a_row_are_found_by_key_and_type() {
+    let s = scene(Start::Stored);
+    let before = |t: Table| safe_ids(&s.w.store, t);
+    let (policies, mappings, issuers) = (
+        before(Table::OidcTrust),
+        before(Table::OidcRepositories),
+        before(Table::OidcIssuers),
+    );
+    let planted_policy = format!(
+        "CREATE TEMP TABLE p AS SELECT * FROM oidc_trust WHERE id = {}; \
+         UPDATE p SET id = CAST(id AS TEXT), issuer_id = CAST(issuer_id AS TEXT); \
+         INSERT INTO oidc_trust SELECT * FROM p; ",
+        hexid(A)
+    );
+    let w = plant(s.w, &format!("{PLANTED_ISSUER}{planted_policy}"));
+    let fresh = |t: Table, old: &Vec<String>| -> OidcRowId {
+        let now = safe_ids(&w.store, t);
+        let new: Vec<&String> = now.iter().filter(|id| !old.contains(id)).collect();
+        assert_eq!(new.len(), 1);
+        new[0].parse().unwrap()
+    };
+    let (policy, mapping, issuer) = (
+        fresh(Table::OidcTrust, &policies),
+        fresh(Table::OidcRepositories, &mappings),
+        fresh(Table::OidcIssuers, &issuers),
+    );
+    assert_eq!(
+        w.store.oidc_row_parents(&[policy]).unwrap(),
+        vec![issuer, mapping]
+    );
+    // A genuine policy: the genuine mapping and issuer; the mapping of the planted issuer: it.
+    let genuine = |ids: &Vec<String>| -> OidcRowId { ids[0].parse().unwrap() };
+    let parents = w.store.oidc_row_parents(&[genuine(&policies)]).unwrap();
+    assert_eq!(parents, vec![genuine(&issuers), genuine(&mappings)]);
+    assert_eq!(w.store.oidc_row_parents(&[mapping]).unwrap(), vec![issuer]);
+    assert_eq!(w.store.oidc_row_parents(&[issuer]).unwrap().len(), 0);
+    // Each once, issuers first.
+    let both = w.store.oidc_row_parents(&[policy, mapping]).unwrap();
+    assert_eq!(both, vec![issuer, mapping]);
+}
+
+/// A row whose id is NULL is named and removed like any other, alone and with everything in
+/// doubt.
+#[test]
+fn a_row_with_a_null_id_is_removed_by_name_and_with_all_rows_in_doubt() {
+    const NULL_ISSUER: &str = "CREATE TEMP TABLE i AS SELECT * FROM oidc_issuers; \
+         UPDATE i SET id = NULL, name = name || 'x', url = url || 'x'; \
+         INSERT INTO oidc_issuers SELECT * FROM i; ";
+    let s = scene(Start::Stored);
+    let genuine = safe_ids(&s.w.store, Table::OidcIssuers);
+    let w = plant(s.w, NULL_ISSUER);
+    let planted: Vec<String> = safe_ids(&w.store, Table::OidcIssuers)
+        .into_iter()
+        .filter(|id| !genuine.contains(id))
+        .collect();
+    assert_eq!(planted.len(), 1);
+    let what = OidcRemoval::Rows(vec![planted[0].parse().unwrap()]);
+    let p = plan(&w.store, &what);
+    assert_eq!(p.rows.len(), 1, "{:?}", p.rows);
+    w.store.remove_oidc_rows(&what, &p).unwrap();
+    assert_eq!(safe_ids(&w.store, Table::OidcIssuers), genuine);
+    assert_eq!(
+        count(
+            &w.store,
+            "SELECT count(*) FROM oidc_issuers WHERE id IS NULL"
+        ),
+        0
+    );
+    assert!(last_removal_entry(&w.store).contains(planted[0].as_str()));
+
+    let w = world();
+    let w = plant(
+        w,
+        &format!("{NULL_ISSUER}UPDATE access_integrity SET generation = generation + 5;"),
+    );
+    assert_eq!(report(&w.store).oidc_proof, OidcProof::Unproven);
+    let p = plan(&w.store, &OidcRemoval::AllInDoubt);
+    w.store
+        .remove_oidc_rows(&OidcRemoval::AllInDoubt, &p)
+        .unwrap();
+    assert_eq!(count(&w.store, "SELECT count(*) FROM oidc_issuers"), 0);
+}
+
+/// The shown key of a row that is not text is `?`, which is also a valid external id. Removing
+/// the damaged row must not make the genuine mapping with that key doubtful: the rest is still
+/// accepted.
+#[test]
+fn removing_a_damaged_row_leaves_a_genuine_row_with_the_same_shown_key_current() {
+    let w = world();
+    w.store.plant(|d| {
+        for external in ["?", "x"] {
+            d.repositories.insert(
+                (id(ISSUER), external.to_owned()),
+                t::mapping(id(ISSUER), external),
+            );
+        }
+    });
+    // The server holds the rows it verified; one mapping is damaged behind its back.
+    plant_live(
+        &w,
+        "UPDATE oidc_repositories SET external_id = CAST(external_id AS BLOB) \
+         WHERE external_id = 'x'; ",
+    );
+    fail(&w);
+    assert_eq!(report(&w.store).oidc_proof, OidcProof::VerifiedCopy);
+    let mappings = |store: &Store| -> Vec<(String, OidcRowState)> {
+        report(store)
+            .oidc_rows
+            .iter()
+            .filter(|r| r.table == Table::OidcRepositories)
+            .map(|r| (r.safe_id.to_string(), r.state))
+            .collect()
+    };
+    let damaged: Vec<(String, OidcRowState)> = mappings(&w.store)
+        .into_iter()
+        .filter(|(_, state)| *state != OidcRowState::Current)
+        .collect();
+    assert_eq!(damaged.len(), 1, "{:?}", mappings(&w.store));
+    let what = OidcRemoval::Rows(vec![damaged[0].0.parse().unwrap()]);
+    let p = plan(&w.store, &what);
+    w.store.remove_oidc_rows(&what, &p).unwrap();
+    assert!(
+        mappings(&w.store)
+            .iter()
+            .all(|(_, state)| *state == OidcRowState::Current),
+        "{:?}",
+        mappings(&w.store)
+    );
+    accept(&w.store).unwrap();
+}
+
+/// A key stored as a number is another key than the text of that number, and a mapping is found
+/// by both of its columns in the type they have.
+#[test]
+fn a_key_of_any_storage_class_is_removed_as_itself_and_nothing_else() {
+    let s = scene(Start::Stored);
+    let genuine = safe_ids(&s.w.store, Table::OidcRepositories);
+    let plant_sql = |issuer: &str, external: &str| {
+        format!(
+            "INSERT INTO oidc_repositories SELECT {issuer}, {external}, owner_id, repository, \
+             created_at, seen_name, seen_at, mac FROM oidc_repositories \
+             WHERE typeof(issuer_id) = 'blob' AND typeof(external_id) = 'text' \
+             AND external_id = '74' AND length(issuer_id) = 16; "
+        )
+    };
+    let variants = [
+        // A number stays a number only in the issuer id, which has no text affinity: the
+        // external id column turns a number into text, so there is none to plant there.
+        ("74", "external_id"),
+        ("74.5", "external_id"),
+        ("x''", "external_id"),
+        ("issuer_id", "CAST(external_id AS BLOB)"),
+        ("CAST(issuer_id AS TEXT)", "external_id"),
+        ("CAST(issuer_id AS TEXT)", "CAST(external_id AS BLOB)"),
+    ];
+    let sql: String = variants
+        .iter()
+        .map(|(issuer, external)| plant_sql(issuer, external))
+        .collect();
+    let w = plant(s.w, &sql);
+    let planted: Vec<String> = safe_ids(&w.store, Table::OidcRepositories)
+        .into_iter()
+        .filter(|id| !genuine.contains(id))
+        .collect();
+    assert_eq!(planted.len(), variants.len());
+    for id in &planted {
+        let what = OidcRemoval::Rows(vec![id.parse().unwrap()]);
+        let p = plan(&w.store, &what);
+        assert_eq!(p.rows.len(), 1, "{:?}", p.rows);
+        w.store.remove_oidc_rows(&what, &p).unwrap();
+        assert!(last_removal_entry(&w.store).contains(id.as_str()));
+        assert!(!safe_ids(&w.store, Table::OidcRepositories).contains(id));
+    }
+    assert_eq!(safe_ids(&w.store, Table::OidcRepositories), genuine);
+    assert_eq!(count(&w.store, GENUINE_KEY_COUNT), 1);
+    assert_eq!(count(&w.store, "SELECT count(*) FROM oidc_trust"), 5);
+}
+
+/// With nothing proven every row is in doubt: the planted ones and the genuine ones all go, and
+/// the check afterwards finds exactly the rows that were listed missing.
+#[test]
+fn all_rows_in_doubt_includes_the_planted_rows_of_the_other_types() {
+    let w = world();
+    add_other_data(&w.store);
+    let w = plant(
+        w,
+        &format!(
+            "{PLANTED_ISSUER}{PLANTED_BLOB_MAPPING}\
+             CREATE TEMP TABLE p AS SELECT * FROM oidc_trust WHERE id = {}; \
+             UPDATE p SET id = CAST(id AS TEXT); INSERT INTO oidc_trust SELECT * FROM p; \
+             UPDATE access_integrity SET generation = generation + 5;",
+            hexid(A)
+        ),
+    );
+    assert_eq!(report(&w.store).oidc_proof, OidcProof::Unproven);
+    let total = |w: &World| {
+        count(&w.store, "SELECT count(*) FROM oidc_issuers")
+            + count(&w.store, "SELECT count(*) FROM oidc_repositories")
+            + count(&w.store, "SELECT count(*) FROM oidc_trust")
+    };
+    let before = total(&w);
+    assert!(before > 5);
+    let p = plan(&w.store, &OidcRemoval::AllInDoubt);
+    assert_eq!(i64::try_from(p.rows.len()).unwrap(), before);
+    w.store
+        .remove_oidc_rows(&OidcRemoval::AllInDoubt, &p)
+        .unwrap();
+    assert_eq!(total(&w), 0);
+    assert!(last_removal_entry(&w.store).contains("all rows in doubt"));
+    assert!(is_failed(&w.store));
+}
+
+/// The check before the commit: a delete that takes another row than the one it was asked for,
+/// and still reports one row, is rolled back.
+#[test]
+fn a_delete_that_takes_the_wrong_row_is_rolled_back() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            rows::DELETE_THE_WRONG_ROW.with(|f| f.set(false));
+        }
+    }
+    let s = scene(Start::Stored);
+    let before = state_sql(&s.w.store);
+    let entries = count(&s.w.store, "SELECT count(*) FROM audit_log");
+    let what = OidcRemoval::Rows(ids_of(&s.w.store, &[A]));
+    let p = plan(&s.w.store, &what);
+    let _reset = Reset;
+    rows::DELETE_THE_WRONG_ROW.with(|f| f.set(true));
+    let err = s.w.store.remove_oidc_rows(&what, &p).unwrap_err();
+    rows::DELETE_THE_WRONG_ROW.with(|f| f.set(false));
+    assert!(
+        matches!(err, AccessError::Store(crate::StoreError::Integrity)),
+        "{err:?}"
+    );
+    assert_eq!(state_sql(&s.w.store), before, "nothing changed");
+    assert_eq!(count(&s.w.store, "SELECT count(*) FROM audit_log"), entries);
+    assert!(is_failed(&s.w.store));
+    // The same removal, deleting what it names, goes through.
+    let p = plan(&s.w.store, &what);
+    s.w.store.remove_oidc_rows(&what, &p).unwrap();
+    assert_eq!(count(&s.w.store, "SELECT count(*) FROM oidc_trust"), 4);
+}
+
 /// `accept` refuses job-token rows that are not proven current in every one of these states, so
 /// the next step must not be `accept`.
 #[test]
@@ -1255,7 +1918,7 @@ fn oidc_rows_now(store: &Store) -> std::collections::BTreeMap<(Table, String), S
                 _ => format!("id = {}", hex_of(&r.key)),
             };
             (
-                (r.table, r.key.clone()),
+                (r.table, r.key.to_string()),
                 row_sql(store, r.table.name(), &filter),
             )
         })
@@ -1269,7 +1932,7 @@ impl Model {
         let else_before = everything_else(store);
         store.remove_oidc_rows(what, &p).unwrap();
         self.removed
-            .extend(p.rows.iter().map(|r| (r.id.table(), r.key.clone())));
+            .extend(p.rows.iter().map(|r| (r.id.table(), r.key.to_string())));
         self.lost |= before.oidc_proof == OidcProof::Unproven;
         // The first removal from a complete older state, at a start without a verified copy:
         // that state proved itself (the rollback limit), so its rows are the ones that count.
@@ -1314,7 +1977,7 @@ impl Model {
             if row.state != OidcRowState::Current {
                 continue;
             }
-            let key = (row.table, row.key.clone());
+            let key = (row.table, row.key.to_string());
             assert!(!self.removed.contains(&key), "{context}: removed, {row:?}");
             let is_old_b = older && now.get(&key) == Some(&self.old_b);
             assert!(

@@ -2352,7 +2352,7 @@ fn a_validated_text_is_never_cut_but_an_unchecked_one_says_how_long_it_was() {
     assert!(last_audit(s).detail.contains("END-OF-REF"));
     assert!(last_audit(s).detail.contains("END-OF-STEP/"));
     let rows = report(s).oidc_rows;
-    let all: String = rows.iter().map(|r| r.detail.clone()).collect();
+    let all: String = rows.iter().map(|r| r.detail.to_string()).collect();
     for end in ["END-OF-REF", "END-OF-STEP/", ".example\""] {
         assert!(all.contains(end), "{end}");
     }

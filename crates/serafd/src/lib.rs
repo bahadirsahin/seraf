@@ -255,6 +255,7 @@ pub fn run(cli: &Cli) -> ExitCode {
             AccessCommand::Verify(a) => admin::access_verify(a),
             AccessCommand::Accept(a) => admin::access_accept(a),
             AccessCommand::Reset(a) => admin::access_reset(a),
+            AccessCommand::RemoveRows(a) => admin::access_remove_rows(a),
         },
         Command::User { command } => users::run(command),
         Command::Webhook { command } => webhook::commands::dispatch(command),

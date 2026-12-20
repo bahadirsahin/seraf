@@ -173,14 +173,14 @@ impl OidcProof {
 pub struct OidcRowInfo {
     /// Its table.
     pub table: Table,
-    /// Its printable key.
-    pub key: String,
+    /// Its printable key. Shared, so that copies of the rows of a large store cost little.
+    pub key: Arc<str>,
     /// Its safe id ([`OidcRowId`]), as text.
-    pub safe_id: String,
+    pub safe_id: Arc<str>,
     /// What is known about it.
     pub state: OidcRowState,
     /// The row decoded, for review. Names from tokens and repositories are escaped.
-    pub detail: String,
+    pub detail: Arc<str>,
 }
 
 /// Which proof holds that the OIDC rows are current.
@@ -310,21 +310,21 @@ fn stored_proof(loaded: &Loaded, note: Option<&Note>) -> OidcProof {
 }
 
 /// The keys of the rows of `data` that are not the same in `held`.
-fn changed_keys(data: &AccessData, held: &AccessData) -> Vec<(Table, String)> {
-    let mut out = Vec::new();
+fn changed_keys(data: &AccessData, held: &AccessData) -> BTreeSet<(Table, String)> {
+    let mut out = BTreeSet::new();
     for (k, v) in &data.issuers {
         if held.issuers.get(k) != Some(v) {
-            out.push((Table::OidcIssuers, v.key()));
+            out.insert((Table::OidcIssuers, v.key()));
         }
     }
     for (k, v) in &data.repositories {
         if held.repositories.get(k) != Some(v) {
-            out.push((Table::OidcRepositories, v.key()));
+            out.insert((Table::OidcRepositories, v.key()));
         }
     }
     for (k, v) in &data.trust {
         if held.trust.get(k) != Some(v) {
-            out.push((Table::OidcTrust, v.key()));
+            out.insert((Table::OidcTrust, v.key()));
         }
     }
     out
@@ -359,7 +359,7 @@ pub(crate) fn assess(loaded: &Loaded, held: &Held, note: Option<&Note>) -> Asses
             let mut row = row.clone();
             if row.state != OidcRowState::Failed {
                 row.state = match &changed {
-                    Some(changed) if changed.contains(&(row.table, row.key.clone())) => {
+                    Some(changed) if changed.contains(&(row.table, row.key.to_string())) => {
                         OidcRowState::Changed
                     }
                     Some(_) => OidcRowState::Current,

@@ -1100,7 +1100,7 @@ impl Store {
                         .rows
                         .iter()
                         .filter(|r| r.state != OidcRowState::Current)
-                        .map(|r| (r.table, r.key.clone())),
+                        .map(|r| (r.table, r.key.to_string())),
                 );
                 Ok((loaded.data, unverified))
             }

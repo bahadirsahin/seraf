@@ -15,12 +15,13 @@ use std::path::Path;
 
 use nix::errno::Errno;
 use seraf_core::{IdentityKind, format_utc};
-use seraf_store::IdentityStatus;
+use seraf_store::{IdentityStatus, OidcRemoval};
 use zeroize::Zeroizing;
 
+use crate::backup::EXIT_USAGE;
 use crate::cli::{
-    AccessAcceptArgs, AccessResetArgs, EnvArgs, IdentityAddArgs, IdentityNameArgs, RuleArgs,
-    RuleLsArgs, SocketArgs, TokenCreateArgs,
+    AccessAcceptArgs, AccessRemoveRowsArgs, AccessResetArgs, EnvArgs, IdentityAddArgs,
+    IdentityNameArgs, RuleArgs, RuleLsArgs, SocketArgs, TokenCreateArgs,
 };
 use crate::commands::{
     EXIT_DOWN, EXIT_ERROR, EXIT_OK, Kind, exit_code_for_error, exit_code_for_response,
@@ -28,6 +29,9 @@ use crate::commands::{
 use crate::control::records::{
     AccessWire, EnvEntry, IdentityEntry, RuleEntry, RuleReply, StatusInfo, TokenReply, decode_envs,
     decode_identities, decode_rules,
+};
+use crate::control::rows_removal::{
+    MAX_REMOVE_IDS, PlanLine, RemovalPlanRecord, more_line_with_current, row_line, too_many_ids,
 };
 use crate::control::{ClientError, Request, Response, Status, Timeouts, WireState, call_with};
 use crate::interactive::tty_exit;
@@ -516,6 +520,140 @@ fn reset_with(args: &AccessResetArgs, ask: impl FnOnce(&str) -> Result<String, T
     )
 }
 
+/// `serafd access remove-rows`: shows what would be removed, asks unless `--yes`, removes.
+#[must_use]
+pub fn access_remove_rows(args: &AccessRemoveRowsArgs) -> u8 {
+    remove_rows_with(
+        args,
+        |question| prompt_line(question, 16),
+        &mut io::stdout(),
+    )
+}
+
+/// The lines of a list, each as `access verify` shows a row: the id, the state, then the
+/// description. A row that goes with the row above says so at its end. Lines that were not
+/// sent are counted.
+fn push_plan_lines(out: &mut String, lines: &[PlanLine], total: u32, hidden_current: u32) {
+    for line in lines {
+        out.push_str(&row_line(
+            &line.id,
+            line.state,
+            &line.detail,
+            line.goes_along,
+        ));
+    }
+    let hidden = usize::try_from(total)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(lines.len());
+    if hidden > 0 {
+        out.push_str(&more_line_with_current(
+            hidden,
+            usize::try_from(hidden_current).unwrap_or(usize::MAX),
+        ));
+    }
+}
+
+/// What `access remove-rows` shows before it asks: the rows that go, and the policies that
+/// could then apply where a removed one applied before.
+pub(crate) fn plan_text(plan: &RemovalPlanRecord) -> String {
+    let mut out = String::from("These job-token rows will be removed:\n");
+    push_plan_lines(
+        &mut out,
+        &plan.rows,
+        plan.rows_total,
+        plan.rows_hidden_current,
+    );
+    if plan.would_apply_total > 0 {
+        out.push_str("These policies can then apply where a removed one applied before:\n");
+        push_plan_lines(
+            &mut out,
+            &plan.would_apply,
+            plan.would_apply_total,
+            plan.would_apply_hidden_current,
+        );
+    }
+    out
+}
+
+/// The question before the removal.
+pub(crate) fn remove_question(what: &OidcRemoval, rows: u32) -> String {
+    match (what, rows) {
+        (OidcRemoval::Rows(_), 1) => {
+            "Remove 1 row? Jobs that need it lose access until you add it again. [y/N] ".to_owned()
+        }
+        (OidcRemoval::Rows(_), n) => format!(
+            "Remove {n} rows? Jobs that need them lose access until you add them again. [y/N] "
+        ),
+        (OidcRemoval::AllInDoubt, n) => format!(
+            "Remove {} job-token row{}? Nothing proves that any of them is current. No job gets in with a token until you add them again; machines with certificates are not affected. [y/N] ",
+            if n == 1 {
+                "the 1".to_owned()
+            } else {
+                format!("all {n}")
+            },
+            if n == 1 { "" } else { "s" },
+        ),
+    }
+}
+
+/// What is said when the rows to remove cannot be written out.
+const LIST_NOT_SHOWN: &str = "the rows to remove could not be shown, so nothing was removed: check where standard output goes, then run the command again";
+
+/// `access remove-rows` with the way of asking given: the plan from the daemon, shown; the
+/// question; then the removal with the digest of the plan that was shown.
+fn remove_rows_with(
+    args: &AccessRemoveRowsArgs,
+    ask: impl FnOnce(&str) -> Result<String, TtyError>,
+    out: &mut impl Write,
+) -> u8 {
+    let what = if args.all_in_doubt {
+        OidcRemoval::AllInDoubt
+    } else {
+        OidcRemoval::Rows(args.ids.clone())
+    };
+    if matches!(&what, OidcRemoval::Rows(ids) if ids.len() > MAX_REMOVE_IDS) {
+        eprintln!("serafd: {}", too_many_ids());
+        return EXIT_USAGE;
+    }
+    // The daemon works the plan out, so a stopped daemon, a sealed store and a check that has
+    // not failed are reported before anything is asked.
+    let plan = match send(&args.socket, &Request::AccessRemovePlan(what.clone())) {
+        Ok(resp) if resp.status == Status::Ok => match RemovalPlanRecord::decode(&resp.body) {
+            Ok(plan) => plan,
+            Err(e) => return bad_answer(&e),
+        },
+        Ok(resp) => return refused(&resp),
+        Err(code) => return code,
+    };
+    // The list is shown with `--yes` too. If it cannot be shown, nothing is asked and nothing is
+    // removed: no one has seen what would go.
+    if out
+        .write_all(plan_text(&plan).as_bytes())
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return fail(LIST_NOT_SHOWN);
+    }
+    let question = remove_question(&what, plan.rows_total);
+    match confirmation(args.yes, || ask(&question)) {
+        Ok(Confirmation::Confirmed) => {}
+        Ok(Confirmation::Declined) => {
+            return fail(
+                "cancelled; nothing was changed: run the command again and answer y, or pass --yes",
+            );
+        }
+        Ok(Confirmation::NoTerminal) => {
+            return fail("no terminal to ask on; pass --yes to remove without asking");
+        }
+        Err(e) => return tty_exit(&e),
+    }
+    let req = Request::AccessRemove {
+        what,
+        digest: plan.digest,
+    };
+    run(&args.socket, &req, print_message)
+}
+
 #[cfg(test)]
 mod tests {
     use seraf_core::{EnvironmentName, IdentityName, RepositorySlug};
@@ -754,5 +892,424 @@ mod tests {
             "{text}"
         );
         assert!(lines[2].contains("active (unverified)"), "{text}");
+    }
+
+    // ---- access remove-rows ----
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use seraf_store::{OidcRowId, OidcRowState};
+
+    use crate::control::rows_removal::fixtures::{id_of, listed, scene, send as dispatch, verify};
+
+    /// What the command printed, readable while it runs.
+    #[derive(Clone, Default)]
+    struct Shown(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for Shown {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Shown {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.borrow().clone()).unwrap()
+        }
+    }
+
+    fn remove_args(
+        socket: &std::path::Path,
+        ids: &[OidcRowId],
+        all_in_doubt: bool,
+        yes: bool,
+    ) -> AccessRemoveRowsArgs {
+        AccessRemoveRowsArgs {
+            ids: ids.to_vec(),
+            all_in_doubt,
+            yes,
+            socket: socket.to_path_buf(),
+        }
+    }
+
+    fn rows_listed(store: &Store) -> usize {
+        listed(&verify(store).1).len()
+    }
+
+    #[test]
+    fn the_plan_is_shown_in_the_approved_words() {
+        use crate::control::rows_removal::{PlanLine, RemovalPlanRecord};
+        let line = |id: &str, along: bool, detail: &str| PlanLine {
+            id: id.parse().unwrap(),
+            goes_along: along,
+            state: OidcRowState::InDoubt,
+            detail: detail.to_owned(),
+        };
+        let mut plan = RemovalPlanRecord {
+            digest: [0; 32],
+            rows_total: 3,
+            would_apply_total: 0,
+            rows_hidden_current: 0,
+            would_apply_hidden_current: 0,
+            rows: vec![
+                line("oidc_issuers:00112233445566ff", false, "issuer one"),
+                line(
+                    "oidc_repositories:fedcba9876543210",
+                    true,
+                    "issuer x, id 74",
+                ),
+            ],
+            would_apply: Vec::new(),
+        };
+        assert_eq!(
+            plan_text(&plan),
+            "These job-token rows will be removed:\n\
+             \x20 oidc_issuers:00112233445566ff may be an old copy: issuer one\n\
+             \x20 oidc_repositories:fedcba9876543210 may be an old copy: issuer x, id 74 (goes with the row above)\n\
+             \x20 and 1 more\n"
+        );
+        plan.would_apply_total = 2;
+        plan.would_apply = vec![line("oidc_trust:0123456789abcdef", false, "any ref")];
+        let text = plan_text(&plan);
+        assert!(
+            text.ends_with(
+                "These policies can then apply where a removed one applied before:\n\
+                 \x20 oidc_trust:0123456789abcdef may be an old copy: any ref\n\
+                 \x20 and 1 more\n"
+            ),
+            "{text}"
+        );
+        // Nothing a row holds can start another line.
+        plan.rows = vec![line("oidc_trust:0123456789abcdef", false, "a\nb\u{202e}c")];
+        plan.rows_total = 1;
+        plan.would_apply_total = 0;
+        let text = plan_text(&plan);
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(!text.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn the_rows_not_shown_are_counted_with_the_current_ones() {
+        let mut plan = RemovalPlanRecord {
+            digest: [0; 32],
+            rows_total: 42,
+            would_apply_total: 0,
+            rows_hidden_current: 40,
+            would_apply_hidden_current: 0,
+            rows: vec![PlanLine {
+                id: "oidc_trust:0123456789abcdef".parse().unwrap(),
+                goes_along: false,
+                state: OidcRowState::Current,
+                detail: "policy".to_owned(),
+            }],
+            would_apply: Vec::new(),
+        };
+        let text = plan_text(&plan);
+        assert!(
+            text.ends_with("  and 41 more, 40 of them current\n"),
+            "{text}"
+        );
+        plan.rows_hidden_current = 0;
+        let text = plan_text(&plan);
+        assert!(text.ends_with("  and 41 more\n"), "{text}");
+        assert!(!text.contains("of them"));
+    }
+
+    #[test]
+    fn the_questions_are_the_approved_ones() {
+        let rows = OidcRemoval::Rows(Vec::new());
+        assert_eq!(
+            remove_question(&rows, 1),
+            "Remove 1 row? Jobs that need it lose access until you add it again. [y/N] "
+        );
+        assert_eq!(
+            remove_question(&rows, 4),
+            "Remove 4 rows? Jobs that need them lose access until you add them again. [y/N] "
+        );
+        assert_eq!(
+            remove_question(&OidcRemoval::AllInDoubt, 1),
+            "Remove the 1 job-token row? Nothing proves that any of them is current. No job gets in with a token until you add them again; machines with certificates are not affected. [y/N] "
+        );
+        assert_eq!(
+            remove_question(&OidcRemoval::AllInDoubt, 12),
+            "Remove all 12 job-token rows? Nothing proves that any of them is current. No job gets in with a token until you add them again; machines with certificates are not affected. [y/N] "
+        );
+    }
+
+    #[test]
+    fn remove_rows_shows_the_rows_asks_and_removes_on_yes() {
+        for answer in ["y", "yes", " YES "] {
+            let w = scene(2);
+            let p0 = id_of(&verify(&w.store).1, "oidc_trust", "refs/heads/p0");
+            let before = rows_listed(&w.store);
+            let (_dir, socket, handle) = daemon(&w.store, 2);
+            let shown = Shown::default();
+            let asked = RefCell::new(None);
+            let seen_by_ask = shown.clone();
+            let code = remove_rows_with(
+                &remove_args(&socket, &[p0], false, false),
+                |question| {
+                    // The list is on the screen before the question.
+                    *asked.borrow_mut() = Some((question.to_owned(), seen_by_ask.text()));
+                    Ok(answer.to_owned())
+                },
+                &mut shown.clone(),
+            );
+            assert_eq!(code, EXIT_OK, "{answer:?}");
+            handle.join().unwrap();
+            let (question, before_question) = asked.into_inner().unwrap();
+            assert_eq!(
+                question,
+                "Remove 1 row? Jobs that need it lose access until you add it again. [y/N] "
+            );
+            assert!(
+                before_question.starts_with("These job-token rows will be removed:\n  "),
+                "{before_question}"
+            );
+            assert!(before_question.contains(&p0.to_string()));
+            assert_eq!(rows_listed(&w.store), before - 1);
+        }
+    }
+
+    #[test]
+    fn remove_rows_without_a_yes_changes_nothing() {
+        for answer in [
+            Ok("n".to_owned()),
+            Ok("no".to_owned()),
+            Ok(String::new()),
+            Ok("maybe".to_owned()),
+            Ok("ye".to_owned()),
+            Err(TtyError::TooLong),
+            Err(TtyError::NoTerminal),
+            Err(TtyError::Cancelled),
+        ] {
+            let w = scene(2);
+            let p0 = id_of(&verify(&w.store).1, "oidc_trust", "refs/heads/p0");
+            let before = rows_listed(&w.store);
+            // One request: the plan. The removal is never sent.
+            let (_dir, socket, handle) = daemon(&w.store, 1);
+            let shown = Shown::default();
+            let code = remove_rows_with(
+                &remove_args(&socket, &[p0], false, false),
+                |_| answer,
+                &mut shown.clone(),
+            );
+            assert_eq!(code, EXIT_ERROR);
+            handle.join().unwrap();
+            assert_eq!(rows_listed(&w.store), before);
+            // The list was shown all the same.
+            assert!(shown.text().contains("will be removed"), "{}", shown.text());
+        }
+    }
+
+    /// A writer that fails when it writes, or only when it is flushed.
+    struct Broken {
+        at_flush: bool,
+    }
+
+    impl Write for Broken {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.at_flush {
+                Ok(buf.len())
+            } else {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.at_flush {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_shown_stops_the_command_before_the_question_and_the_removal() {
+        for at_flush in [false, true] {
+            for yes in [false, true] {
+                let w = scene(2);
+                let p0 = id_of(&verify(&w.store).1, "oidc_trust", "refs/heads/p0");
+                let before = rows_listed(&w.store);
+                // One request: the plan. The removal is never sent.
+                let (_dir, socket, handle) = daemon(&w.store, 1);
+                let code = remove_rows_with(
+                    &remove_args(&socket, &[p0], false, yes),
+                    |_| panic!("asked"),
+                    &mut Broken { at_flush },
+                );
+                assert_eq!(code, EXIT_ERROR, "flush {at_flush}, yes {yes}");
+                handle.join().unwrap();
+                assert_eq!(rows_listed(&w.store), before);
+            }
+        }
+        assert_eq!(
+            LIST_NOT_SHOWN,
+            "the rows to remove could not be shown, so nothing was removed: check where standard output goes, then run the command again"
+        );
+    }
+
+    #[test]
+    fn remove_rows_with_yes_does_not_ask_but_still_shows_the_list() {
+        let w = scene(2);
+        let p0 = id_of(&verify(&w.store).1, "oidc_trust", "refs/heads/p0");
+        let before = rows_listed(&w.store);
+        let (_dir, socket, handle) = daemon(&w.store, 2);
+        let shown = Shown::default();
+        let code = remove_rows_with(
+            &remove_args(&socket, &[p0], false, true),
+            |_| panic!("asked"),
+            &mut shown.clone(),
+        );
+        assert_eq!(code, EXIT_OK);
+        handle.join().unwrap();
+        assert_eq!(rows_listed(&w.store), before - 1);
+        let text = shown.text();
+        assert!(text.starts_with("These job-token rows will be removed:\n"));
+        assert!(text.contains(&p0.to_string()), "{text}");
+    }
+
+    #[test]
+    fn a_plan_that_changes_while_the_question_is_open_removes_nothing() {
+        let w = scene(2);
+        let (_, text) = verify(&w.store);
+        let issuer = id_of(&text, "oidc_issuers", "issuer issuer-");
+        let before = rows_listed(&w.store);
+        let (_dir, socket, handle) = daemon(&w.store, 2);
+        let store = Arc::clone(&w.store);
+        let code = remove_rows_with(
+            &remove_args(&socket, &[issuer], false, false),
+            move |_| {
+                // Another row changes after the list was shown.
+                store
+                    .execute_batch_for_tests(
+                        "UPDATE oidc_trust SET created_at = created_at + 9 WHERE ref_value = 'refs/heads/main'",
+                    )
+                    .unwrap();
+                Ok("y".to_owned())
+            },
+            &mut Shown::default(),
+        );
+        assert_eq!(code, EXIT_ERROR);
+        handle.join().unwrap();
+        assert_eq!(rows_listed(&w.store), before);
+    }
+
+    #[test]
+    fn remove_rows_exit_codes_follow_the_other_access_commands() {
+        // The daemon is not running: 4, before anything is asked.
+        let dir = tempfile::Builder::new()
+            .prefix("s")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("none.sock");
+        let id: OidcRowId = "oidc_trust:0123456789abcdef".parse().unwrap();
+        let code = remove_rows_with(
+            &remove_args(&socket, &[id], false, false),
+            |_| panic!("asked"),
+            &mut Shown::default(),
+        );
+        assert_eq!(code, EXIT_DOWN);
+        // Sealed: 4.
+        let w = scene(1);
+        w.store.seal();
+        let (_dir, socket, handle) = daemon(&w.store, 1);
+        let code = remove_rows_with(
+            &remove_args(&socket, &[id], false, false),
+            |_| panic!("asked"),
+            &mut Shown::default(),
+        );
+        assert_eq!(code, EXIT_DOWN);
+        handle.join().unwrap();
+        // No row has the id: refused, 1.
+        let w = scene(1);
+        let (_dir, socket, handle) = daemon(&w.store, 1);
+        let code = remove_rows_with(
+            &remove_args(&socket, &[id], false, true),
+            |_| panic!("asked"),
+            &mut Shown::default(),
+        );
+        assert_eq!(code, EXIT_ERROR);
+        handle.join().unwrap();
+        // Every row in doubt, but they are proven: refused, 1.
+        let (_dir, socket, handle) = daemon(&w.store, 1);
+        let code = remove_rows_with(
+            &remove_args(&socket, &[], true, true),
+            |_| panic!("asked"),
+            &mut Shown::default(),
+        );
+        assert_eq!(code, EXIT_ERROR);
+        handle.join().unwrap();
+        // The check has not failed: refused, 1.
+        let store = unsealed_store();
+        let (_dir, socket, handle) = daemon(&store, 1);
+        let code = remove_rows_with(
+            &remove_args(&socket, &[id], false, true),
+            |_| panic!("asked"),
+            &mut Shown::default(),
+        );
+        assert_eq!(code, EXIT_ERROR);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn too_many_ids_are_refused_with_the_usage_code_before_the_daemon_is_asked() {
+        let dir = tempfile::Builder::new()
+            .prefix("s")
+            .tempdir_in("/tmp")
+            .unwrap();
+        // No daemon listens: a request that was sent would give 4.
+        let socket = dir.path().join("none.sock");
+        let id: OidcRowId = "oidc_trust:0123456789abcdef".parse().unwrap();
+        let ids = vec![id; MAX_REMOVE_IDS + 1];
+        let code = remove_rows_with(
+            &remove_args(&socket, &ids, false, true),
+            |_| panic!("asked"),
+            &mut Shown::default(),
+        );
+        assert_eq!(code, EXIT_USAGE);
+    }
+
+    #[test]
+    fn remove_rows_all_in_doubt_after_a_restart_removes_every_row() {
+        let w = scene(2);
+        let path = w.path.clone();
+        // A restart: the server forgot what it proved, and the stored set proves nothing.
+        drop(w.store);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE access_integrity SET set_mac = zeroblob(32)", [])
+            .unwrap();
+        let store = Arc::new(Store::open(&path).unwrap());
+        dispatch(&store, Request::Unseal(Zeroizing::new(PW.to_vec())));
+        let (_dir, socket, handle) = daemon(&store, 2);
+        let shown = Shown::default();
+        let asked = RefCell::new(String::new());
+        let code = remove_rows_with(
+            &remove_args(&socket, &[], true, false),
+            |question| {
+                question.clone_into(&mut asked.borrow_mut());
+                Ok("y".to_owned())
+            },
+            &mut shown.clone(),
+        );
+        assert_eq!(code, EXIT_OK);
+        handle.join().unwrap();
+        assert!(
+            asked
+                .borrow()
+                .starts_with("Remove all 5 job-token rows? Nothing proves"),
+            "{}",
+            asked.borrow()
+        );
+        assert_eq!(rows_listed(&store), 0);
+        assert_eq!(shown.text().lines().count(), 6, "{}", shown.text());
     }
 }
