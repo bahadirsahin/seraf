@@ -90,6 +90,9 @@ pub enum StoreError {
         "a variable with this name already exists in this scope: choose another name, or change that variable"
     )]
     VariableExists,
+    /// The variable is no longer at the version a change was made for.
+    #[error("the variable was changed in the meantime: check its current version, then try again")]
+    VariableChanged,
     /// A new value does not fit its format (ADR 0026); the text says what to change.
     #[error("{0}")]
     ValueRule(#[from] ValueRuleError),
@@ -247,6 +250,7 @@ mod tests {
             | StoreError::CannotUnsecure
             | StoreError::VariableNotFound
             | StoreError::VariableExists
+            | StoreError::VariableChanged
             | StoreError::ValueRule(_)
             | StoreError::FileName(_)
             | StoreError::FormatChange(_)
@@ -296,6 +300,7 @@ mod tests {
             StoreError::CannotUnsecure,
             StoreError::VariableNotFound,
             StoreError::VariableExists,
+            StoreError::VariableChanged,
             ValueRuleError::TextLineBreak.into(),
             ValueRuleError::TooLong { len: 65_537 }.into(),
             ValueRuleError::ContainsNul.into(),

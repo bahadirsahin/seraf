@@ -11,14 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use seraf_core::{FileName, Scope, ValueFormat, VariableName};
 use seraf_store::{
     AccessError, Delivery, ExpirySpec, Lifecycle, LifecycleChange, NoticeState, Reminders,
-    SealState, SkipReason, Store, StoreError, Target, TargetName, ValueChange,
+    SealState, SkipReason, Store, StoreError, Target, TargetName, ValueChange, WriteWhen,
     variable_audit_subject,
 };
 use seraf_web::{
     ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeDelivery,
-    NoticeOutcome, NoticeView, OverviewItem, RepositoryEntry, SecuredChoice, SetResult,
-    StoreStatus, TargetRef, UiActor, ValueEdit, VarStoreError, VariableRow, VariableStore,
-    WithheldNow,
+    NoticeOutcome, NoticeView, OverviewItem, RepositoryEntry, SaveWhen, SecuredChoice,
+    SeenLifetime, SeenVariable, SetResult, StoreStatus, TargetRef, UiActor, ValueEdit,
+    VarStoreError, VariableRow, VariableStore, WithheldNow,
 };
 use tracing::{error, warn};
 
@@ -62,12 +62,29 @@ fn name_of(t: &TargetRef) -> TargetName {
     }
 }
 
+fn seen_of(s: &SeenVariable) -> Result<seraf_store::SeenVariable, VarStoreError> {
+    let lifecycle = s.lifetime.as_ref().map(|l| {
+        Ok::<_, VarStoreError>(Lifecycle {
+            enabled: l.enabled,
+            expires_at: l.expires_at,
+            reminders: Reminders::from_days(&l.reminders)
+                .map_err(|e| VarStoreError::Refused(e.to_string()))?,
+        })
+    });
+    Ok(seraf_store::SeenVariable {
+        version: s.version,
+        created_at: s.created_at,
+        lifecycle: lifecycle.transpose()?,
+    })
+}
+
 fn map_err(e: &StoreError) -> VarStoreError {
     match e {
         StoreError::Sealed | StoreError::NotInitialized => VarStoreError::Sealed,
         StoreError::CannotUnsecure => VarStoreError::CannotUnsecure,
         StoreError::VariableNotFound => VarStoreError::NotFound,
         StoreError::VariableExists => VarStoreError::Exists,
+        StoreError::VariableChanged => VarStoreError::Changed,
         StoreError::AccessIntegrity => VarStoreError::AccessCheck,
         // The approved texts of ADR 0026; they name a size or a file name at most, never
         // content.
@@ -223,62 +240,6 @@ struct Shown {
     plain_value: Option<seraf_core::SecretValue>,
 }
 
-impl StoreVariables {
-    /// [`VariableStore::set`], or [`VariableStore::create`] if it `must_be_new`.
-    fn write(
-        &self,
-        who: &UiActor,
-        t: &TargetRef,
-        name: &VariableName,
-        (value, choice): (ValueEdit<'_>, SecuredChoice),
-        edit: &LifecycleEdit,
-        must_be_new: bool,
-    ) -> Result<SetResult, VarStoreError> {
-        let choice = match choice {
-            SecuredChoice::Secured => seraf_store::SecuredChoice::Secured,
-            SecuredChoice::Plain => seraf_store::SecuredChoice::Plain,
-        };
-        let change = change_of(edit)?;
-        let value = match value {
-            ValueEdit::Keep => ValueChange::Keep,
-            ValueEdit::Switch(to) => ValueChange::Switch(to),
-            ValueEdit::New {
-                value,
-                format,
-                file_name,
-            } => ValueChange::New {
-                value,
-                format,
-                file_name,
-            },
-        };
-        let (who, target, change) = (acting_of(who)?, name_of(t), change.as_ref());
-        let store = &self.store;
-        let (out, lifecycle) = if must_be_new {
-            store.create_variable_as(who, &target, name, value, choice, change)
-        } else {
-            store.put_variable_change_as(who, &target, name, value, choice, change)
-        }
-        .map_err(access_err)?;
-        // Without a change the lifecycle is not consulted and the store reports the default:
-        // ask for the real state. If that cannot be read, the state is unknown, not "served".
-        let withheld = if change.is_some() {
-            withheld_of(&lifecycle)
-        } else {
-            self.store
-                .variable_lifecycle(&name_of(t), name)
-                .map_or(Some(WithheldNow::Unknown), |l| withheld_of(&l))
-        };
-        Ok(SetResult {
-            version: out.version,
-            created: out.created,
-            secured: out.secured,
-            withheld,
-            warnings: out.warnings,
-        })
-    }
-}
-
 impl VariableStore for StoreVariables {
     fn access_verified(&self) -> bool {
         // Only an integrity failure is a verdict; any other failure is reported by the calls
@@ -375,6 +336,26 @@ impl VariableStore for StoreVariables {
         Ok(rows)
     }
 
+    fn look(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Option<SeenVariable>, VarStoreError> {
+        let seen = self
+            .store
+            .variable_seen(&name_of(t), name)
+            .map_err(|e| map_err(&e))?;
+        Ok(seen.map(|s| SeenVariable {
+            version: s.version,
+            created_at: s.created_at,
+            lifetime: s.lifecycle.map(|l| SeenLifetime {
+                enabled: l.enabled,
+                expires_at: l.expires_at,
+                reminders: l.reminders.days(),
+            }),
+        }))
+    }
+
     fn plain_value_at(
         &self,
         t: &TargetRef,
@@ -418,57 +399,98 @@ impl VariableStore for StoreVariables {
             .collect()
     }
 
-    fn set(
+    fn save(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
-        value: ValueEdit<'_>,
-        choice: SecuredChoice,
+        (value, choice): (ValueEdit<'_>, SecuredChoice),
         edit: &LifecycleEdit,
+        when: SaveWhen,
     ) -> Result<SetResult, VarStoreError> {
-        self.write(who, t, name, (value, choice), edit, false)
+        let choice = match choice {
+            SecuredChoice::Secured => seraf_store::SecuredChoice::Secured,
+            SecuredChoice::Plain => seraf_store::SecuredChoice::Plain,
+        };
+        let change = change_of(edit)?;
+        let value = match value {
+            ValueEdit::Keep => ValueChange::Keep,
+            ValueEdit::Switch(to) => ValueChange::Switch(to),
+            ValueEdit::New {
+                value,
+                format,
+                file_name,
+            } => ValueChange::New {
+                value,
+                format,
+                file_name,
+            },
+        };
+        let (who, target, change) = (acting_of(who)?, name_of(t), change.as_ref());
+        let when = match when {
+            SaveWhen::Always => WriteWhen::Always,
+            SaveWhen::New => WriteWhen::New,
+            SaveWhen::Same(seen) => WriteWhen::Same(seen_of(&seen)?),
+        };
+        let value = (value, choice);
+        let (out, lifecycle) = self
+            .store
+            .put_variable_when_as(who, &target, name, value, change, when)
+            .map_err(access_err)?;
+        // Without a change the lifecycle is not consulted and the store reports the default:
+        // ask for the real state. If that cannot be read, the state is unknown, not "served".
+        let withheld = if change.is_some() {
+            withheld_of(&lifecycle)
+        } else {
+            self.store
+                .variable_lifecycle(&name_of(t), name)
+                .map_or(Some(WithheldNow::Unknown), |l| withheld_of(&l))
+        };
+        Ok(SetResult {
+            version: out.version,
+            created: out.created,
+            secured: out.secured,
+            withheld,
+            warnings: out.warnings,
+        })
     }
 
-    fn create(
-        &self,
-        who: &UiActor,
-        t: &TargetRef,
-        name: &VariableName,
-        value: ValueEdit<'_>,
-        choice: SecuredChoice,
-        edit: &LifecycleEdit,
-    ) -> Result<SetResult, VarStoreError> {
-        self.write(who, t, name, (value, choice), edit, true)
-    }
-
-    fn set_lifecycle(
+    fn set_lifecycle_seen(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
         edit: &LifecycleEdit,
+        seen: Option<SeenVariable>,
     ) -> Result<LifecycleResult, VarStoreError> {
         let Some(change) = change_of(edit)? else {
             return Ok(LifecycleResult { withheld: None });
         };
         let out = self
             .store
-            .set_variable_lifecycle_as(acting_of(who)?, &name_of(t), name, &change)
+            .set_variable_lifecycle_seen_as(
+                acting_of(who)?,
+                &name_of(t),
+                name,
+                &change,
+                seen.as_ref().map(seen_of).transpose()?,
+            )
             .map_err(access_err)?;
         Ok(LifecycleResult {
             withheld: withheld_of(&out.after),
         })
     }
 
-    fn delete(
+    fn delete_seen(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
+        seen: Option<SeenVariable>,
     ) -> Result<bool, VarStoreError> {
+        let seen = seen.as_ref().map(seen_of).transpose()?;
         self.store
-            .delete_variable_as(acting_of(who)?, &name_of(t), name)
+            .delete_variable_seen_as(acting_of(who)?, &name_of(t), name, seen)
             .map_err(|e| map_err(&e))
     }
 

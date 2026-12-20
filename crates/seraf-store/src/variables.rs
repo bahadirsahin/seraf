@@ -215,6 +215,31 @@ pub struct SetOutcome {
     pub size_bytes: u64,
 }
 
+/// The state of a variable a change was made for: its version, when it was created, which
+/// tells it from one deleted and created again, and its lifecycle, which has no version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeenVariable {
+    /// The current version.
+    pub version: u32,
+    /// When it was created, Unix seconds.
+    pub created_at: i64,
+    /// Its lifecycle; `None` if that could not be read (the access data had failed its check).
+    /// Once it can be read again, that counts as a change.
+    pub lifecycle: Option<Lifecycle>,
+}
+
+/// What must hold for a write to happen. Checked in one step with the write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteWhen {
+    /// Whatever is stored.
+    Always,
+    /// There is no such variable, else [`StoreError::VariableExists`].
+    New,
+    /// The variable is still as seen, else [`StoreError::VariableChanged`], or
+    /// [`StoreError::VariableNotFound`] if it is gone.
+    Same(SeenVariable),
+}
+
 /// What a write does with the value (ADR 0026).
 #[derive(Clone, Copy, Debug)]
 pub enum ValueChange<'a> {
@@ -978,7 +1003,7 @@ impl Store {
             name,
             (&Change::of_value(value), choice),
             change,
-            false,
+            WriteWhen::Always,
         )
     }
 
@@ -1013,7 +1038,7 @@ impl Store {
         lifecycle: Option<&LifecycleChange>,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let value = (&value.into(), choice);
-        self.put_variable_lifecycle_in(actor, target, name, value, lifecycle, false)
+        self.put_variable_lifecycle_in(actor, target, name, value, lifecycle, WriteWhen::Always)
     }
 
     /// [`Store::put_variable_change_as`] for a variable that must not exist yet: this is what
@@ -1034,8 +1059,33 @@ impl Store {
         choice: SecuredChoice,
         lifecycle: Option<&LifecycleChange>,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
+        self.put_variable_when_as(
+            actor,
+            target,
+            name,
+            (value, choice),
+            lifecycle,
+            WriteWhen::New,
+        )
+    }
+
+    /// [`Store::put_variable_change_as`] that happens only `when` its condition holds. The
+    /// condition of [`WriteWhen::Same`] is checked in the transaction of the write.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_variable_change_as`], and those of [`WriteWhen`]; nothing is written then.
+    pub fn put_variable_when_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        (value, choice): (ValueChange<'_>, SecuredChoice),
+        lifecycle: Option<&LifecycleChange>,
+        when: WriteWhen,
+    ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let value = (&value.into(), choice);
-        self.put_variable_lifecycle_in(actor, target, name, value, lifecycle, true)
+        self.put_variable_lifecycle_in(actor, target, name, value, lifecycle, when)
     }
 
     fn put_variable_lifecycle_in<'a>(
@@ -1045,7 +1095,7 @@ impl Store {
         name: &VariableName,
         (value, choice): (&Change<'_>, SecuredChoice),
         change: Option<&LifecycleChange>,
-        must_be_new: bool,
+        when: WriteWhen,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
@@ -1054,13 +1104,17 @@ impl Store {
                 Some(resolved) => stored_variable_exists(conn, &resolved, name)?,
                 None => false,
             };
-            if exists && must_be_new {
+            if exists && when == WriteWhen::New {
                 return Err(StoreError::VariableExists.into());
             }
             let mode = if exists { Mode::Update } else { Mode::Create };
             let key = target.lifecycle_key(name);
+            let current = self.current_lifecycle(&key);
             let (outcome, _, after) =
                 self.with_lifecycle(mk, conn, (&actor, &suffix), &key, mode, change, |tx| {
+                    if let WriteWhen::Same(seen) = when {
+                        still_as_seen(tx, target, name, seen, current)?;
+                    }
                     let resolved = if value.has_value() {
                         Some(ensure_target(tx, &actor, &suffix, target)?)
                     } else {
@@ -1187,6 +1241,23 @@ impl Store {
         target: &TargetName,
         name: &VariableName,
     ) -> Result<bool, StoreError> {
+        self.delete_variable_seen_as(actor, target, name, None)
+    }
+
+    /// [`Store::delete_variable_as`] for a variable that must still be as `seen`, checked in the
+    /// transaction that deletes it. One that is gone already is `false`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::delete_variable_as`], and [`StoreError::VariableChanged`]; nothing is deleted
+    /// then.
+    pub fn delete_variable_seen_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        seen: Option<SeenVariable>,
+    ) -> Result<bool, StoreError> {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed(|mk, conn| {
@@ -1197,6 +1268,7 @@ impl Store {
                 return Ok(false);
             }
             let key = target.lifecycle_key(name);
+            let current = self.current_lifecycle(&key);
             let (deleted, ..) = self
                 .with_lifecycle(
                     mk,
@@ -1205,13 +1277,43 @@ impl Store {
                     &key,
                     Mode::Delete,
                     None,
-                    |tx| delete_in_tx(tx, (&actor, &suffix), &resolved, name),
+                    |tx| {
+                        if let Some(seen) = seen {
+                            still_as_seen(tx, target, name, seen, current)?;
+                        }
+                        delete_in_tx(tx, (&actor, &suffix), &resolved, name)
+                    },
                 )
                 .map_err(AccessError::into_store)?;
             if deleted {
                 checkpoint(conn);
             }
             Ok(deleted)
+        })
+    }
+
+    /// The state of the variable `name` as a later change can name it, or `None` if there is no
+    /// such variable. It reads no value and no other variable, so a damaged value does not
+    /// matter.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sealed`] / [`StoreError::NotInitialized`] unless unsealed, and
+    /// [`StoreError::Integrity`] for a malformed stored row.
+    pub fn variable_seen(
+        &self,
+        target: &TargetName,
+        name: &VariableName,
+    ) -> Result<Option<SeenVariable>, StoreError> {
+        self.with_unsealed(|_, conn| {
+            let Some((version, created_at)) = stored_state(conn, target, name)? else {
+                return Ok(None);
+            };
+            Ok(Some(SeenVariable {
+                version: version_from(version)?,
+                created_at,
+                lifecycle: self.current_lifecycle(&target.lifecycle_key(name)),
+            }))
         })
     }
 
@@ -1936,6 +2038,48 @@ pub(crate) fn stored_variable_exists(
         )
         .optional()?
         .is_some())
+}
+
+/// The current version of the variable `name` and when it was created, if it is stored.
+fn stored_state(
+    conn: &Connection,
+    spec: &TargetName,
+    name: &VariableName,
+) -> Result<Option<(i64, i64)>, StoreError> {
+    let Some(target) = find_target(conn, spec)? else {
+        return Ok(None);
+    };
+    Ok(conn
+        .query_row(
+            &format!("SELECT current_version, created_at FROM variables WHERE {IDENTITY}"),
+            params![
+                scope_tag(target.scope()),
+                target.repository_id().unwrap_or(0),
+                target.environment_id().unwrap_or(0),
+                name.as_str()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Fails unless the variable `name` at the target `spec` names is as `seen`. `current` is its
+/// lifecycle now, read under the connection lock the caller holds: every lifecycle change takes
+/// that lock, so it cannot change before the write. While it is not known (`None`), only a
+/// `seen` that did not know it either is the same: that write then changes no lifecycle.
+pub(crate) fn still_as_seen(
+    conn: &Connection,
+    spec: &TargetName,
+    name: &VariableName,
+    seen: SeenVariable,
+    current: Option<Lifecycle>,
+) -> Result<(), StoreError> {
+    let now = stored_state(conn, spec, name)?.ok_or(StoreError::VariableNotFound)?;
+    if seen.lifecycle == current && (i64::from(seen.version), seen.created_at) == now {
+        Ok(())
+    } else {
+        Err(StoreError::VariableChanged)
+    }
 }
 
 /// Whether the variable `name` is stored at the target `spec` names.
