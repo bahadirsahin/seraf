@@ -9,6 +9,7 @@ thread_local! {
     static DECRYPTIONS: Cell<u64> = const { Cell::new(0) };
     static AUDIT_INSERTS: Cell<u64> = const { Cell::new(0) };
     static FORMAT_READS: Cell<u64> = const { Cell::new(0) };
+    static ACCESS_LOADS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// What a request did on this thread since [`reset`].
@@ -22,6 +23,8 @@ pub struct Work {
     pub audit_inserts: u64,
     /// Reads of the `format`, `file_name` and `line_count` columns of a version (ADR 0026).
     pub format_reads: u64,
+    /// Loads of all the access tables from the database.
+    pub access_loads: u64,
 }
 
 /// Sets this thread's counters to zero.
@@ -30,6 +33,7 @@ pub fn reset() {
     DECRYPTIONS.set(0);
     AUDIT_INSERTS.set(0);
     FORMAT_READS.set(0);
+    ACCESS_LOADS.set(0);
 }
 
 /// This thread's counters.
@@ -40,6 +44,7 @@ pub fn read() -> Work {
         decryptions: DECRYPTIONS.get(),
         audit_inserts: AUDIT_INSERTS.get(),
         format_reads: FORMAT_READS.get(),
+        access_loads: ACCESS_LOADS.get(),
     }
 }
 
@@ -57,4 +62,8 @@ pub(crate) fn count_audit_insert() {
 
 pub(crate) fn count_format_read() {
     FORMAT_READS.set(FORMAT_READS.get() + 1);
+}
+
+pub(crate) fn count_access_load() {
+    ACCESS_LOADS.set(ACCESS_LOADS.get() + 1);
 }

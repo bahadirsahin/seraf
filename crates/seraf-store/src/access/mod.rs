@@ -32,8 +32,14 @@ pub use ca::{
     CaRotatePlan, ca_certificate_fingerprint, next_ca_ready_by,
 };
 pub use integrity::Table;
-pub use oidc::LinkRule;
 pub use oidc::proof::{InvalidRowId, OidcProof, OidcRowId, OidcRowInfo, OidcRowState};
+pub use oidc::{
+    ClaimSpec, ClaimSpecs, EnvironmentCondition, EnvironmentProtection, IssuerKeys, IssuerRow,
+    JobReinstatement, LinkRule, MAX_OIDC_ISSUERS, MAX_OIDC_POLICIES, MAX_OIDC_REPOSITORIES,
+    OidcError, OidcIssuerChange, OidcIssuerInfo, OidcIssuerSpec, OidcRepositoryInfo,
+    OidcRepositorySpec, OidcTrustId, OidcTrustInfo, OidcTrustSpec, PinnedKeys, RefCondition,
+    ReinstatedPolicy, RepositoryRow, StepCondition, TrustConditions, TrustRow,
+};
 pub use ops::{OidcPlannedRow, OidcRemoval, OidcRemovalOutcome, OidcRemovalPlan};
 pub use policy::{DenyReason, Pattern, Rule};
 #[cfg(any(test, feature = "test-util"))]
@@ -651,6 +657,9 @@ pub enum AccessError {
     /// Removing job-token rows was refused.
     #[error("{0}")]
     OidcRemoval(OidcRemovalError),
+    /// A job-token operation was refused; the message says what to do next.
+    #[error("{0}")]
+    Oidc(OidcError),
     /// A CA with this number, or another active CA, exists.
     #[error("a CA already exists: nothing to do, or see `serafd ca show`")]
     CaExists,
@@ -776,6 +785,7 @@ impl fmt::Debug for AccessError {
             Self::OidcRowsChanged => f.write_str("OidcRowsChanged"),
             Self::OidcLink(rule) => f.debug_tuple("OidcLink").field(rule).finish(),
             Self::OidcRemoval(e) => f.debug_tuple("OidcRemoval").field(e).finish(),
+            Self::Oidc(e) => f.debug_tuple("Oidc").field(e).finish(),
             Self::CaExists => f.write_str("CaExists"),
             Self::NoCa => f.write_str("NoCa"),
             Self::CaPlanChanged => f.write_str("CaPlanChanged"),

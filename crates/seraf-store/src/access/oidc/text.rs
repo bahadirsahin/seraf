@@ -4,7 +4,8 @@
 //! Url, audience, claim names, external ids, owner ids and triggers are printable ASCII. The
 //! names that come from a git host or a CI pipeline (refs, environment claims, step
 //! conditions) may hold any letters: they are valid UTF-8 without control characters, are
-//! matched byte for byte (no normalisation) and are shown only through `sanitize_claim`.
+//! matched byte for byte (no normalisation) and are shown only escaped, through `show` or
+//! `show_untrusted`.
 
 use std::collections::BTreeSet;
 
