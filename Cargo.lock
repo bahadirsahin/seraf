@@ -1842,6 +1842,7 @@ dependencies = [
  "rustls-webpki",
  "seraf-auth",
  "seraf-core",
+ "seraf-oidc",
  "seraf-pki",
  "seraf-proto",
  "seraf-store",

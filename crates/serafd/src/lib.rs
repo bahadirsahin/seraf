@@ -17,7 +17,10 @@ pub mod control;
 pub mod expiry;
 pub mod harden;
 pub mod interactive;
+pub mod issuer_keys;
 mod logtext;
+#[cfg(test)]
+pub(crate) mod mock_issuer;
 pub mod notify;
 pub mod outbound;
 pub mod serve;
