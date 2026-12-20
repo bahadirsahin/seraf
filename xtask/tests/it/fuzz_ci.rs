@@ -65,6 +65,7 @@ fn tools() -> Vec<&'static str> {
         "wc",
         "cut",
         "tar",
+        "gzip", // GNU tar runs it for a .tgz
         "cat",
         "cp",
         "mkdir",
