@@ -11,7 +11,6 @@
 //! writes. `gh` is the fake of `release_lib.rs`, which gives the bash side the same JSON through `jq`.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 
 use serde_json::json;
 
@@ -740,12 +739,7 @@ fn the_list_of_tags_must_be_readable() {
     let world = World {
         tweak: &|s| {
             let script = s.root().join("uploadpack.sh");
-            fs::write(
-                &script,
-                "#!/bin/sh\nn=\"$(cat \"$0.count\" 2>/dev/null || echo 0)\"\necho $((n + 1)) > \"$0.count\"\n[ \"$n\" = 0 ] || exit 1\nexec git-upload-pack \"$@\"\n",
-            )
-            .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::sandbox::write_program(&script, "#!/bin/sh\nn=\"$(cat \"$0.count\" 2>/dev/null || echo 0)\"\necho $((n + 1)) > \"$0.count\"\n[ \"$n\" = 0 ] || exit 1\nexec git-upload-pack \"$@\"\n".as_ref());
             s.git(&[
                 "config",
                 "remote.origin.uploadpack",

@@ -83,8 +83,9 @@ fn put(s: &Sandbox, rel: &str, content: &str) {
 }
 
 fn put_exec(s: &Sandbox, rel: &str, content: &str) {
-    put(s, rel, content);
-    fs::set_permissions(s.work().join(rel), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = s.work().join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::sandbox::write_program(&path, content.as_ref());
 }
 
 /// A file the fakes read (the sandbox's `fakes/` folder is not compared as files).
@@ -1157,8 +1158,7 @@ fn make_dist(
             let _ = writeln!(program, "printf %s '{write}' > '{}'", hash_file.display());
         }
         let bin = root.join(c).join("bin").join(c);
-        fs::write(&bin, program).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sandbox::write_program(&bin, program.as_ref());
         let tarball = dist.join(format!("{name}.tar.gz"));
         scratch
             .cmd("tar")

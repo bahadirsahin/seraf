@@ -204,9 +204,7 @@ printf '%s\n' "$line" >> "$SANDBOX_CALLS"
 
 /// Write an executable file.
 pub fn write_exec(path: &std::path::Path, content: &str) {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = fs::remove_file(path);
-    fs::write(path, content).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::sandbox::write_program(path, content.as_ref());
 }

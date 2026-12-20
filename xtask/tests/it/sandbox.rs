@@ -348,8 +348,7 @@ impl Sandbox {
             "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nwhile read -r old new ref; do\n  printf '%s %s %s %s\\n' '{label}' \"$ref\" \"$old\" \"$new\" >> \"$SANDBOX_REFLOG\"\ndone\n"
         );
         let path = hooks.join("reference-transaction");
-        fs::write(&path, script).expect("write hook");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+        write_program(&path, script.as_ref());
     }
 
     /// Everything the harness insists on before a run: see `check_toplevel` and `check_remotes`.
@@ -488,8 +487,7 @@ impl Sandbox {
             .replace("@STDIN@", if stdin { "1" } else { "0" });
         let path = self.root.join("bin").join(name);
         let _ = fs::remove_file(&path);
-        fs::write(&path, script).expect("write fake");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake");
+        write_program(&path, script.as_ref());
     }
 
     /// Install `script` as `name` in `bin`, as it is (a fake that logs in its own way).
@@ -544,6 +542,33 @@ fn lossless(bytes: &[u8]) -> String {
 const FAKE_GUARD: &str = r#"SANDBOX_FAKE_DEPTH=$(( ${SANDBOX_FAKE_DEPTH:-0} + 1 )); export SANDBOX_FAKE_DEPTH
 if [ "$SANDBOX_FAKE_DEPTH" -gt 20 ]; then echo "fake @NAME@: calls itself" >&2; exit 97; fi
 "#;
+
+/// Write an executable file, through a process of its own. On Linux a program cannot be started while
+/// any process has it open for writing, and a test that runs at the same time passes every open file on
+/// to the programs it starts, for a moment. So this process never opens a program for writing.
+///
+/// # Panics
+/// The file cannot be written.
+pub fn write_program(path: &Path, content: &[u8]) {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start sh");
+    child
+        .stdin
+        .take()
+        .expect("stdin of sh")
+        .write_all(content)
+        .expect("write a program");
+    assert!(
+        child.wait().expect("wait for sh").success(),
+        "cannot write {}",
+        path.display()
+    );
+}
 
 /// The fake. Pure `/bin/sh`: it needs no tool from the sandbox's `bin`. The first part logs the call;
 /// what follows answers it.
@@ -955,12 +980,7 @@ mod tests {
         sandbox.init_repo();
         let script = sandbox.work().join("scripts/tag-here.sh");
         fs::create_dir_all(script.parent().unwrap()).unwrap();
-        fs::write(
-            &script,
-            "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")/..\"\ngit tag -a sandbox-only-tag -m x\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&script, "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")/..\"\ngit tag -a sandbox-only-tag -m x\n".as_ref());
 
         let real_tags = real_repo_tags();
         let out = sandbox.exec(&[&sandbox.expand("{repo}/scripts/tag-here.sh")]);
