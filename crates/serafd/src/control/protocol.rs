@@ -5317,7 +5317,7 @@ mod tests {
             );
         };
         assert!(send(OP_IDENTITY_ADD, b"\x02ci\x01").is_ok());
-        refused(OP_IDENTITY_ADD, b"\x02ci\x03", "unknown kind");
+        refused(OP_IDENTITY_ADD, b"\x02ci\x04", "unknown kind");
         refused(OP_IDENTITY_ADD, b"\x02ci\x00", "kind zero");
         refused(OP_IDENTITY_ADD, b"\x02ci\x01\x00", "trailing byte");
         refused(OP_IDENTITY_ADD, b"\x03c i\x01", "a space in the name");

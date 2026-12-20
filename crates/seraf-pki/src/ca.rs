@@ -401,6 +401,7 @@ impl Ca {
         let lifetime = match req.kind {
             IdentityKind::Runner => RUNNER_CERT_LIFETIME,
             IdentityKind::Personal => PERSONAL_CERT_LIFETIME,
+            IdentityKind::Job => return Err(PkiError::KindWithoutCertificate),
         };
         let not_before = sub(now, BACKDATE);
         let not_after = self.bounded_not_after(now, lifetime, req.not_after_cap)?;

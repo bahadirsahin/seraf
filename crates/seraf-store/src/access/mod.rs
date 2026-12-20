@@ -582,6 +582,11 @@ pub enum AccessError {
         "the identity changed or is in use, so it was not deleted: see `serafd identity ls` and `serafd rule ls`"
     )]
     IdentityInUse,
+    /// A job identity was asked to do something only certificate identities do.
+    #[error(
+        "job identities are not supported by this version: use a runner or personal identity, see `serafd identity ls`"
+    )]
+    JobIdentity,
     /// A CA with this number, or another active CA, exists.
     #[error("a CA already exists: nothing to do, or see `serafd ca show`")]
     CaExists,
@@ -702,6 +707,7 @@ impl fmt::Debug for AccessError {
             Self::NoSuchIdentity => f.write_str("NoSuchIdentity"),
             Self::IdentityExists => f.write_str("IdentityExists"),
             Self::IdentityInUse => f.write_str("IdentityInUse"),
+            Self::JobIdentity => f.write_str("JobIdentity"),
             Self::CaExists => f.write_str("CaExists"),
             Self::NoCa => f.write_str("NoCa"),
             Self::CaPlanChanged => f.write_str("CaPlanChanged"),

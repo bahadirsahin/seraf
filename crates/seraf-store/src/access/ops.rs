@@ -43,6 +43,8 @@ use crate::variables::{
 
 mod ca_replace;
 mod ca_rollover;
+#[cfg(test)]
+mod job_refusals;
 pub(crate) mod lifecycle_ops;
 
 /// A throttled audit entry is written at most this often per identity and reason.
@@ -351,6 +353,12 @@ fn evaluate(
     identity: &IdentityRow,
     now: i64,
 ) -> Result<Standing, AuthFailure> {
+    // A certificate never stands for a job identity, whatever the rows say.
+    if !identity.kind.has_certificate() {
+        return Err(AuthFailure::UnknownCertificate {
+            recorded_mismatch: true,
+        });
+    }
     if identity.status != IdentityStatus::Active {
         return Err(AuthFailure::Revoked);
     }
@@ -1585,6 +1593,10 @@ impl Store {
         name: &IdentityName,
         kind: IdentityKind,
     ) -> Result<IdentityInfo, AccessError> {
+        // Nothing can store a job identity yet: its table support comes with its own migration.
+        if !kind.has_certificate() {
+            return Err(AccessError::JobIdentity);
+        }
         let id = IdentityId::generate().map_err(|_| AccessError::Store(StoreError::Random))?;
         self.container_change(actor, |data, now| {
             if data.identities.values().any(|i| &i.name == name) {
@@ -2111,12 +2123,18 @@ impl Store {
         created_at: i64,
         expires_at: i64,
     ) -> Result<IdentityInfo, AccessError> {
+        if !kind.has_certificate() {
+            return Err(AccessError::JobIdentity);
+        }
         let actor: Acting<'_> = actor.into();
         let created_by = actor.actor_text();
         self.container_change(actor, |data, _| {
             let identity = find_identity(data, name)?.clone();
             if expected.is_some_and(|e| e != identity.id) {
                 return Err(AccessError::NoSuchIdentity);
+            }
+            if !identity.kind.has_certificate() {
+                return Err(AccessError::JobIdentity);
             }
             if identity.kind != kind || data.tokens.contains_key(&id) || expires_at <= created_at {
                 return Err(AccessError::Store(StoreError::Integrity));
@@ -2366,6 +2384,13 @@ impl Store {
                     }));
                 }
                 let identity_id = token.identity_id;
+                if data
+                    .identities
+                    .get(&identity_id)
+                    .is_some_and(|i| !i.kind.has_certificate())
+                {
+                    return Err(AccessError::JobIdentity);
+                }
                 let latest = data
                     .identities
                     .get(&identity_id)
@@ -2459,8 +2484,10 @@ impl Store {
         self.with_unsealed_as(|_, _| {
             let snap = self.ready()?;
             let (_, identity, _) = Self::recheck(&snap, principal, now)?;
-            if identity.kind == IdentityKind::Runner {
-                return Ok(None);
+            match identity.kind {
+                IdentityKind::Runner => return Ok(None),
+                IdentityKind::Personal => {}
+                IdentityKind::Job => return Err(AccessError::JobIdentity),
             }
             let expires_at = identity.expires_at.unwrap_or(now);
             if expires_at - now < GRACE_SECS {

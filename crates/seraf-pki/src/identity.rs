@@ -30,10 +30,12 @@ fn parse_identity_uri(uri: &str) -> Result<(IdentityKind, IdentityId), PkiError>
         .strip_prefix(IDENTITY_URI_PREFIX)
         .ok_or(PkiError::MalformedIdentity)?;
     let (kind, id) = rest.split_once('/').ok_or(PkiError::MalformedIdentity)?;
-    Ok((
-        kind.parse().map_err(|_| PkiError::MalformedIdentity)?,
-        id.parse().map_err(|_| PkiError::MalformedIdentity)?,
-    ))
+    let kind: IdentityKind = kind.parse().map_err(|_| PkiError::MalformedIdentity)?;
+    let id = id.parse().map_err(|_| PkiError::MalformedIdentity)?;
+    if !kind.has_certificate() {
+        return Err(PkiError::KindWithoutCertificate);
+    }
+    Ok((kind, id))
 }
 
 /// What a client certificate says about its holder.
@@ -181,6 +183,15 @@ mod tests {
         ] {
             assert!(IdentityName::new(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_uri_of_a_kind_without_a_certificate_is_refused() {
+        let id: IdentityId = ID.parse().unwrap();
+        assert_eq!(
+            parse_identity_uri(&identity_uri(IdentityKind::Job, id)),
+            Err(PkiError::KindWithoutCertificate)
+        );
     }
 
     #[test]

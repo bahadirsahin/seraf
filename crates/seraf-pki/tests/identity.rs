@@ -48,6 +48,33 @@ fn a_correct_crafted_certificate_is_accepted() {
 }
 
 #[test]
+fn a_certificate_with_a_job_uri_is_refused_and_a_job_is_never_issued_one() {
+    let (ca, der) = crafted(|p| p.subject_alt_names = vec![uri(&identity_uri("job", UUID))]);
+    assert_eq!(
+        parse_client_certificate(&der).unwrap_err(),
+        PkiError::KindWithoutCertificate
+    );
+    assert_eq!(
+        verify_client_certificate(&[ca.certificate().clone()], &der, t(T0)).unwrap_err(),
+        PkiError::KindWithoutCertificate
+    );
+    let key = ClientKey::generate().unwrap();
+    let csr = verified(&key);
+    let n = name("job-1");
+    let req = seraf_pki::ClientCertRequest {
+        csr: &csr,
+        identity: seraf_pki::IdentityId::generate().unwrap(),
+        kind: IdentityKind::Job,
+        name: &n,
+        not_after_cap: None,
+    };
+    assert_eq!(
+        ca.issue_client(&req, t(T0)).unwrap_err(),
+        PkiError::KindWithoutCertificate
+    );
+}
+
+#[test]
 fn malformed_identities_are_rejected_by_parse_and_verify() {
     type Break = Box<dyn Fn(&mut rcgen::CertificateParams)>;
     let cases: Vec<(&str, Break)> = vec![
