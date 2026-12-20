@@ -1,0 +1,86 @@
+exit: 0
+stdout| Building seraf-clippy-linux:9e42aed5b57251c3 (only when the Rust version, the crates or the Dockerfile changed)
+call| uname 1 -s
+call| docker 1 [info]
+call| docker 3 [image] [inspect] [seraf-clippy-linux:9e42aed5b57251c3]
+call| docker 2 [context] [show]
+call| docker 10 [build] [--builder] [] [--file] [docker/clippy.Dockerfile] [--label] [dev.seraf.image=clippy-linux] [--tag] [seraf-clippy-linux:9e42aed5b57251c3] [<TMP>]
+call| docker 6 [image] [ls] [--filter] [label=dev.seraf.image=clippy-linux] [--format] [{{.Repository}}:{{.Tag}}]
+call| docker 3 [image] [rm] [seraf-clippy-linux:old4]
+call| docker 3 [image] [rm] [seraf-clippy-linux:old5]
+call| docker 3 [image] [rm] [seraf-clippy-linux:old6]
+call| docker 3 [image] [rm] [seraf-clippy-linux:old7]
+call| docker 18 [run] [--rm] [--network] [none] [--pull] [never] [--cap-drop] [ALL] [--security-opt] [no-new-privileges] [--env] [WANT_RUST=1.100.1] [--volume] [<SANDBOX>/work:/src:ro] [seraf-clippy-linux:9e42aed5b57251c3] [bash] [-euc] [\\n        have=\"$(rustc --version | cut -d\" \" -f2)\"\\n        [ \"$have\" = \"$WANT_RUST\" ] || {\\n            echo \"the image has Rust $have, but rust-toolchain.toml pins $WANT_RUST: fix the digest in docker/clippy.Dockerfile\" >&2\\n            exit 1\\n        }\\n        cargo clippy --workspace --all-targets --all-features --locked -- -D warnings\\n        cargo clippy --workspace --all-targets --locked -- -D warnings]
+file 644 context.txt
+  | .
+  | ./Cargo.lock
+  | ./Cargo.toml
+  | ./crates
+  | ./crates/a
+  | ./crates/a/Cargo.toml
+  | ./crates/a/src
+  | ./crates/a/src/lib.rs
+  | ./Cargo.lock: # lock
+  | ./Cargo.toml: [workspace]
+  | ./crates/a/Cargo.toml: [package]
+  | ./crates/a/src/lib.rs: // lib
+dir 755 home
+file 644 ref-updates.log
+  | work refs/heads/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9
+  | work AUTO_MERGE 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000
+  | origin refs/heads/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9
+dir 755 tmp
+dir 755 work
+file 644 work/Cargo.lock
+  | # lock
+file 644 work/Cargo.toml
+  | [workspace]
+dir 755 work/crates
+dir 755 work/crates/a
+file 644 work/crates/a/Cargo.toml
+  | [package]
+dir 755 work/crates/a/src
+file 644 work/crates/a/src/lib.rs
+  | // lib
+dir 755 work/docker
+file 644 work/docker/clippy.Dockerfile
+  | # clippy
+  | FROM mirror.gcr.io/library/rust:1.100.1-trixie@sha256:abc AS toolchain
+  | RUN true
+file 644 work/rust-toolchain.toml
+  | [toolchain]
+  | channel = \"1.100.1\"
+  | components = [\"clippy\"]
+repo origin head:
+  | exit 0
+  | refs/heads/main
+repo origin head id:
+  | exit 0
+  | 61b5f43af998ac75816669603c5d951a2d5e7cd9
+repo origin refs:
+  | exit 0
+  | refs/heads/main 61b5f43af998ac75816669603c5d951a2d5e7cd9 commit  
+repo work head:
+  | exit 0
+  | refs/heads/main
+repo work head id:
+  | exit 0
+  | 61b5f43af998ac75816669603c5d951a2d5e7cd9
+repo work refs:
+  | exit 0
+  | refs/heads/main 61b5f43af998ac75816669603c5d951a2d5e7cd9 commit  
+  | refs/remotes/origin/main 61b5f43af998ac75816669603c5d951a2d5e7cd9 commit  
+repo work status:
+  | exit 0
+  | ?? Cargo.lock
+  | ?? Cargo.toml
+  | ?? crates/
+  | ?? docker/
+  | ?? rust-toolchain.toml
+repo work worktrees:
+  | exit 0
+  | worktree <SANDBOX>/work
+  | HEAD 61b5f43af998ac75816669603c5d951a2d5e7cd9
+  | branch refs/heads/main
+  | 

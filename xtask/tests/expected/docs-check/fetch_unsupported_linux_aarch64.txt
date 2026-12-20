@@ -1,0 +1,7 @@
+exit: 1
+stderr| docs-check: no pinned download for Linux-aarch64: install mdbook 0.5.4 and lychee 0.24.2 yourself
+call| uname 1 -s
+call| uname 1 -m
+dir 755 home
+dir 755 tmp
+dir 755 work

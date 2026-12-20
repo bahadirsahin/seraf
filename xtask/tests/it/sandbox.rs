@@ -64,6 +64,8 @@ pub const ALLOWED: &[&str] = &[
     "diff",
     "readlink",
     "ssh-keygen",
+    "find",
+    "shasum",
     "openssl",
     "printf",
     "true",

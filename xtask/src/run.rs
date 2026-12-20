@@ -100,6 +100,18 @@ fn added_by_cargo(dir: &Path) -> bool {
         || parts.windows(2).any(|w| w[0] == "debug" && w[1] == "deps")
 }
 
+/// `command -v name`: the first executable file called `name` in a folder of `PATH`.
+#[must_use]
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
 /// A program and its arguments.
 #[derive(Debug, Clone)]
 pub struct Cmd {
@@ -108,6 +120,8 @@ pub struct Cmd {
     dir: Option<PathBuf>,
     env: Vec<(OsString, OsString)>,
     reporter: Option<Reporter>,
+    quiet: bool,
+    input: Option<Vec<u8>>,
 }
 
 impl Cmd {
@@ -118,7 +132,24 @@ impl Cmd {
             dir: None,
             env: Vec::new(),
             reporter: None,
+            quiet: false,
+            input: None,
         }
+    }
+
+    /// Throw away what the program writes on stdout and stderr, like `>/dev/null 2>&1`.
+    #[must_use]
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    /// Give the program these bytes on stdin, like the left side of a pipe. (Without this it gets this
+    /// process's stdin.)
+    #[must_use]
+    pub fn stdin_bytes(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.input = Some(input.into());
+        self
     }
 
     /// Tell a scratch folder's helper about the program while it runs, so that after a kill of this
@@ -202,10 +233,31 @@ impl Cmd {
     /// # Errors
     /// As `run`.
     pub fn capture(&self) -> Result<String, Fail> {
-        let (status, stdout) = self.start_and_wait(&mut self.build(), true)?;
-        exit_result(status)?;
+        let stdout = self.capture_bytes()?;
         let text = String::from_utf8_lossy(&stdout);
         Ok(text.trim_end_matches('\n').to_owned())
+    }
+
+    /// As `capture`, but the bytes exactly as the program wrote them (for `-z` lists and archives).
+    ///
+    /// # Errors
+    /// As `run`.
+    pub fn capture_bytes(&self) -> Result<Vec<u8>, Fail> {
+        let (status, stdout) = self.start_and_wait(&mut self.build(), true)?;
+        exit_result(status)?;
+        Ok(stdout)
+    }
+
+    /// What the program wrote on stdout, even if it failed afterwards, like the left side of a pipe or
+    /// `< <(...)`: a list that breaks off must still be looked at, not count as empty.
+    ///
+    /// # Errors
+    /// Only if the program cannot be started.
+    pub fn capture_partial(&self) -> Result<String, Fail> {
+        let (_, stdout) = self.start_and_wait(&mut self.build(), true)?;
+        Ok(String::from_utf8_lossy(&stdout)
+            .trim_end_matches('\n')
+            .to_owned())
     }
 
     fn start_and_wait(
@@ -225,18 +277,43 @@ impl Cmd {
             ));
         }
         let _ = io::stdout().flush();
-        command.stdin(Stdio::inherit()).stderr(Stdio::inherit());
-        command.stdout(if capture {
+        command.stdin(if self.input.is_some() {
             Stdio::piped()
         } else {
             Stdio::inherit()
         });
-        let child = command.spawn().map_err(|e| self.start_error(&e))?;
+        command.stderr(if self.quiet {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        });
+        command.stdout(if capture {
+            Stdio::piped()
+        } else if self.quiet {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        });
+        let mut child = command.spawn().map_err(|e| self.start_error(&e))?;
+        // A thread, so that a program that writes a lot before it has read everything cannot block
+        // both sides. A program that stops reading early closes the pipe: that is not an error here.
+        let writer = child
+            .stdin
+            .take()
+            .zip(self.input.clone())
+            .map(|(mut stdin, data)| {
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&data);
+                })
+            });
         let pid = child.id();
         if let Some(reporter) = &self.reporter {
             reporter.started(pid);
         }
         let output = child.wait_with_output();
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
         if let Some(reporter) = &self.reporter {
             reporter.done(pid);
         }
@@ -424,6 +501,47 @@ mod tests {
             .run()
             .unwrap_err();
         assert_eq!(fail, Fail::silent(143));
+    }
+
+    #[test]
+    fn stdin_bytes_and_raw_capture_work_like_a_pipe() {
+        // More than a pipe buffer holds, both ways, so a program that answers while it reads works.
+        let data: Vec<u8> = (0..300_000u32)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let echoed = Cmd::new("/bin/cat")
+            .stdin_bytes(data.clone())
+            .capture_bytes()
+            .unwrap();
+        assert_eq!(echoed, data);
+        // Exact bytes: no trimming, no lossy conversion.
+        let raw = Cmd::new("/bin/sh")
+            .args(["-c", "printf 'a\\0b\\377\\n\\n'"])
+            .capture_bytes()
+            .unwrap();
+        assert_eq!(raw, b"a\0b\xff\n\n");
+        // A program that does not read its input is not an error.
+        Cmd::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin_bytes(data)
+            .run()
+            .unwrap();
+    }
+
+    #[test]
+    fn on_path_finds_executable_files_only() {
+        // `sh` is a program in every PATH; a name that does not exist is not found.
+        assert!(on_path("sh").is_some());
+        assert_eq!(on_path("no-such-program-xtask"), None);
+    }
+
+    #[test]
+    fn quiet_throws_the_output_away_and_keeps_the_exit_code() {
+        let cmd = Cmd::new("/bin/sh").args(["-c", "echo out; echo err >&2; exit 3"]);
+        assert_eq!(cmd.clone().quiet().run().unwrap_err(), Fail::silent(3));
+        assert_eq!(cmd.clone().quiet().capture().unwrap_err(), Fail::silent(3));
+        let ok = Cmd::new("/bin/sh").args(["-c", "echo out; echo err >&2"]);
+        assert_eq!(ok.quiet().capture().unwrap(), "out");
     }
 
     #[test]

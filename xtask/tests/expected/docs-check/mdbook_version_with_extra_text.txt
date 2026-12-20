@@ -1,0 +1,10 @@
+exit: 1
+stderr| docs-check: expected mdbook 0.5.4, found mdbook v0.5.4 (extra)
+call| mdbook 1 --version m <SANDBOX>/work
+dir 755 home
+dir 755 tmp
+dir 755 work
+dir 755 work/.tools
+dir 755 work/.tools/bin
+file 755 work/.tools/bin/lychee (127 bytes)
+file 755 work/.tools/bin/mdbook (228 bytes)

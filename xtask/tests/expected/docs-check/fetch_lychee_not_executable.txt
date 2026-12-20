@@ -1,0 +1,15 @@
+exit: 1
+stderr| cp: : No such file or directory
+call| uname 1 -s
+call| uname 1 -m
+call| curl 7 [--proto] [=https] [--tlsv1.2] [-fsSL] [-o] [<TMP>/mdbook.tgz] [https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz]
+call| curl 7 [--proto] [=https] [--tlsv1.2] [-fsSL] [-o] [<TMP>/lychee.tgz] [https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz]
+call| shasum 4 [-a] [256] [-c] [-]
+call| shasum stdin [3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7  <TMP>/mdbook.tgz]
+call| shasum stdin [1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a  <TMP>/lychee.tgz]
+dir 755 home
+dir 755 tmp
+dir 755 work
+dir 755 work/.tools
+dir 755 work/.tools/bin
+file 755 work/.tools/bin/mdbook (226 bytes)

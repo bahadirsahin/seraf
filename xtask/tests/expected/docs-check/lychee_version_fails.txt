@@ -1,0 +1,10 @@
+exit: 4
+call| mdbook 1 --version m <SANDBOX>/work
+call| lychee 1 --version l <SANDBOX>/work
+dir 755 home
+dir 755 tmp
+dir 755 work
+dir 755 work/.tools
+dir 755 work/.tools/bin
+file 755 work/.tools/bin/lychee (127 bytes)
+file 755 work/.tools/bin/mdbook (220 bytes)
