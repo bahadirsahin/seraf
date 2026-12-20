@@ -1781,6 +1781,19 @@ impl Store {
         self.create_identity_as(&Actor::Container, name, kind)
     }
 
+    /// The keys of the rows of `loaded` that failed or differ from the copy verified last; with no
+    /// such copy, or a set MAC that does not match, every row.
+    pub(super) fn review_marks(&self, loaded: &Loaded) -> HashSet<(Table, String)> {
+        let mut bad: HashSet<(Table, String)> = loaded.report.failed_rows.iter().cloned().collect();
+        match self.last_verified() {
+            Some(last) if loaded.report.set_mac_ok => {
+                bad.extend(loaded.data.differing_rows(&last.data));
+            }
+            _ => bad.extend(loaded.data.differing_rows(&AccessData::default())),
+        }
+        bad
+    }
+
     /// The access data to show an operator: the verified copy, or after a failed check
     /// the rows as they are in the database with the keys of those that failed or differ
     /// from the copy verified last.
@@ -1793,16 +1806,7 @@ impl Store {
             Ok(snap) => Ok((snap.data.clone(), HashSet::new())),
             Err(AccessError::AccessIntegrity) => {
                 let loaded = load(conn, &AccessKey::derive(mk)?)?;
-                let mut bad: HashSet<(Table, String)> =
-                    loaded.report.failed_rows.iter().cloned().collect();
-                // Rows that differ from the copy verified last are marked too; with no such
-                // copy, or a set MAC that does not match, every row is.
-                match self.last_verified() {
-                    Some(last) if loaded.report.set_mac_ok => {
-                        bad.extend(loaded.data.differing_rows(&last.data));
-                    }
-                    _ => bad.extend(loaded.data.differing_rows(&AccessData::default())),
-                }
+                let bad = self.review_marks(&loaded);
                 Ok((loaded.data, bad))
             }
             Err(e) => Err(e),

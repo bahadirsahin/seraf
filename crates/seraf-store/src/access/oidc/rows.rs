@@ -54,7 +54,7 @@ fn flag_of(r: &Row<'_>, i: usize) -> Option<bool> {
 }
 
 /// The text of a column for a key in a report, with anything unprintable escaped.
-fn key_text(r: &Row<'_>, i: usize) -> String {
+pub(super) fn key_text(r: &Row<'_>, i: usize) -> String {
     match r.get_ref(i) {
         Ok(rusqlite::types::ValueRef::Text(t)) => show_untrusted(&String::from_utf8_lossy(t)),
         _ => "?".to_owned(),

@@ -178,11 +178,13 @@ pub struct OidcTrustInfo {
 pub struct EnvironmentProtection {
     /// Whether the protection changed.
     pub changed: bool,
-    /// The policies for which the protection of this environment matters: those that allow any
-    /// environment, and those that name it. While it is protected they reach it only if they name
-    /// it with one exact ref and no extra trigger; the others do not reach it. After the
-    /// protection is lifted they all reach it again. Returned both ways, so that a caller can
-    /// warn both ways.
+    /// The policies of the repository for which the protection of this environment makes a
+    /// difference, found the same way whether it was just set or just lifted: those that allow
+    /// any environment; those that name this environment with something wider than one exact ref
+    /// or with extra triggers; and those that name it fine but whose identity has no
+    /// allow-protected rule for it. While it is protected such a policy does not let its identity
+    /// in; once the protection is lifted it no longer holds it back. A policy can still be
+    /// stopped by something else (a disabled issuer, a revoked identity).
     pub affected: Vec<OidcTrustInfo>,
 }
 
@@ -486,7 +488,7 @@ impl fmt::Display for OidcError {
             ),
             Self::ReviewChanged(name) => write!(
                 f,
-                "the policies, rules or expiry of {name} changed since they were shown, so nothing was changed: run `serafd identity reinstate {name}` again and review them"
+                "what {name} would get back changed since it was shown, so it is still revoked: run `serafd identity reinstate {name}` again and review it"
             ),
             Self::InvalidExpiry => f.write_str(
                 "the expiry must be in the future and at most 3650 days away: give a later or earlier time",

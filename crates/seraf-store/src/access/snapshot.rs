@@ -1103,6 +1103,8 @@ pub(crate) fn read_restored_set_mac(conn: &Connection) -> Result<Option<Mac>, St
 /// nothing changes between the reads.
 #[allow(clippy::too_many_lines)] // one block per table
 pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreError> {
+    #[cfg(any(test, feature = "test-util"))]
+    crate::probe::count_access_load();
     let mut scan = Scan {
         data: AccessData::default(),
         failed: Vec::new(),

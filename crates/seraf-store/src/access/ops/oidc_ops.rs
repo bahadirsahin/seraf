@@ -9,16 +9,18 @@
 //!
 //! **Audit entries** hold names, ids and conditions, never key material: a pinned key set shows
 //! only its fingerprint. Text that comes from a token or a repository (refs, environment names,
-//! workflows) is written through `sanitize_claim`, so nothing in it can pass for something else.
+//! workflows) is written with every character that is not printable ASCII, and the quote and the
+//! backslash, as a `\u{..}` escape, so nothing in it can pass for something else.
 //!
 //! **Revoking and expiring a job identity** keep its rules and policies; whatever matches a
 //! token must look at the identity's state after it matched the policy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::Connection;
 use seraf_core::{
-    EnvironmentName, IdentityId, IdentityKind, IdentityName, OidcIssuerName, RepositorySlug,
+    Context, EnvironmentName, IdentityId, IdentityKind, IdentityName, OidcIssuerName,
+    RepositorySlug,
 };
 use seraf_oidc::{Algorithm, ClaimMap, Field, IssuerRules, KeySet, Presence, sanitize_claim};
 
@@ -43,6 +45,7 @@ use crate::access::oidc::{
     ClaimSpec, ClaimSpecs, EnvironmentCondition, IssuerKeys, IssuerRow, RefCondition,
     RepositoryRow, StepCondition, TrustRow, algorithm_bit, field_code,
 };
+use crate::access::policy::decide;
 use crate::access::snapshot::ProtectedRow;
 use crate::lifecycle::MAX_EXPIRY_SECS;
 
@@ -276,24 +279,62 @@ fn trust_info(
     }
 }
 
-/// The protected environments of `repository`.
-fn protected_of(data: &AccessData, repository: &RepositorySlug) -> Vec<EnvironmentName> {
-    data.protected
-        .values()
-        .filter(|p| p.repository == repository.as_str())
-        .filter_map(|p| EnvironmentName::new(p.environment.as_str()).ok())
-        .collect()
+/// The protected environments of each repository, by slug text, in order.
+fn protected_by_repository(data: &AccessData) -> BTreeMap<&str, BTreeSet<EnvironmentName>> {
+    let mut out: BTreeMap<&str, BTreeSet<EnvironmentName>> = BTreeMap::new();
+    for p in data.protected.values() {
+        if let Ok(environment) = EnvironmentName::new(p.environment.as_str()) {
+            out.entry(p.repository.as_str())
+                .or_default()
+                .insert(environment);
+        }
+    }
+    out
 }
 
-/// Whether the protection of `environment` matters for `row`: it names that environment (and is
-/// too wide for it while it is protected), or it allows any environment.
-fn protection_matters(row: &TrustRow, environment: &EnvironmentName) -> bool {
+/// The rules of every identity, once.
+fn rules_by_identity(data: &AccessData) -> HashMap<IdentityId, Vec<Rule>> {
+    let mut out: HashMap<IdentityId, Vec<Rule>> = HashMap::new();
+    for (key, row) in &data.rules {
+        out.entry(key.0).or_default().push(row.rule.clone());
+    }
+    out
+}
+
+/// Whether the rules of a job identity answer differently for `environment` of `repository`
+/// while it is protected than while it is not. It asks [`decide`] both ways.
+fn rules_depend_on_protection(
+    rules: &[Rule],
+    repository: &RepositorySlug,
+    environment: &EnvironmentName,
+) -> bool {
+    let ctx = Context {
+        repository: repository.clone(),
+        environment: Some(environment.clone()),
+    };
+    let with = decide(IdentityKind::Job, rules, &ctx, &|_, _| true).is_ok();
+    let without = decide(IdentityKind::Job, rules, &ctx, &|_, _| false).is_ok();
+    with != without
+}
+
+/// Whether the protection of `environment` of `repository` matters for `row`, whose identity has
+/// `rules`: the policy allows any environment, or it names that environment and is too wide for
+/// it (not one exact ref, or extra triggers), or the rules of its identity answer differently
+/// with the protection than without it (they lack allow-protected).
+fn protection_matters(
+    row: &TrustRow,
+    repository: &RepositorySlug,
+    environment: &EnvironmentName,
+    rules: &[Rule],
+) -> bool {
     match &row.environment {
-        EnvironmentCondition::Exact { environment: e, .. } => {
-            e == environment && too_wide_for_protection(row)
-        }
         EnvironmentCondition::Any => true,
         EnvironmentCondition::Absent => false,
+        EnvironmentCondition::Exact { environment: e, .. } => {
+            e == environment
+                && (too_wide_for_protection(row)
+                    || rules_depend_on_protection(rules, repository, environment))
+        }
     }
 }
 
@@ -303,11 +344,13 @@ fn affected_policies(
     repository: &RepositorySlug,
     environment: &EnvironmentName,
 ) -> Vec<OidcTrustInfo> {
+    let rules = rules_by_identity(data);
     data.trust
         .values()
+        .filter(|t| mapping_of(data, t).is_some_and(|m| &m.repository == repository))
         .filter(|t| {
-            protection_matters(t, environment)
-                && mapping_of(data, t).is_some_and(|m| &m.repository == repository)
+            let own = rules.get(&t.identity_id).map_or(&[][..], Vec::as_slice);
+            protection_matters(t, repository, environment, own)
         })
         .map(|t| trust_info(data, t, &HashSet::new()))
         .collect()
@@ -325,24 +368,27 @@ fn reinstatement_of(
     if row.status != IdentityStatus::Revoked {
         return Err(OidcError::NotRevoked(name.clone()).into());
     }
-    let mut protected: Vec<(RepositorySlug, EnvironmentName)> = Vec::new();
+    let own_rules = rules_of(data, row.id);
+    let by_repository = protected_by_repository(data);
+    // Each repository once, however many policies it has.
+    let mut repositories: BTreeSet<RepositorySlug> = BTreeSet::new();
     let policies = data
         .trust
         .values()
         .filter(|t| t.identity_id == row.id)
         .map(|t| {
             let repository = mapping_of(data, t).map(|m| m.repository.clone());
-            let held_back_by = repository.as_ref().map_or_else(Vec::new, |repo| {
-                let all = protected_of(data, repo);
-                for environment in &all {
-                    if !protected.contains(&(repo.clone(), environment.clone())) {
-                        protected.push((repo.clone(), environment.clone()));
+            let mut held_back_by = Vec::new();
+            if let Some(repo) = &repository {
+                if !repositories.contains(repo) {
+                    repositories.insert(repo.clone());
+                }
+                for environment in by_repository.get(repo.as_str()).into_iter().flatten() {
+                    if protection_matters(t, repo, environment, &own_rules) {
+                        held_back_by.push(environment.clone());
                     }
                 }
-                all.into_iter()
-                    .filter(|e| protection_matters(t, e))
-                    .collect()
-            });
+            }
             ReinstatedPolicy {
                 policy: t.clone(),
                 issuer: data.issuers.get(&t.issuer_id).cloned(),
@@ -351,13 +397,19 @@ fn reinstatement_of(
             }
         })
         .collect();
-    protected.sort();
+    let protected = repositories
+        .iter()
+        .flat_map(|repo| {
+            let environments = by_repository.get(repo.as_str()).into_iter().flatten();
+            environments.map(|e| (repo.clone(), e.clone()))
+        })
+        .collect();
     Ok(JobReinstatement {
         identity: row.id,
         name: row.name.clone(),
         expires_at: row.expires_at,
         policies,
-        rules: rules_of(data, row.id),
+        rules: own_rules,
         protected,
     })
 }
@@ -1007,12 +1059,12 @@ impl Store {
                 format!("{repository}/{environment}")
             } else if protected {
                 format!(
-                    "{repository}/{environment}; policies that no longer reach it: [{}]",
+                    "{repository}/{environment}; policies it now holds back: [{}]",
                     ids.join(",")
                 )
             } else {
                 format!(
-                    "{repository}/{environment}; policies that reach it again: [{}]",
+                    "{repository}/{environment}; policies it no longer holds back: [{}]",
                     ids.join(",")
                 )
             };
@@ -1035,8 +1087,8 @@ impl Store {
         match self.ready() {
             Ok(snap) => Ok((snap.data.clone(), HashSet::new())),
             Err(AccessError::AccessIntegrity) => {
-                let (data, mut unverified) = self.data_for_review(mk, conn)?;
                 let loaded = load(conn, &AccessKey::derive(mk)?)?;
+                let mut unverified = self.review_marks(&loaded);
                 unverified.retain(|(table, _)| {
                     !matches!(
                         table,
@@ -1050,7 +1102,7 @@ impl Store {
                         .filter(|r| r.state != OidcRowState::Current)
                         .map(|r| (r.table, r.key.clone())),
                 );
-                Ok((data, unverified))
+                Ok((loaded.data, unverified))
             }
             Err(e) => Err(e),
         }

@@ -936,7 +936,11 @@ fn protecting_and_unprotecting_return_the_policies_it_matters_for() {
     assert!(off.changed);
     assert_eq!(off_ids, want);
     let entry = last_audit(s);
-    assert!(entry.detail.contains("reach it again"), "{}", entry.detail);
+    assert!(
+        entry.detail.contains("no longer holds back"),
+        "{}",
+        entry.detail
+    );
     for id in &want {
         assert!(entry.detail.contains(&id.to_string()));
     }
@@ -2396,4 +2400,280 @@ fn triggers_and_the_trigger_claim_go_together() {
     w.store
         .add_oidc_issuer_as(&c(), &narrow_spec("plain", "https://plain.example", true))
         .unwrap();
+}
+
+// ---- the review, the protection and the texts: the second round ----
+
+/// A second job identity with a policy for `refs/heads/main` in `environment` of repository
+/// mapping `external` (the issuer of `world()`), and the given rules.
+fn env_policy(
+    w: &World,
+    identity: &str,
+    external: &str,
+    environment: EnvironmentCondition,
+    rules: &[Rule],
+) -> OidcTrustId {
+    w.store
+        .create_job_identity_as(&c(), &ident(identity), None)
+        .unwrap();
+    for rule in rules {
+        w.store.add_rule_as(&c(), &ident(identity), rule).unwrap();
+    }
+    let mut conditions = exact(&format!("refs/heads/{identity}"));
+    conditions.environment = environment;
+    let mut s = spec(identity, conditions);
+    s.external_id = external.to_owned();
+    w.store.add_oidc_trust_as(&c(), &s).unwrap().0
+}
+
+fn env_rule(repository: &str, environment: &str, allow_protected: bool) -> Rule {
+    Rule::Environment {
+        repository: crate::access::Pattern::Exact(slug(repository)),
+        environment: crate::access::Pattern::Exact(envname(environment)),
+        allow_protected,
+    }
+}
+
+#[test]
+fn a_policy_whose_rules_lack_allow_protected_is_affected_and_held_back() {
+    let w = world();
+    let s = &w.store;
+    let prod = || t::exact_env("Production", "production");
+    let strict = env_policy(
+        &w,
+        "strict",
+        "74",
+        prod(),
+        &[env_rule("web", "production", false)],
+    );
+    let allowed = env_policy(
+        &w,
+        "allowed",
+        "74",
+        prod(),
+        &[env_rule("web", "production", true)],
+    );
+    // Rules that never match the environment make no difference either way.
+    let other = env_policy(
+        &w,
+        "other",
+        "74",
+        prod(),
+        &[env_rule("web", "staging", false)],
+    );
+    let ids = |p: &super::EnvironmentProtection| {
+        let mut v: Vec<OidcTrustId> = p.affected.iter().map(|i| i.id).collect();
+        v.sort();
+        v
+    };
+    let on = s
+        .protect_environment_as(&c(), &slug("web"), &envname("production"), true)
+        .unwrap();
+    assert_eq!(ids(&on), vec![strict]);
+    assert!(!ids(&on).contains(&allowed) && !ids(&on).contains(&other));
+    let off = s
+        .protect_environment_as(&c(), &slug("web"), &envname("production"), false)
+        .unwrap();
+    assert_eq!(ids(&off), vec![strict]);
+    // The plan of a revoked identity says the same.
+    s.protect_environment_as(&c(), &slug("web"), &envname("production"), true)
+        .unwrap();
+    for (name, held) in [
+        ("strict", vec![envname("production")]),
+        ("allowed", vec![]),
+        ("other", vec![]),
+    ] {
+        s.revoke_identity_as(&c(), &ident(name)).unwrap();
+        let plan = s.plan_job_identity_reinstatement(&ident(name)).unwrap();
+        assert_eq!(plan.policies[0].held_back_by, held, "{name}");
+        assert_eq!(plan.protected, vec![(slug("web"), envname("production"))]);
+    }
+}
+
+#[test]
+fn the_affected_policies_belong_to_the_repository_asked_about() {
+    let w = world();
+    let s = &w.store;
+    s.add_oidc_repository_as(&c(), &repo_spec("github", "75", "api"))
+        .unwrap();
+    let web = env_policy(&w, "web-any", "74", EnvironmentCondition::Any, &[]);
+    let api = env_policy(&w, "api-any", "75", EnvironmentCondition::Any, &[]);
+    let of = |repo: &str| -> Vec<OidcTrustId> {
+        s.protect_environment_as(&c(), &slug(repo), &envname("production"), true)
+            .unwrap()
+            .affected
+            .iter()
+            .map(|i| i.id)
+            .collect()
+    };
+    assert_eq!(of("web"), vec![web]);
+    assert_eq!(of("api"), vec![api]);
+}
+
+#[test]
+fn the_review_loads_the_access_data_once() {
+    let w = world();
+    add_policy(&w, "web-deploy", exact("refs/heads/main"));
+    fail(&w);
+    crate::probe::reset();
+    w.store.list_oidc_trust(None).unwrap();
+    assert_eq!(crate::probe::read().access_loads, 1);
+    crate::probe::reset();
+    w.store.list_oidc_repositories().unwrap();
+    assert_eq!(crate::probe::read().access_loads, 1);
+}
+
+/// Puts back the complete genuine state from before `change`, with the set MAC that goes with
+/// it, while the store keeps the verified copy that includes the change: only the rows `change`
+/// touched differ from that copy.
+fn put_back_older_state(w: &World, change: impl FnOnce(&mut crate::access::snapshot::AccessData)) {
+    let older = state_sql(&w.store);
+    w.store.plant(change);
+    super::tests::live(w, &older);
+    let probe = ident("probe");
+    assert!(matches!(
+        w.store.create_identity(&probe, IdentityKind::Runner),
+        Err(AccessError::AccessIntegrity)
+    ));
+}
+
+#[test]
+fn each_row_of_a_policy_is_checked_alone_in_the_lists() {
+    // (what changed, policy verified, issuer name, repository name, identity name,
+    //  issuer verified, mapping verified)
+    type Edit = Box<dyn Fn(&mut crate::access::snapshot::AccessData)>;
+    let cases: Vec<(&str, Edit, [bool; 5])> = vec![
+        (
+            "policy",
+            Box::new(|d| {
+                for r in d.trust.values_mut() {
+                    r.created_at += 1;
+                }
+            }),
+            [false, true, true, true, true],
+        ),
+        (
+            "issuer",
+            Box::new(|d| {
+                for r in d.issuers.values_mut() {
+                    r.skew += 1;
+                }
+            }),
+            [false, false, true, true, false],
+        ),
+        (
+            "mapping",
+            Box::new(|d| {
+                for r in d.repositories.values_mut() {
+                    r.created_at += 1;
+                }
+            }),
+            [false, true, false, true, true],
+        ),
+    ];
+    for (what, edit, want) in cases {
+        let w = world();
+        add_policy(&w, "web-deploy", exact("refs/heads/main"));
+        put_back_older_state(&w, edit);
+        let p = w.store.list_oidc_trust(None).unwrap().remove(0);
+        let r = w.store.list_oidc_repositories().unwrap().remove(0);
+        let i = w.store.list_oidc_issuers().unwrap().remove(0);
+        let got = [
+            p.verified,
+            p.issuer.is_some(),
+            p.repository.is_some(),
+            p.identity.is_some(),
+            r.issuer.is_some(),
+        ];
+        assert_eq!(
+            got,
+            [want[0], want[1], want[2], want[3], want[1]],
+            "{what}: {p:?}"
+        );
+        assert_eq!(i.verified, what != "issuer", "{what}");
+        assert_eq!(r.verified, what != "issuer" && what != "mapping", "{what}");
+        let _ = want[4];
+    }
+}
+
+#[test]
+fn a_rule_is_not_verified_when_only_its_identity_row_differs() {
+    let w = world();
+    add_policy(&w, "web-deploy", exact("refs/heads/main"));
+    w.store
+        .add_rule_as(&c(), &ident("web-deploy"), &Rule::Global)
+        .unwrap();
+    put_back_older_state(&w, |d| {
+        for r in d.identities.values_mut() {
+            r.expires_at = Some(now() + 99);
+        }
+    });
+    let rules = w.store.list_rules(None).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert!(!rules[0].verified);
+    // The policy needs its identity too, and shows no name for it.
+    let p = w.store.list_oidc_trust(None).unwrap().remove(0);
+    assert!(!p.verified && p.identity.is_none());
+    assert!(p.issuer.is_some() && p.repository.is_some());
+}
+
+#[test]
+fn texts_from_outside_are_escaped_in_every_error_and_key() {
+    let hostile = format!("a\"b\\c\n{}", "z".repeat(300));
+    let texts = [
+        OidcError::RepositoryMapped {
+            issuer: issuer("github"),
+            external_id: hostile.clone(),
+            repository: slug("web"),
+        }
+        .to_string(),
+        OidcError::NoSuchRepository {
+            issuer: issuer("github"),
+            external_id: hostile.clone(),
+        }
+        .to_string(),
+        OidcError::RepositoryNotMapped {
+            issuer: issuer("github"),
+            external_id: hostile.clone(),
+        }
+        .to_string(),
+        OidcError::EnvironmentAlias {
+            claim: hostile.clone(),
+            environment: envname("production"),
+        }
+        .to_string(),
+    ];
+    for text in texts {
+        assert!(text.contains("a\\u{22}b\\u{5c}c\\u{a}"), "{text}");
+        assert!(!text.contains('"') && !text.contains('\n'), "{text}");
+        assert!(text.contains("(306 bytes, sha256 "), "{text}");
+        assert!(!text.contains(&"z".repeat(300)), "{text}");
+    }
+    // The key of a repository row, and of a row read from the database, the same way.
+    let key = super::repository_key(IdentityId::generate().unwrap(), &hostile);
+    assert!(
+        key.contains("a\\u{22}b\\u{5c}c") && key.contains("(306 bytes, sha256 "),
+        "{key}"
+    );
+    assert!(!key.contains('"'));
+    let w = world();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE x (v TEXT)").unwrap();
+    db.execute("INSERT INTO x VALUES (?1)", [&hostile]).unwrap();
+    let shown: String = db
+        .query_row("SELECT v FROM x", [], |r| Ok(super::rows::key_text(r, 0)))
+        .unwrap();
+    assert!(
+        shown.contains("a\\u{22}b\\u{5c}c") && shown.contains("(306 bytes, sha256 "),
+        "{shown}"
+    );
+    drop(w);
+}
+
+#[test]
+fn the_review_changed_text_is_exact() {
+    assert_eq!(
+        OidcError::ReviewChanged(ident("web-deploy")).to_string(),
+        "what web-deploy would get back changed since it was shown, so it is still revoked: run `serafd identity reinstate web-deploy` again and review it"
+    );
 }
