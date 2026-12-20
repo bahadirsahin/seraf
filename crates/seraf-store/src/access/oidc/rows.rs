@@ -271,7 +271,7 @@ fn parse_trust(r: &Row<'_>) -> rusqlite::Result<Parsed<TrustRow>> {
 
 // ---- descriptions: the decoded row, for a person who reviews it ----
 
-fn show(text: &str) -> String {
+pub(crate) fn show(text: &str) -> String {
     format!("\"{}\"", sanitize_claim(text))
 }
 

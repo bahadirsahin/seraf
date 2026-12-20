@@ -18,9 +18,8 @@ use super::policy::{Decision, decide};
 use super::refusal::{self, Finding, Note, NoteKind, SavePoint, Unusable};
 use super::snapshot::{
     AccessData, AccessSnapshot, CaRow, CertRow, FINGERPRINT_BYTES, IdentityRow, IntegrityReport,
-    LifecycleKey, LifecycleRow, ProtectedRow, RuleRow, TokenRow, TokenVerifier, hex,
-    insert_lifecycle, load, read_integrity, rewrite_all_macs, rule_key, write_diff,
-    write_integrity,
+    LifecycleKey, LifecycleRow, RuleRow, TokenRow, TokenVerifier, hex, insert_lifecycle, load,
+    read_integrity, rewrite_all_macs, rule_key, write_diff, write_integrity,
 };
 use super::snapshot::{FileProblem, Loaded};
 use super::{
@@ -47,6 +46,7 @@ mod ca_rollover;
 #[cfg(test)]
 mod job_refusals;
 pub(crate) mod lifecycle_ops;
+mod oidc_ops;
 mod oidc_removal;
 pub use oidc_removal::{OidcPlannedRow, OidcRemoval, OidcRemovalOutcome, OidcRemovalPlan};
 
@@ -1893,15 +1893,27 @@ impl Store {
     ) -> Result<(), AccessError> {
         self.container_change(actor, |data, _| {
             let id = find_identity(data, name)?.id;
+            // The policies of a job identity go with it, and the entry names them.
+            let policies: Vec<String> = data
+                .trust
+                .values()
+                .filter(|t| t.identity_id == id)
+                .map(|t| t.id.to_string())
+                .collect();
+            data.trust.retain(|_, t| t.identity_id != id);
             data.tokens.retain(|_, t| t.identity_id != id);
             data.certs.retain(|_, c| c.identity_id != id);
             data.rules.retain(|k, _| k.0 != id);
             data.identities.remove(&id);
-            Ok(Ok((
-                (),
-                action::IDENTITY_DELETE,
-                format!("identity {name}"),
-            )))
+            let detail = if policies.is_empty() {
+                format!("identity {name}")
+            } else {
+                format!(
+                    "identity {name}; policies removed with it: [{}]",
+                    policies.join(",")
+                )
+            };
+            Ok(Ok(((), action::IDENTITY_DELETE, detail)))
         })
     }
 
@@ -1933,6 +1945,7 @@ impl Store {
             if id != expected
                 || data.rules.keys().any(|k| k.0 == id)
                 || data.certs.values().any(|c| c.identity_id == id)
+                || data.trust.values().any(|t| t.identity_id == id)
             {
                 return Err(AccessError::IdentityInUse);
             }
@@ -2069,7 +2082,8 @@ impl Store {
     }
 
     /// Marks an environment as protected or not, by name: it need not exist yet.
-    /// Returns whether anything changed.
+    /// Returns whether anything changed. [`Store::protect_environment_as`] also returns the
+    /// policies that no longer reach the environment.
     ///
     /// # Errors
     ///
@@ -2081,30 +2095,9 @@ impl Store {
         environment: &EnvironmentName,
         protected: bool,
     ) -> Result<bool, AccessError> {
-        self.container_change(actor, |data, now| {
-            let key = (repository.to_string(), environment.to_string());
-            if data.protected.contains_key(&key) == protected {
-                return Ok(Err(false));
-            }
-            if protected {
-                data.protected.insert(
-                    key.clone(),
-                    ProtectedRow {
-                        repository: key.0,
-                        environment: key.1,
-                        created_at: now,
-                    },
-                );
-            } else {
-                data.protected.remove(&key);
-            }
-            let act = if protected {
-                action::ENVIRONMENT_PROTECT
-            } else {
-                action::ENVIRONMENT_UNPROTECT
-            };
-            Ok(Ok((true, act, format!("{repository}/{environment}"))))
-        })
+        Ok(self
+            .protect_environment_as(actor, repository, environment, protected)?
+            .changed)
     }
 
     /// [`Store::set_environment_protected_as`] as the container. Kept until the M6 API cleanup.

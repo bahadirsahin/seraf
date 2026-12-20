@@ -22,7 +22,10 @@
 
 #[cfg(test)]
 mod accepting_tests;
+pub(crate) mod api;
 pub(crate) mod links;
+#[cfg(test)]
+mod ops_tests;
 pub(crate) mod proof;
 #[cfg(test)]
 mod refusal_tests;
@@ -47,6 +50,12 @@ use seraf_core::{
 use seraf_oidc::{Algorithm, Field};
 use sha2::{Digest, Sha256};
 
+pub use api::{
+    EnvironmentProtection, JobReinstatement, MAX_OIDC_ISSUERS, MAX_OIDC_POLICIES,
+    MAX_OIDC_REPOSITORIES, OidcError, OidcIssuerChange, OidcIssuerInfo, OidcIssuerSpec,
+    OidcRepositoryInfo, OidcRepositorySpec, OidcTrustId, OidcTrustInfo, OidcTrustSpec,
+    ReinstatedPolicy, TrustConditions,
+};
 pub use links::LinkRule;
 pub(crate) use links::check_links;
 
@@ -99,19 +108,22 @@ pub(crate) const ALL_ALGORITHMS: u8 = algorithm_bit(Algorithm::Rs256)
 /// A pinned key set: public data, held once and shared, so cloning the snapshot for a change
 /// copies no key bytes. `Debug` shows the length and a fingerprint only.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct PinnedKeys(Arc<[u8]>);
+pub struct PinnedKeys(Arc<[u8]>);
 
 impl PinnedKeys {
-    pub(crate) fn new(bytes: &[u8]) -> Self {
+    #[must_use]
+    pub fn new(bytes: &[u8]) -> Self {
         Self(Arc::from(bytes))
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
     /// The first 8 bytes of the SHA-256 of the key set, as 16 hex characters.
-    pub(crate) fn fingerprint(&self) -> String {
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
         super::snapshot::hex(&Sha256::digest(&self.0)[..8])
     }
 }
@@ -129,7 +141,7 @@ impl fmt::Debug for PinnedKeys {
 
 /// Where an issuer's keys come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum IssuerKeys {
+pub enum IssuerKeys {
     /// Fetched from the issuer; `allow_private` lets the address resolve to a private one.
     Fetched { allow_private: bool },
     /// The stored key set, used instead of fetching.
@@ -138,26 +150,28 @@ pub(crate) enum IssuerKeys {
 
 /// A mapped claim of an issuer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClaimSpec {
+pub struct ClaimSpec {
     pub claim: String,
     pub required: bool,
 }
 
 /// The claim map of an issuer: one optional entry per field, by field code minus one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ClaimSpecs(pub [Option<ClaimSpec>; 8]);
+pub struct ClaimSpecs(pub [Option<ClaimSpec>; 8]);
 
 impl ClaimSpecs {
-    pub(crate) fn get(&self, field: Field) -> Option<&ClaimSpec> {
+    #[must_use]
+    pub fn get(&self, field: Field) -> Option<&ClaimSpec> {
         self.0.get(usize::from(field_code(field)) - 1)?.as_ref()
     }
 
-    pub(crate) fn mapped(&self, field: Field) -> bool {
+    #[must_use]
+    pub fn mapped(&self, field: Field) -> bool {
         self.get(field).is_some()
     }
 
     /// The mapped fields, by code.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (Field, &ClaimSpec)> {
+    pub fn iter(&self) -> impl Iterator<Item = (Field, &ClaimSpec)> {
         Field::ALL
             .into_iter()
             .filter_map(|f| self.get(f).map(|s| (f, s)))
@@ -166,7 +180,7 @@ impl ClaimSpecs {
 
 /// An issuer of job tokens (table 8).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct IssuerRow {
+pub struct IssuerRow {
     pub id: IdentityId,
     pub name: OidcIssuerName,
     /// The exact `iss` of its tokens.
@@ -189,7 +203,7 @@ pub(crate) struct IssuerRow {
 
 /// A mapping of an issuer's immutable repository id to a Seraf repository (table 9).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RepositoryRow {
+pub struct RepositoryRow {
     pub issuer_id: IdentityId,
     pub external_id: String,
     /// Empty if the issuer maps no owner.
@@ -200,7 +214,7 @@ pub(crate) struct RepositoryRow {
 
 /// What a policy says about the ref of the job.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RefCondition {
+pub enum RefCondition {
     /// Not named: the policy names an environment instead.
     NotNamed,
     Exact(String),
@@ -211,7 +225,7 @@ pub(crate) enum RefCondition {
 
 /// What a policy says about the environment of the job.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum EnvironmentCondition {
+pub enum EnvironmentCondition {
     /// The token has no environment.
     Absent,
     /// The token's value, and the Seraf environment it means.
@@ -224,14 +238,14 @@ pub(crate) enum EnvironmentCondition {
 
 /// What a policy says about the step (the workflow) of the job.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum StepCondition {
+pub enum StepCondition {
     Exact(String),
     Prefix(String),
 }
 
 /// A trust policy (table 10).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TrustRow {
+pub struct TrustRow {
     pub id: IdentityId,
     pub issuer_id: IdentityId,
     pub external_id: String,

@@ -38,6 +38,15 @@ pub(crate) mod action {
     pub(crate) const IDENTITY_CREATE: &str = "identity.create";
     pub(crate) const IDENTITY_DELETE: &str = "identity.delete";
     pub(crate) const IDENTITY_REVOKE: &str = "identity.revoke";
+    pub(crate) const IDENTITY_EXPIRY: &str = "identity.expiry";
+    pub(crate) const IDENTITY_REINSTATE: &str = "identity.reinstate";
+    pub(crate) const OIDC_ISSUER_ADD: &str = "oidc.issuer.add";
+    pub(crate) const OIDC_ISSUER_UPDATE: &str = "oidc.issuer.update";
+    pub(crate) const OIDC_ISSUER_REMOVE: &str = "oidc.issuer.rm";
+    pub(crate) const OIDC_MAP_ADD: &str = "oidc.map.add";
+    pub(crate) const OIDC_MAP_REMOVE: &str = "oidc.map.rm";
+    pub(crate) const OIDC_TRUST_ADD: &str = "oidc.trust.add";
+    pub(crate) const OIDC_TRUST_REMOVE: &str = "oidc.trust.rm";
     pub(crate) const IDENTITY_UNENROLL: &str = "identity.unenroll";
     pub(crate) const IDENTITY_ENROLL: &str = "identity.enroll";
     pub(crate) const CERTIFICATE_RENEW: &str = "certificate.renew";
