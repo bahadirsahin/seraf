@@ -35,3 +35,4 @@ Each file records one decision: the context, what was decided and what follows f
 | [0029](0029-remember-a-refused-older-copy.md) | Remember a refused older copy across seal and restart | Accepted (amends 0019 and 0023) |
 | [0030](0030-who-creates-release-tags.md) | Who creates release tags | Accepted (amends 0013 and 0021) |
 | [0031](0031-maintainer-tools-in-rust.md) | Maintainer tools in Rust | Accepted |
+| [0032](0032-linux-packages-and-a-homebrew-tap.md) | Linux packages and a Homebrew tap for `seraf` | Accepted (extends 0021) |

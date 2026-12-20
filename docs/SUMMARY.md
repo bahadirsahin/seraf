@@ -46,3 +46,4 @@
   - [29. Remember a refused older copy across seal and restart](adr/0029-remember-a-refused-older-copy.md)
   - [30. Who creates release tags](adr/0030-who-creates-release-tags.md)
   - [31. Maintainer tools in Rust](adr/0031-maintainer-tools-in-rust.md)
+  - [32. Linux packages and a Homebrew tap for `seraf`](adr/0032-linux-packages-and-a-homebrew-tap.md)
