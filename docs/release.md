@@ -89,11 +89,15 @@ Settings are optional environment variables. They cannot change the image digest
 | `SERAF_SERVER_NAMES` | none | Comma-separated server names for `deploy`; merged with `--server-name NAME` (repeatable, also `--server-name=NAME`), duplicates dropped |
 | `SERAF_UI` | `0` | `1` is the same as `--ui` for `deploy` |
 | `SERAF_UI_USERS` | none | Comma-separated host accounts for `deploy --ui`; merged with `--ui-user USER` |
+| `SERAF_ENROLL_LIMIT` | the server's default, 10 | Most enrollments a minute over all machines, 1 to 600 (`serve --enroll-limit`). From v0.5.0 |
+| `SERAF_ENROLL_LIMIT_PER_SOURCE` | the server's default, 3 | Most enrollments a minute from one source address, 1 to 60 (`serve --enroll-limit-per-source`). From v0.5.0 |
 | `SERAF_DEST` | `/usr/local/bin` | Install directory for `install-cli` (same as `--dest`) |
 
 Example: `SERAF_REGISTRY=ghcr.io SERAF_BIND=127.0.0.1 SERAF_SERVER_NAMES=ci.example.org,10.0.0.7 bash run.sh deploy`.
 
 `deploy` refuses to start without a server name. Runners check the server certificate against the name they connect to, so list every DNS name and IP address your runners use. Each name must be a DNS name (letters, digits and `-`, labels of at most 63 characters, no wildcard, no trailing dot) or an IPv4/IPv6 address (no brackets, no zone id); anything else is refused before anything changes. They are passed to `serafd serve --server-name NAME`.
+
+Set the enrollment limits on every later `deploy` too: without them the new container uses the server's defaults. run.sh says so when the old container had its own.
 
 ### Upgrading and rolling back
 

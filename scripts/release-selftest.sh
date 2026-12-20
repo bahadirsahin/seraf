@@ -695,6 +695,40 @@ golden="run -d --pull=never --name serafd --restart unless-stopped --read-only -
 rm -f "$work/fd-ok/calls"
 SERAF_UI=0 PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example >/dev/null || fail "deploy with SERAF_UI=0 failed"
 [ "$(grep '^run ' "$work/fd-ok/calls")" = "$golden" ] || fail "SERAF_UI=0 changed the docker run arguments"
+
+# Enrollment limits: passed only when set (the golden line above has none), each checked against
+# serafd's own range, also for install-cli, verify and version.
+limits() { # limits TOTAL PER_SOURCE: print what follows the server name in the docker run line
+    rm -f "$work/fd-ok/calls"
+    SERAF_ENROLL_LIMIT="$1" SERAF_ENROLL_LIMIT_PER_SOURCE="$2" PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example >/dev/null || fail "deploy refused the enrollment limits '$1' '$2'"
+    sed -n 's/^run .* serve --server-name a\.example//p' "$work/fd-ok/calls"
+}
+[ "$(limits '' '')" = "" ] || fail "empty enrollment limits were passed on"
+[ "$(limits 1 '')" = " --enroll-limit 1" ] || fail "SERAF_ENROLL_LIMIT=1 was not passed on"
+[ "$(limits '' 60)" = " --enroll-limit-per-source 60" ] || fail "SERAF_ENROLL_LIMIT_PER_SOURCE=60 was not passed on"
+[ "$(limits 600 1)" = " --enroll-limit 600 --enroll-limit-per-source 1" ] || fail "both enrollment limits were not passed on"
+rm -f "$work/fd-ok/calls"
+for var in SERAF_ENROLL_LIMIT:601 SERAF_ENROLL_LIMIT:1000 SERAF_ENROLL_LIMIT_PER_SOURCE:61 SERAF_ENROLL_LIMIT_PER_SOURCE:100; do
+    if env "${var%%:*}=${var#*:}" PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example >/dev/null 2>&1; then fail "deploy accepted $var"; fi
+done
+for bad in 0 -1 +5 010 1.5 abc ' 5' '5 --ui' '5;id' $'5\n6' 99999999999999999999; do
+    for var in SERAF_ENROLL_LIMIT SERAF_ENROLL_LIMIT_PER_SOURCE; do
+        if err="$(env "$var=$bad" PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example 2>&1)"; then fail "deploy accepted $var='$bad'"; fi
+        case "$err" in *"$var must be a number from 1 to "*) ;; *) fail "the error for $var='$bad' is unclear: $err" ;; esac
+    done
+done
+[ ! -e "$work/fd-ok/calls" ] || fail "docker ran for an invalid enrollment limit"
+# A redeploy without a limit that the old container had says so, for each limit on its own.
+old='serve --server-name a.example --enroll-limit 50 --enroll-limit-per-source 20'
+deploy_old() { FAKE_OLD_ARGS="$1" PATH="$work/fd-ok:$PATH" "$bash_bin" "$run" deploy --server-name a.example; }
+out="$(deploy_old "$old")" || fail "redeploy without limits failed"
+case "$out" in *"set SERAF_ENROLL_LIMIT to keep it"*"set SERAF_ENROLL_LIMIT_PER_SOURCE to keep it"*) ;; *) fail "redeploy did not name the dropped limits: $out" ;; esac
+out="$(SERAF_ENROLL_LIMIT=50 deploy_old "$old")" || fail "redeploy with one limit failed"
+case "$out" in *"set SERAF_ENROLL_LIMIT to keep it"*) fail "redeploy named a limit that is set" ;; *"set SERAF_ENROLL_LIMIT_PER_SOURCE to keep it"*) ;; *) fail "redeploy did not name the one dropped limit: $out" ;; esac
+out="$(deploy_old 'serve --server-name a.example --enroll-limit-per-source 20')" || fail "redeploy failed"
+case "$out" in *"set SERAF_ENROLL_LIMIT to keep it"*) fail "redeploy named a limit the old container did not have" ;; esac
+out="$(deploy_old 'serve --server-name a.example')" || fail "redeploy failed"
+case "$out" in *"enrollment limit"*) fail "redeploy spoke of limits although there were none: $out" ;; esac
 for bad in 2 yes true ''; do
     if [ -n "$bad" ] && SERAF_UI="$bad" "$bash_bin" "$run" version >/dev/null 2>&1; then fail "SERAF_UI='$bad' accepted"; fi
 done
