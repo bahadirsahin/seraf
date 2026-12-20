@@ -146,3 +146,7 @@ The minimum supported Rust version rises to 1.89, because `rusqlite` 0.41 and la
 ### Amendment (2026-12-18, ADR 0024)
 
 [ADR 0024](0024-variable-expiry-disable-and-notifications.md) adds one encrypted item, `webhook.config_blob`, with the context `lp8("webhook-config")`.
+
+### Amendment (2026-12-19, ADR 0028)
+
+[ADR 0028](0028-a-note-on-each-variable.md) adds one encrypted item, `variable_notes.note_blob`, with the context `lp8("variable-note")`.

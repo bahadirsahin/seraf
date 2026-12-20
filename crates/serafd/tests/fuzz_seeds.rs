@@ -37,8 +37,8 @@ use seraf_store::{
     SecuredChoice, Store, Target, restore,
 };
 use serafd::control::protocol::{
-    CaAction, Request, Response, Secret, Selector, Status, VarEntry, WebhookRequest, WireRecovery,
-    WireState, decode_list, encode_list, read_request, read_response, write_request,
+    CaAction, NoteAction, Request, Response, Secret, Selector, Status, VarEntry, WebhookRequest,
+    WireRecovery, WireState, decode_list, encode_list, read_request, read_response, write_request,
     write_response,
 };
 use serafd::control::records::{
@@ -310,6 +310,30 @@ fn requests() -> Vec<(&'static str, Request)> {
                 target: Selector::Global,
                 name: vname("API_KEY"),
                 enable: false,
+            },
+        ),
+        (
+            "var-note-show",
+            Request::VarNote {
+                target: Selector::Global,
+                name: vname("API_KEY"),
+                action: NoteAction::Show,
+            },
+        ),
+        (
+            "var-note-set",
+            Request::VarNote {
+                target: Selector::Environment(slug("myapp"), env("production")),
+                name: vname("API_KEY"),
+                action: NoteAction::Set(secret("Who to ask: the platform team")),
+            },
+        ),
+        (
+            "var-note-clear",
+            Request::VarNote {
+                target: Selector::Repository(slug("myapp")),
+                name: vname("API_KEY"),
+                action: NoteAction::Clear,
             },
         ),
         (

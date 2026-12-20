@@ -1,4 +1,4 @@
-//! The control socket framing (version 9).
+//! The control socket framing (version 10).
 //!
 //! Request: `"SRFC"`, version, opcode, payload length (u32 big-endian), payload.
 //! The payload limit is per opcode and checked before anything is allocated.
@@ -75,7 +75,15 @@
 //!   empty, for the other formats, and no size or line count of a Text or Multiline value is
 //!   ever sent.
 //!
-//! Version 8 and older are no longer accepted: client and daemon are always the same binary.
+//! - Version 10 (ADR 0028, the note of a variable). Opcodes 48 to 63 are reserved for it; 48 to 50
+//!   are used: `VAR_NOTE_SHOW` (48) and `VAR_NOTE_CLEAR` (50) carry a selector and a name, like
+//!   `VAR_DELETE`; `VAR_NOTE_SET` (49) adds the note as the rest of the payload, 0 to
+//!   [`MAX_NOTE_WIRE`] bytes, as typed and not yet checked: the daemon applies
+//!   [`seraf_core::Note::new`] itself. The payload limit of 4 KiB is unchanged. The body of a
+//!   `VAR_NOTE_SHOW` answer is one byte (0 no note, 1 a note, 2 a damaged note) and, for 1, the
+//!   stored text. A message never holds a note, and neither does a log.
+//!
+//! Version 9 and older are no longer accepted: client and daemon are always the same binary.
 //! The answers of opcodes 12, 16, 18, 20 and the status request carry structured
 //! bodies, defined in [`crate::control::records`]. A body is held in zeroizing memory,
 //! because the answer to `TOKEN_CREATE` carries the token.
@@ -95,7 +103,7 @@ use seraf_store::{ExpirySpec, LifecycleChange, Pattern, Rule, SealState, Secured
 use zeroize::Zeroizing;
 
 const MAGIC: [u8; 4] = *b"SRFC";
-const VERSION: u8 = 9;
+const VERSION: u8 = 10;
 /// Longest payload on the wire (the store enforces its own, lower limits).
 pub const MAX_PAYLOAD: usize = 4096;
 /// Longest single field of a payload.
@@ -150,6 +158,13 @@ const OP_WEBHOOK_ENABLE: u8 = 44;
 const OP_WEBHOOK_ROTATE: u8 = 45;
 const OP_WEBHOOK_TEST: u8 = 46;
 const OP_WEBHOOK_CLEAR: u8 = 47;
+// 48 to 63 belong to the note of a variable (ADR 0028); 64 and up to other work.
+const OP_VAR_NOTE_SHOW: u8 = 48;
+const OP_VAR_NOTE_SET: u8 = 49;
+const OP_VAR_NOTE_CLEAR: u8 = 50;
+/// The longest note a request carries, as typed: room for 500 four-byte characters, a byte
+/// order mark, carriage returns and blank space at the ends. The rules, not this, limit a note.
+pub const MAX_NOTE_WIRE: usize = 3072;
 /// The longest webhook URL (the same limit as the store's).
 pub const MAX_WEBHOOK_URL: usize = 2048;
 
@@ -183,6 +198,8 @@ const MAX_SET_PAYLOAD: usize =
     MAX_SELECTOR + MAX_NAME_FIELD + 1 + LIFECYCLE_BLOCK + MAX_FORMAT_BLOCK + MAX_VALUE_LEN;
 const MIN_DELETE_PAYLOAD: usize = MIN_SELECTOR + MIN_NAME_FIELD;
 const MAX_DELETE_PAYLOAD: usize = MAX_SELECTOR + MAX_NAME_FIELD;
+const MAX_NOTE_PAYLOAD: usize = MAX_DELETE_PAYLOAD + MAX_NOTE_WIRE;
+const _: () = assert!(MAX_NOTE_PAYLOAD <= MAX_PAYLOAD);
 const MIN_EXPIRE_PAYLOAD: usize = MIN_DELETE_PAYLOAD + LIFECYCLE_BLOCK;
 const MAX_EXPIRE_PAYLOAD: usize = MAX_DELETE_PAYLOAD + LIFECYCLE_BLOCK;
 const MIN_ENABLE_PAYLOAD: usize = MIN_DELETE_PAYLOAD + 1;
@@ -450,6 +467,15 @@ pub enum Request {
         /// Its name.
         name: VariableName,
     },
+    /// Show, set or clear the note of a variable (ADR 0028).
+    VarNote {
+        /// Where it lives (global, repository or environment).
+        target: Selector,
+        /// Its name.
+        name: VariableName,
+        /// What to do.
+        action: NoteAction,
+    },
     /// Create the CA of a store from before M2; does nothing if there is one.
     CaInit,
     /// Show the CA's pin and expiry.
@@ -578,6 +604,8 @@ impl fmt::Debug for Request {
             Self::VarExpire { .. } => "Request::VarExpire",
             Self::VarEnable { .. } => "Request::VarEnable",
             Self::VarDelete { .. } => "Request::VarDelete",
+            // A note is not a secret, but it is kept out of every log all the same.
+            Self::VarNote { .. } => "Request::VarNote([REDACTED])",
             Self::CaInit => "Request::CaInit",
             Self::CaShow => "Request::CaShow",
             Self::IdentityAdd { .. } => "Request::IdentityAdd",
@@ -849,7 +877,98 @@ impl PartialEq for Request {
                     name: n2,
                 },
             ) => t1 == t2 && n1 == n2,
+            (
+                Self::VarNote {
+                    target: t1,
+                    name: n1,
+                    action: a1,
+                },
+                Self::VarNote {
+                    target: t2,
+                    name: n2,
+                    action: a2,
+                },
+            ) => t1 == t2 && n1 == n2 && a1 == a2,
             _ => false,
+        }
+    }
+}
+
+/// What a [`Request::VarNote`] does.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NoteAction {
+    /// Read the note.
+    Show,
+    /// Replace the note with this text, as typed and not yet checked.
+    Set(Secret),
+    /// Remove the note.
+    Clear,
+}
+
+/// Shows the kind, never the text.
+impl fmt::Debug for NoteAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Show => "NoteAction::Show",
+            Self::Set(_) => "NoteAction::Set([REDACTED])",
+            Self::Clear => "NoteAction::Clear",
+        })
+    }
+}
+
+/// The kind of a `VAR_NOTE_SHOW` answer.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NoteBody {
+    /// The variable has no note.
+    None,
+    /// The stored text.
+    Text(String),
+    /// A note is stored, but it is damaged or was changed outside serafd.
+    Damaged,
+}
+
+/// Shows the kind, never the text.
+impl fmt::Debug for NoteBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::None => "NoteBody::None",
+            Self::Text(_) => "NoteBody::Text([REDACTED])",
+            Self::Damaged => "NoteBody::Damaged",
+        })
+    }
+}
+
+impl NoteBody {
+    /// The body of the answer.
+    #[must_use]
+    pub fn encode(&self) -> Secret {
+        let mut out = Zeroizing::new(Vec::new());
+        match self {
+            Self::None => out.push(0),
+            Self::Text(text) => {
+                out.push(1);
+                out.extend_from_slice(text.as_bytes());
+            }
+            Self::Damaged => out.push(2),
+        }
+        out
+    }
+
+    /// Reads a body.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadBody`] for anything else than what [`NoteBody::encode`] writes.
+    pub fn decode(body: &[u8]) -> Result<Self, ProtocolError> {
+        match body.split_first() {
+            Some((0, [])) => Ok(Self::None),
+            Some((1, text)) if text.len() <= MAX_NOTE_WIRE => Ok(Self::Text(
+                std::str::from_utf8(text)
+                    .map_err(|_| ProtocolError::BadBody)?
+                    .to_owned(),
+            )),
+            Some((2, [])) => Ok(Self::Damaged),
+            _ => Err(ProtocolError::BadBody),
         }
     }
 }
@@ -1197,6 +1316,7 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
         Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }
+        | Request::VarNote { .. }
         | Request::VarExpire { .. }
         | Request::VarEnable { .. } => {
             return write_var_request(w, req);
@@ -1547,6 +1667,11 @@ fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
             head.extend_from_slice(name.as_str().as_bytes());
             (OP_VAR_DELETE, b"")
         }
+        Request::VarNote {
+            target,
+            name,
+            action,
+        } => note_parts(&mut head, target, name, action)?,
         _ => return Err(ProtocolError::BadFields),
     };
     write_header(w, op, head.len() + value.len())?;
@@ -1554,6 +1679,29 @@ fn write_var_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
     w.write_all(value)?;
     w.flush()?;
     Ok(())
+}
+
+/// The head of a note request, written into `head`, and its opcode and text.
+fn note_parts<'a>(
+    head: &mut Vec<u8>,
+    target: &Selector,
+    name: &VariableName,
+    action: &'a NoteAction,
+) -> Result<(u8, &'a [u8]), ProtocolError> {
+    if matches!(target, Selector::All) {
+        return Err(ProtocolError::BadFields);
+    }
+    target.write_to(head);
+    head.push(u8::try_from(name.as_str().len()).unwrap_or(u8::MAX));
+    head.extend_from_slice(name.as_str().as_bytes());
+    match action {
+        NoteAction::Show => Ok((OP_VAR_NOTE_SHOW, b"")),
+        NoteAction::Clear => Ok((OP_VAR_NOTE_CLEAR, b"")),
+        NoteAction::Set(text) if text.len() <= MAX_NOTE_WIRE => {
+            Ok((OP_VAR_NOTE_SET, text.as_slice()))
+        }
+        NoteAction::Set(text) => Err(ProtocolError::BadLength(text.len())),
+    }
 }
 
 /// Appends a lifecycle block (see the module documentation).
@@ -2117,6 +2265,35 @@ fn read_var_delete(r: &mut impl Read, len: usize) -> Result<Request, ProtocolErr
     Ok(Request::VarDelete { target, name })
 }
 
+fn read_var_note(r: &mut impl Read, op: u8, len: usize) -> Result<Request, ProtocolError> {
+    let max = if op == OP_VAR_NOTE_SET {
+        MAX_NOTE_PAYLOAD
+    } else {
+        MAX_DELETE_PAYLOAD
+    };
+    let payload = read_payload(r, len, MIN_DELETE_PAYLOAD..=max)?;
+    let mut cursor = Cursor { rest: &payload };
+    let target = cursor.selector(false)?;
+    let name = cursor.name()?;
+    let action = match op {
+        OP_VAR_NOTE_SET => {
+            // The text is the rest of the payload, copied into a buffer of its exact size.
+            let mut text = Zeroizing::new(Vec::with_capacity(cursor.rest.len()));
+            text.extend_from_slice(cursor.rest);
+            cursor.rest = &[];
+            NoteAction::Set(text)
+        }
+        OP_VAR_NOTE_SHOW => NoteAction::Show,
+        _ => NoteAction::Clear,
+    };
+    cursor.finish()?;
+    Ok(Request::VarNote {
+        target,
+        name,
+        action,
+    })
+}
+
 /// Reads the payload of an access request (opcodes 11 to 23, except the ones without one).
 /// The limit of each opcode is checked before the buffer is allocated.
 fn read_access(r: &mut impl Read, op: u8, len: usize) -> Result<Request, ProtocolError> {
@@ -2276,6 +2453,7 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
         OP_VAR_DELETE => read_var_delete(r, len),
         OP_VAR_EXPIRE => read_var_expire(r, len),
         OP_VAR_ENABLE => read_var_enable(r, len),
+        OP_VAR_NOTE_SHOW..=OP_VAR_NOTE_CLEAR => read_var_note(r, op, len),
         other => Err(ProtocolError::BadOpcode(other)),
     }
 }
@@ -2821,7 +2999,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x09\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
+        assert_eq!(wire, b"SRFC\x0a\x05\x00\x00\x00\x07\x00\x02ab\x00\x01c");
     }
 
     #[test]
@@ -2898,14 +3076,14 @@ mod tests {
             read(&frame(2, 1, 0, b"")),
             Err(ProtocolError::BadVersion(2))
         ));
-        // Versions 3 to 7 are no longer spoken, nor is one that does not exist yet.
-        for old in [3, 4, 5, 6, 7, 8, 10] {
+        // Versions 3 to 9 are no longer spoken, nor is one that does not exist yet.
+        for old in [3, 4, 5, 6, 7, 8, 9, 11] {
             assert!(matches!(
                 read(&frame(old, 1, 0, b"")),
                 Err(ProtocolError::BadVersion(v)) if v == old
             ));
         }
-        for op in [0, 32, 48, 255] {
+        for op in [0, 32, 51, 63, 64, 255] {
             assert!(matches!(
                 read(&frame(VERSION, op, 0, b"")),
                 Err(ProtocolError::BadOpcode(o)) if o == op
@@ -2986,7 +3164,7 @@ mod tests {
     #[test]
     fn rejects_truncated_frames() {
         assert!(matches!(read(b""), Err(ProtocolError::Truncated)));
-        assert!(matches!(read(b"SRFC\x09"), Err(ProtocolError::Truncated)));
+        assert!(matches!(read(b"SRFC\x0a"), Err(ProtocolError::Truncated)));
         assert!(matches!(
             read(&frame(VERSION, 3, 10, b"short")),
             Err(ProtocolError::Truncated)
@@ -2998,7 +3176,7 @@ mod tests {
     #[test]
     fn rejects_malformed_responses() {
         let build = |status: u8, state: u8, rec: u8, id: [u8; 4], len: u32, msg: &[u8]| {
-            let mut f = b"SRFC\x09".to_vec();
+            let mut f = b"SRFC\x0a".to_vec();
             f.extend_from_slice(&[status, state, rec]);
             f.extend_from_slice(&id);
             f.extend_from_slice(&len.to_be_bytes());
@@ -3073,14 +3251,14 @@ mod tests {
         assert!(sink.is_empty());
 
         // A header that claims too much is refused before anything is allocated or read.
-        let mut f = b"SRFC\x09\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
+        let mut f = b"SRFC\x0a\x00\x02\x00\0\0\0\0\0\0\0\0".to_vec();
         f.extend_from_slice(&u32::try_from(MAX_BODY + 1).unwrap().to_be_bytes());
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::BadLength(n)) if n == MAX_BODY + 1
         ));
         // A body shorter than it claims is a truncated frame.
-        let f = b"SRFC\x09\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
+        let f = b"SRFC\x0a\x00\x02\x00\0\0\0\0\0\0\0\0\0\0\0\x05ab".to_vec();
         assert!(matches!(
             read_response(&mut &f[..]),
             Err(ProtocolError::Truncated)
@@ -3101,7 +3279,7 @@ mod tests {
     fn the_rekey_requests_have_their_own_opcodes_and_layout() {
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::RekeyPlan).unwrap();
-        assert_eq!(wire, b"SRFC\x09\x21\x00\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x0a\x21\x00\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3114,7 +3292,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             wire,
-            b"SRFC\x09\x22\x00\x00\x00\x0b\x00\x02ab\x00\x01c\x00\x02de"
+            b"SRFC\x0a\x22\x00\x00\x00\x0b\x00\x02ab\x00\x01c\x00\x02de"
         );
         // 32 is reserved for another request: it is not a rekey and not served here.
         assert!(matches!(
@@ -3165,7 +3343,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x09\x23\x00\x00\x00\x01\x01");
+        assert_eq!(wire, b"SRFC\x0a\x23\x00\x00\x00\x01\x01");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3175,7 +3353,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x09\x23\x00\x00\x00\x08\x00/backup");
+        assert_eq!(wire, b"SRFC\x0a\x23\x00\x00\x00\x08\x00/backup");
         let longest = PathBuf::from(format!("/{}", "d".repeat(MAX_FIELD - 1)));
         let req = Request::Backup {
             dir: Some(longest),
@@ -3258,31 +3436,31 @@ mod tests {
             write_request(&mut wire, &Request::Webhook(req.clone())).unwrap();
             wire
         };
-        assert_eq!(wire(&WebhookRequest::Show), b"SRFC\x09\x2a\x00\x00\x00\x00");
+        assert_eq!(wire(&WebhookRequest::Show), b"SRFC\x0a\x2a\x00\x00\x00\x00");
         assert_eq!(
             wire(&WebhookRequest::Set {
                 url: Zeroizing::new("https://a.b/c".to_owned()),
                 allow_internal: true,
             }),
-            b"SRFC\x09\x2b\x00\x00\x00\x0e\x01https://a.b/c"
+            b"SRFC\x0a\x2b\x00\x00\x00\x0e\x01https://a.b/c"
         );
         assert_eq!(
             wire(&WebhookRequest::Enable(true)),
-            b"SRFC\x09\x2c\x00\x00\x00\x01\x01"
+            b"SRFC\x0a\x2c\x00\x00\x00\x01\x01"
         );
         assert_eq!(
             wire(&WebhookRequest::Rotate),
-            b"SRFC\x09\x2d\x00\x00\x00\x00"
+            b"SRFC\x0a\x2d\x00\x00\x00\x00"
         );
-        assert_eq!(wire(&WebhookRequest::Test), b"SRFC\x09\x2e\x00\x00\x00\x00");
+        assert_eq!(wire(&WebhookRequest::Test), b"SRFC\x0a\x2e\x00\x00\x00\x00");
         assert_eq!(
             wire(&WebhookRequest::Clear),
-            b"SRFC\x09\x2f\x00\x00\x00\x00"
+            b"SRFC\x0a\x2f\x00\x00\x00\x00"
         );
-        // 48 is not served.
+        // 51 is not served.
         assert!(matches!(
-            read(&frame(VERSION, 48, 0, b"")),
-            Err(ProtocolError::BadOpcode(48))
+            read(&frame(VERSION, 51, 0, b"")),
+            Err(ProtocolError::BadOpcode(51))
         ));
         // Payload rules: no payload where none is defined, a flag of 0 or 1, 1 to 2048 bytes
         // of URL, valid UTF-8.
@@ -3358,7 +3536,7 @@ mod tests {
         // Opcodes 36 to 39 (ADR 0023); 32 stays reserved.
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::CaPlan(CaAction::Replace)).unwrap();
-        assert_eq!(wire, b"SRFC\x09\x24\x00\x00\x00\x01\x03");
+        assert_eq!(wire, b"SRFC\x0a\x24\x00\x00\x00\x01\x03");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3369,16 +3547,16 @@ mod tests {
         .unwrap();
         assert_eq!(
             wire,
-            b"SRFC\x09\x25\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x01\x02"
+            b"SRFC\x0a\x25\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x01\x02"
         );
         // The rollover: the same payload as the replace, its own opcodes, and the plan
         // actions 1 (rotate) and 2 (activate).
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::CaPlan(CaAction::Rotate)).unwrap();
-        assert_eq!(wire, b"SRFC\x09\x24\x00\x00\x00\x01\x01");
+        assert_eq!(wire, b"SRFC\x0a\x24\x00\x00\x00\x01\x01");
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::CaPlan(CaAction::Activate)).unwrap();
-        assert_eq!(wire, b"SRFC\x09\x24\x00\x00\x00\x01\x02");
+        assert_eq!(wire, b"SRFC\x0a\x24\x00\x00\x00\x01\x02");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3387,7 +3565,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x09\x26\x00\x00\x00\x05\x01\x00\x00\x00\x01");
+        assert_eq!(wire, b"SRFC\x0a\x26\x00\x00\x00\x05\x01\x00\x00\x00\x01");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3398,7 +3576,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             wire,
-            b"SRFC\x09\x27\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x00\x02"
+            b"SRFC\x0a\x27\x00\x00\x00\x09\x02\x00\x00\x00\x01\x00\x00\x00\x02"
         );
         assert_eq!(
             read(&wire).unwrap(),
@@ -3672,7 +3850,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut want = b"SRFC\x09\x09".to_vec();
+        let mut want = b"SRFC\x0a\x09".to_vec();
         // kind 3, repo "app", env "prod", name "KEY", flags secured|create, then the lifecycle
         // block (disable, a time, the time, reminders 30, 7 and 1), then the format block (Text,
         // no file name), then the value.
@@ -3684,7 +3862,7 @@ mod tests {
 
         let mut wire = Vec::new();
         write_request(&mut wire, &Request::VarList(Selector::All)).unwrap();
-        assert_eq!(wire, b"SRFC\x09\x08\x00\x00\x00\x03\x00\x00\x00");
+        assert_eq!(wire, b"SRFC\x0a\x08\x00\x00\x00\x03\x00\x00\x00");
         let mut wire = Vec::new();
         write_request(
             &mut wire,
@@ -3694,7 +3872,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x09\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
+        assert_eq!(wire, b"SRFC\x0a\x0a\x00\x00\x00\x05\x01\x00\x00\x01K");
     }
 
     #[test]
@@ -4157,7 +4335,7 @@ mod tests {
             &format_req(ValueFormat::File, Some("k.p12"), b"AAEC"),
         )
         .unwrap();
-        let mut want = b"SRFC\x09\x09".to_vec();
+        let mut want = b"SRFC\x0a\x09".to_vec();
         // kind 2, repo "myapp", no environment, name "KEYSTORE", flags 0, the lifecycle block
         // that keeps everything, the format block (3, "k.p12"), then the value.
         let payload = [
@@ -4570,7 +4748,7 @@ mod tests {
         // Global, name "K", no switch change, kind 2 with 90, reminders 14 and 3.
         assert_eq!(
             wire,
-            b"SRFC\x09\x28\x00\x00\x00\x10\x01\x00\x00\x01K\x00\x02\0\0\0\0\0\0\0\x5a\x0a"
+            b"SRFC\x0a\x28\x00\x00\x00\x10\x01\x00\x00\x01K\x00\x02\0\0\0\0\0\0\0\x5a\x0a"
         );
         let mut wire = Vec::new();
         write_request(
@@ -4582,7 +4760,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(wire, b"SRFC\x09\x29\x00\x00\x00\x07\x02\x01r\x00\x01K\x01");
+        assert_eq!(wire, b"SRFC\x0a\x29\x00\x00\x00\x07\x02\x01r\x00\x01K\x01");
         // A version 7 client, which had neither, is refused with the version.
         assert!(matches!(
             read(&frame(7, OP_VAR_ENABLE, 7, b"\x02\x01r\x00\x01K\x01")),
@@ -4986,11 +5164,11 @@ mod tests {
                 name: identity("ci"),
                 kind: IdentityKind::Personal
             }),
-            b"SRFC\x09\x0b\x00\x00\x00\x04\x02ci\x02"
+            b"SRFC\x0a\x0b\x00\x00\x00\x04\x02ci\x02"
         );
         assert_eq!(
             wire(&Request::IdentityList),
-            b"SRFC\x09\x0c\x00\x00\x00\x00"
+            b"SRFC\x0a\x0c\x00\x00\x00\x00"
         );
         // The rule: kind 3, flags any env | allow protected, repository "web", no environment.
         assert_eq!(
@@ -5002,18 +5180,18 @@ mod tests {
                     allow_protected: true,
                 }
             }),
-            b"SRFC\x09\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
+            b"SRFC\x0a\x0f\x00\x00\x00\x0a\x02ci\x03\x06\x03web\x00"
         );
         assert_eq!(
             wire(&Request::RuleList(None)),
-            b"SRFC\x09\x10\x00\x00\x00\x01\x00"
+            b"SRFC\x0a\x10\x00\x00\x00\x01\x00"
         );
         assert_eq!(
             wire(&Request::TokenCreate {
                 identity: identity("ci"),
                 ttl_secs: 900
             }),
-            b"SRFC\x09\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
+            b"SRFC\x0a\x12\x00\x00\x00\x07\x02ci\x00\x00\x03\x84"
         );
         assert_eq!(
             wire(&Request::EnvProtect {
@@ -5021,18 +5199,18 @@ mod tests {
                 repository: slug("w"),
                 environment: env("p")
             }),
-            b"SRFC\x09\x13\x00\x00\x00\x05\x01\x01w\x01p"
+            b"SRFC\x0a\x13\x00\x00\x00\x05\x01\x01w\x01p"
         );
         assert_eq!(
             wire(&Request::AccessAccept {
                 generation: 3,
                 fingerprint: "ab".into()
             }),
-            b"SRFC\x09\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
+            b"SRFC\x0a\x16\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x02ab"
         );
         assert_eq!(
             wire(&Request::AccessReset { generation: 5 }),
-            b"SRFC\x09\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
+            b"SRFC\x0a\x17\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05"
         );
     }
 
@@ -5407,5 +5585,168 @@ mod tests {
             read_response(&mut &f[..]),
             Err(ProtocolError::BadVersion(4))
         ));
+    }
+
+    fn note_request(action: NoteAction) -> Request {
+        Request::VarNote {
+            target: Selector::Environment(slug("app"), env("prod")),
+            name: vname("KEY"),
+            action,
+        }
+    }
+
+    #[test]
+    fn the_note_requests_have_their_own_opcodes_and_layout() {
+        let wire = |req: &Request| {
+            let mut wire = Vec::new();
+            write_request(&mut wire, req).unwrap();
+            wire
+        };
+        let head = b"\x03\x03app\x04prod\x03KEY";
+        for (action, op, rest) in [
+            (NoteAction::Show, 48_u8, &b""[..]),
+            (
+                NoteAction::Set(secret("şifre \u{1F511}\n2".as_bytes())),
+                49,
+                "şifre \u{1F511}\n2".as_bytes(),
+            ),
+            (NoteAction::Clear, 50, b""),
+        ] {
+            let req = note_request(action);
+            let mut want = b"SRFC\x0a".to_vec();
+            want.push(op);
+            let payload = [&head[..], rest].concat();
+            want.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+            want.extend_from_slice(&payload);
+            assert_eq!(wire(&req), want, "opcode {op}");
+            assert_eq!(read(&want).unwrap(), req);
+        }
+        // Global and repository selectors, and an empty or non-UTF-8 text: the daemon checks
+        // the text, the framing only carries it.
+        for selector in all_selectors() {
+            for text in [&b""[..], b"\xff\xfe", &[b'x'; MAX_NOTE_WIRE]] {
+                let req = Request::VarNote {
+                    target: selector.clone(),
+                    name: vname("K"),
+                    action: NoteAction::Set(secret(text)),
+                };
+                if selector == Selector::All {
+                    assert!(matches!(
+                        write_request(&mut Vec::new(), &req),
+                        Err(ProtocolError::BadFields)
+                    ));
+                } else {
+                    assert_eq!(roundtrip(&req), req);
+                }
+            }
+        }
+        // The text is never in a Debug output.
+        let dbg = format!(
+            "{:?}",
+            note_request(NoteAction::Set(secret(b"marker-text")))
+        );
+        assert_eq!(dbg, "Request::VarNote([REDACTED])");
+    }
+
+    #[test]
+    fn malformed_note_frames_are_refused() {
+        let ok = b"\x01\x00\x00\x01K";
+        assert!(read(&frame(VERSION, 48, 5, ok)).is_ok());
+        assert!(read(&frame(VERSION, 49, 5, ok)).is_ok());
+        assert!(read(&frame(VERSION, 50, 5, ok)).is_ok());
+        // Show and clear carry nothing after the name; only set does.
+        for op in [48, 50] {
+            assert!(matches!(
+                read(&frame(VERSION, op, 6, b"\x01\x00\x00\x01Kx")),
+                Err(ProtocolError::BadFields)
+            ));
+        }
+        // The text is limited to MAX_NOTE_WIRE, before anything is read.
+        let head = b"\x01\x00\x00\x01K";
+        let max = [&head[..], &[b'x'; MAX_NOTE_WIRE]].concat();
+        assert!(read(&frame(VERSION, 49, u32::try_from(max.len()).unwrap(), &max)).is_ok());
+        let over = u32::try_from(MAX_NOTE_PAYLOAD + 1).unwrap();
+        assert!(matches!(
+            read(&frame(VERSION, 49, over, &[])),
+            Err(ProtocolError::BadLength(_))
+        ));
+        assert!(matches!(
+            read(&frame(
+                VERSION,
+                48,
+                u32::try_from(MAX_DELETE_PAYLOAD + 1).unwrap(),
+                &[]
+            )),
+            Err(ProtocolError::BadLength(_))
+        ));
+        assert!(matches!(
+            read(&frame(VERSION, 50, 0, b"")),
+            Err(ProtocolError::BadLength(0))
+        ));
+        // Selector and name rules are those of the other variable requests.
+        for (what, payload) in [
+            ("all", &b"\x00\x00\x00\x01K"[..]),
+            ("unknown kind", b"\x09\x00\x00\x01K"),
+            ("repository without a name", b"\x02\x00\x00\x01K"),
+            ("empty variable name", b"\x01\x00\x00\x00x"),
+            ("bad variable name", b"\x01\x00\x00\x021x"),
+            ("name longer than the payload", b"\x01\x00\x00\x09K"),
+            ("name not UTF-8", b"\x01\x00\x00\x01\xff"),
+        ] {
+            for op in [48, 49, 50] {
+                let len = u32::try_from(payload.len()).unwrap();
+                assert!(
+                    matches!(
+                        read(&frame(VERSION, op, len, payload)),
+                        Err(ProtocolError::BadFields | ProtocolError::BadLength(_))
+                    ),
+                    "{what} ({op})"
+                );
+            }
+        }
+        // A truncated payload, and an unwritable text.
+        assert!(matches!(
+            read(&frame(VERSION, 49, 9, ok)),
+            Err(ProtocolError::Truncated)
+        ));
+        let long = note_request(NoteAction::Set(secret(&[b'x'; MAX_NOTE_WIRE + 1])));
+        assert!(matches!(
+            write_request(&mut Vec::new(), &long),
+            Err(ProtocolError::BadLength(_))
+        ));
+        // 48 to 50 are served; the rest of 48 to 63 is reserved and not.
+        for op in 51..=63 {
+            assert!(matches!(
+                read(&frame(VERSION, op, 0, b"")),
+                Err(ProtocolError::BadOpcode(o)) if o == op
+            ));
+        }
+    }
+
+    #[test]
+    fn a_note_body_roundtrips_and_refuses_anything_else() {
+        for body in [
+            NoteBody::None,
+            NoteBody::Text("a\nb \u{15F}".into()),
+            NoteBody::Damaged,
+        ] {
+            assert_eq!(NoteBody::decode(&body.encode()).unwrap(), body);
+        }
+        for bad in [
+            &b""[..],
+            b"\x00x",
+            b"\x02x",
+            b"\x03",
+            b"\x01\xff",
+            &[&[1_u8][..], &[b'x'; MAX_NOTE_WIRE + 1]].concat(),
+        ] {
+            assert!(
+                matches!(NoteBody::decode(bad), Err(ProtocolError::BadBody)),
+                "{bad:?}"
+            );
+        }
+        // A text of the largest size is fine.
+        let max = [&[1_u8][..], &[b'x'; MAX_NOTE_WIRE]].concat();
+        assert!(NoteBody::decode(&max).is_ok());
     }
 }

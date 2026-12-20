@@ -587,8 +587,9 @@ fn plan_lines(plan: &RekeyPlanRecord) -> Vec<String> {
         plan.master_key_id.saturating_add(1)
     )];
     lines.push(format!(
-        "  re-encrypted under the new key: {}, {}, {}",
+        "  re-encrypted under the new key: {}, {}, {}, {}",
         counted(plan.values, "stored value version", "stored value versions"),
+        counted(plan.notes, "variable note", "variable notes"),
         counted(plan.credentials, "UI credential", "UI credentials"),
         counted(plan.ca_keys, "CA key", "CA keys")
     ));
@@ -641,8 +642,9 @@ fn outcome_lines(done: &RekeyOutcomeRecord) -> Vec<String> {
             done.previous_master_key_id, done.master_key_id, done.generation
         ),
         format!(
-            "re-encrypted {}, {}, {}",
+            "re-encrypted {}, {}, {}, {}",
             counted(done.values, "stored value version", "stored value versions"),
+            counted(done.notes, "variable note", "variable notes"),
             counted(done.credentials, "UI credential", "UI credentials"),
             counted(done.ca_keys, "CA key", "CA keys")
         ),
@@ -1691,6 +1693,7 @@ mod tests {
         RekeyPlanRecord {
             master_key_id: 3,
             values: 12,
+            notes: 3,
             credentials: 4,
             ca_keys: 1,
             generation: 42,
@@ -1709,8 +1712,7 @@ mod tests {
         let text = plan_lines(&plan()).join("\n");
         for want in [
             "master key id 3 becomes 4",
-            "12 stored value versions",
-            "1 CA key",
+            "12 stored value versions, 3 variable notes, 4 UI credentials, 1 CA key",
             "generation 42 -> 43",
             "2 unused enrollment tokens for ci-7, ci-8 will stop working",
             "`serafd token create NAME`",
@@ -1745,6 +1747,7 @@ mod tests {
             recovery_key: [5, 6, 7, 8],
             passphrase_kept: false,
             values: 1,
+            notes: 0,
             credentials: 0,
             ca_keys: 1,
             generation: 43,
@@ -1756,7 +1759,7 @@ mod tests {
         let text = outcome_lines(&done).join("\n");
         for want in [
             "key id 3 -> 4",
-            "1 stored value version",
+            "re-encrypted 1 stored value version, 0 variable notes, 0 UI credentials, 1 CA key",
             "the new one",
             "keep the new recovery key (ID ",
             "the old one was ",

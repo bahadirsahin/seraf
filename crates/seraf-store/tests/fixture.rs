@@ -437,7 +437,7 @@ fn the_v3_fixture_migrates_to_the_lifecycle_schema_with_the_access_mac_unchanged
         .unwrap();
     let store = Store::open(&path).unwrap();
     drop(store);
-    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 7);
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 8);
     for table in [
         "variable_lifecycle",
         "variable_notices",
@@ -473,7 +473,7 @@ fn the_v2_fixture_migrates_to_the_current_schema_with_empty_access_data() {
     let (_dir, path) = open_v2();
     let store = Store::open(&path).unwrap();
     drop(store);
-    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 7);
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 8);
     for table in [
         "identities",
         "access_rules",
@@ -750,7 +750,7 @@ fn v4_epochs(path: &std::path::Path) -> Vec<(i64, String, u32)> {
 fn the_v4_fixture_migrates_and_waits_for_the_first_unseal() {
     let (_dir, path) = open_v4();
     drop(Store::open(&path).unwrap());
-    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 7);
+    assert_eq!(common::query_i64(&path, "PRAGMA user_version"), 8);
     assert_eq!(
         v4_epochs(&path),
         [

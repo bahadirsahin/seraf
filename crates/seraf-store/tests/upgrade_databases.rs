@@ -12,16 +12,17 @@ mod common;
 
 use common::{env, name, new_db, slug, val};
 use rusqlite::Connection;
-use seraf_core::ValueFormat;
+use seraf_auth::audit::Actor;
+use seraf_core::{Note, ValueFormat};
 use seraf_store::{
-    KdfParams, Passphrase, RecoveryKey, Reminders, SealState, SecuredChoice, Store, Target,
-    ValueChange,
+    KdfParams, NoteDone, NoteState, Passphrase, RecoveryKey, Reminders, SealState, SecuredChoice,
+    Store, Target, TargetName, ValueChange,
 };
 
 const PASSPHRASE: &str = "seraf upgrade fixture passphrase"; // gitleaks:allow
 const NEW_PASSPHRASE: &str = "seraf upgrade fixture passphrase, rekeyed"; // gitleaks:allow
 /// The schema version of this code.
-const CURRENT_SCHEMA: i64 = 7;
+const CURRENT_SCHEMA: i64 = 8;
 /// The expiry the fixtures give their expiring variable, Unix seconds.
 const EXPIRES_AT: i64 = 2_000_000_000;
 
@@ -222,6 +223,37 @@ fn target(store: &Store, place: Place) -> Target {
     }
 }
 
+fn target_name(place: Place) -> TargetName {
+    match place {
+        Place::Global => TargetName::Global,
+        Place::Repository => TargetName::Repository(slug("web-app")),
+        Place::Environment => TargetName::Environment(slug("web-app"), env("production")),
+    }
+}
+
+fn note(text: &str) -> Note {
+    Note::new(text).unwrap().unwrap()
+}
+
+/// The note of `v`: its revision and its text, `None` for no note.
+fn note_of(store: &Store, v: &Var) -> (u32, Option<String>) {
+    let found = store
+        .variable_note(&target_name(v.place), &name(v.name))
+        .unwrap()
+        .unwrap_or_else(|| panic!("{} is gone", v.name));
+    let text = match found.state {
+        NoteState::None => None,
+        NoteState::Text(t) => Some(t.as_str().to_owned()),
+        NoteState::Damaged => panic!("{}: the note is damaged", v.name),
+    };
+    (found.revision, text)
+}
+
+/// A variable that has a note, whatever its release: the first one and the last one listed.
+fn note_variables(expected: &[Var]) -> (Var, Var) {
+    (*expected.first().unwrap(), *expected.last().unwrap())
+}
+
 /// Everything the store says about the variables and their lifecycles.
 fn check(store: &Store, what: &str, expected: &[Var]) {
     // Every version: value, format, file name and the secured flag.
@@ -342,6 +374,7 @@ fn user_version(path: &std::path::Path) -> i64 {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one story per release: open, migrate, write, note, rekey
 fn every_release_database_opens_migrates_keeps_its_content_and_survives_a_rekey() {
     for release in RELEASES {
         let tag = release.tag;
@@ -394,6 +427,51 @@ fn every_release_database_opens_migrates_keeps_its_content_and_survives_a_rekey(
         ];
         check(&store, &format!("{tag} after a write"), &expected);
 
+        // Notes: a database from before them has none. Set, change and clear one, then set one
+        // on another variable, which the rekey must re-seal.
+        let (first, last) = note_variables(&expected);
+        for v in &expected {
+            assert_eq!(
+                note_of(&store, v),
+                (0, None),
+                "{tag}: {} has no note",
+                v.name
+            );
+        }
+        let set = |v: &Var, text: &str| {
+            store
+                .set_variable_note_as(
+                    &Actor::Container,
+                    &target_name(v.place),
+                    &name(v.name),
+                    &note(text),
+                    None,
+                )
+                .unwrap()
+                .done
+        };
+        assert_eq!(set(&last, "made-up note one"), NoteDone::Added, "{tag}");
+        assert_eq!(set(&last, "made-up note two"), NoteDone::Changed, "{tag}");
+        assert_eq!(
+            store
+                .clear_variable_note_as(
+                    &Actor::Container,
+                    &target_name(last.place),
+                    &name(last.name),
+                    None
+                )
+                .unwrap()
+                .done,
+            NoteDone::Removed,
+            "{tag}"
+        );
+        assert_eq!(note_of(&store, &last), (3, None), "{tag}: cleared");
+        assert_eq!(set(&first, "made-up note three"), NoteDone::Added, "{tag}");
+        let noted =
+            |v: &Var| -> Option<&str> { (v.name == first.name).then_some("made-up note three") };
+        // A note changes no value and no lifetime.
+        check(&store, &format!("{tag} after the notes"), &expected);
+
         // Rekey to a new passphrase: everything is re-encrypted and reads the same.
         let rekeyed = store
             .rekey(
@@ -408,8 +486,17 @@ fn every_release_database_opens_migrates_keeps_its_content_and_survives_a_rekey(
             total_versions(&expected),
             "{tag}: versions re-encrypted"
         );
+        assert_eq!(rekeyed.notes, 1, "{tag}: notes re-encrypted");
         assert_eq!(rekeyed.master_key_id, rekeyed.previous_master_key_id + 1);
         check(&store, &format!("{tag} after the rekey"), &expected);
+        for v in &expected {
+            assert_eq!(
+                note_of(&store, v).1.as_deref(),
+                noted(v),
+                "{tag}: {} after the rekey",
+                v.name
+            );
+        }
 
         // And again from the file, with the new passphrase only.
         drop(store);
@@ -417,6 +504,15 @@ fn every_release_database_opens_migrates_keeps_its_content_and_survives_a_rekey(
         assert!(store.unseal(&passphrase(PASSPHRASE)).is_err(), "{tag}");
         store.unseal(&passphrase(NEW_PASSPHRASE)).unwrap();
         check(&store, &format!("{tag} after reopening"), &expected);
+        for v in &expected {
+            assert_eq!(
+                note_of(&store, v).1.as_deref(),
+                noted(v),
+                "{tag}: {} after reopening",
+                v.name
+            );
+        }
+        assert_eq!(note_of(&store, &last).0, 3, "{tag}: the revision stays");
         assert_eq!(created_at(&store), created, "{tag}: creation times");
     }
 }
@@ -429,8 +525,9 @@ fn the_releases_are_listed_oldest_first_one_per_schema() {
     sorted.dedup();
     assert_eq!(schemas, sorted, "list the releases oldest first, once each");
     assert_eq!(schemas.first(), Some(&4));
-    assert_eq!(schemas.last().copied(), Some(CURRENT_SCHEMA));
-    // 0.4.0 is at the current schema: a later schema change needs a new release here.
+    // 0.4.0 is the newest release; schema 8 (the notes) is made by this code and has no
+    // release yet. Once one is tagged, make its database and list it here.
+    assert_eq!(schemas.last().copied(), Some(CURRENT_SCHEMA - 1));
     for pair in schemas.windows(2) {
         assert_eq!(pair[1], pair[0] + 1);
     }

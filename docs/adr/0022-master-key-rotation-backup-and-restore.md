@@ -277,3 +277,4 @@ New actions: `keystore.rekey`, `store.backup` and `store.restore`. Their details
 ## Amendments
 
 - 2026-12-18 ([ADR 0024](0024-variable-expiry-disable-and-notifications.md)): rekey also re-seals `webhook.config_blob` and recomputes table 7's MACs. The restore answer adds a note on lifecycle and webhook settings. The BLOB and label allow-list gains `variable_lifecycle.mac` and `webhook.config_blob`.
+- 2026-12-19 ([ADR 0028](0028-a-note-on-each-variable.md)): rekey also re-seals `variable_notes.note_blob` and blocks on a note that does not decrypt. The BLOB and label allow-list gains `variable_notes.note_blob`.

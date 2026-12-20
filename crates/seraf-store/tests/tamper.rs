@@ -13,8 +13,8 @@ use common::{edit, env, name, new_db, pass, query_i64, reopen, slug, val};
 use rusqlite::Connection;
 use seraf_auth::audit::Actor;
 use seraf_store::{
-    AccessError, DamagedVariable, ReadVariable, SecuredChoice, Store, StoreError, Target,
-    TargetName, ValueChange, WriteWhen,
+    AccessError, DamagedVariable, NoteChange, ReadVariable, SecuredChoice, Store, StoreError,
+    Target, TargetName, ValueChange, WriteWhen,
 };
 
 /// Global `A`/`B` (plain), repository `web` with `R` and `S` (plain), and a
@@ -835,7 +835,7 @@ fn a_seen_variable_is_not_replaced_as_plain_without_an_intact_version() {
                     },
                     SecuredChoice::Plain,
                 ),
-                None,
+                (None, NoteChange::Keep),
                 WriteWhen::Same(seen),
             );
             assert!(
@@ -865,7 +865,14 @@ fn a_changed_flag_shows_in_older_versions_too() {
             file_name: None,
         };
         let value = (change, SecuredChoice::Plain);
-        store.put_variable_when_as(&Actor::Container, &target, &name("D"), value, None, when)
+        store.put_variable_when_as(
+            &Actor::Container,
+            &target,
+            &name("D"),
+            value,
+            (None, NoteChange::Keep),
+            when,
+        )
     };
     // By name it is refused; a version from before that rule is written by the test helper.
     let r = put(WriteWhen::Always);

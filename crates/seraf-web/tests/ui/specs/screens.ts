@@ -64,6 +64,41 @@ const damaged = (role: Role, path: string, then?: (page: Page) => Promise<void>,
   }
 };
 
+// The note of a variable (ADR 0028): the texts of the approved mockups of v0.5.0. The fixture
+// holds the first one (state=text) and an older one (state=old).
+const NOTE =
+  'Region of the build runners.\n\nAsk the platform team before you change it. The deploy job reads it too, so run that job once after a change.';
+const TYPED = 'Region of the build runners. Owner: platform team.';
+
+/**
+ * Opens a page while the note of the global variable REGION is in a state (none, old, text or
+ * damaged), then puts it back to none: no other screen sees it. `event` adds the history entry
+ * of a first note.
+ */
+const noted =
+  (role: Role, state: string, path: string, then?: (page: Page) => Promise<void>, event = false) =>
+  async (page: Page) => {
+    await signIn(page, creds()[role]);
+    await control(`/note?name=REGION&state=${state}${event ? '&event=added' : ''}`);
+    try {
+      await page.goto(path);
+      if (then) await then(page);
+    } finally {
+      await control('/note?name=REGION&state=none');
+    }
+  };
+
+const REGION_EDIT = '/variables/edit?scope=global&name=REGION';
+const REGION_VIEW = '/variables/view?scope=global&name=REGION';
+
+/** The edit form of REGION with a note typed in, sent to the server. */
+const refused = (state: string, typed: string, between?: () => Promise<unknown>) =>
+  noted('admin', state, REGION_EDIT, async (p) => {
+    await p.fill('#nt', typed);
+    if (between) await between();
+    await submitBad(p, 'form[action="/variables/set"]');
+  });
+
 /** The add form with a fake key typed into a Multiline box, after the focus has left it. */
 async function typedKey(page: Page) {
   await addForm(page);
@@ -291,6 +326,32 @@ export const screens: Screen[] = [
       '&all=1',
     ),
   },
+  // The note of a variable (ADR 0028): one screen per mockup of v0.5.0, made with the real pages.
+  { id: 'note-01-add', prepare: async (p) => { await addForm(p); } },
+  { id: 'note-02-edit-with-note', prepare: noted('admin', 'text', REGION_EDIT) },
+  { id: 'note-03-edit-without-note', prepare: as('admin', REGION_EDIT) },
+  { id: 'note-04-page-with-note', prepare: noted('admin', 'text', REGION_VIEW, undefined, true) },
+  { id: 'note-05-page-without-note', prepare: as('admin', REGION_VIEW) },
+  { id: 'note-06-page-with-note-user', prepare: noted('user', 'text', REGION_VIEW) },
+  {
+    id: 'note-07-edit-too-long',
+    errors: true,
+    prepare: refused('none', (NOTE + ' ').repeat(4).slice(0, 512)),
+  },
+  {
+    id: 'note-08-edit-hidden-character',
+    errors: true,
+    prepare: refused('none', NOTE.replace('Ask ', 'Ask\u200b ')),
+  },
+  {
+    id: 'note-09-edit-outdated',
+    errors: true,
+    // Another admin changes the note after the form was opened and the admin typed theirs.
+    prepare: refused('old', TYPED, () => control('/note?name=REGION&state=text')),
+  },
+  { id: 'note-10-page-damaged-note', prepare: noted('admin', 'damaged', REGION_VIEW) },
+  { id: 'note-11-page-damaged-note-user', prepare: noted('user', 'damaged', REGION_VIEW) },
+  { id: 'note-12-edit-damaged-note', prepare: noted('admin', 'damaged', REGION_EDIT) },
   { id: 'disable-confirm', prepare: as('admin', '/variables/disable?scope=global&name=LOG_LEVEL') },
   { id: 'delete-confirm', prepare: as('admin', '/variables/delete?scope=global&name=LOG_LEVEL') },
   {

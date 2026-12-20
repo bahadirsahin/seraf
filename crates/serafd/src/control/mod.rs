@@ -5,6 +5,7 @@ mod ca_replace;
 mod ca_rollover;
 pub mod cas;
 pub mod client;
+mod notes;
 pub mod peer;
 pub mod protocol;
 pub mod records;
@@ -25,8 +26,8 @@ pub(crate) use access::{Reply as AccessReply, token_create};
 pub use client::{ClientError, Timeouts, call, call_with};
 pub use peer::{PeerCred, is_authorized, own_euid, peer_cred};
 pub use protocol::{
-    ProtocolError, Request, Response, Secret, Selector, Status, VarEntry, VarLifecycle, VarListing,
-    WebhookRequest, WireRecovery, WireState,
+    NoteAction, NoteBody, ProtocolError, Request, Response, Secret, Selector, Status, VarEntry,
+    VarLifecycle, VarListing, WebhookRequest, WireRecovery, WireState,
 };
 pub use server::{ControlServer, ServeError};
 pub use users::{

@@ -20,7 +20,7 @@ use seraf_core::{
     FileName, FormatChangeError, MAX_FILE_BYTES, SecretValue, ValueFormat, ValueRuleError,
 };
 use seraf_store::{
-    Acting, AuditDetail, ExpirySpec, Lifecycle, LifecycleChange, Passphrase, Reminders,
+    Acting, AuditDetail, ExpirySpec, Lifecycle, LifecycleChange, NoteChange, Passphrase, Reminders,
     SecuredChoice, SeenVariable, SetOutcome, Store, StoreError, Target, TargetName, ValueChange,
     WriteWhen, restore,
 };
@@ -1390,7 +1390,7 @@ fn backup_and_restore_keep_formats_file_names_and_values() {
     std::fs::create_dir(&backups).unwrap();
     std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (copy, summary) = store.backup_into(&backups, false).unwrap();
-    assert_eq!(summary.schema_version, 7);
+    assert_eq!(summary.schema_version, 8);
     let bytes = std::fs::read(copy).unwrap();
 
     let target = base.join("restored");
@@ -1399,7 +1399,7 @@ fn backup_and_restore_keep_formats_file_names_and_values() {
     let db = target.join("seraf.db");
     let mut input = bytes.as_slice();
     let restored = restore(&mut input, &db).unwrap();
-    assert_eq!(restored.schema_version, 7);
+    assert_eq!(restored.schema_version, 8);
     let store = reopen(&db);
     check_mixed(&store);
     // The restored store lists the same formats and sizes.
@@ -1490,6 +1490,10 @@ fn of_many_who_add_the_same_name_at_once_one_wins() {
 
 /// Every write that names what it saw is refused after somebody else's, whatever that was. One
 /// call after the other, so nothing depends on timing.
+#[allow(
+    clippy::too_many_lines,
+    reason = "every kind of change, against every kind of change"
+)]
 #[test]
 fn a_write_for_an_older_state_changes_nothing() {
     let (global, k) = (TargetName::Global, name("K"));
@@ -1505,6 +1509,7 @@ fn a_write_for_an_older_state_changes_nothing() {
             version: listed.current_version,
             created_at: listed.created_at,
             lifecycle: Some(Lifecycle::DEFAULT),
+            note_revision: 0,
         };
         if what == "edited" {
             store
@@ -1538,7 +1543,7 @@ fn a_write_for_an_older_state_changes_nothing() {
                 &global,
                 &k,
                 (change, SecuredChoice::Plain),
-                Some(&off),
+                (Some(&off), NoteChange::Keep),
                 WriteWhen::Same(seen),
             );
             let Err(seraf_store::AccessError::Store(e)) = r else {
@@ -1546,8 +1551,14 @@ fn a_write_for_an_older_state_changes_nothing() {
             };
             assert!(refused(&e), "{what}: {e:?}");
         }
-        let r =
-            store.set_variable_lifecycle_seen_as(acting(&alice()), &global, &k, &off, Some(seen));
+        let r = store.set_variable_lifecycle_seen_as(
+            acting(&alice()),
+            &global,
+            &k,
+            &off,
+            NoteChange::Keep,
+            Some(seen),
+        );
         let Err(seraf_store::AccessError::Store(e)) = r else {
             panic!("{what}: {r:?}")
         };
@@ -1574,10 +1585,18 @@ fn a_write_for_an_older_state_changes_nothing() {
         version: listed.current_version,
         created_at: listed.created_at,
         lifecycle: Some(Lifecycle::DEFAULT),
+        note_revision: 0,
     };
     assert_eq!(store.variable_seen(&global, &k).unwrap(), Some(seen));
     store
-        .set_variable_lifecycle_seen_as(acting(&alice()), &global, &k, &off, Some(seen))
+        .set_variable_lifecycle_seen_as(
+            acting(&alice()),
+            &global,
+            &k,
+            &off,
+            NoteChange::Keep,
+            Some(seen),
+        )
         .unwrap();
     let seen = store.variable_seen(&global, &k).unwrap().unwrap();
     assert!(
@@ -1608,7 +1627,14 @@ fn a_write_for_an_older_lifecycle_changes_nothing() {
         create_as(&store, &global, "K", "first").unwrap();
         let start = change(None, ExpirySpec::Days(365), None);
         let set = |c: &LifecycleChange, seen| {
-            store.set_variable_lifecycle_seen_as(acting(&alice()), &global, &k, c, seen)
+            store.set_variable_lifecycle_seen_as(
+                acting(&alice()),
+                &global,
+                &k,
+                c,
+                NoteChange::Keep,
+                seen,
+            )
         };
         set(&start, None).unwrap();
         let seen = store.variable_seen(&global, &k).unwrap().unwrap();
@@ -1641,7 +1667,7 @@ fn a_write_for_an_older_lifecycle_changes_nothing() {
                 &global,
                 &k,
                 (value, SecuredChoice::Plain),
-                life,
+                (life, NoteChange::Keep),
                 WriteWhen::Same(seen),
             );
             assert!(changed(r.unwrap_err()), "{theirs:?}");
@@ -1666,7 +1692,14 @@ fn a_write_made_without_knowing_the_lifecycle_is_refused_once_it_is_known() {
         enabled: Some(false),
         ..LifecycleChange::default()
     };
-    let r = store.set_variable_lifecycle_seen_as(acting(&alice()), &global, &k, &off, Some(seen));
+    let r = store.set_variable_lifecycle_seen_as(
+        acting(&alice()),
+        &global,
+        &k,
+        &off,
+        NoteChange::Keep,
+        Some(seen),
+    );
     assert!(matches!(
         r,
         Err(seraf_store::AccessError::Store(StoreError::VariableChanged))

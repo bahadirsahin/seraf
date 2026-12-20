@@ -57,6 +57,11 @@ pub(crate) fn handle(store: &Store, req: Request) -> Response {
             },
         ),
         Request::VarDelete { target, name } => delete(store, state, &target, &name),
+        Request::VarNote {
+            target,
+            name,
+            action,
+        } => super::notes::handle(store, state, &target, &name, action),
         Request::VarExpire {
             target,
             name,
@@ -78,7 +83,7 @@ pub(crate) fn handle(store: &Store, req: Request) -> Response {
 
 type Reply = Result<Response, Response>;
 
-fn fail(status: Status, state: WireState, message: impl Into<String>) -> Response {
+pub(super) fn fail(status: Status, state: WireState, message: impl Into<String>) -> Response {
     Response::new(status, state, message)
 }
 
@@ -97,7 +102,7 @@ fn store_failure(err: &StoreError, state: WireState) -> Response {
 }
 
 /// Refuses early unless the store is unsealed, so the answer does not depend on the request.
-fn require_unsealed(store: &Store, state: WireState) -> Result<(), Response> {
+pub(super) fn require_unsealed(store: &Store, state: WireState) -> Result<(), Response> {
     match store.state() {
         SealState::Unsealed => Ok(()),
         SealState::Sealed => Err(store_failure(&StoreError::Sealed, state)),
@@ -348,7 +353,11 @@ fn lifecycle_failure(err: &LifecycleError, state: WireState, command: Command) -
 }
 
 /// The generic mapping of failed access operations. `name` is the variable of a change.
-fn access_failure(err: &AccessError, state: WireState, name: Option<&VariableName>) -> Response {
+pub(super) fn access_failure(
+    err: &AccessError,
+    state: WireState,
+    name: Option<&VariableName>,
+) -> Response {
     match err {
         AccessError::Sealed => store_failure(&StoreError::Sealed, state),
         AccessError::AccessIntegrity => fail(
@@ -532,7 +541,7 @@ fn set_message(
 }
 
 /// The target in words, as the other messages word it.
-fn describe_target(target: &TargetName) -> String {
+pub(super) fn describe_target(target: &TargetName) -> String {
     match target {
         TargetName::Global => "global".to_owned(),
         TargetName::Repository(r) => format!("repository {r}"),
@@ -617,7 +626,7 @@ pub(crate) fn counts(store: &Store, now: i64) -> Option<super::records::VarCount
 
 /// The target of a lifecycle command, which never creates one: a missing repository or
 /// environment is refused with words that do not suggest `--create`.
-fn existing_target(
+pub(super) fn existing_target(
     store: &Store,
     state: WireState,
     selector: &Selector,

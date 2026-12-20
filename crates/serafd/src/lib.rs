@@ -31,7 +31,8 @@ use std::process::ExitCode;
 
 pub use cli::{
     AccessCommand, CaCommand, Cli, Command, EnvCommand, IdentityCommand, PassphraseCommand,
-    RecoveryCommand, RuleCommand, TokenCommand, UserCommand, VarCommand, WebhookCommand,
+    RecoveryCommand, RuleCommand, TokenCommand, UserCommand, VarCommand, VarNoteCommand,
+    WebhookCommand,
 };
 pub use harden::harden_process;
 
@@ -217,6 +218,11 @@ pub fn run(cli: &Cli) -> ExitCode {
             VarCommand::Set(a) => var::run_set(a),
             VarCommand::Ls(a) => var::run_ls(a),
             VarCommand::Rm(a) => var::run_rm(a),
+            VarCommand::Note { command } => match command {
+                VarNoteCommand::Show(a) => var::run_note_show(a),
+                VarNoteCommand::Set(a) => var::run_note_set(a),
+                VarNoteCommand::Clear(a) => var::run_note_clear(a),
+            },
             VarCommand::Expire(a) => var::run_expire(a),
             VarCommand::Enable(a) => var::run_switch(a, true),
             VarCommand::Disable(a) => var::run_switch(a, false),

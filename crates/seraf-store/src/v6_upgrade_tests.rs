@@ -166,13 +166,13 @@ fn a_v0_3_0_database_is_migrated_and_every_value_serves_as_before() {
     let path = dir.path().join("seraf.db");
     v6_database(&path);
 
-    // Opening migrates to 7 without touching a value.
+    // Opening migrates to 8 without touching a value.
     let store = Store::open(&path).unwrap();
     store.unseal(&passphrase()).unwrap();
     store
         .with_unsealed(|_, conn| {
             let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            assert_eq!(v, 7);
+            assert_eq!(v, 8);
             let (rows, text_rows, no_name, no_count): (i64, i64, i64, i64) = conn.query_row(
                 "SELECT count(*), sum(format = 1), sum(file_name IS NULL), sum(line_count IS NULL) \
                  FROM variable_versions",
