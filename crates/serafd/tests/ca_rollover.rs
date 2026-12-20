@@ -377,10 +377,18 @@ fn the_real_binary_rotates_shows_and_activates() {
     );
     let (_, shown, _) = cmd(&["ca", "show"]);
     assert!(shown.starts_with(&format!("pin: {pin_b}")), "{shown}");
-    let (_, status, _) = cmd(&["status"]);
-    assert!(status.contains("ca: active   ca 2"), "{status}");
-    assert!(status.contains("ca: retired  ca 1"), "{status}");
-    assert!(status.contains("runner API: listening"), "{status}");
+    // The runner API closes and opens again with the new CA, shortly after the answer.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, status, _) = cmd(&["status"]);
+        assert!(status.contains("ca: active   ca 2"), "{status}");
+        assert!(status.contains("ca: retired  ca 1"), "{status}");
+        if status.contains("runner API: listening") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never listened again: {status}");
+        sleep(Duration::from_millis(50));
+    }
 
     kill(
         Pid::from_raw(i32::try_from(daemon.id()).unwrap()),
