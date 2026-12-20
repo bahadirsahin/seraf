@@ -2,14 +2,7 @@ exit: 101
 call| uname 1 -s
 call| docker 1 [info]
 call| docker 3 [image] [inspect] [seraf-clippy-linux:9e42aed5b57251c3]
-call| docker 18 [run] [--rm] [--network] [none] [--pull] [never] [--cap-drop] [ALL] [--security-opt] [no-new-privileges] [--env] [WANT_RUST=1.100.1] [--volume] [<SANDBOX>/work:/src:ro] [seraf-clippy-linux:9e42aed5b57251c3] [bash] [-euc] [
-call|         have=\"$(rustc --version | cut -d\" \" -f2)\"
-call|         [ \"$have\" = \"$WANT_RUST\" ] || {
-call|             echo \"the image has Rust $have, but rust-toolchain.toml pins $WANT_RUST: fix the digest in docker/clippy.Dockerfile\" >&2
-call|             exit 1
-call|         }
-call|         cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-call|         cargo clippy --workspace --all-targets --locked -- -D warnings]
+call| docker 18 [run] [--rm] [--network] [none] [--pull] [never] [--cap-drop] [ALL] [--security-opt] [no-new-privileges] [--env] [WANT_RUST=1.100.1] [--volume] [<SANDBOX>/work:/src:ro] [seraf-clippy-linux:9e42aed5b57251c3] [bash] [-euc] [\\n        have=\"$(rustc --version | cut -d\" \" -f2)\"\\n        [ \"$have\" = \"$WANT_RUST\" ] || {\\n            echo \"the image has Rust $have, but rust-toolchain.toml pins $WANT_RUST: fix the digest in docker/clippy.Dockerfile\" >&2\\n            exit 1\\n        }\\n        cargo clippy --workspace --all-targets --all-features --locked -- -D warnings\\n        cargo clippy --workspace --all-targets --locked -- -D warnings]
 dir 755 home
 file 644 ref-updates.log
   | work refs/heads/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9

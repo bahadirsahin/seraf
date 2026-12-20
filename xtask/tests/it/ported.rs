@@ -96,7 +96,10 @@ pub fn render(o: &Observed) -> String {
         }
     };
     block("stdout", &o.stdout);
-    block("stderr", &o.stderr);
+    // GNU cp and the cp of macOS word the same failure differently.
+    let stderr = String::from_utf8_lossy(&o.stderr)
+        .replace("cp: cannot stat '': No such file", "cp: : No such file");
+    block("stderr", stderr.as_bytes());
     for call in &o.calls {
         writeln!(out, "call| {}", call.escape_debug()).unwrap();
     }
@@ -151,7 +154,7 @@ norm() {{
 }}
 line="{name} $#"
 for a in "$@"; do norm "$a"; line="$line [$N]"; done
-echo "$line" >> "$SANDBOX_CALLS"
+printf '%s\n' "$line" >> "$SANDBOX_CALLS"
 {body}
 "#
     );

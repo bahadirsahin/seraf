@@ -17,7 +17,10 @@ const SCRIPT: Script = Script {
     command: "docs-check",
 };
 
-const TOOLS: &[&str] = &["find", "rm", "cp", "mkdir", "tar", "shasum", "chmod", "cat"];
+// GNU tar runs gzip for a .tgz.
+const TOOLS: &[&str] = &[
+    "find", "rm", "cp", "mkdir", "tar", "gzip", "shasum", "chmod", "cat",
+];
 
 fn mdbook(marker: &str, version: &str, version_code: i32, build_code: i32, after: &str) -> String {
     format!(
