@@ -19,6 +19,7 @@ pub mod harden;
 pub mod interactive;
 mod logtext;
 pub mod notify;
+pub mod outbound;
 pub mod serve;
 pub mod tty;
 #[cfg(feature = "ui")]

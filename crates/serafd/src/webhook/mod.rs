@@ -347,7 +347,7 @@ impl Service {
         };
         // The secret and the stored URL are zeroized here, before the wait on the network.
         drop(material);
-        let outcome = Self::block_on(self.client.send(&prepared));
+        let outcome = Self::block_on(self.client.send(prepared));
         Ok(Sent {
             origin,
             host,
