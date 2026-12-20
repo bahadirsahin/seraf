@@ -85,6 +85,11 @@ pub enum StoreError {
     /// There is no such variable (a write that keeps the current value needs one).
     #[error("no such variable: check its name and scope, or set it with a value first")]
     VariableNotFound,
+    /// A variable was to be created, and there is one with this name in this scope.
+    #[error(
+        "a variable with this name already exists in this scope: choose another name, or change that variable"
+    )]
+    VariableExists,
     /// A new value does not fit its format (ADR 0026); the text says what to change.
     #[error("{0}")]
     ValueRule(#[from] ValueRuleError),
@@ -241,6 +246,7 @@ mod tests {
             | StoreError::UnknownMasterKey(_)
             | StoreError::CannotUnsecure
             | StoreError::VariableNotFound
+            | StoreError::VariableExists
             | StoreError::ValueRule(_)
             | StoreError::FileName(_)
             | StoreError::FormatChange(_)
@@ -289,6 +295,7 @@ mod tests {
             StoreError::UnknownMasterKey(2),
             StoreError::CannotUnsecure,
             StoreError::VariableNotFound,
+            StoreError::VariableExists,
             ValueRuleError::TextLineBreak.into(),
             ValueRuleError::TooLong { len: 65_537 }.into(),
             ValueRuleError::ContainsNul.into(),

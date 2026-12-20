@@ -103,6 +103,19 @@ impl VariableStore for CountingVars {
         self.inner.set(who, t, name, value, choice, edit)
     }
 
+    fn create(
+        &self,
+        who: &UiActor,
+        t: &TargetRef,
+        name: &VariableName,
+        value: crate::vars::ValueEdit<'_>,
+        choice: SecuredChoice,
+        edit: &LifecycleEdit,
+    ) -> Result<crate::vars::SetResult, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.create(who, t, name, value, choice, edit)
+    }
+
     fn set_lifecycle(
         &self,
         who: &UiActor,
@@ -3362,7 +3375,12 @@ async fn variable_edit_errors_name_the_failing_field() {
         .post(
             &env,
             "/variables/set",
-            &[("key", "SEALED_ONE"), ("value", "x"), ("scope", "global")],
+            &[
+                ("key", "SEALED_ONE"),
+                ("variable_was", "scope=global&name=SEALED_ONE"),
+                ("value", "x"),
+                ("scope", "global"),
+            ],
         )
         .await;
     assert_error_summary(&r.body, &["v", "s"]);
@@ -3629,7 +3647,8 @@ fn life_fields<'a>(key: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, 
         }
     }
     // As the form does, an edit says which variable it is for.
-    if extra.iter().any(|(k, _)| *k == "enabled_was") {
+    let has = |key: &str| extra.iter().any(|(k, _)| *k == key);
+    if has("enabled_was") && !has("variable_was") {
         f.push(("variable_was", format!("scope=global&name={key}").leak()));
     }
     f
@@ -3951,6 +3970,7 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
         &life_fields(
             "TOKEN",
             &[
+                ("variable_was", "scope=global&name=TOKEN"),
                 ("enabled", "on"),
                 ("expiry", "custom"),
                 ("expiry_date", &crate::time::fmt_date(now + 40 * DAY)),
@@ -3974,7 +3994,14 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
     c.post(
         &env,
         "/variables/set",
-        &life_fields("TOKEN", &[("enabled", "on"), ("expiry", "90")]),
+        &life_fields(
+            "TOKEN",
+            &[
+                ("variable_was", "scope=global&name=TOKEN"),
+                ("enabled", "on"),
+                ("expiry", "90"),
+            ],
+        ),
     )
     .await;
     assert!(
@@ -3987,7 +4014,14 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
     c.post(
         &env,
         "/variables/set",
-        &life_fields("TOKEN", &[("expiry", "none"), ("remind_7", "on")]),
+        &life_fields(
+            "TOKEN",
+            &[
+                ("variable_was", "scope=global&name=TOKEN"),
+                ("expiry", "none"),
+                ("remind_7", "on"),
+            ],
+        ),
     )
     .await;
     let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
@@ -4007,7 +4041,12 @@ async fn a_request_without_the_lifetime_section_changes_the_value_only() {
     c.post(
         &env,
         "/variables/set",
-        &[("key", "A"), ("value", "new"), ("scope", "global")],
+        &[
+            ("key", "A"),
+            ("variable_was", "scope=global&name=A"),
+            ("value", "new"),
+            ("scope", "global"),
+        ],
     )
     .await;
     let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
@@ -4028,6 +4067,7 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
             &life_fields(
                 "A",
                 &[
+                    ("variable_was", "scope=global&name=A"),
                     ("enabled", "on"),
                     ("expiry", "custom"),
                     ("expiry_date", "2020-12-10"),
@@ -4062,6 +4102,7 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
             &life_fields(
                 "A",
                 &[
+                    ("variable_was", "scope=global&name=A"),
                     ("expiry", "custom"),
                     ("expiry_date", "2999-01-01"),
                     ("expiry_time", "00:00"),
@@ -4086,7 +4127,12 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
                 "/variables/set",
                 &life_fields(
                     "A",
-                    &[("expiry", "custom"), ("expiry_date", d), ("expiry_time", t)],
+                    &[
+                        ("variable_was", "scope=global&name=A"),
+                        ("expiry", "custom"),
+                        ("expiry_date", d),
+                        ("expiry_time", t),
+                    ],
                 ),
             )
             .await;
@@ -4121,6 +4167,7 @@ async fn an_unchanged_past_expiry_is_kept_when_the_value_is_saved() {
             &life_fields(
                 "A",
                 &[
+                    ("variable_was", "scope=global&name=A"),
                     ("value", "new"),
                     ("enabled", "on"),
                     ("expiry", "custom"),
@@ -4153,6 +4200,7 @@ async fn an_unchanged_past_expiry_is_kept_when_the_value_is_saved() {
             &life_fields(
                 "A",
                 &[
+                    ("variable_was", "scope=global&name=A"),
                     ("expiry", "custom"),
                     ("expiry_date", &minute[..10]),
                     ("expiry_time", "00:01"),
@@ -4530,7 +4578,12 @@ async fn while_the_access_data_fails_its_check_changes_say_what_to_run() {
         .post(
             &env,
             "/variables/set",
-            &[("key", "A"), ("value", "again"), ("scope", "global")],
+            &[
+                ("key", "A"),
+                ("variable_was", "scope=global&name=A"),
+                ("value", "again"),
+                ("scope", "global"),
+            ],
         )
         .await;
     assert_eq!(
@@ -4722,8 +4775,12 @@ async fn a_first_expiry_gets_the_reminders_the_form_shows() {
     ];
     let default = [("remind_30", "on"), ("remind_7", "on"), ("remind_1", "on")];
     let edit = |ticks: &[(&'static str, &'static str)]| [&loaded[..], ticks].concat();
-    // An Add for a name that exists, so without what was loaded.
-    let add = vec![("value", "w"), ("enabled", "on"), ("expiry", "90")];
+    // Without what was loaded.
+    let bare = vec![
+        ("variable_was", "scope=global&name=C"),
+        ("enabled", "on"),
+        ("expiry", "90"),
+    ];
     // Loaded with an expiry and one reminder, which somebody removed since.
     let at = (now + 20 * DAY).to_string();
     let mut removed = edit(&[("remind_14", "on")]);
@@ -4732,7 +4789,7 @@ async fn a_first_expiry_gets_the_reminders_the_form_shows() {
     let cases = [
         ("A", edit(&default), vec![30, 7, 1]),
         ("B", edit(&[]), vec![]),
-        ("C", add, vec![]),
+        ("C", bare, vec![]),
         ("D", removed, vec![14]),
     ];
     for (key, form, want) in cases {
@@ -4870,7 +4927,12 @@ async fn while_the_access_data_fails_its_check_nothing_is_shown_as_enabled() {
         .post(
             &env,
             "/variables/set",
-            &[("key", "A"), ("value", "n"), ("scope", "global")],
+            &[
+                ("key", "A"),
+                ("variable_was", "scope=global&name=A"),
+                ("value", "n"),
+                ("scope", "global"),
+            ],
         )
         .await;
     assert_eq!(
@@ -7246,6 +7308,109 @@ mod formats {
         let k = row(&env, "K");
         assert_eq!(k.version, 3);
         assert_eq!(k.plain_value.unwrap().expose_secret(), "first");
+    }
+
+    #[tokio::test]
+    async fn an_add_for_a_name_that_exists_is_refused() {
+        const TAKEN: &str =
+            "A variable with this name already exists in this scope. Nothing was saved.";
+        let (env, mut c) = admin().await;
+        let off = LifecycleEdit {
+            enabled: Some(false),
+            ..LifecycleEdit::default()
+        };
+        store(&env, "K", "first", ValueFormat::Text, true, None);
+        store(&env, "OFF", "first", ValueFormat::Text, false, None);
+        set_life(&env, "OFF", &off);
+        let now = 1_700_000_000;
+        env.vars.set_now(now);
+        store(&env, "OLD", "first", ValueFormat::Text, false, None);
+        set_life(&env, "OLD", &expiring_at(now + 86_400));
+        env.vars.set_now(now + 2 * 86_400);
+        let text = [("format", "text"), ("value", "typed-value")];
+        let file = [
+            ("format", "file"),
+            ("file_b64", "dHlwZWQtdmFsdWU="),
+            ("file_name", "typed-name"),
+        ];
+        for (key, value, again) in [
+            (
+                "K",
+                &text[..],
+                "Your new value was not saved. Enter it again.",
+            ),
+            (
+                "OFF",
+                &text[..],
+                "Your new value was not saved. Enter it again.",
+            ),
+            (
+                "OLD",
+                &text[..],
+                "Your new value was not saved. Enter it again.",
+            ),
+            ("K", &file[..], crate::valuefield::FILE_AGAIN),
+        ] {
+            let mut form = vec![("key", key)];
+            form.extend_from_slice(value);
+            let r = set(&env, &mut c, &form).await;
+            assert_eq!(r.target(), None, "{key}");
+            assert!(r.body.contains(TAKEN) && r.body.contains(again), "{key}");
+            let link =
+                format!("<a href=\"/variables/edit?scope=global&#38;name={key}\">Edit {key}</a>");
+            assert!(r.body.contains(&link), "{key}: {}", r.body);
+            // Still the Add form: no field of the other variable, and nothing typed.
+            assert!(r.body.contains("<h1>Add variable</h1>"), "{key}");
+            for not in ["_was\"", "typed-", "dHlwZWQ", "/variables/delete", "first"] {
+                assert!(!r.body.contains(not), "{key}: {not}");
+            }
+            let row = row(&env, key);
+            assert_eq!(row.version, 1, "{key}");
+            assert_eq!(row.lifecycle.enabled, key != "OFF");
+        }
+        // The same name in another scope is another variable.
+        let mut other = vec![("key", "K"), ("scope", "repository"), ("repo", "payments")];
+        other.extend_from_slice(&text);
+        let r = c.post(&env, "/variables/set", &other).await;
+        assert!(r.target().is_some(), "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn the_add_form_after_a_deletion_does_not_replace_a_variable_made_since() {
+        let (env, mut c) = admin().await;
+        // An edit of a variable that is gone comes back as Add, without what it was opened for.
+        let r = set(&env, &mut c, &opened_at_1("typed", &[])).await;
+        assert!(r.body.contains("<h1>Add variable</h1>"), "{}", r.body);
+        assert!(!r.body.contains("_was\""));
+        store(&env, "K", "theirs", ValueFormat::Text, false, None);
+        let r = set(&env, &mut c, &[("key", "K"), ("value", "mine")]).await;
+        assert!(
+            r.body
+                .contains("already exists in this scope. Nothing was saved.")
+        );
+        assert_eq!(row(&env, "K").version, 1);
+    }
+
+    #[tokio::test]
+    async fn a_name_added_by_somebody_else_at_the_same_time_is_not_replaced() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "theirs", ValueFormat::Text, false, None);
+        // This request looked before the other one wrote: the store finds the name.
+        env.vars.set_list_stale();
+        let r = set(&env, &mut c, &[("key", "K"), ("value", "mine")]).await;
+        assert_eq!(r.target(), None);
+        assert!(
+            r.body
+                .contains("already exists in this scope. Nothing was saved.")
+        );
+        assert!(
+            r.body
+                .contains("Your new value was not saved. Enter it again.")
+        );
+        assert!(r.body.contains("<h1>Add variable</h1>") && !r.body.contains("theirs"));
+        let row = row(&env, "K");
+        assert_eq!(row.plain_value.unwrap().expose_secret(), "theirs");
+        assert_eq!(row.version, 1);
     }
 
     #[tokio::test]

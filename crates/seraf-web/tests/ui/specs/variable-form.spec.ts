@@ -66,6 +66,19 @@ test('a date typed in part does not block another choice', async ({ page }) => {
   await removeVariable(page, 'PARTIAL_DATE');
 });
 
+test('adding a name that exists is refused, with a link to that variable', async ({ page }) => {
+  await addForm(page);
+  await page.fill('#k', 'REGION');
+  await page.fill('#v', 'typed');
+  await page.locator('form[action="/variables/set"] button[type=submit]').click();
+  await expect(page.locator('#k-error')).toContainText('already exists in this scope. Nothing was saved.');
+  await expect(page.locator('h1')).toHaveText('Add variable');
+  await expect(page.locator('#v')).toHaveValue('');
+  await page.getByRole('link', { name: 'Edit REGION' }).click();
+  await expect(page.locator('h1')).toHaveText('Edit variable');
+  await expect(page.locator('#k')).toHaveText('REGION · Global');
+});
+
 test('an edit shows its name and place as text, and an expiry opens the lifetime', async ({ page }) => {
   await editForm(page, 'REGISTRY_TOKEN');
   await expect(page.locator('#k')).toHaveText('REGISTRY_TOKEN · Global');

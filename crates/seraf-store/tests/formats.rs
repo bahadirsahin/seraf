@@ -1403,3 +1403,80 @@ fn backup_and_restore_keep_formats_file_names_and_values() {
         (ValueFormat::Multiline, 4)
     );
 }
+
+fn create_as(
+    store: &Store,
+    target: &TargetName,
+    n: &str,
+    v: &str,
+) -> Result<(SetOutcome, seraf_store::Lifecycle), seraf_store::AccessError> {
+    store.create_variable_as(
+        acting(&alice()),
+        target,
+        &name(n),
+        ValueChange::New {
+            value: &val(v),
+            format: ValueFormat::Text,
+            file_name: None,
+        },
+        SecuredChoice::Plain,
+        None,
+    )
+}
+
+fn is_taken(r: &Result<(SetOutcome, seraf_store::Lifecycle), seraf_store::AccessError>) -> bool {
+    matches!(
+        r,
+        Err(seraf_store::AccessError::Store(StoreError::VariableExists))
+    )
+}
+
+#[test]
+fn creating_never_replaces_a_variable_and_writes_nothing() {
+    let store = unsealed();
+    let global = TargetName::Global;
+    assert!(create_as(&store, &global, "K", "first").unwrap().0.created);
+    // Disabled, it exists all the same.
+    let off = LifecycleChange {
+        enabled: Some(false),
+        ..LifecycleChange::default()
+    };
+    store
+        .set_variable_lifecycle_as(acting(&alice()), &global, &name("K"), &off)
+        .unwrap();
+    let before = audit_rows(&store);
+    assert!(is_taken(&create_as(&store, &global, "K", "second")));
+    assert_eq!(audit_rows(&store), before);
+    let got = store.get_variable(&Target::Global, &name("K"), None);
+    let got = got.unwrap().unwrap();
+    assert_eq!((got.version, got.value.expose_secret()), (1, "first"));
+    // Another scope is another variable.
+    let repo = TargetName::Repository(slug("payments"));
+    assert!(create_as(&store, &repo, "K", "other").unwrap().0.created);
+}
+
+#[test]
+fn of_many_who_add_the_same_name_at_once_one_wins() {
+    const MANY: usize = 8;
+    let store = unsealed();
+    let start = std::sync::Barrier::new(MANY);
+    let won: Vec<usize> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..MANY)
+            .map(|i| {
+                let (store, start) = (&store, &start);
+                s.spawn(move || {
+                    start.wait();
+                    let r = create_as(store, &TargetName::Global, "K", &format!("v{i}"));
+                    assert!(r.is_ok() || is_taken(&r), "{r:?}");
+                    r.is_ok().then_some(i)
+                })
+            })
+            .collect();
+        all.into_iter().filter_map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(won.len(), 1);
+    let got = store.get_variable(&Target::Global, &name("K"), None);
+    let got = got.unwrap().unwrap();
+    assert_eq!(got.version, 1);
+    assert_eq!(got.value.expose_secret(), format!("v{}", won[0]));
+}

@@ -190,6 +190,16 @@ export const screens: Screen[] = [
       await submitBad(p, 'form[action="/variables/set"]');
     },
   },
+  {
+    id: 'variable-new-taken',
+    errors: true,
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=global')(p);
+      await p.fill('#k', 'REGION');
+      await p.fill('#v', 'x');
+      await submitBad(p, 'form[action="/variables/set"]');
+    },
+  },
   // Variable lifetime (ADR 0024): states, the variable page, the lifetime form, disabling.
   { id: 'variables-expiring', prepare: as('admin', '/variables?state=expiring') },
   { id: 'variables-expired', prepare: as('admin', '/variables?state=expired') },

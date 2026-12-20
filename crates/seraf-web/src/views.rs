@@ -318,6 +318,8 @@ pub struct VariableEdit {
     pub life_line: String,
     /// `global`, `repository` or `environment`.
     pub scope: &'static str,
+    /// The page of the variable that has the name of a refused Add.
+    pub taken_href: Option<String>,
     /// Where the variable is, in words.
     pub place: String,
     pub scopes: Vec<ScopeOpt>,
