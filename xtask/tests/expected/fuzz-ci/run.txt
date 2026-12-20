@@ -1,0 +1,947 @@
+=== run clean ===
+exit: 0
+--- stdout
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300
+=== run clean without the summary file ===
+exit: 0
+--- stdout
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+--- stderr
+--- calls
+--- files
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300
+=== run clean without result line ===
+exit: 2
+--- stdout
+target: api_enroll
+runs: 10
+slow_inputs: 0
+::error::target api_enroll: could not run (fuzz/run.sh exited 0 but did not report 'result: clean').
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: api_enroll
+runs: 10
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300
+=== run clean with another result ===
+exit: 2
+--- stdout
+target: api_enroll
+result: crash
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+::error::target api_enroll: could not run (fuzz/run.sh exited 0 but did not report 'result: clean').
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: api_enroll
+result: crash
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300
+=== run no slow warning ===
+exit: 0
+--- stdout
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300
+=== run slow warning ===
+exit: 0
+--- stdout
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 3
+::warning::target api_enroll: slow inputs found (3), repeat locally (fuzz/README.md)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 3
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300
+=== run slow warning on a finding ===
+exit: 1
+--- stdout
+target: api_enroll
+result: crash
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 2
+::warning::target api_enroll: slow inputs found (2), repeat locally (fuzz/README.md)
+::error::target api_enroll: FINDING. Nothing was uploaded or cached. The input stays on the runner; repeat it locally with the commit and seed above, starting from the committed seeds (fuzz/README.md); runs are time-limited, so a repeat is not exact. Report it privately (SECURITY.md).
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: api_enroll
+result: crash
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 2
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300
+=== run finding ===
+exit: 1
+--- stdout
+target: api_enroll
+result: crash
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+::error::target api_enroll: FINDING. Nothing was uploaded or cached. The input stays on the runner; repeat it locally with the commit and seed above, starting from the committed seeds (fuzz/README.md); runs are time-limited, so a repeat is not exact. Report it privately (SECURITY.md).
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: api_enroll
+result: crash
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300
+=== run finding with a clean result line ===
+exit: 1
+--- stdout
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+::error::target api_enroll: FINDING. Nothing was uploaded or cached. The input stays on the runner; repeat it locally with the commit and seed above, starting from the committed seeds (fuzz/README.md); runs are time-limited, so a repeat is not exact. Report it privately (SECURITY.md).
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300
+=== run could not run ===
+exit: 2
+--- stdout
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+::error::target pki_der: could not run (fuzz/run.sh status 2). Nothing was uploaded or cached. The result line above says why.
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz pki_der (300 s)
+```text
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-pki_der/
+tmp/rt/fuzz-pki_der/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-pki_der/seconds:
+seconds_seen: 300
+=== run odd status ===
+exit: 2
+--- stdout
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+::error::target pki_der: could not run (fuzz/run.sh status 139). Nothing was uploaded or cached. The result line above says why.
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz pki_der (300 s)
+```text
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-pki_der/
+tmp/rt/fuzz-pki_der/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-pki_der/seconds:
+seconds_seen: 300
+=== run status 3 with a clean result line ===
+exit: 2
+--- stdout
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+::error::target pki_der: could not run (fuzz/run.sh status 3). Nothing was uploaded or cached. The result line above says why.
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz pki_der (300 s)
+```text
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-pki_der/
+tmp/rt/fuzz-pki_der/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-pki_der/seconds:
+seconds_seen: 300
+=== run junk is filtered ===
+exit: 1
+--- stdout
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+(3 line(s) of run.sh output not shown)
+::error::target pki_der: FINDING. Nothing was uploaded or cached. The input stays on the runner; repeat it locally with the commit and seed above, starting from the committed seeds (fuzz/README.md); runs are time-limited, so a repeat is not exact. Report it privately (SECURITY.md).
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz pki_der (300 s)
+```text
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-pki_der/
+tmp/rt/fuzz-pki_der/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-pki_der/seconds:
+seconds_seen: 300
+=== run seconds are passed ===
+exit: 0
+--- stdout
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz pki_der (45 s)
+```text
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-pki_der/
+tmp/rt/fuzz-pki_der/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-pki_der/seconds:
+seconds_seen: 45
+=== run bad seconds ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run hostile seconds ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run bad target ===
+exit: 1
+--- stdout
+::error::not a target name
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run target with a capital letter ===
+exit: 1
+--- stdout
+::error::not a target name
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run target with a digit ===
+exit: 1
+--- stdout
+::error::not a target name
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run target with a newline ===
+exit: 1
+--- stdout
+::error::not a target name
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run hostile target ===
+exit: 1
+--- stdout
+::error::not a target name
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run empty target ===
+exit: 1
+--- stdout
+::error::not a target name
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run no target argument ===
+exit: 1
+--- stdout
+::error::not a target name
+--- stderr
+--- calls
+--- files
+=== run no RUNNER_TEMP ===
+exit: 1
+--- stdout
+::error::RUNNER_TEMP is not set to an existing directory
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run RUNNER_TEMP is not a folder ===
+exit: 1
+--- stdout
+::error::RUNNER_TEMP is not set to an existing directory
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run target is checked before RUNNER_TEMP ===
+exit: 1
+--- stdout
+::error::not a target name
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run RUNNER_TEMP is checked before the seconds ===
+exit: 1
+--- stdout
+::error::RUNNER_TEMP is not set to an existing directory
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== run extra arguments are ignored ===
+exit: 0
+--- stdout
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz pki_der (300 s)
+```text
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-pki_der/
+tmp/rt/fuzz-pki_der/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-pki_der/seconds:
+seconds_seen: 300
+=== run run.sh is missing ===
+exit: 2
+--- stdout
+(1 line(s) of run.sh output not shown)
+::error::target pki_der: could not run (fuzz/run.sh status 127). Nothing was uploaded or cached. The result line above says why.
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz pki_der (300 s)
+```text
+
+```
+tmp/rt/
+=== run run.sh is not executable ===
+exit: 2
+--- stdout
+(1 line(s) of run.sh output not shown)
+::error::target pki_der: could not run (fuzz/run.sh status 126). Nothing was uploaded or cached. The result line above says why.
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz pki_der (300 s)
+```text
+
+```
+tmp/rt/
+=== run no output at all ===
+exit: 2
+--- stdout
+(1 line(s) of run.sh output not shown)
+::error::target api_enroll: could not run (fuzz/run.sh status 2). Nothing was uploaded or cached. The result line above says why.
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run all fields shown ===
+exit: 0
+--- stdout
+target: x
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+finding_sha256: ab12
+finding_size: 99
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: x
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+finding_sha256: ab12
+finding_size: 99
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run result clean twice ===
+exit: 0
+--- stdout
+result: clean
+result: clean
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+result: clean
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run clean with a blank after it ===
+exit: 2
+--- stdout
+result: clean 
+::error::target api_enroll: could not run (fuzz/run.sh exited 0 but did not report 'result: clean').
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean 
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run clean with a carriage return ===
+exit: 2
+--- stdout
+(1 line(s) of run.sh output not shown)
+::error::target api_enroll: could not run (fuzz/run.sh exited 0 but did not report 'result: clean').
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run clean only inside another line ===
+exit: 2
+--- stdout
+result: clean x
+(1 line(s) of run.sh output not shown)
+::error::target api_enroll: could not run (fuzz/run.sh exited 0 but did not report 'result: clean').
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean x
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run a value of 200 characters ===
+exit: 0
+--- stdout
+result: clean
+seed: 11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+seed: 11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run a value of 201 characters ===
+exit: 0
+--- stdout
+result: clean
+(1 line(s) of run.sh output not shown)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run characters outside the list ===
+exit: 0
+--- stdout
+result: clean
+(6 line(s) of run.sh output not shown)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run invalid utf-8 ===
+exit: 0
+--- stdout
+result: clean
+(1 line(s) of run.sh output not shown)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run keys that are not on the list ===
+exit: 0
+--- stdout
+result: clean
+(4 line(s) of run.sh output not shown)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run blank lines in between ===
+exit: 0
+--- stdout
+result: clean
+seed: 1
+(2 line(s) of run.sh output not shown)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+seed: 1
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run no final newline ===
+exit: 0
+--- stdout
+result: clean
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run slow inputs with zeros ===
+exit: 0
+--- stdout
+result: clean
+slow_inputs: 0007
+::warning::target api_enroll: slow inputs found (0007), repeat locally (fuzz/README.md)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+slow_inputs: 0007
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run slow inputs only zero ===
+exit: 0
+--- stdout
+result: clean
+slow_inputs: 000
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+slow_inputs: 000
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run slow inputs first line counts ===
+exit: 0
+--- stdout
+result: clean
+slow_inputs: 0
+slow_inputs: 5
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+slow_inputs: 0
+slow_inputs: 5
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run slow inputs too many digits ===
+exit: 0
+--- stdout
+result: clean
+slow_inputs: 1234567890
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+slow_inputs: 1234567890
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run slow inputs with a blank after ===
+exit: 0
+--- stdout
+result: clean
+slow_inputs: 5 
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+slow_inputs: 5 
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run slow inputs as the first line ===
+exit: 0
+--- stdout
+slow_inputs: 4
+result: clean
+::warning::target api_enroll: slow inputs found (4), repeat locally (fuzz/README.md)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+slow_inputs: 4
+result: clean
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run slow inputs as the last line ===
+exit: 0
+--- stdout
+result: clean
+slow_inputs: 4
+::warning::target api_enroll: slow inputs found (4), repeat locally (fuzz/README.md)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+slow_inputs: 4
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run slow inputs in the middle of a line ===
+exit: 0
+--- stdout
+result: clean
+(1 line(s) of run.sh output not shown)
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+result: clean
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+=== run passes the target, the seconds and the out folder ===
+exit: 0
+--- stdout
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz pki_der (45 s)
+```text
+target: pki_der
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-pki_der/
+tmp/rt/fuzz-pki_der/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-pki_der/seconds:
+seconds_seen: 45
+=== run uses 300 seconds by default ===
+exit: 0
+--- stdout
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+--- stderr
+--- calls
+--- files
+tmp/gh-summary:
+### Fuzz api_enroll (300 s)
+```text
+target: api_enroll
+result: clean
+runs: 10
+seed: 5
+commit: abc
+slow_inputs: 0
+```
+tmp/rt/
+tmp/rt/fuzz-api_enroll/
+tmp/rt/fuzz-api_enroll/run.log:
+SECRETBYTES-IN-LOG
+tmp/rt/fuzz-api_enroll/seconds:
+seconds_seen: 300

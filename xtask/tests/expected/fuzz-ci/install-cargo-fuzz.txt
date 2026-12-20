@@ -1,0 +1,369 @@
+=== cargo-fuzz works ===
+exit: 0
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+cargo [install] [--locked] [--path] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/src] in <SANDBOX>/work
+cargo [fuzz] [--version] in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+tmp/rt/cargo-fuzz.AAAAAA/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.lock:
+# lock
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.toml:
+[package]
+tmp/rt/cargo-fuzz.AAAAAA/src/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/src/main.rs:
+fn main() {}
+=== cargo-fuzz runner temp unset ===
+exit: 1
+--- stdout
+::error::RUNNER_TEMP is not set to an existing directory
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz runner temp is not a folder ===
+exit: 1
+--- stdout
+::error::RUNNER_TEMP is not set to an existing directory
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz version unset ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz download fails ===
+exit: 1
+--- stdout
+::error::download failed: https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+=== cargo-fuzz pin is empty ===
+exit: 1
+--- stdout
+::error::the pinned SHA-256 for the cargo-fuzz 0.13.2 crate in fuzz.yml must be 64 lower-case hex digits
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+=== cargo-fuzz pin is not hex ===
+exit: 1
+--- stdout
+::error::the pinned SHA-256 for the cargo-fuzz 0.13.2 crate in fuzz.yml must be 64 lower-case hex digits
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+=== cargo-fuzz crate does not match the pin ===
+exit: 1
+--- stdout
+::error::the cargo-fuzz 0.13.2 crate does not match the SHA-256 pinned in .github/workflows/fuzz.yml
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+=== cargo-fuzz crate holds files outside its folder ===
+exit: 1
+--- stdout
+::error::the cargo-fuzz crate holds files outside its own folder
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+=== cargo-fuzz crate folder is of another version ===
+exit: 1
+--- stdout
+::error::the cargo-fuzz crate holds files outside its own folder
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+=== cargo-fuzz folder name differs only in the dots (the pattern is not escaped) ===
+exit: 0
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+cargo [install] [--locked] [--path] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/src] in <SANDBOX>/work
+cargo [fuzz] [--version] in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+tmp/rt/cargo-fuzz.AAAAAA/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.lock:
+x
+\ no newline at end
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.toml:
+x
+\ no newline at end
+=== cargo-fuzz crate ships no lock file ===
+exit: 1
+--- stdout
+::error::the cargo-fuzz crate ships no Cargo.lock
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+tmp/rt/cargo-fuzz.AAAAAA/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.toml:
+x
+\ no newline at end
+=== cargo-fuzz mktemp fails ===
+exit: 1
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+--- files
+tmp/rt/
+=== cargo-fuzz install fails ===
+exit: 101
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+cargo [install] [--locked] [--path] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/src] in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+tmp/rt/cargo-fuzz.AAAAAA/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.lock:
+# lock
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.toml:
+[package]
+tmp/rt/cargo-fuzz.AAAAAA/src/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/src/main.rs:
+fn main() {}
+=== cargo-fuzz reports another version ===
+exit: 1
+--- stdout
+::error::the installed cargo-fuzz is not version 0.13.2
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+cargo [install] [--locked] [--path] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/src] in <SANDBOX>/work
+cargo [fuzz] [--version] in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+tmp/rt/cargo-fuzz.AAAAAA/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.lock:
+# lock
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.toml:
+[package]
+tmp/rt/cargo-fuzz.AAAAAA/src/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/src/main.rs:
+fn main() {}
+=== cargo-fuzz reports nothing ===
+exit: 1
+--- stdout
+::error::the installed cargo-fuzz is not version 0.13.2
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+cargo [install] [--locked] [--path] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/src] in <SANDBOX>/work
+cargo [fuzz] [--version] in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+tmp/rt/cargo-fuzz.AAAAAA/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.lock:
+# lock
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.toml:
+[package]
+tmp/rt/cargo-fuzz.AAAAAA/src/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/src/main.rs:
+fn main() {}
+=== cargo-fuzz --version fails after printing the version ===
+exit: 0
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+cargo [install] [--locked] [--path] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/src] in <SANDBOX>/work
+cargo [fuzz] [--version] in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+tmp/rt/cargo-fuzz.AAAAAA/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.lock:
+# lock
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.toml:
+[package]
+tmp/rt/cargo-fuzz.AAAAAA/src/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/src/main.rs:
+fn main() {}
+=== cargo-fuzz --version fails without output ===
+exit: 1
+--- stdout
+::error::the installed cargo-fuzz is not version 0.13.2
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+cargo [install] [--locked] [--path] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/src] in <SANDBOX>/work
+cargo [fuzz] [--version] in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+tmp/rt/cargo-fuzz.AAAAAA/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.lock:
+# lock
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.toml:
+[package]
+tmp/rt/cargo-fuzz.AAAAAA/src/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/src/main.rs:
+fn main() {}
+=== cargo-fuzz reports a longer version that contains it ===
+exit: 0
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/cargo-fuzz.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate] [https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate]
+cargo [install] [--locked] [--path] [<SANDBOX>/tmp/rt/cargo-fuzz.AAAAAA/src] in <SANDBOX>/work
+cargo [fuzz] [--version] in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/cargo-fuzz.AAAAAA/
+tmp/rt/cargo-fuzz.AAAAAA/cargo-fuzz-0.13.2.crate: (binary)
+tmp/rt/cargo-fuzz.AAAAAA/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.lock:
+# lock
+tmp/rt/cargo-fuzz.AAAAAA/src/Cargo.toml:
+[package]
+tmp/rt/cargo-fuzz.AAAAAA/src/src/
+tmp/rt/cargo-fuzz.AAAAAA/src/src/main.rs:
+fn main() {}
+=== cargo-fuzz bad version [] ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz bad version [0.13
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz bad version [v0.13.2
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz bad version [0.13.2-rc.1
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz bad version [0.13.2 
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz bad version [1.2.x
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz bad version [0.13.2
+x
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz bad version [01.2.3.4
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== cargo-fuzz bad version [::error::pwn
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::FUZZ_CARGO_FUZZ_VERSION must be a version like 0.13.2
+--- stderr
+--- calls
+--- files
+tmp/rt/

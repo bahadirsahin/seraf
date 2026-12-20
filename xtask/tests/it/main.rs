@@ -5,6 +5,7 @@ mod cli;
 mod clippy_linux;
 mod commit_msg;
 mod docs_check;
+mod fuzz_ci;
 mod guards;
 mod parity;
 mod ported;
