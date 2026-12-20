@@ -11,7 +11,7 @@ setup:
     prek install --install-hooks
 
 # Run everything CI runs
-check: fmt-check clippy test msrv deny machete typos workflows secrets image-lint image-check docs-check
+check: fmt-check clippy clippy-linux test msrv deny machete typos workflows secrets image-lint image-check docs-check
 
 # Format all code
 fmt:
@@ -25,6 +25,10 @@ fmt-check:
 clippy:
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Lint the Linux-only code on a Mac, in a container without a network. Skipped, with a message, if Docker is not running
+clippy-linux:
+    scripts/clippy-linux.sh
 
 # Run unit, integration and doc tests
 test:
@@ -81,7 +85,7 @@ build:
 
 # Lint the Dockerfiles exactly as CI does
 image-lint:
-    hadolint --config .hadolint.yaml docker/Dockerfile crates/seraf-web/tests/ui/Dockerfile
+    hadolint --config .hadolint.yaml docker/Dockerfile docker/clippy.Dockerfile crates/seraf-web/tests/ui/Dockerfile
 
 # Build the serafd image for this machine's architecture (runs the Dockerfile "verify" stage first)
 image:
@@ -99,6 +103,11 @@ image-scan:
 image-check:
     scripts/image.sh check
 
+# Rebuild a release and compare it with the published one: just reproduce 0.3.0 [--arch amd64|arm64|both] [--with-macos]. Needs Docker and cosign 3; not part of `just check`
+[positional-arguments]
+reproduce version *args:
+    scripts/reproduce.sh "$@"
+
 # Prepare a release (ADR 0013): checks main and "CI OK", then release-plz on a release/vX.Y.Z branch. VERSION is optional (needed for X.Y.Z-rc.N)
 release-prep version="":
     scripts/release-prep.sh {{quote(version)}}
@@ -110,3 +119,7 @@ release-tag *args:
 # Build the docs site (mdBook) and check its links; `scripts/docs-check.sh --fetch` gets the pinned tools
 docs-check:
     scripts/docs-check.sh
+
+# Read-only check that the published releases are still what was signed (ADR 0021): tags, signatures, files, signing runs, registry tags. Needs gh, cosign 3, curl, jq. Run it from main. Optional: --version X.Y.Z
+release-watch *args:
+    scripts/release-watch.sh {{args}}

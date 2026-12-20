@@ -62,6 +62,11 @@ export async function addForm(page: Page): Promise<void> {
   await page.goto('/variables/edit?scope=global');
 }
 
+/** Opens the Lifetime section of the form, if it is folded. */
+export async function openLifetime(page: Page): Promise<void> {
+  if (!(await page.locator('#x-none').isVisible())) await page.locator('#life > summary').click();
+}
+
 /** Signs in as the admin and opens the form of a variable of the fixture. */
 export async function editForm(page: Page, key: string): Promise<void> {
   await signIn(page, creds().admin);
@@ -105,6 +110,11 @@ export async function sentFields(page: Page): Promise<string[]> {
 }
 
 export const stateOf = (page: Page, fmt: 'multiline' | 'file') => page.locator(`#value-field [data-for="${fmt}"]`).getAttribute('data-state');
+
+/** Waits until a group is in `state`. After a file is chosen the page reads it first, so a single `stateOf` can be too early. */
+export async function expectState(page: Page, fmt: 'multiline' | 'file', state: string): Promise<void> {
+  await expect(page.locator(`#value-field [data-for="${fmt}"]`)).toHaveAttribute('data-state', state);
+}
 
 export async function expectOneMainControl(page: Page): Promise<void> {
   // Exactly one element owns the id "v" and one "v-error", and the chosen group has them.

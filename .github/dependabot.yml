@@ -15,6 +15,23 @@ updates:
       cargo:
         update-types: [minor, patch]
 
+  # The fuzz harness is its own workspace with its own Cargo.lock (fuzz/), so the entry above
+  # does not see it. cargo-fuzz and the nightly toolchain are pinned in fuzz.yml and by hand.
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    labels: [dependencies]
+    groups:
+      cargo-fuzz:
+        update-types: [minor, patch]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

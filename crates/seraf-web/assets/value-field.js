@@ -11,7 +11,7 @@
  *   - shows the group of the chosen format and disables the others (a disabled control is not
  *     sent), and keeps one control with id "v" and one error slot with id "v-error", because
  *     the error summary links to #v;
- *   - Secured: a new Multiline or File variable ticks it unless the admin touched the box;
+ *   - Secured: the page ticks it for a new variable, and this script never changes it;
  *   - a secured Multiline box hides when focus leaves it (Show, Hide, Replace), with a counter;
  *   - counter and live warnings (the scan of seraf-core's scan_pem, rule for rule);
  *   - "Load from file" into the box, and choosing a File (base64 into a hidden field);
@@ -263,7 +263,7 @@
 
   function setUp(root) {
     var form = root.closest('form');
-    var keyEl = form && form.querySelector('#k');
+    var keyEl = form && form.querySelector('[name="key"]');
     var secured = form && form.querySelector('#s');
     var radios = form ? Array.prototype.slice.call(form.querySelectorAll('input[name="format"]')) : [];
     if (!form || !keyEl || !secured || radios.length !== 3) return null;
@@ -276,10 +276,6 @@
     var maxFile = Number(d.maxFile);
     var maxLoad = Number(d.maxLoad);
 
-    // Secured: the admin has touched the box (a form shown after a refusal counts), or only
-    // this script ticked it, so that going back to Text may untick it again.
-    var touched = d.afterError === 'true';
-    var scriptTicked = false;
     // A press is going on somewhere on the page. Hiding the box moves everything below it, so a
     // press on Save would be released over something else and the click would be lost: a box
     // that loses the focus during a press is hidden when the press is over. (It also covers
@@ -560,16 +556,6 @@
           fl.state = 'existing';
           fl.replaced = false;
         }
-        // A new variable: Multiline and File are secured unless the admin said otherwise.
-        if (isNew && !touched) {
-          if (fmt !== 'text' && !secured.checked) {
-            secured.checked = true;
-            scriptTicked = true;
-          } else if (fmt === 'text' && scriptTicked) {
-            secured.checked = false;
-            scriptTicked = false;
-          }
-        }
       }
       render(fmt);
       updateInfo();
@@ -781,8 +767,6 @@
       if (t.name === 'format' && t.type === 'radio') {
         showFormat(t.value, true);
       } else if (t === secured) {
-        touched = true;
-        scriptTicked = false;
         // Not secured: the value is not hidden any more.
         if (!secured.checked && (ml.state === 'hidden' || ml.state === 'shown')) setMl('open');
         updateHints();
@@ -894,3 +878,44 @@
   });
   init(document);
 }());
+
+/* The Lifetime section of the same form: its one line follows the controls, and a field the
+ * browser refuses to send opens it. Folding itself is a <details>, without this script. */
+(function () {
+  'use strict';
+
+  function line(life) {
+    var on = life.querySelector('#en').checked;
+    var picked = life.querySelector('[name="expiry"]:checked');
+    var expiry = picked ? picked.value : 'none';
+    var text = 'Expires in ' + expiry + ' days';
+    if (expiry === 'none') text = 'No expiry';
+    if (expiry === 'custom') {
+      text = 'Expires ' + life.querySelector('#xd').value + ' ' + life.querySelector('#xt').value + ' UTC';
+    }
+    life.querySelector('#life-sum').textContent = (on ? 'Enabled' : 'Disabled') + ' \u00b7 ' + text;
+  }
+
+  // A date typed in part blocks the form, and cannot say so while it is not shown.
+  function dates(life) {
+    var custom = life.querySelector('#x-custom').checked;
+    life.querySelector('#xd').disabled = !custom;
+    life.querySelector('#xt').disabled = !custom;
+  }
+
+  function lifeOf(e) {
+    return e.target.closest && e.target.closest('#life');
+  }
+  ['change', 'input'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      var life = lifeOf(e);
+      if (!life) return;
+      line(life);
+      dates(life);
+    });
+  });
+  document.addEventListener('invalid', function (e) {
+    var life = lifeOf(e);
+    if (life) life.open = true;
+  }, true);
+})();

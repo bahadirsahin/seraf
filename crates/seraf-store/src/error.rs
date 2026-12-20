@@ -62,6 +62,23 @@ pub enum StoreError {
         "stored data failed its integrity check: stop serafd and restore the database from a backup; do not keep using this copy"
     )]
     Integrity,
+    /// A stored version of a variable does not authenticate, so the variable cannot be made
+    /// secured: that writes every version again.
+    #[error(
+        "stored data failed its integrity check: stop serafd and restore the database from a backup; do not keep using this copy"
+    )]
+    VersionDamaged,
+    /// No stored version of a variable authenticates, so nothing shows that it was plain, and
+    /// a new value for it is refused.
+    #[error(
+        "no stored version of this value is intact, so it cannot be replaced: delete the variable, then add it again"
+    )]
+    NoIntactVersion,
+    /// A variable is stored as plain, but an intact version shows that it was secured.
+    #[error(
+        "the variable was secured, but the database now marks it as plain: it was changed outside serafd; stop serafd and restore the database from a backup, or delete the variable with `serafd var rm` and set it again"
+    )]
+    WasSecured,
     /// The access data failed its integrity check, so a change that touches it was refused.
     #[error(
         "the access data failed its integrity check, so this change was refused: run `serafd access verify`, then `serafd access accept` or `serafd access reset`"
@@ -85,6 +102,14 @@ pub enum StoreError {
     /// There is no such variable (a write that keeps the current value needs one).
     #[error("no such variable: check its name and scope, or set it with a value first")]
     VariableNotFound,
+    /// A variable was to be created, and there is one with this name in this scope.
+    #[error(
+        "a variable with this name already exists in this scope: choose another name, or change that variable"
+    )]
+    VariableExists,
+    /// The variable is no longer at the version a change was made for.
+    #[error("the variable was changed in the meantime: check its current version, then try again")]
+    VariableChanged,
     /// A new value does not fit its format (ADR 0026); the text says what to change.
     #[error("{0}")]
     ValueRule(#[from] ValueRuleError),
@@ -147,9 +172,9 @@ pub enum StoreError {
         .0.display()
     )]
     RestoreTargetNotEmpty(PathBuf),
-    /// The live access data is not verified, so a backup cannot vouch for it.
+    /// The server does not trust its live access data, so a backup cannot vouch for it.
     #[error(
-        "the live access data is not verified, so the backup would not be consistent with it: review it with `serafd access verify` and run `serafd access accept`, or back up while sealed"
+        "the server does not trust its access data now, so it makes no backup that would look verified: run `serafd access verify` and do what it says; do not seal the server if it warns against that"
     )]
     BackupAccessUnverified,
     /// The data directory of a restore target is missing or not a directory.
@@ -236,11 +261,16 @@ mod tests {
             | StoreError::RecoveryKey(_)
             | StoreError::KeystoreCorrupt
             | StoreError::Integrity
+            | StoreError::VersionDamaged
+            | StoreError::NoIntactVersion
+            | StoreError::WasSecured
             | StoreError::AccessIntegrity
             | StoreError::UnsupportedFormat(_)
             | StoreError::UnknownMasterKey(_)
             | StoreError::CannotUnsecure
             | StoreError::VariableNotFound
+            | StoreError::VariableExists
+            | StoreError::VariableChanged
             | StoreError::ValueRule(_)
             | StoreError::FileName(_)
             | StoreError::FormatChange(_)
@@ -284,11 +314,16 @@ mod tests {
             RecoveryKeyError::Internal.into(),
             StoreError::KeystoreCorrupt,
             StoreError::Integrity,
+            StoreError::VersionDamaged,
+            StoreError::NoIntactVersion,
+            StoreError::WasSecured,
             StoreError::AccessIntegrity,
             StoreError::UnsupportedFormat(9),
             StoreError::UnknownMasterKey(2),
             StoreError::CannotUnsecure,
             StoreError::VariableNotFound,
+            StoreError::VariableExists,
+            StoreError::VariableChanged,
             ValueRuleError::TextLineBreak.into(),
             ValueRuleError::TooLong { len: 65_537 }.into(),
             ValueRuleError::ContainsNul.into(),
@@ -360,7 +395,8 @@ mod tests {
     #[test]
     fn every_error_says_what_to_do_next() {
         // "name: what happened, then what to do" and a verb of the next step.
-        const STEPS: [&str; 17] = [
+        const STEPS: [&str; 18] = [
+            "delete the variable",
             "run `serafd",
             "try again",
             "start again",

@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/bahadirsahin/seraf/releases/tag/v0.4.1) - 2026-12-19
+
+### Upgrade notes
+
+- **Upgrade soon.** This release fixes a security problem in `serafd access verify`, see "Security" below. There is no database migration, and the control protocol stays at version 9.
+- **Before you upgrade, check the access data on the running server.** The upgrade restarts serafd, and after a restart a complete older copy of the access data passes the check. Run `serafd access verify`, then `serafd status`. Upgrade if `verify` lists no "differences from the data the server verified" **and** `status` says `access: verified`. In 0.4.0 and older, the line "everything verifies" alone is not enough. If you have just restored a backup, review and accept the data first. Otherwise do not restart, seal or unseal the server: stop whoever can write to the volume, then run `serafd access reset`, after which every machine must enroll again.
+- **A running server that finds access data it did not verify itself stops using it.** If `serafd access verify` or `serafd backup` finds such data, the runner API closes until you run `serafd access accept` or `serafd access reset`. Do not restart, seal or unseal the server then; `serafd access verify` says what to do (`docs/operations.md`, section 12).
+- **`serafd backup` is refused in that case**, so that no backup of such data looks verified. Scripts that take backups should check the exit code.
+- **More rows can be marked `(unverified)`.** `serafd identity ls`, the other access lists and the Runners page now also mark rows that differ from the data the server verified last. After a restore, every row is marked until you accept the data.
+- **Changed advice after a restore.** Accepting the data opens the runner API at once. If something was revoked or removed after the backup, block the runners' access to the port first, then accept, then revoke and remove it again (`docs/operations.md`, sections 9 and 12).
+- **`serafd access verify` prints more.** It lists each difference with the old and the new state of the row. Scripts that read this output need updating.
+- **`serafd access accept`** always continues with a generation above the last verified one, and its audit entry says when older data was accepted.
+
+### Security
+
+- `serafd access verify` could report rolled-back access data as verified. 0.1.0 to 0.4.0 are affected, and the severity is low. See "Before you upgrade" above ([#152](https://github.com/bahadirsahin/seraf/pull/152))
+- `serafd backup` could make a backup of such data that looked verified; it is now refused ([#152](https://github.com/bahadirsahin/seraf/pull/152))
+- Text from a changed database can no longer control the terminal in the output of `serafd access verify` ([#152](https://github.com/bahadirsahin/seraf/pull/152))
+
+## [0.4.0](https://github.com/bahadirsahin/seraf/releases/tag/v0.4.0) - 2026-12-19
+
 ### Upgrade notes
 
 - **Back up first.** Take `docker exec serafd /serafd backup > seraf-before-upgrade.db` before you switch images (see `docs/release.md`, "Upgrading and rolling back"). This release adds database migration 0007 (value formats and file names), and migrations only go forward: an older image cannot open the upgraded database. **To go back you need that backup**; restore it with the old image as described in `docs/release.md`. The first start after the upgrade logs once, at level info: "database upgraded from schema version N to M: an older serafd cannot open it any more, so keep the backup from before the upgrade until you are sure you will not go back".
@@ -18,6 +39,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Control protocol v9.** The `serafd` CLI and the daemon must be the same version. This matters only inside the one container, where both come from the same image. A restore or a rollback to an older image must change both.
 - **`serafd webhook show` spelling.** The failure reason for a receiver that answered with a bad status is now printed as `http_status`, not `http-status`. Scripts that read this output need updating.
 - **Wording of the CA rollover.** `serafd status`, `ca show` and `ca rotate` now say "ready once every machine has renewed, by DATE at the latest". Scripts that match the old text `ready by DATE at the latest` need updating.
+
+### Added
+
+- *(web)* add and edit multiline and file values in the admin UI ([#126](https://github.com/bahadirsahin/seraf/pull/126))
+- *(seraf)* give file values to a command with seraf run ([#125](https://github.com/bahadirsahin/seraf/pull/125))
+- *(serafd)* set multiline and file values with var set ([#119](https://github.com/bahadirsahin/seraf/pull/119))
+- *(seraf)* read multiline and file values with seraf get ([#117](https://github.com/bahadirsahin/seraf/pull/117))
+- *(store)* store multiline and file values with their format ([#115](https://github.com/bahadirsahin/seraf/pull/115))
+
+### Fixed
+
+- *(serafd)* make operator messages about expiry, CA rotation and webhooks clearer ([#128](https://github.com/bahadirsahin/seraf/pull/128))
+- *(web)* refuse an outdated variable form instead of replacing a newer value ([#129](https://github.com/bahadirsahin/seraf/pull/129))
+
+### Other
+
+- *(serafd)* in the tests, don't restart the test server's listener after it opens ([#146](https://github.com/bahadirsahin/seraf/pull/146))
+- *(web)* in the browser tests, wait until a chosen file is read before checking the form ([#137](https://github.com/bahadirsahin/seraf/pull/137))
+- *(docs)* document multiline and file variables for v0.4.0 ([#127](https://github.com/bahadirsahin/seraf/pull/127))
+- *(docs)* say when install-cli needs root and what seraf ls needs ([#124](https://github.com/bahadirsahin/seraf/pull/124))
+- *(adr)* record the multiline and file variables design (ADR 0026) ([#112](https://github.com/bahadirsahin/seraf/pull/112))
+
+## [0.4.0-rc.1](https://github.com/bahadirsahin/seraf/releases/tag/v0.4.0-rc.1) - 2026-12-19
+
+### Upgrade notes
+
+- **Back up first.** Take `docker exec serafd /serafd backup > seraf-before-upgrade.db` before you switch images (see `docs/release.md`, "Upgrading and rolling back"). This release adds database migration 0007 (value formats and file names), and migrations only go forward: an older image cannot open the upgraded database. **To go back you need that backup**; restore it with the old image as described in `docs/release.md`. The first start after the upgrade logs once, at level info: "database upgraded from schema version N to M: an older serafd cannot open it any more, so keep the backup from before the upgrade until you are sure you will not go back".
+- **Variables have a format: text, multiline or file.** Existing values become text and are served exactly as before, even a text value that has line breaks. New values follow the format rules (`docs/operations.md`, section 11). Admin UI and `serafd var set` can add multiline values and binary files of at most 48 KiB.
+- **`serafd var set --stdin` changes.** Input with a line break is now saved as **multiline** when `--format` is not given. That includes a one-line value with a final line break, such as from `echo`; the bytes stay the same. In multiline values, Windows line endings (CRLF) become LF and a byte order mark at the start is removed, and a note on standard error says so. A text value with a line break is refused when you ask for `--format text`. To keep the bytes exactly, use `--format file`; runners then get a file, not a text value. Scripts that strip the final newline should use `tr -d '\r\n'`, not `tr -d '\n'`.
+- **Upgrade `seraf` on the runners before you add file variables.** An older `seraf` prints a file's base64 text, sets `NAME` to it with no `NAME_FILE`, and includes it in `export`. Multiline values work with any version (`docs/runners.md`, section 1).
+- **New runner commands and options.** `seraf get --to-file PATH [--force]` and `--base64`; `seraf run` writes file variables to private files and sets `NAME_FILE` (and stays the command's parent until it ends); `seraf export` leaves file variables out; `seraf ls` has a FORMAT column and the JSON key `format`. `--to-file` and `--files-dir` refuse directories that other users could use to swap a file: use a private directory from `mktemp -d`. On network and shared file systems, directories named `seraf-run-shared-*` that a crash left behind must be deleted by hand (`docs/runners.md`, section 5).
+- **Control protocol v9.** The `serafd` CLI and the daemon must be the same version. This matters only inside the one container, where both come from the same image. A restore or a rollback to an older image must change both.
+- **`serafd webhook show` spelling.** The failure reason for a receiver that answered with a bad status is now printed as `http_status`, not `http-status`. Scripts that read this output need updating.
+- **Wording of the CA rollover.** `serafd status`, `ca show` and `ca rotate` now say "ready once every machine has renewed, by DATE at the latest". Scripts that match the old text `ready by DATE at the latest` need updating.
+
+### Added
+
+- *(web)* add and edit multiline and file values in the admin UI ([#126](https://github.com/bahadirsahin/seraf/pull/126))
+- *(seraf)* give file values to a command with seraf run ([#125](https://github.com/bahadirsahin/seraf/pull/125))
+- *(serafd)* set multiline and file values with var set ([#119](https://github.com/bahadirsahin/seraf/pull/119))
+- *(seraf)* read multiline and file values with seraf get ([#117](https://github.com/bahadirsahin/seraf/pull/117))
+- *(store)* store multiline and file values with their format ([#115](https://github.com/bahadirsahin/seraf/pull/115))
+
+### Fixed
+
+- *(serafd)* make operator messages about expiry, CA rotation and webhooks clearer ([#128](https://github.com/bahadirsahin/seraf/pull/128))
+- *(web)* refuse an outdated variable form instead of replacing a newer value ([#129](https://github.com/bahadirsahin/seraf/pull/129))
+
+### Other
+
+- *(web)* in the browser tests, wait until a chosen file is read before checking the form ([#137](https://github.com/bahadirsahin/seraf/pull/137))
+- *(docs)* document multiline and file variables for v0.4.0 ([#127](https://github.com/bahadirsahin/seraf/pull/127))
+- *(docs)* say when install-cli needs root and what seraf ls needs ([#124](https://github.com/bahadirsahin/seraf/pull/124))
+- *(adr)* record the multiline and file variables design (ADR 0026) ([#112](https://github.com/bahadirsahin/seraf/pull/112))
 
 ## [0.3.0](https://github.com/bahadirsahin/seraf/releases/tag/v0.3.0) - 2026-12-19
 

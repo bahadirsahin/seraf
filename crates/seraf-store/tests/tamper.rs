@@ -11,7 +11,11 @@ use std::path::Path;
 
 use common::{edit, env, name, new_db, pass, query_i64, reopen, slug, val};
 use rusqlite::Connection;
-use seraf_store::{Store, StoreError, Target};
+use seraf_auth::audit::Actor;
+use seraf_store::{
+    AccessError, DamagedVariable, NoteChange, ReadVariable, SecuredChoice, Store, StoreError,
+    Target, TargetName, ValueChange, WriteWhen,
+};
 
 /// Global `A`/`B` (plain), repository `web` with `R` and `S` (plain), and a
 /// secured environment variable `D` (two versions). Returns the db path.
@@ -576,4 +580,316 @@ fn targets_whose_names_disagree_with_the_database_are_integrity_errors() {
         &val("planted"),
         false
     )));
+}
+
+// ---- the admin UI's reads: a damaged value is marked, everything else still fails ----
+
+fn read_or_damage(store: &Store, t: &Target, n: &str) -> Result<ReadVariable, StoreError> {
+    store
+        .get_variable_or_damage(t, &name(n), None)
+        .map(Option::unwrap)
+}
+
+#[track_caller]
+fn assert_damaged(store: &Store, t: &Target, n: &str) {
+    let read = read_or_damage(store, t, n);
+    assert!(matches!(read, Ok(ReadVariable::Damaged(_))), "{read:?}");
+    assert!(store.get_variable(t, &name(n), None).is_err(), "{n}");
+}
+
+#[test]
+fn a_damaged_value_is_reported_without_any_of_it_and_its_neighbours_still_read() {
+    let (_dir, path) = populated();
+    let good = blob(&path, variable_id(&path, "A"), 1);
+    let last = good.len() - 1;
+    let flipped = |at: usize| {
+        let mut b = good.clone();
+        b[at] ^= 1;
+        b
+    };
+    // Every part: the format version, the key id, the wrapped key, the value, its tag; and cut
+    // short, emptied and too long.
+    let cases = [
+        flipped(0),
+        flipped(4),
+        flipped(20),
+        flipped(77),
+        flipped(last),
+        good[..last].to_vec(),
+        good[..10].to_vec(),
+        Vec::new(),
+        vec![1; 200_000],
+    ];
+    for (i, bytes) in cases.iter().enumerate() {
+        set_blob(&path, variable_id(&path, "A"), 1, bytes);
+        let store = reopen(&path);
+        assert_damaged(&store, &Target::Global, "A");
+        let read = read_or_damage(&store, &Target::Global, "A").unwrap();
+        assert!(!format!("{read:?}").contains("value-a"), "{i}");
+        assert!(
+            matches!(
+                &read,
+                ReadVariable::Damaged(DamagedVariable {
+                    secured: false,
+                    flag_confirmed: false,
+                    version: 1,
+                    format: seraf_core::ValueFormat::Text,
+                    file_name: None,
+                })
+            ),
+            "{i}: {read:?}"
+        );
+        let b = read_or_damage(&store, &Target::Global, "B").unwrap();
+        assert!(
+            matches!(&b, ReadVariable::Intact(v) if v.value.expose_secret() == "value-b"),
+            "{i}"
+        );
+        // The tolerant lists hold both; the others fail for a blob without a size, as before.
+        let listed = store.list_variables_tolerant(&Target::Global).unwrap();
+        assert_eq!(listed.len(), 2, "{i}");
+        assert_eq!(store.list_all_variables_tolerant().unwrap().len(), 5, "{i}");
+        let short = bytes.len() < 93;
+        assert_eq!(listed[0].size_bytes.is_none(), short, "{i}");
+        assert_eq!(store.list_variables(&Target::Global).is_err(), short, "{i}");
+        assert_eq!(store.list_all_variables().is_err(), short, "{i}");
+        // What runners are served fails as a whole.
+        assert!(store.resolve_all(&slug("web"), None, false).is_err(), "{i}");
+        assert!(
+            store.resolve(&slug("web"), None, &name("A")).is_err(),
+            "{i}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_secured_flag_is_never_taken_for_a_damaged_value() {
+    let (_dir, path) = populated();
+    edit(&path, "UPDATE variables SET secured = 0 WHERE name = 'D'");
+    let store = reopen(&path);
+    let (_, dep) = web_targets(&store);
+    assert!(is_integrity(read_or_damage(&store, &dep, "D")));
+    drop(store);
+    // Also with the newest version damaged: the older one still shows that the flag changed.
+    set_blob(&path, variable_id(&path, "D"), 2, &[0; 120]);
+    let store = reopen(&path);
+    assert!(is_integrity(read_or_damage(&store, &dep, "D")));
+    drop(store);
+    let (_dir, path) = populated();
+    edit(&path, "UPDATE variables SET secured = 1 WHERE name = 'A'");
+    let store = reopen(&path);
+    assert!(is_integrity(read_or_damage(&store, &Target::Global, "A")));
+}
+
+/// With every version of a secured variable changed too, nothing shows that its flag was
+/// cleared: the read must say that the flag is not confirmed.
+#[test]
+fn a_cleared_flag_with_every_version_changed_is_not_confirmed() {
+    for sql in [
+        "UPDATE variable_versions SET format = 2",
+        "UPDATE variable_versions SET value_blob = zeroblob(120)",
+    ] {
+        let (_dir, path) = populated();
+        edit(
+            &path,
+            &format!(
+                "{sql} WHERE variable_id = (SELECT id FROM variables WHERE name = 'D'); \
+                 UPDATE variables SET secured = 0 WHERE name = 'D'"
+            ),
+        );
+        let store = reopen(&path);
+        let (_, dep) = web_targets(&store);
+        let read = read_or_damage(&store, &dep, "D").unwrap();
+        assert!(
+            matches!(&read, ReadVariable::Damaged(d) if !d.flag_confirmed),
+            "{sql}: {read:?}"
+        );
+    }
+}
+
+#[test]
+fn an_intact_older_version_confirms_the_flag_of_a_damaged_variable() {
+    let (_dir, path) = populated();
+    let store = reopen(&path);
+    store
+        .set_variable(&Target::Global, &name("A"), &val("second"), false)
+        .unwrap();
+    drop(store);
+    set_blob(&path, variable_id(&path, "A"), 2, &[0; 120]);
+    let store = reopen(&path);
+    let read = read_or_damage(&store, &Target::Global, "A").unwrap();
+    assert!(matches!(&read, ReadVariable::Damaged(d) if d.flag_confirmed));
+}
+
+/// A secured variable whose flag was cleared and that then got a plain value: securing it finds
+/// intact secured versions, which is a changed flag and not a damaged version.
+#[test]
+fn securing_a_variable_whose_flag_was_changed_is_an_integrity_error() {
+    let (_dir, path) = populated();
+    edit(&path, "UPDATE variables SET secured = 0 WHERE name = 'D'");
+    let store = reopen(&path);
+    let (_, dep) = web_targets(&store);
+    store
+        .set_variable(&dep, &name("D"), &val("plain"), false)
+        .unwrap();
+    let r = store.set_variable(&dep, &name("D"), &val("again"), true);
+    assert!(is_integrity(r));
+}
+
+#[test]
+fn malformed_rows_still_fail_the_tolerant_reads() {
+    for sql in [
+        "DELETE FROM variable_versions WHERE variable_id = (SELECT id FROM variables WHERE name = 'A')",
+        "UPDATE variables SET current_version = 9 WHERE name = 'A'",
+    ] {
+        let (_dir, path) = populated();
+        edit(&path, sql);
+        let store = reopen(&path);
+        let read = read_or_damage(&store, &Target::Global, "A");
+        assert!(is_integrity(read), "{sql}");
+        let list = store.list_variables_tolerant(&Target::Global);
+        assert!(is_integrity(list), "{sql}");
+        assert!(is_integrity(store.list_all_variables_tolerant()), "{sql}");
+    }
+}
+
+#[test]
+fn a_moved_row_reads_as_damaged_and_never_with_its_value() {
+    let (_dir, path) = populated();
+    edit(
+        &path,
+        "UPDATE variables SET scope = 1, repository_id = NULL WHERE name = 'R'",
+    );
+    assert_damaged(&reopen(&path), &Target::Global, "R");
+}
+
+#[test]
+fn a_damaged_value_can_be_replaced_but_the_variable_cannot_be_made_secured() {
+    let (_dir, path) = populated();
+    set_blob(&path, variable_id(&path, "A"), 1, &[0; 120]);
+    let store = reopen(&path);
+    let a = name("A");
+    store
+        .set_variable(&Target::Global, &a, &val("fresh"), false)
+        .unwrap();
+    let read = read_or_damage(&store, &Target::Global, "A").unwrap();
+    assert!(matches!(&read, ReadVariable::Intact(v) if v.value.expose_secret() == "fresh"));
+    // The damaged version stays in the history, and securing writes every version again.
+    let old = store.get_variable_or_damage(&Target::Global, &a, Some(1));
+    assert!(matches!(old, Ok(Some(ReadVariable::Damaged(_)))), "{old:?}");
+    let secured = store.set_variable(&Target::Global, &a, &val("again"), true);
+    assert!(matches!(secured, Err(StoreError::VersionDamaged)));
+    let now = store
+        .get_variable(&Target::Global, &a, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (now.version, now.secured),
+        (2, false),
+        "nothing was written"
+    );
+}
+
+type Wanted = fn(&StoreError) -> bool;
+
+/// A write for a variable the admin saw keeps it plain only if an intact version shows that it
+/// was plain; nothing is written otherwise.
+#[test]
+fn a_seen_variable_is_not_replaced_as_plain_without_an_intact_version() {
+    let zero = "UPDATE variable_versions SET value_blob = zeroblob(120)";
+    let d = "variable_id = (SELECT id FROM variables WHERE name = 'D')";
+    let cleared = "UPDATE variables SET secured = 0 WHERE name = 'D'";
+    let gone = |r: &StoreError| matches!(r, StoreError::NoIntactVersion);
+    let changed = |r: &StoreError| matches!(r, StoreError::Integrity);
+    let cases: [(String, Wanted); 4] = [
+        (format!("{zero} WHERE {d}; {cleared}"), gone),
+        (
+            format!("UPDATE variable_versions SET format = 2 WHERE {d}; {cleared}"),
+            gone,
+        ),
+        (
+            format!("{zero} WHERE version = 2 AND {d}; {cleared}"),
+            changed,
+        ),
+        (cleared.to_owned(), changed),
+    ];
+    for (sql, wanted) in cases {
+        let (_dir, path) = populated();
+        edit(&path, &sql);
+        let store = reopen(&path);
+        let target = TargetName::Environment(slug("web"), env("prod"));
+        let seen = store.variable_seen(&target, &name("D")).unwrap().unwrap();
+        let value = val("rotated");
+        for format in [
+            seraf_core::ValueFormat::Text,
+            seraf_core::ValueFormat::Multiline,
+        ] {
+            let r = store.put_variable_when_as(
+                &Actor::Container,
+                &target,
+                &name("D"),
+                (
+                    ValueChange::New {
+                        value: &value,
+                        format,
+                        file_name: None,
+                    },
+                    SecuredChoice::Plain,
+                ),
+                (None, NoteChange::Keep),
+                WriteWhen::Same(seen),
+            );
+            assert!(
+                matches!(&r, Err(AccessError::Store(e)) if wanted(e)),
+                "{sql}: {r:?}"
+            );
+        }
+        assert_eq!(
+            store.variable_seen(&target, &name("D")).unwrap(),
+            Some(seen)
+        );
+    }
+}
+
+/// A plain version written after the flag was cleared does not hide that older ones are secured.
+#[test]
+fn a_changed_flag_shows_in_older_versions_too() {
+    let (_dir, path) = populated();
+    edit(&path, "UPDATE variables SET secured = 0 WHERE name = 'D'");
+    let store = reopen(&path);
+    let target = TargetName::Environment(slug("web"), env("prod"));
+    let value = val("rotated");
+    let put = |when| {
+        let change = ValueChange::New {
+            value: &value,
+            format: seraf_core::ValueFormat::Text,
+            file_name: None,
+        };
+        let value = (change, SecuredChoice::Plain);
+        store.put_variable_when_as(
+            &Actor::Container,
+            &target,
+            &name("D"),
+            value,
+            (None, NoteChange::Keep),
+            when,
+        )
+    };
+    // By name it is refused; a version from before that rule is written by the test helper.
+    let r = put(WriteWhen::Always);
+    assert!(
+        matches!(r, Err(AccessError::Store(StoreError::WasSecured))),
+        "{r:?}"
+    );
+    let (_, dep) = web_targets(&store);
+    store.set_variable(&dep, &name("D"), &value, false).unwrap();
+    let seen = store.variable_seen(&target, &name("D")).unwrap().unwrap();
+    let r = put(WriteWhen::Same(seen));
+    assert!(
+        matches!(r, Err(AccessError::Store(StoreError::Integrity))),
+        "{r:?}"
+    );
+    assert_eq!(
+        store.variable_seen(&target, &name("D")).unwrap(),
+        Some(seen)
+    );
 }

@@ -1,7 +1,8 @@
 name: Scheduled checks
 
 # Things that can break without any code change: new security advisories,
-# new zizmor audits, and the next Rust release (tested on beta).
+# new zizmor audits, the next Rust release (tested on beta), and the image build
+# no longer giving the same bytes twice (job "double-build").
 on:
   schedule:
     - cron: "41 5 * * 1"
@@ -77,3 +78,96 @@ jobs:
       - run: rustup toolchain install beta --profile minimal --component clippy
       - run: cargo +beta test --workspace --all-features --locked
       - run: cargo +beta clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  # Builds main twice for each architecture, on four separate runners with fresh builders
+  # (scripts/image.sh reproduce: no cache, no smoke test, no scan), then compares the platform
+  # manifest digest and the two binaries. A difference fails the job. Same commit, same
+  # SOURCE_DATE_EPOCH (the commit time), so any difference comes from the build itself.
+  double-build:
+    name: Reproducibility build (${{ matrix.arch }}, ${{ matrix.run }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        run: [first, second]
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image and the binaries
+        env:
+          SERAF_IMAGE_PLATFORM: linux/${{ matrix.arch }}
+        run: scripts/image.sh reproduce
+      - name: Write the digests
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          out="target/release/$ARCH"
+          mkdir -p "$RUNNER_TEMP/oci" "$RUNNER_TEMP/digests"
+          tar -xf "$out/serafd-image.oci.tar" -C "$RUNNER_TEMP/oci"
+          {
+            echo "manifest $(jq -r '.manifests[0].digest' "$RUNNER_TEMP/oci/index.json")"
+            echo "serafd sha256:$(sha256sum "$out/bin/serafd" | cut -d' ' -f1)"
+            echo "seraf sha256:$(sha256sum "$out/bin/seraf" | cut -d' ' -f1)"
+          } > "$RUNNER_TEMP/digests/digests.txt"
+          cat "$RUNNER_TEMP/digests/digests.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repro-${{ matrix.arch }}-${{ matrix.run }}
+          path: ${{ runner.temp }}/digests/digests.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  double-build-compare:
+    name: Reproducibility (compare the two builds)
+    needs: double-build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: repro-*
+          path: in
+      - name: Compare
+        run: |
+          fail=0
+          re_manifest='^manifest sha256:[0-9a-f]{64}$'
+          re_serafd='^serafd sha256:[0-9a-f]{64}$'
+          re_seraf='^seraf sha256:[0-9a-f]{64}$'
+          for arch in amd64 arm64; do
+            a="in/repro-$arch-first/digests.txt"
+            b="in/repro-$arch-second/digests.txt"
+            bad=0
+            for f in "$a" "$b"; do
+              # A missing or malformed file is a failure, never a match.
+              if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne 3 ] \
+                || ! [[ "$(sed -n 1p "$f")" =~ $re_manifest ]] \
+                || ! [[ "$(sed -n 2p "$f")" =~ $re_serafd ]] \
+                || ! [[ "$(sed -n 3p "$f")" =~ $re_seraf ]]; then
+                echo "::error::$f is missing or malformed"
+                bad=1
+              fi
+            done
+            if [ "$bad" -eq 0 ] && cmp -s "$a" "$b"; then
+              echo "linux/$arch: both builds are identical"
+              echo "linux/$arch: identical (manifest, serafd, seraf)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::linux/$arch: the two builds differ or could not be compared"
+              echo "linux/$arch: DIFFERENT or not compared" >> "$GITHUB_STEP_SUMMARY"
+              if [ "$bad" -eq 0 ]; then diff "$a" "$b" || true; fi
+              fail=1
+            fi
+          done
+          exit "$fail"

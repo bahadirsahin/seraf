@@ -13,9 +13,12 @@ mod backup;
 mod crypto;
 mod db;
 mod error;
+#[cfg(fuzzing)]
+pub mod fuzzing;
 mod kdf;
 mod keystore;
 mod lifecycle;
+mod notes;
 mod notices;
 mod passphrase;
 #[cfg(any(test, feature = "test-util"))]
@@ -48,6 +51,7 @@ pub use lifecycle::{
     EXPIRY_PRESET_DAYS, ExpirySpec, Lifecycle, LifecycleChange, LifecycleEntry, LifecycleError,
     LifecycleOutcome, MAX_EXPIRY_SECS, REMINDER_DAYS, Reminders, Withheld,
 };
+pub use notes::{NoteChange, NoteDone, NoteOutcome, NoteState, VariableNote};
 pub use notices::{Delivery, EXPIRY_NOTICE_DAYS, Notice, NoticePlan, NoticeState, SkipReason};
 pub use passphrase::{Passphrase, PassphraseError};
 pub use recovery::{RecoveryKey, RecoveryKeyError, RecoveryKeyId, RecoveryKeyText};
@@ -58,8 +62,9 @@ pub use restore::{RestoreSummary, clean_stale_restores, restore};
 pub use role_merge::{FormerRole, RoleMergeReport};
 pub use store::{RecoveryOutcome, RecoveryRotation, RecoveryStatus, SealState, Store};
 pub use variables::{
-    EnvironmentId, ListedVariable, RepositoryId, RepositoryListing, SecuredChoice, SetOutcome,
-    Target, TargetName, ValueChange, Variable, VariableInfo, variable_audit_subject,
+    DamagedVariable, EnvironmentId, ListedVariable, ReadVariable, RepositoryId, RepositoryListing,
+    SecuredChoice, SeenVariable, SetOutcome, Target, TargetName, ValueChange, Variable,
+    VariableInfo, WriteWhen, variable_audit_subject,
 };
 pub use webhook::{
     Attempt, AttemptOutcome, DeliveryRecord, DeliveryState, HISTORY_LEN, MAX_ATTEMPTS, MAX_URL_LEN,

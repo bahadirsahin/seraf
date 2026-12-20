@@ -2,7 +2,8 @@
 
 use crate::runners::UiActor;
 use seraf_core::{
-    EnvironmentName, FileName, RepositorySlug, SecretValue, ValueFormat, VariableName, Warnings,
+    EnvironmentName, FileName, Note, RepositorySlug, SecretValue, StoredNote, ValueFormat,
+    VariableName, Warnings,
 };
 
 /// Whether the store can be used.
@@ -127,7 +128,41 @@ pub enum ExpiryChoice {
     At(i64),
 }
 
-/// A change to the lifecycle. The default changes nothing.
+/// What a save does with the note of a variable (ADR 0028).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum NoteEdit {
+    /// Leave it as it is.
+    #[default]
+    Keep,
+    /// Make this the note. The same text again changes nothing.
+    Set(Note),
+    /// Remove it.
+    Clear,
+}
+
+/// What a variable's note holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteState {
+    /// No note: never set, or cleared.
+    None,
+    /// The note.
+    Text(StoredNote),
+    /// A note is stored but does not authenticate or is not text: it was damaged or changed
+    /// outside serafd.
+    Damaged,
+}
+
+/// The note of a variable with the revision an outdated form is detected by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariableNote {
+    /// 0 if the variable never had a note, else the number of changes made to it.
+    pub revision: u32,
+    /// What it holds.
+    pub state: NoteState,
+}
+
+/// A change to the details of a variable: its lifecycle and its note. The default changes
+/// nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LifecycleEdit {
     /// Switch on or off.
@@ -136,10 +171,13 @@ pub struct LifecycleEdit {
     pub expiry: ExpiryChoice,
     /// The reminders; `None` keeps them (or picks the default for a first expiry).
     pub reminders: Option<Vec<u32>>,
+    /// The note. A note-only change works while the access data fails its check, and writes
+    /// no value version.
+    pub note: NoteEdit,
 }
 
 impl LifecycleEdit {
-    /// Whether it asks for nothing.
+    /// Whether it asks for nothing in the lifecycle. The note is not part of this.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.enabled.is_none() && self.expiry == ExpiryChoice::Keep && self.reminders.is_none()
@@ -246,8 +284,63 @@ pub struct VariableRow {
     /// The value of a plain Text or Multiline variable. Always `None` when `secured` is true,
     /// and for a File: the content of a file is never shown.
     pub plain_value: Option<SecretValue>,
+    /// The stored value is damaged, so `plain_value` is `None`. A secured value or a file is
+    /// never read, so this tells only of one that is too short to be a value.
+    pub damaged: bool,
+    /// No stored version of this plain variable is intact: nothing shows that it was not
+    /// secured, so its value cannot be replaced.
+    pub no_intact_version: bool,
     /// Enabled, expiry and reminders.
     pub lifecycle: LifecycleView,
+}
+
+/// The state of a variable a change was made for: its version, when it was created, which
+/// tells it from one deleted and created again, and its lifetime, which has no version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenVariable {
+    /// The current version.
+    pub version: u32,
+    /// When it was created, Unix seconds.
+    pub created_at: i64,
+    /// Its lifetime; `None` while the access data fails its check.
+    pub lifetime: Option<SeenLifetime>,
+    /// The revision of its note: 0 if it never had one. Any other revision is a change.
+    pub note_revision: u32,
+}
+
+/// The lifetime part of [`SeenVariable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenLifetime {
+    /// Switched on.
+    pub enabled: bool,
+    /// When it expires, Unix seconds (UTC).
+    pub expires_at: Option<i64>,
+    /// The reminders, in days before the expiry, longest first.
+    pub reminders: Vec<u32>,
+}
+
+impl SeenLifetime {
+    /// The lifetime as `l` shows it, or `None` if it is not known.
+    #[must_use]
+    pub fn of(l: &LifecycleView) -> Option<Self> {
+        l.known.then(|| Self {
+            enabled: l.enabled,
+            expires_at: l.expires_at,
+            reminders: l.reminders.clone(),
+        })
+    }
+}
+
+/// What must hold for a save to happen. The store checks it in one step with the write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveWhen {
+    /// Whatever is stored.
+    Always,
+    /// There is no such variable, else [`VarStoreError::Exists`].
+    New,
+    /// The variable is still as seen, else [`VarStoreError::Changed`], or
+    /// [`VarStoreError::NotFound`] if it is gone.
+    Same(SeenVariable),
 }
 
 /// What a save does with the value (ADR 0026).
@@ -315,6 +408,12 @@ pub enum VarStoreError {
     /// No such variable, repository or environment.
     #[error("not found")]
     NotFound,
+    /// A variable to create exists already.
+    #[error("the variable exists already")]
+    Exists,
+    /// The variable is no longer as it was seen.
+    #[error("the variable was changed in the meantime")]
+    Changed,
     /// A secured variable cannot be made plain.
     #[error("a secured variable cannot be made plain")]
     CannotUnsecure,
@@ -328,6 +427,12 @@ pub enum VarStoreError {
     /// approved text and has no content in it.
     #[error("{0}")]
     Value(String),
+    /// A stored version of the variable is damaged, so that it cannot be made secured.
+    #[error("a stored version is damaged")]
+    VersionDamaged,
+    /// No stored version of the variable is intact, so its value cannot be replaced.
+    #[error("no stored version is intact")]
+    NoIntactVersion,
     /// The access data failed its integrity check: lifecycle changes are refused.
     #[error("the access data failed its integrity check")]
     AccessCheck,
@@ -350,11 +455,13 @@ pub trait VariableStore: Send + Sync {
     }
     /// Repositories and their environments.
     fn targets(&self) -> Result<Vec<RepositoryEntry>, VarStoreError>;
-    /// The variables of one target, sorted by name. Secured values are never included.
+    /// The variables of one target, sorted by name. Secured values are never included. A
+    /// damaged value does not fail the list: its row says so and carries nothing of it.
     fn list(&self, t: &TargetRef) -> Result<Vec<VariableRow>, VarStoreError>;
     /// The value that version `version` of a plain Text or Multiline variable held, to tell
     /// whether a form opened at that version changed it. `None` if the variable is secured now,
     /// if that version was a File, and if there is no such variable or version.
+    /// `None` also for a damaged value.
     fn plain_value_at(
         &self,
         t: &TargetRef,
@@ -364,10 +471,61 @@ pub trait VariableStore: Send + Sync {
     /// Every existing variable with its lifecycle (no values), for the state counts and
     /// filters. Sorted by target and name.
     fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError>;
-    /// Sets a variable. `value` says what happens to the value: keep it, switch its format, or
-    /// a new one (a new one is the only way to create a variable). `edit` changes the lifecycle
-    /// in the same transaction. The change and its audit entries are written together, with
-    /// `who`.
+    /// The note of one variable, or `None` if there is no such variable. This is the only call
+    /// that returns a note: it is in no row and no list. A damaged note is a state, not an
+    /// error.
+    fn note(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Option<VariableNote>, VarStoreError>;
+    /// The state of one variable, to name it in a later change, or `None` if there is none. It
+    /// reads no value, no note and no other variable: it also works for one whose value is
+    /// damaged.
+    fn look(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Option<SeenVariable>, VarStoreError>;
+    /// Saves a variable `when` its condition holds, checked in one step with the write. The
+    /// value says what happens to it: keep it, switch its format, or a new one (a new one is the
+    /// only way to create a variable). `edit` changes the lifecycle and the note in the same
+    /// transaction. The
+    /// change and its audit entries are written together, with `who`.
+    fn save(
+        &self,
+        who: &UiActor,
+        t: &TargetRef,
+        name: &VariableName,
+        value: (ValueEdit<'_>, SecuredChoice),
+        edit: &LifecycleEdit,
+        when: SaveWhen,
+    ) -> Result<SetResult, VarStoreError>;
+    /// Changes the lifecycle and the note of an existing variable: no new value version. With
+    /// `seen`, only if the variable is still that one, else [`VarStoreError::Changed`]. A
+    /// change of the note alone works while the access data fails its check.
+    fn set_lifecycle_seen(
+        &self,
+        who: &UiActor,
+        t: &TargetRef,
+        name: &VariableName,
+        edit: &LifecycleEdit,
+        seen: Option<SeenVariable>,
+    ) -> Result<LifecycleResult, VarStoreError>;
+    /// Deletes a variable that is still as `seen`, else [`VarStoreError::Changed`]. False if
+    /// there was none.
+    fn delete_seen(
+        &self,
+        who: &UiActor,
+        t: &TargetRef,
+        name: &VariableName,
+        seen: Option<SeenVariable>,
+    ) -> Result<bool, VarStoreError>;
+    /// [`VariableStore::save`], whatever is stored.
+    ///
+    /// # Errors
+    ///
+    /// As [`VariableStore::save`].
     fn set(
         &self,
         who: &UiActor,
@@ -376,22 +534,36 @@ pub trait VariableStore: Send + Sync {
         value: ValueEdit<'_>,
         choice: SecuredChoice,
         edit: &LifecycleEdit,
-    ) -> Result<SetResult, VarStoreError>;
-    /// Changes the lifecycle of an existing variable: no new value version.
+    ) -> Result<SetResult, VarStoreError> {
+        self.save(who, t, name, (value, choice), edit, SaveWhen::Always)
+    }
+    /// [`VariableStore::set_lifecycle_seen`], whatever its version is.
+    ///
+    /// # Errors
+    ///
+    /// As [`VariableStore::set_lifecycle_seen`].
     fn set_lifecycle(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
         edit: &LifecycleEdit,
-    ) -> Result<LifecycleResult, VarStoreError>;
-    /// Deletes a variable. False if there was none.
+    ) -> Result<LifecycleResult, VarStoreError> {
+        self.set_lifecycle_seen(who, t, name, edit, None)
+    }
+    /// [`VariableStore::delete_seen`], whatever its version is.
+    ///
+    /// # Errors
+    ///
+    /// As [`VariableStore::delete_seen`].
     fn delete(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
-    ) -> Result<bool, VarStoreError>;
+    ) -> Result<bool, VarStoreError> {
+        self.delete_seen(who, t, name, None)
+    }
     /// The audit entries about one variable, newest first, at most `limit`. Never values.
     /// The caller decides who may see them.
     fn history(
@@ -420,10 +592,46 @@ mod memory {
 
     use super::{
         ExpiryChoice, FileName, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView,
-        NoticeView, OverviewItem, REMINDER_DAYS, RepositoryEntry, SecretValue, SecuredChoice,
-        SetResult, StoreStatus, TargetRef, UiActor, ValueEdit, ValueFormat, VarStoreError,
-        VariableName, VariableRow, VariableStore, Warnings,
+        NoteEdit, NoteState, NoticeView, OverviewItem, REMINDER_DAYS, RepositoryEntry, SaveWhen,
+        SecretValue, SecuredChoice, SeenLifetime, SeenVariable, SetResult, StoreStatus, TargetRef,
+        UiActor, ValueEdit, ValueFormat, VarStoreError, VariableName, VariableNote, VariableRow,
+        VariableStore, Warnings,
     };
+
+    /// The note of one stored variable, as the store keeps it.
+    #[derive(Default)]
+    struct StoredNoteSlot {
+        /// Changes made to it; 0 if it never had one.
+        revision: u32,
+        text: Option<String>,
+        /// A blob is stored, but it does not authenticate.
+        damaged: bool,
+    }
+
+    impl StoredNoteSlot {
+        /// Applies `edit`, as the store does: the same text again writes nothing. Returns the
+        /// audit word and whether the old note was damaged.
+        fn change(&mut self, edit: &NoteEdit) -> Option<(&'static str, bool)> {
+            let had = self.text.is_some() || self.damaged;
+            let was_damaged = self.damaged;
+            let (word, new) = match edit {
+                NoteEdit::Keep => return None,
+                NoteEdit::Set(n) if !self.damaged && self.text.as_deref() == Some(n.as_str()) => {
+                    return None;
+                }
+                NoteEdit::Set(n) => (
+                    if had { "changed" } else { "added" },
+                    Some(n.as_str().to_owned()),
+                ),
+                NoteEdit::Clear if !had => return None,
+                NoteEdit::Clear => ("removed", None),
+            };
+            self.revision += 1;
+            self.text = new;
+            self.damaged = false;
+            Some((word, was_damaged))
+        }
+    }
 
     struct Stored {
         target: TargetRef,
@@ -437,9 +645,19 @@ mod memory {
         version: u32,
         /// The text and format of every version, the first one first.
         versions: Vec<(String, ValueFormat)>,
+        /// The versions whose value is damaged.
+        damaged: Vec<u32>,
         created_at: i64,
         updated_at: i64,
         lifecycle: LifecycleView,
+        note: StoredNoteSlot,
+    }
+
+    impl Stored {
+        /// A plain variable of which every version is damaged.
+        fn no_intact(&self) -> bool {
+            !self.secured && (1..=self.version).all(|v| self.damaged.contains(&v))
+        }
     }
 
     /// What a [`ValueEdit`] leaves stored, worked out by the rules of `seraf_core`.
@@ -530,6 +748,10 @@ mod memory {
         status: AtomicU8,
         now: Mutex<i64>,
         access_failed: std::sync::atomic::AtomicBool,
+        list_stale: std::sync::atomic::AtomicBool,
+        before_write: Mutex<Option<BeforeWrite>>,
+        after_list: Mutex<Option<BeforeWrite>>,
+        damaged: std::sync::atomic::AtomicBool,
     }
 
     impl Default for MemoryVariables {
@@ -651,6 +873,10 @@ mod memory {
                 status: AtomicU8::new(2),
                 now: Mutex::new(1_700_000_000),
                 access_failed: std::sync::atomic::AtomicBool::new(false),
+                list_stale: std::sync::atomic::AtomicBool::new(false),
+                before_write: Mutex::new(None),
+                after_list: Mutex::new(None),
+                damaged: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -668,6 +894,76 @@ mod memory {
         /// failed its integrity check, and hides every lifecycle.
         pub fn set_access_failed(&self, failed: bool) {
             self.access_failed.store(failed, Ordering::SeqCst);
+        }
+
+        /// Makes every read of a value fail, as if a row in the scope were malformed.
+        pub fn set_damaged(&self, damaged: bool) {
+            self.damaged.store(damaged, Ordering::SeqCst);
+        }
+
+        /// Damages the stored value of one version of a global variable.
+        ///
+        /// # Panics
+        ///
+        /// If there is no such variable.
+        pub fn damage_value(&self, name: &str, version: u32) {
+            let key = (target_key(&TargetRef::Global), name.to_owned());
+            let mut data = lock(&self.data);
+            let Some(s) = data.get_mut(&key) else {
+                panic!("no variable {name}");
+            };
+            s.damaged.push(version);
+        }
+
+        /// Damages the note of a global variable, as if its blob did not authenticate. A
+        /// variable without a note gets a damaged one.
+        ///
+        /// # Panics
+        ///
+        /// If there is no such variable.
+        pub fn damage_note(&self, name: &str) {
+            let key = (target_key(&TargetRef::Global), name.to_owned());
+            let mut data = lock(&self.data);
+            let Some(s) = data.get_mut(&key) else {
+                panic!("no variable {name}");
+            };
+            s.note.damaged = true;
+            s.note.revision = s.note.revision.max(1);
+        }
+
+        /// Sets or removes the note of a global variable without a history entry or a log
+        /// line, as the fixture of the browser checks needs it. The revision goes up, and a
+        /// damaged note is replaced.
+        ///
+        /// # Panics
+        ///
+        /// If there is no such variable.
+        pub fn put_note(&self, name: &str, text: Option<&str>) {
+            let key = (target_key(&TargetRef::Global), name.to_owned());
+            let mut data = lock(&self.data);
+            let Some(s) = data.get_mut(&key) else {
+                panic!("no variable {name}");
+            };
+            s.note.revision += 1;
+            s.note.text = text.map(str::to_owned);
+            s.note.damaged = false;
+        }
+
+        /// Forgets the history entries of one action, as if they were never written.
+        pub fn forget_events(&self, action: &str) {
+            lock(&self.events).retain(|e| e.entry.action != action);
+        }
+
+        /// Undoes every [`MemoryVariables::damage_value`].
+        pub fn repair_values(&self) {
+            for s in lock(&self.data).values_mut() {
+                s.damaged.clear();
+            }
+        }
+
+        /// Makes the next `list` find nothing, as one that ran before somebody else's write.
+        pub fn set_list_stale(&self) {
+            self.list_stale.store(true, Ordering::SeqCst);
         }
 
         /// Registers a repository with environments.
@@ -727,6 +1023,23 @@ mod memory {
             }
         }
 
+        /// Fails unless the stored variable is as `seen`.
+        fn as_seen(
+            &self,
+            stored: Option<&Stored>,
+            seen: &SeenVariable,
+        ) -> Result<(), VarStoreError> {
+            let s = stored.ok_or(VarStoreError::NotFound)?;
+            if seen.lifetime == SeenLifetime::of(&self.shown(&s.lifecycle))
+                && (s.version, s.created_at, s.note.revision)
+                    == (seen.version, seen.created_at, seen.note_revision)
+            {
+                Ok(())
+            } else {
+                Err(VarStoreError::Changed)
+            }
+        }
+
         /// Forgets every history entry, as for a variable changed before the audit rows had a
         /// subject.
         pub fn clear_events(&self) {
@@ -764,6 +1077,17 @@ mod memory {
             });
         }
 
+        fn record_note(&self, who: &UiActor, key: &(String, String), done: (&str, bool)) {
+            let (word, was_damaged) = done;
+            let damaged = if was_damaged { "; was=damaged" } else { "" };
+            self.record(
+                who,
+                key,
+                "variable.note",
+                &format!("{} {}; note={word}{damaged}", key.0, key.1),
+            );
+        }
+
         fn record_lifecycle(
             &self,
             who: &UiActor,
@@ -799,6 +1123,145 @@ mod memory {
         }
     }
 
+    type BeforeWrite = Box<dyn FnOnce(&MemoryVariables) + Send>;
+
+    impl MemoryVariables {
+        /// Runs `f` once, right before the next write: what somebody else does between the look
+        /// and the write of a request, in a fixed order.
+        pub fn before_next_write(&self, f: impl FnOnce(&Self) + Send + 'static) {
+            *lock(&self.before_write) = Some(Box::new(f));
+        }
+
+        /// Runs `f` once, right after the next `list` has read: what somebody else does between
+        /// two looks of one request.
+        pub fn after_next_list(&self, f: impl FnOnce(&Self) + Send + 'static) {
+            *lock(&self.after_list) = Some(Box::new(f));
+        }
+
+        fn run_before_write(&self) {
+            let f = lock(&self.before_write).take();
+            if let Some(f) = f {
+                f(self);
+            }
+        }
+
+        #[allow(clippy::too_many_lines)] // one save, step by step
+        fn write(
+            &self,
+            who: &UiActor,
+            t: &TargetRef,
+            name: &VariableName,
+            (value, choice): (ValueEdit<'_>, SecuredChoice),
+            edit: &LifecycleEdit,
+            when: &SaveWhen,
+        ) -> Result<SetResult, VarStoreError> {
+            let key = (target_key(t), name.as_str().to_owned());
+            let now = *lock(&self.now);
+            let mut data = lock(&self.data);
+            match when {
+                SaveWhen::New if data.contains_key(&key) => return Err(VarStoreError::Exists),
+                SaveWhen::Always | SaveWhen::New => {}
+                SaveWhen::Same(seen) => self.as_seen(data.get(&key), seen)?,
+            }
+            let want_secured = choice == SecuredChoice::Secured;
+            let failed = self.access_failed.load(Ordering::SeqCst);
+            let noted;
+            let (result, old, new, created) = if let Some(s) = data.get_mut(&key) {
+                if s.secured && !want_secured {
+                    return Err(VarStoreError::CannotUnsecure);
+                }
+                if failed && !edit.is_empty() {
+                    return Err(VarStoreError::AccessCheck);
+                }
+                let new = apply(edit, &s.lifecycle, now)?;
+                // As the store: a kept value is read, and securing reads every version.
+                if !matches!(value, ValueEdit::New { .. }) && s.damaged.contains(&s.version) {
+                    return Err(VarStoreError::Unavailable);
+                }
+                if want_secured && !s.secured && !s.damaged.is_empty() {
+                    return Err(VarStoreError::VersionDamaged);
+                }
+                if matches!(when, SaveWhen::Same(_)) && !want_secured && s.no_intact() {
+                    return Err(VarStoreError::NoIntactVersion);
+                }
+                let content = content_of(Some(s), value)?;
+                if let Some(v) = &content.value {
+                    v.clone_into(&mut s.value);
+                }
+                s.format = content.format;
+                s.file_name = content.file_name;
+                s.size_bytes = content.size_bytes;
+                s.line_count = content.line_count;
+                s.secured = want_secured;
+                s.version += 1;
+                s.versions.push((s.value.clone(), s.format));
+                s.updated_at = now;
+                let old = std::mem::replace(&mut s.lifecycle, new.clone());
+                noted = s.note.change(&edit.note);
+                (
+                    SetResult {
+                        version: s.version,
+                        created: false,
+                        secured: s.secured,
+                        withheld: new.withheld(now),
+                        warnings: content.warnings,
+                    },
+                    old,
+                    new,
+                    false,
+                )
+            } else {
+                let content = content_of(None, value)?;
+                if failed {
+                    return Err(VarStoreError::AccessCheck);
+                }
+                let new = apply(edit, &LifecycleView::new(), now)?;
+                let value = content.value.unwrap_or_default();
+                let mut note = StoredNoteSlot::default();
+                noted = note.change(&edit.note);
+                data.insert(
+                    key.clone(),
+                    Stored {
+                        target: t.clone(),
+                        versions: vec![(value.clone(), content.format)],
+                        damaged: Vec::new(),
+                        value,
+                        format: content.format,
+                        file_name: content.file_name,
+                        size_bytes: content.size_bytes,
+                        line_count: content.line_count,
+                        secured: want_secured,
+                        version: 1,
+                        created_at: now,
+                        updated_at: now,
+                        lifecycle: new.clone(),
+                        note,
+                    },
+                );
+                (
+                    SetResult {
+                        version: 1,
+                        created: true,
+                        secured: want_secured,
+                        withheld: new.withheld(now),
+                        warnings: content.warnings,
+                    },
+                    LifecycleView::new(),
+                    new,
+                    true,
+                )
+            };
+            drop(data);
+            let _ = created;
+            self.record(who, &key, "variable.set", "value");
+            self.record_lifecycle(who, &key, &old, &new);
+            if let Some(done) = noted {
+                self.record_note(who, &key, done);
+            }
+            Ok(result)
+        }
+    }
+
     impl VariableStore for MemoryVariables {
         fn status(&self) -> StoreStatus {
             match self.status.load(Ordering::SeqCst) {
@@ -817,6 +1280,12 @@ mod memory {
         }
 
         fn list(&self, t: &TargetRef) -> Result<Vec<VariableRow>, VarStoreError> {
+            if self.list_stale.swap(false, Ordering::SeqCst) {
+                return Ok(Vec::new());
+            }
+            if self.damaged.load(Ordering::SeqCst) {
+                return Err(VarStoreError::Unavailable);
+            }
             let tk = target_key(t);
             let mut out = Vec::new();
             for ((k, name), s) in lock(&self.data).iter() {
@@ -825,7 +1294,10 @@ mod memory {
                 }
                 let name =
                     VariableName::new(name.clone()).map_err(|_| VarStoreError::Unavailable)?;
-                let plain_value = if s.secured || s.format == ValueFormat::File {
+                let read = !s.secured && s.format != ValueFormat::File;
+                // For a secured value or a file: as if cut short, which shows without reading.
+                let damaged = s.damaged.contains(&s.version);
+                let plain_value = if !read || damaged {
                     None
                 } else {
                     Some(
@@ -843,13 +1315,49 @@ mod memory {
                     created_at: s.created_at,
                     format: s.format,
                     file_name: s.file_name.clone(),
-                    size_bytes: counted.then_some(s.size_bytes),
+                    size_bytes: (counted && !damaged).then_some(s.size_bytes),
                     line_count: s.line_count.filter(|_| counted),
                     plain_value,
+                    damaged,
+                    no_intact_version: s.no_intact(),
                     lifecycle: self.shown(&s.lifecycle),
                 });
             }
+            let f = lock(&self.after_list).take();
+            if let Some(f) = f {
+                f(self);
+            }
             Ok(out)
+        }
+
+        fn look(
+            &self,
+            t: &TargetRef,
+            name: &VariableName,
+        ) -> Result<Option<SeenVariable>, VarStoreError> {
+            let key = (target_key(t), name.as_str().to_owned());
+            Ok(lock(&self.data).get(&key).map(|s| SeenVariable {
+                version: s.version,
+                created_at: s.created_at,
+                lifetime: SeenLifetime::of(&self.shown(&s.lifecycle)),
+                note_revision: s.note.revision,
+            }))
+        }
+
+        fn note(
+            &self,
+            t: &TargetRef,
+            name: &VariableName,
+        ) -> Result<Option<VariableNote>, VarStoreError> {
+            let key = (target_key(t), name.as_str().to_owned());
+            Ok(lock(&self.data).get(&key).map(|s| VariableNote {
+                revision: s.note.revision,
+                state: match (&s.note.text, s.note.damaged) {
+                    (_, true) => NoteState::Damaged,
+                    (Some(t), false) => NoteState::Text(seraf_core::StoredNote::new(t.clone())),
+                    (None, false) => NoteState::None,
+                },
+            }))
         }
 
         fn plain_value_at(
@@ -860,7 +1368,8 @@ mod memory {
         ) -> Result<Option<SecretValue>, VarStoreError> {
             let key = (target_key(t), name.as_str().to_owned());
             let data = lock(&self.data);
-            let Some(s) = data.get(&key).filter(|s| !s.secured) else {
+            let readable = |s: &&Stored| !s.secured && !s.damaged.contains(&version);
+            let Some(s) = data.get(&key).filter(readable) else {
                 return Ok(None);
             };
             let at = usize::try_from(version).ok().and_then(|v| v.checked_sub(1));
@@ -884,131 +1393,75 @@ mod memory {
             Ok(out)
         }
 
-        fn set(
+        fn save(
             &self,
             who: &UiActor,
             t: &TargetRef,
             name: &VariableName,
-            value: ValueEdit<'_>,
-            choice: SecuredChoice,
+            value: (ValueEdit<'_>, SecuredChoice),
             edit: &LifecycleEdit,
+            when: SaveWhen,
         ) -> Result<SetResult, VarStoreError> {
-            let key = (target_key(t), name.as_str().to_owned());
-            let now = *lock(&self.now);
-            let mut data = lock(&self.data);
-            let want_secured = choice == SecuredChoice::Secured;
-            let failed = self.access_failed.load(Ordering::SeqCst);
-            let (result, old, new, created) = if let Some(s) = data.get_mut(&key) {
-                if s.secured && !want_secured {
-                    return Err(VarStoreError::CannotUnsecure);
-                }
-                if failed && !edit.is_empty() {
-                    return Err(VarStoreError::AccessCheck);
-                }
-                let new = apply(edit, &s.lifecycle, now)?;
-                let content = content_of(Some(s), value)?;
-                if let Some(v) = &content.value {
-                    v.clone_into(&mut s.value);
-                }
-                s.format = content.format;
-                s.file_name = content.file_name;
-                s.size_bytes = content.size_bytes;
-                s.line_count = content.line_count;
-                s.secured = want_secured;
-                s.version += 1;
-                s.versions.push((s.value.clone(), s.format));
-                s.updated_at = now;
-                let old = std::mem::replace(&mut s.lifecycle, new.clone());
-                (
-                    SetResult {
-                        version: s.version,
-                        created: false,
-                        secured: s.secured,
-                        withheld: new.withheld(now),
-                        warnings: content.warnings,
-                    },
-                    old,
-                    new,
-                    false,
-                )
-            } else {
-                let content = content_of(None, value)?;
-                if failed {
-                    return Err(VarStoreError::AccessCheck);
-                }
-                let new = apply(edit, &LifecycleView::new(), now)?;
-                let value = content.value.unwrap_or_default();
-                data.insert(
-                    key.clone(),
-                    Stored {
-                        target: t.clone(),
-                        versions: vec![(value.clone(), content.format)],
-                        value,
-                        format: content.format,
-                        file_name: content.file_name,
-                        size_bytes: content.size_bytes,
-                        line_count: content.line_count,
-                        secured: want_secured,
-                        version: 1,
-                        created_at: now,
-                        updated_at: now,
-                        lifecycle: new.clone(),
-                    },
-                );
-                (
-                    SetResult {
-                        version: 1,
-                        created: true,
-                        secured: want_secured,
-                        withheld: new.withheld(now),
-                        warnings: content.warnings,
-                    },
-                    LifecycleView::new(),
-                    new,
-                    true,
-                )
-            };
-            drop(data);
-            let _ = created;
-            self.record(who, &key, "variable.set", "value");
-            self.record_lifecycle(who, &key, &old, &new);
-            Ok(result)
+            self.run_before_write();
+            self.write(who, t, name, value, edit, &when)
         }
 
-        fn set_lifecycle(
+        fn set_lifecycle_seen(
             &self,
             who: &UiActor,
             t: &TargetRef,
             name: &VariableName,
             edit: &LifecycleEdit,
+            seen: Option<SeenVariable>,
         ) -> Result<LifecycleResult, VarStoreError> {
+            self.run_before_write();
             let key = (target_key(t), name.as_str().to_owned());
             let now = *lock(&self.now);
-            if self.access_failed.load(Ordering::SeqCst) {
+            // A change of the note alone works while the access data fails its check.
+            let note_only = edit.is_empty() && edit.note != NoteEdit::Keep;
+            if self.access_failed.load(Ordering::SeqCst) && !note_only {
                 return Err(VarStoreError::AccessCheck);
             }
             let mut data = lock(&self.data);
+            if let Some(seen) = &seen {
+                self.as_seen(data.get(&key), seen)?;
+            }
             let s = data.get_mut(&key).ok_or(VarStoreError::NotFound)?;
-            let new = apply(edit, &s.lifecycle, now)?;
-            let old = std::mem::replace(&mut s.lifecycle, new.clone());
+            let (old, new) = if note_only {
+                (s.lifecycle.clone(), s.lifecycle.clone())
+            } else {
+                let new = apply(edit, &s.lifecycle, now)?;
+                (std::mem::replace(&mut s.lifecycle, new.clone()), new)
+            };
+            let noted = s.note.change(&edit.note);
             drop(data);
             self.record_lifecycle(who, &key, &old, &new);
+            if let Some(done) = noted {
+                self.record_note(who, &key, done);
+            }
             Ok(LifecycleResult {
                 withheld: new.withheld(now),
             })
         }
 
-        fn delete(
+        fn delete_seen(
             &self,
             who: &UiActor,
             t: &TargetRef,
             name: &VariableName,
+            seen: Option<SeenVariable>,
         ) -> Result<bool, VarStoreError> {
+            self.run_before_write();
             let key = (target_key(t), name.as_str().to_owned());
             if self.access_failed.load(Ordering::SeqCst) {
                 return Err(VarStoreError::AccessCheck);
             }
-            let existed = lock(&self.data).remove(&key).is_some();
+            let mut data = lock(&self.data);
+            if let (Some(seen), Some(s)) = (&seen, data.get(&key)) {
+                self.as_seen(Some(s), seen)?;
+            }
+            let existed = data.remove(&key).is_some();
+            drop(data);
             if existed {
                 self.record(who, &key, "variable.delete", "deleted");
             }

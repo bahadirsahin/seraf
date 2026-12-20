@@ -656,15 +656,59 @@ pub enum VarCommand {
     /// List variables (names and metadata, never values).
     #[command(visible_alias = "list")]
     Ls(VarLsArgs),
-    /// Delete a variable with all its versions.
+    /// Delete a variable with all its versions and its note.
     #[command(visible_alias = "delete")]
     Rm(VarRmArgs),
+    /// Show, set or clear the note of a variable. Runners never get it.
+    Note {
+        /// What to do with the note.
+        #[command(subcommand)]
+        command: VarNoteCommand,
+    },
     /// Change when a variable expires, and its reminders, without a new value (ADR 0024).
     Expire(VarExpireArgs),
     /// Switch a variable on again: runners get it as before, unless it has expired.
     Enable(VarSwitchArgs),
     /// Switch a variable off without deleting it: runners get "not found" until it is enabled.
     Disable(VarSwitchArgs),
+}
+
+/// The `var note` subcommands (ADR 0028).
+#[derive(Debug, Subcommand)]
+pub enum VarNoteCommand {
+    /// Print the note on standard output.
+    Show(VarNoteArgs),
+    /// Set the note from standard input: up to 500 characters, several lines allowed. It
+    /// replaces the current note. Not for secrets: every signed-in user of the admin UI can
+    /// read it.
+    Set(VarNoteSetArgs),
+    /// Remove the note.
+    Clear(VarNoteArgs),
+}
+
+/// Options of `var note show` and `var note clear`.
+#[derive(Debug, Args)]
+pub struct VarNoteArgs {
+    /// Where the variable lives.
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The variable's name.
+    #[arg(value_name = "NAME")]
+    pub name: OsString,
+}
+
+/// Options of `var note set`.
+#[derive(Debug, Args)]
+pub struct VarNoteSetArgs {
+    /// The variable and the socket.
+    #[command(flatten)]
+    pub variable: VarNoteArgs,
+    /// Never a note: anything here is refused without being shown.
+    #[arg(hide = true, num_args = 0..)]
+    pub extra: Vec<OsString>,
 }
 
 /// Where a variable lives: exactly one of `--global` and `--repo`, and `--env` with `--repo`.
@@ -937,6 +981,23 @@ pub struct ServeArgs {
     /// one is shown by `token create`.
     #[arg(long = "server-name", value_name = "NAME", value_parser = parse_server_name)]
     pub server_name: Vec<String>,
+    /// Most enrollments a minute that the server answers, over all machines (1 to 600)
+    #[arg(
+        long = "enroll-limit",
+        value_name = "N",
+        default_value_t = crate::api::ratelimit::ENROLLS_PER_MINUTE,
+        value_parser = clap::value_parser!(u32).range(1..=600)
+    )]
+    pub enroll_limit: u32,
+    /// Most enrollments a minute from one source address: an IPv4 address or an IPv6 /56
+    /// (1 to 60). Raise it if many machines enroll from behind one address
+    #[arg(
+        long = "enroll-limit-per-source",
+        value_name = "N",
+        default_value_t = crate::api::ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
+        value_parser = clap::value_parser!(u32).range(1..=60)
+    )]
+    pub enroll_limit_per_source: u32,
     /// Serve the admin UI (ADR 0020) on its own Unix socket. Needs a build with the `ui`
     /// feature (the release image has it) and a socket directory the host created.
     #[arg(long)]
@@ -1065,6 +1126,70 @@ mod tests {
         assert_eq!(args.log_level, LogLevel::Info);
         assert_eq!(args.listen, "0.0.0.0:8443".parse().unwrap());
         assert!(args.server_name.is_empty());
+    }
+
+    fn enroll_limits_of(extra: &[&str]) -> Result<(u32, u32), clap::Error> {
+        let mut full = vec!["serafd", "serve"];
+        full.extend_from_slice(extra);
+        match Cli::try_parse_from(full)?.command {
+            Command::Serve(args) => Ok((args.enroll_limit, args.enroll_limit_per_source)),
+            _ => panic!("not serve"),
+        }
+    }
+
+    #[test]
+    fn the_enroll_limits_default_to_ten_and_three() {
+        assert_eq!(enroll_limits_of(&[]).unwrap(), (10, 3));
+    }
+
+    #[test]
+    fn the_enroll_limits_take_values_inside_their_bounds_only() {
+        for (value, ok) in [("0", false), ("1", true), ("600", true), ("601", false)] {
+            let got = enroll_limits_of(&["--enroll-limit", value]);
+            assert_eq!(got.is_ok(), ok, "--enroll-limit {value}");
+            if let Ok((total, per_source)) = got {
+                assert_eq!((total, per_source), (value.parse().unwrap(), 3));
+            }
+        }
+        for (value, ok) in [("0", false), ("1", true), ("60", true), ("61", false)] {
+            let got = enroll_limits_of(&["--enroll-limit-per-source", value]);
+            assert_eq!(got.is_ok(), ok, "--enroll-limit-per-source {value}");
+            if let Ok((total, per_source)) = got {
+                assert_eq!((total, per_source), (10, value.parse().unwrap()));
+            }
+        }
+        // The message names the range.
+        let text = enroll_limits_of(&["--enroll-limit", "601"])
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("1..=600"), "{text}");
+        let text = enroll_limits_of(&["--enroll-limit-per-source=61"])
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("1..=60"), "{text}");
+        // Not numbers, and negative ones, are refused too; a per-source limit above the total
+        // is allowed.
+        for bad in ["abc", "-1", "", "1.5"] {
+            assert!(enroll_limits_of(&["--enroll-limit", bad]).is_err(), "{bad}");
+        }
+        let both = ["--enroll-limit", "2", "--enroll-limit-per-source", "9"];
+        assert_eq!(enroll_limits_of(&both).unwrap(), (2, 9));
+    }
+
+    #[test]
+    fn the_help_of_the_enroll_limits_says_the_range_and_shows_the_default() {
+        let help = Cli::command()
+            .find_subcommand_mut("serve")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [
+            "Most enrollments a minute that the server answers, over all machines (1 to 600) [default: 10]",
+            "Most enrollments a minute from one source address: an IPv4 address or an IPv6 /56 (1 to 60). Raise it if many machines enroll from behind one address [default: 3]",
+        ] {
+            assert!(flat.contains(text), "{flat}");
+        }
     }
 
     #[test]
@@ -1309,6 +1434,65 @@ mod tests {
     }
 
     #[test]
+    fn the_note_commands_take_a_scope_and_a_name() {
+        let note = |args: &[&str]| {
+            let mut all = vec!["note"];
+            all.extend_from_slice(args);
+            match var_command(&all) {
+                VarCommand::Note { command } => command,
+                _ => panic!("not note"),
+            }
+        };
+        assert!(matches!(
+            note(&["show", "--global", "K"]),
+            VarNoteCommand::Show(a) if a.scope.selector() == Selector::Global
+        ));
+        assert!(matches!(
+            note(&["clear", "--repo", "r", "--env", "e", "K", "--socket", "/x"]),
+            VarNoteCommand::Clear(a) if matches!(a.scope.selector(), Selector::Environment(..))
+                && a.socket.as_os_str() == "/x"
+        ));
+        assert!(matches!(
+            note(&["set", "--repo", "r", "K"]),
+            VarNoteCommand::Set(a) if a.extra.is_empty() && a.variable.name == "K"
+        ));
+        // Words after the name are kept, for a refusal that does not repeat them.
+        assert!(matches!(
+            note(&["set", "--repo", "r", "K", "some", "words"]),
+            VarNoteCommand::Set(a) if a.extra.len() == 2
+        ));
+    }
+
+    #[test]
+    fn the_note_commands_have_the_approved_help() {
+        let var = Cli::command().find_subcommand("var").unwrap().clone();
+        // Clap drops the final full stop of a one-line summary.
+        let help = |cmd: &clap::Command| format!("{}.", cmd.get_about().unwrap());
+        let rm = var.find_subcommand("rm").unwrap();
+        assert_eq!(
+            help(rm),
+            "Delete a variable with all its versions and its note."
+        );
+        let note = var.find_subcommand("note").unwrap();
+        assert_eq!(
+            help(note),
+            "Show, set or clear the note of a variable. Runners never get it."
+        );
+        assert_eq!(
+            help(note.find_subcommand("show").unwrap()),
+            "Print the note on standard output."
+        );
+        assert_eq!(
+            help(note.find_subcommand("set").unwrap()),
+            "Set the note from standard input: up to 500 characters, several lines allowed. It replaces the current note. Not for secrets: every signed-in user of the admin UI can read it."
+        );
+        assert_eq!(
+            help(note.find_subcommand("clear").unwrap()),
+            "Remove the note."
+        );
+    }
+
+    #[test]
     fn var_usage_errors_exit_2() {
         for args in [
             &["set", "NAME"][..],
@@ -1323,6 +1507,12 @@ mod tests {
             &["rm", "NAME"],
             &["rm", "--env", "e", "NAME"],
             &["rm", "--global"],
+            &["note"],
+            &["note", "show", "NAME"],
+            &["note", "show", "--global"],
+            &["note", "set", "--env", "e", "NAME"],
+            &["note", "clear", "--repo", "r", "--global", "NAME"],
+            &["note", "bogus", "--global", "NAME"],
             &["ls", "--env", "e"],
             &["ls", "--global", "--repo", "r"],
             &["bogus"],

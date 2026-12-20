@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use seraf_core::format_utc;
 
+use crate::access::AccessSnapshot;
 use crate::audit::{self, AuditOutcome, action};
 use crate::crypto::{MasterKey, random};
 use crate::db::{self, MIGRATIONS};
@@ -272,13 +273,23 @@ impl Store {
     ) -> Result<(PathBuf, BackupSummary), StoreError> {
         check_backup_dir(dir)?;
         self.with_conn_and_key(|mk, conn| {
+            // Unsealed, the copy must hold the data this server verified last.
+            let baseline = match mk {
+                Some(_) => self.backup_baseline()?,
+                None => None,
+            };
             // Under the connection lock, so no other backup of this store is in flight;
             // files a client may still be streaming are young and stay.
             remove_leftovers(dir, BACKUP_PREFIX, &[TMP_SUFFIX], Some(STALE_AFTER));
             let tmp = random_name(dir, BACKUP_PREFIX, TMP_SUFFIX)?;
-            let result = write_backup(conn, mk, dir, &tmp, staging);
+            let result = write_backup(conn, mk, baseline.as_deref(), dir, &tmp, staging);
             if result.is_err() {
                 let _ = std::fs::remove_file(&tmp);
+            }
+            if let (Err(StoreError::BackupAccessUnverified), Some(mk), Some(snap)) =
+                (&result, mk, &baseline)
+            {
+                self.refuse_after_backup(mk, conn, snap);
             }
             result
         })
@@ -288,6 +299,7 @@ impl Store {
 fn write_backup(
     conn: &Connection,
     mk: Option<&MasterKey>,
+    baseline: Option<&AccessSnapshot>,
     dir: &Path,
     tmp: &Path,
     staging: bool,
@@ -301,7 +313,7 @@ fn write_backup(
     conn.execute("VACUUM INTO ?1", [tmp_text])?;
     std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o600))?;
 
-    let summary = check_copy(tmp, mk)?;
+    let summary = check_copy(tmp, mk, baseline)?;
     sync_file(tmp)?;
 
     let path = if staging {
@@ -358,7 +370,11 @@ fn link_final(tmp: &Path, dir: &Path, generation: u64) -> Result<PathBuf, StoreE
 }
 
 /// Opens the finished copy read-only, runs every check and reads the summary.
-fn check_copy(path: &Path, mk: Option<&MasterKey>) -> Result<BackupSummary, StoreError> {
+fn check_copy(
+    path: &Path,
+    mk: Option<&MasterKey>,
+    baseline: Option<&AccessSnapshot>,
+) -> Result<BackupSummary, StoreError> {
     let failed = |e: StoreError| match e {
         StoreError::BackupInvalid(why) => StoreError::BackupCheckFailed(why.to_owned()),
         StoreError::Io(_) => e,
@@ -376,6 +392,11 @@ fn check_copy(path: &Path, mk: Option<&MasterKey>) -> Result<BackupSummary, Stor
         ));
     }
     let facts = read_facts(&conn).map_err(failed)?;
+    if let (Some(mk), Some(snap)) = (mk, baseline)
+        && !crate::access::matches_snapshot(&conn, mk, snap).map_err(failed)?
+    {
+        return Err(StoreError::BackupAccessUnverified);
+    }
     let (generation, generation_verified, access_changed_at) =
         crate::access::summary_facts(&conn, mk).map_err(failed)?;
     if generation_verified == Some(false) {

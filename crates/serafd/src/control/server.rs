@@ -421,6 +421,7 @@ pub(crate) fn dispatch_with(
         Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }
+        | Request::VarNote { .. }
         | Request::VarExpire { .. }
         | Request::VarEnable { .. } => vars::handle(store, req),
         req if access::handles(&req) => access::handle_with(store, server_name, api, req),
@@ -834,6 +835,7 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         | Request::VarList(_)
         | Request::VarSet { .. }
         | Request::VarDelete { .. }
+        | Request::VarNote { .. }
         | Request::VarExpire { .. }
         | Request::VarEnable { .. }
         | Request::Webhook(_)

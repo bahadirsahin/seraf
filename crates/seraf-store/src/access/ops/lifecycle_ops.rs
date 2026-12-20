@@ -20,8 +20,12 @@ use crate::lifecycle::{
     Drained, Lifecycle, LifecycleChange, LifecycleEntry, LifecycleOutcome, QueuedEntry, Reminders,
     Withheld,
 };
+use crate::notes::{self, NoteChange};
 use crate::notices;
-use crate::variables::{Hit, TargetName, named_variable_exists};
+use crate::store::checkpoint;
+use crate::variables::{
+    Hit, SeenVariable, TargetName, find_target, named_variable_exists, still_as_seen,
+};
 
 /// What a variable write does to the variable's existence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +216,13 @@ impl Store {
         Ok(value)
     }
 
+    /// The lifecycle of `key` now, or `None` while the access data is not verified.
+    pub(crate) fn current_lifecycle(&self, key: &LifecycleKey) -> Option<Lifecycle> {
+        let snap = self.ready().ok()?;
+        let row = snap.data.lifecycle.get(key);
+        Some(row.map_or(Lifecycle::DEFAULT, LifecycleRow::lifecycle))
+    }
+
     /// The lifecycle of a variable: the default if it has no row. It does not say whether the
     /// variable exists.
     ///
@@ -301,12 +312,40 @@ impl Store {
         name: &VariableName,
         change: &LifecycleChange,
     ) -> Result<LifecycleOutcome, AccessError> {
+        self.set_variable_lifecycle_seen_as(actor, target, name, change, NoteChange::Keep, None)
+    }
+
+    /// [`Store::set_variable_lifecycle_as`] for a variable that must still be as `seen`, checked
+    /// in the transaction of the change, which also changes the note (ADR 0028). This is the
+    /// save of the details of a variable: it writes no value version, and leaves the variable's
+    /// `updated_at` alone.
+    ///
+    /// A `change` that is empty, with a `note` that is not [`NoteChange::Keep`], is a change of
+    /// the note alone: it works while the access data has failed its check, like a new value.
+    /// Any other change needs verified access data.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::set_variable_lifecycle_as`], and [`StoreError::VariableChanged`] (inside
+    /// [`AccessError::Store`]); nothing is changed then.
+    pub fn set_variable_lifecycle_seen_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        change: &LifecycleChange,
+        note: NoteChange<'_>,
+        seen: Option<SeenVariable>,
+    ) -> Result<LifecycleOutcome, AccessError> {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed_as(|mk, conn| {
-            self.ready()?;
+            if !change.is_empty() || matches!(note, NoteChange::Keep) {
+                self.ready()?;
+            }
             let key = target.lifecycle_key(name);
-            let ((), before, after) = self.with_lifecycle(
+            let current = self.current_lifecycle(&key);
+            let (noted, before, after) = self.with_lifecycle(
                 mk,
                 conn,
                 (&actor, &suffix),
@@ -314,13 +353,18 @@ impl Store {
                 Mode::Update,
                 Some(change),
                 |tx| {
-                    if named_variable_exists(tx, target, name)? {
-                        Ok(())
-                    } else {
-                        Err(StoreError::VariableNotFound)
+                    if let Some(seen) = seen {
+                        still_as_seen(tx, target, name, seen, current)?;
+                    } else if !named_variable_exists(tx, target, name)? {
+                        return Err(StoreError::VariableNotFound);
                     }
+                    let resolved = find_target(tx, target)?.ok_or(StoreError::VariableNotFound)?;
+                    notes::apply(tx, mk, (&actor, &suffix), &resolved, name, note)
                 },
             )?;
+            if noted.replaced() {
+                checkpoint(conn);
+            }
             Ok(LifecycleOutcome {
                 before,
                 after,

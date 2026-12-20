@@ -376,7 +376,7 @@ pub fn restore_lines(summary: &RestoreSummary, db: &Path) -> Vec<String> {
             .to_owned(),
     );
     lines.push(
-        "  3. review `serafd identity ls` and `serafd rule ls`: revoke again what was revoked after the backup, and remove what was added"
+        "  3. review `serafd identity ls` and `serafd rule ls`; if something was revoked or removed after the backup, first block the runners' access to the port"
             .to_owned(),
     );
     if summary.access_review_required {
@@ -385,7 +385,7 @@ pub fn restore_lines(summary: &RestoreSummary, db: &Path) -> Vec<String> {
             |g| format!("--generation {g}"),
         );
         lines.push(format!(
-            "  4. run `serafd access verify`, then `serafd access accept {generation} --fingerprint FINGERPRINT` with the fingerprint it prints; until then the runner API stays closed"
+            "  4. run `serafd access verify`, then `serafd access accept {generation} --fingerprint FINGERPRINT` with the fingerprint it prints; until then the runner API stays closed; then revoke and remove again what was revoked or removed after the backup"
         ));
     } else {
         lines.push(

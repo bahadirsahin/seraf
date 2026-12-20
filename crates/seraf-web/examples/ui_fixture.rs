@@ -13,6 +13,9 @@
 //! - `/advance?secs=N` moves it forward.
 //! - `/user?name=ada&role=admin` makes a user with a temporary password and returns it.
 //! - `/store?status=sealed|uninitialized|unsealed` changes what the store reports.
+//! - `/note?name=REGION&state=none|old|text|damaged[&event=added]` sets the note of a global
+//!   variable without a history entry (`event=added` adds the entry of the first note; `none`
+//!   forgets those entries). The screens of the note put it back to `none` after they are made.
 //! - `/webhook?state=none|ok|failed` sets the Settings page: no webhook, a working one, or one
 //!   whose last delivery failed.
 
@@ -67,7 +70,9 @@ fn seed(vars: &MemoryVariables) {
             environments: envs.into_iter().map(env).collect(),
         });
     }
-    let rows: [(TargetRef, &str, &str, bool); 6] = [
+    let rows: [(TargetRef, &str, &str, bool); 7] = [
+        // Two versions, so that one can be damaged and the other intact.
+        (TargetRef::Global, "REGION", "eu-west-1", false),
         (TargetRef::Global, "REGION", "eu-central-1", false),
         (TargetRef::Global, "LOG_LEVEL", "info", false),
         (
@@ -418,6 +423,54 @@ async fn user(
     Ok(temp.to_string())
 }
 
+/// Damages the newest version of the global variable REGION, or with `all` both, so that no
+/// version of it is intact. Without `name`, repairs every value.
+async fn damage(State(c): State<Control>, Query(q): Query<HashMap<String, String>>) -> StatusCode {
+    match q.get("name") {
+        Some(name) => {
+            c.vars.damage_value(name, 2);
+            if q.contains_key("all") {
+                c.vars.damage_value(name, 1);
+            }
+        }
+        None => c.vars.repair_values(),
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// The note of the mockups (v0.5.0) and an older one, for the form that is outdated.
+const NOTE: &str = "Region of the build runners.\n\nAsk the platform team before you change it. The deploy job reads it too, so run that job once after a change.";
+const OLD_NOTE: &str = "Region of the runners.";
+
+/// Sets the note of a global variable, or damages it, without a log line or a history entry of
+/// its own.
+async fn note(State(c): State<Control>, Query(q): Query<HashMap<String, String>>) -> StatusCode {
+    let Some(name) = q.get("name") else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match q.get("state").map(String::as_str) {
+        Some("none") => {
+            c.vars.put_note(name, None);
+            c.vars.forget_events("variable.note");
+        }
+        Some("old") => c.vars.put_note(name, Some(OLD_NOTE)),
+        Some("text") => c.vars.put_note(name, Some(NOTE)),
+        Some("damaged") => c.vars.damage_note(name),
+        _ => return StatusCode::BAD_REQUEST,
+    }
+    if q.get("event").map(String::as_str) == Some("added") {
+        c.vars.add_event(
+            &TargetRef::Global,
+            name,
+            T0 - DAY,
+            "user:ada.lovelace",
+            "variable.note",
+            &format!("global {name}; note=added"),
+        );
+    }
+    StatusCode::NO_CONTENT
+}
+
 async fn store(State(c): State<Control>, Query(q): Query<HashMap<String, String>>) -> StatusCode {
     let status = match q.get("status").map(String::as_str) {
         Some("sealed") => StoreStatus::Sealed,
@@ -521,6 +574,8 @@ async fn main() {
         .route("/advance", post(advance))
         .route("/user", post(user))
         .route("/store", post(store))
+        .route("/damage", post(damage))
+        .route("/note", post(note))
         .route("/webhook", post(webhook))
         .with_state(Control {
             auth,

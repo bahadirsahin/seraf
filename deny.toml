@@ -25,6 +25,8 @@ allow = [
 ]
 confidence-threshold = 0.93
 unused-allowed-license = "allow"
+# Only for the fuzz targets in fuzz/ (a workspace of its own), never part of a release.
+exceptions = [{ crate = "libfuzzer-sys", allow = ["NCSA"] }]
 
 [bans]
 multiple-versions = "warn"

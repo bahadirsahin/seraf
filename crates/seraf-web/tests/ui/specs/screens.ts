@@ -12,7 +12,7 @@ import {
   tick,
   type Role,
 } from './lib';
-import { addForm, binary, fakePem, keystore, serverAnswers } from './vf';
+import { addForm, binary, fakePem, keystore, serverAnswers, openLifetime } from './vf';
 
 export interface Screen {
   id: string;
@@ -48,6 +48,56 @@ async function submitBad(page: Page, form: string) {
   await page.locator(`${form} button[type=submit]`).click();
   await page.waitForSelector('.error-summary');
 }
+
+/**
+ * Opens a page while the value of the global variable REGION is damaged, then repairs it: the
+ * page stays as it was served, and no other screen sees the damage.
+ */
+const damaged = (role: Role, path: string, then?: (page: Page) => Promise<void>, how = '') => async (page: Page) => {
+  await signIn(page, creds()[role]);
+  await control(`/damage?name=REGION${how}`);
+  try {
+    await page.goto(path);
+    if (then) await then(page);
+  } finally {
+    await control('/damage');
+  }
+};
+
+// The note of a variable (ADR 0028): the texts of the approved mockups of v0.5.0. The fixture
+// holds the first one (state=text) and an older one (state=old).
+const NOTE =
+  'Region of the build runners.\n\nAsk the platform team before you change it. The deploy job reads it too, so run that job once after a change.';
+const TYPED = 'Region of the build runners. Owner: platform team.';
+
+/**
+ * Opens a page while the note of the global variable REGION is in a state (none, old, text or
+ * damaged), then puts it back to none: no other screen sees it. `event` adds the history entry
+ * of a first note.
+ */
+const noted =
+  (role: Role, state: string, path: string, then?: (page: Page) => Promise<void>, event = false) =>
+  async (page: Page) => {
+    await signIn(page, creds()[role]);
+    await control(`/note?name=REGION&state=${state}${event ? '&event=added' : ''}`);
+    try {
+      await page.goto(path);
+      if (then) await then(page);
+    } finally {
+      await control('/note?name=REGION&state=none');
+    }
+  };
+
+const REGION_EDIT = '/variables/edit?scope=global&name=REGION';
+const REGION_VIEW = '/variables/view?scope=global&name=REGION';
+
+/** The edit form of REGION with a note typed in, sent to the server. */
+const refused = (state: string, typed: string, between?: () => Promise<unknown>) =>
+  noted('admin', state, REGION_EDIT, async (p) => {
+    await p.fill('#nt', typed);
+    if (between) await between();
+    await submitBad(p, 'form[action="/variables/set"]');
+  });
 
 /** The add form with a fake key typed into a Multiline box, after the focus has left it. */
 async function typedKey(page: Page) {
@@ -168,6 +218,15 @@ export const screens: Screen[] = [
   { id: 'variables-saved', prepare: as('admin', '/variables?scope=global&done=saved&name=REGION') },
   { id: 'variables-deleted', prepare: as('admin', '/variables?scope=global&done=deleted&name=REGION') },
   { id: 'variable-new', prepare: as('admin', '/variables/edit?scope=global') },
+  {
+    id: 'variable-new-environment-expiry',
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=environment&repo=payments&env=prod')(p);
+      await p.fill('#k', 'API_KEY');
+      await openLifetime(p);
+      await p.check('#x-90');
+    },
+  },
   { id: 'variable-edit-plain', prepare: as('admin', '/variables/edit?scope=global&name=REGION') },
   { id: 'variable-edit-secured', prepare: as('admin', '/variables/edit?scope=global&name=REGISTRY_TOKEN') },
   {
@@ -178,6 +237,16 @@ export const screens: Screen[] = [
       await p.fill('#k', '1BAD');
       await p.fill('#v', 'x');
       await p.fill('#r', '!!');
+      await submitBad(p, 'form[action="/variables/set"]');
+    },
+  },
+  {
+    id: 'variable-new-taken',
+    errors: true,
+    prepare: async (p) => {
+      await as('admin', '/variables/edit?scope=global')(p);
+      await p.fill('#k', 'REGION');
+      await p.fill('#v', 'x');
       await submitBad(p, 'form[action="/variables/set"]');
     },
   },
@@ -198,6 +267,7 @@ export const screens: Screen[] = [
     errors: true,
     prepare: async (p) => {
       await as('admin', '/variables/edit?scope=global&name=REGION')(p);
+      await openLifetime(p);
       await p.check('#x-custom');
       await p.fill('#xd', '2020-12-10');
       await p.fill('#xt', '09:00');
@@ -210,12 +280,78 @@ export const screens: Screen[] = [
     prepare: async (p) => {
       await as('admin', '/variables/edit?scope=global&name=REGISTRY_TOKEN')(p);
       await p.fill('#v', 'changed');
+      await openLifetime(p);
       await p.check('#x-custom');
       await p.fill('#xd', '2020-12-10');
       await p.fill('#xt', '09:00');
       await submitBad(p, 'form[action="/variables/set"]');
     },
   },
+  { id: 'damaged-list', prepare: damaged('admin', '/variables') },
+  { id: 'damaged-detail', prepare: damaged('admin', '/variables/view?scope=global&name=REGION') },
+  { id: 'damaged-detail-user', prepare: damaged('user', '/variables/view?scope=global&name=REGION') },
+  { id: 'damaged-edit', prepare: damaged('admin', '/variables/edit?scope=global&name=REGION') },
+  {
+    id: 'damaged-edit-switch',
+    errors: true,
+    prepare: damaged('admin', '/variables/edit?scope=global&name=REGION', async (p) => {
+      await p.check('#f-multiline');
+      await submitBad(p, 'form[action="/variables/set"]');
+    }),
+  },
+  {
+    id: 'damaged-edit-secured',
+    errors: true,
+    prepare: damaged('admin', '/variables/edit?scope=global&name=REGION', async (p) => {
+      await p.check('#s');
+      await submitBad(p, 'form[action="/variables/set"]');
+    }),
+  },
+  // No version of it is intact.
+  { id: 'damaged-all-detail', prepare: damaged('admin', '/variables/view?scope=global&name=REGION', undefined, '&all=1') },
+  { id: 'damaged-all-edit', prepare: damaged('admin', '/variables/edit?scope=global&name=REGION', undefined, '&all=1') },
+  {
+    id: 'damaged-all-edit-refused',
+    errors: true,
+    // A request made by hand: the form has no field for a value.
+    prepare: damaged(
+      'admin',
+      '/variables/edit?scope=global&name=REGION',
+      async (p) => {
+        await p.locator('form[action="/variables/set"]').evaluate((f) => {
+          f.insertAdjacentHTML('beforeend', '<input type="hidden" name="value" value="new">');
+        });
+        await submitBad(p, 'form[action="/variables/set"]');
+      },
+      '&all=1',
+    ),
+  },
+  // The note of a variable (ADR 0028): one screen per mockup of v0.5.0, made with the real pages.
+  { id: 'note-01-add', prepare: async (p) => { await addForm(p); } },
+  { id: 'note-02-edit-with-note', prepare: noted('admin', 'text', REGION_EDIT) },
+  { id: 'note-03-edit-without-note', prepare: as('admin', REGION_EDIT) },
+  { id: 'note-04-page-with-note', prepare: noted('admin', 'text', REGION_VIEW, undefined, true) },
+  { id: 'note-05-page-without-note', prepare: as('admin', REGION_VIEW) },
+  { id: 'note-06-page-with-note-user', prepare: noted('user', 'text', REGION_VIEW) },
+  {
+    id: 'note-07-edit-too-long',
+    errors: true,
+    prepare: refused('none', (NOTE + ' ').repeat(4).slice(0, 512)),
+  },
+  {
+    id: 'note-08-edit-hidden-character',
+    errors: true,
+    prepare: refused('none', NOTE.replace('Ask ', 'Ask\u200b ')),
+  },
+  {
+    id: 'note-09-edit-outdated',
+    errors: true,
+    // Another admin changes the note after the form was opened and the admin typed theirs.
+    prepare: refused('old', TYPED, () => control('/note?name=REGION&state=text')),
+  },
+  { id: 'note-10-page-damaged-note', prepare: noted('admin', 'damaged', REGION_VIEW) },
+  { id: 'note-11-page-damaged-note-user', prepare: noted('user', 'damaged', REGION_VIEW) },
+  { id: 'note-12-edit-damaged-note', prepare: noted('admin', 'damaged', REGION_EDIT) },
   { id: 'disable-confirm', prepare: as('admin', '/variables/disable?scope=global&name=LOG_LEVEL') },
   { id: 'delete-confirm', prepare: as('admin', '/variables/delete?scope=global&name=LOG_LEVEL') },
   {

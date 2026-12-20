@@ -22,6 +22,7 @@ use crate::db;
 use crate::error::StoreError;
 use crate::kdf::{KdfParams, Kek, SALT_LEN, derive_kek, derive_recovery_kek};
 use crate::keystore::{KeystoreRecord, RecoveryRecord, now};
+use crate::notes::{check_notes, reencrypt_notes};
 use crate::passphrase::Passphrase;
 use crate::recovery::{RecoveryKey, RecoveryKeyId};
 use crate::rekey::{
@@ -756,6 +757,8 @@ impl Store {
             })?;
         hook(Stage::Access)?;
         let values = reencrypt_values(&tx, old, new, &hook)?;
+        let notes = reencrypt_notes(&tx, old, new)?;
+        hook(Stage::Notes)?;
         let creds = rekey_credentials(&tx, old, new)?;
         let webhook = rekey_webhook(&tx, old, new)?;
         hook(Stage::Credentials)?;
@@ -777,6 +780,7 @@ impl Store {
             recovery_key: recovery_record.key_id(),
             passphrase_kept,
             values,
+            notes,
             credentials: creds.blobs,
             ca_keys: access.cas,
             generation: access.generation,
@@ -803,11 +807,12 @@ impl Store {
             action::KEYSTORE_REKEY,
             AuditOutcome::Success,
             &format!(
-                "master key {} replaced by {}; {recovery_text}; passphrase {}; {} values, {} credentials, {} CA keys; {} unused enrollment tokens deleted; {} users need new recovery codes; {} access rows re-MACed{webhook_text}{generation_text}",
+                "master key {} replaced by {}; {recovery_text}; passphrase {}; {} values, {} notes, {} credentials, {} CA keys; {} unused enrollment tokens deleted; {} users need new recovery codes; {} access rows re-MACed{webhook_text}{generation_text}",
                 old.id(),
                 new.id(),
                 if passphrase_kept { "kept" } else { "replaced" },
                 outcome.values,
+                outcome.notes,
                 outcome.credentials,
                 outcome.ca_keys,
                 access.tokens_deleted.len(),
@@ -836,6 +841,8 @@ impl Store {
             }
             let (values, found) = check_values(conn, mk)?;
             blockers.extend(found);
+            let (notes, found) = check_notes(conn, mk)?;
+            blockers.extend(found);
             let (credentials, found, users_signed_out) = check_credentials(conn, mk)?;
             blockers.extend(found);
             blockers.extend(check_webhook(conn, mk)?.1);
@@ -860,6 +867,7 @@ impl Store {
             Ok(RekeyPlan {
                 master_key_id: mk.id(),
                 values,
+                notes,
                 credentials,
                 ca_keys: access.cas,
                 generation: access.generation,

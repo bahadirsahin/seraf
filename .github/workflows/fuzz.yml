@@ -1,0 +1,170 @@
+name: Fuzz
+
+# Coverage-guided fuzzing (cargo-fuzz, see fuzz/README.md).
+#
+# - Every night, and by hand: cargo deny on fuzz/ (advisories change without any commit), then one
+#   job per target (5 minutes each).
+# - Pull requests that touch fuzz/, the crates, the root manifests, deny.toml or this workflow: a
+#   compile check of the targets only. A pull request runs NO fuzzing and writes no cache. The
+#   licence check of fuzz/ (libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA", which
+#   dependency-review.yml skips by name) is the `deny` job of ci.yml, part of "CI OK".
+#
+# No corpus is kept between runs: every night starts from the committed seeds (fuzz/seeds). The
+# cost is less depth per night. A cache would be readable by pull requests, also from forks, and so
+# would make the corpus public, including inputs that crash later code. OUT_DIR (the fuzzer's logs
+# and crash files) and fuzz/corpus are never printed, uploaded or cached, also not on failure.
+# A crash file is a working attack on a running daemon and the logs of a public repository are
+# public, so only the short summary of fuzz/run.sh is shown (target, result, runs, seed, commit,
+# and the SHA-256 and size of a finding).
+#
+# Downloads: cargo-deny (as in ci.yml), the nightly toolchain and cargo-fuzz. Each is pinned by
+# version and SHA-256 below. Bump the nightly in fuzz/rust-toolchain.toml AND FUZZ_NIGHTLY_DATE and
+# FUZZ_NIGHTLY_MANIFEST_SHA256 here in one pull request (scripts/fuzz-ci.sh checks they agree).
+on:
+  schedule:
+    # 03:23 UTC every day: off the full hour, and not at the time of scheduled.yml (Mondays 05:41).
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target: a whole number from 10 to 3600 (empty: 300)"
+        required: false
+        default: ""
+        type: string
+  pull_request:
+    paths:
+      - "fuzz/**"
+      # The targets compile against these; a change here can break them.
+      - "crates/**"
+      - "proto/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/fuzz.yml"
+      - "scripts/fuzz-ci.sh"
+      - "scripts/fuzz-ci-selftest.sh"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Must equal the channel in fuzz/rust-toolchain.toml (scripts/fuzz-ci.sh toolchain checks it).
+  FUZZ_NIGHTLY_DATE: "2026-12-16"
+
+jobs:
+  deny:
+    name: Dependencies (cargo deny, fuzz)
+    # On pull requests the same check is the `deny` job of ci.yml.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Official release tarball, verified against a pinned SHA-256 (from the release's .sha256 file),
+      # same version as ci.yml. No Docker Hub pull.
+      - name: Install cargo-deny
+        env:
+          CARGO_DENY_VERSION: 0.22.2
+          CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+        run: |
+          asset="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSLo "$RUNNER_TEMP/$asset.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${asset}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/$asset.tar.gz" | sha256sum -c -
+          install -d "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$asset.tar.gz" -C "$RUNNER_TEMP/bin" --strip-components=1 "$asset/cargo-deny"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # Licences, sources, bans and advisories of the fuzz workspace, with the repository's deny.toml.
+      # (--locked and --config are options of cargo-deny itself, so they come before `check`.)
+      # RUSTUP_TOOLCHAIN: the repository's own toolchain. Without it, fuzz/rust-toolchain.toml would make
+      # rustup download the nightly here, without the checksum check of scripts/fuzz-ci.sh.
+      - name: Check the fuzz crates
+        run: |
+          RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)"
+          [ -n "$RUSTUP_TOOLCHAIN" ] || exit 1
+          export RUSTUP_TOOLCHAIN
+          cargo-deny --log-level warn --locked --manifest-path fuzz/Cargo.toml --config deny.toml --all-features check
+
+  check:
+    name: Harness (compile check, target list)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Fails early on a bad "seconds" input, before any target job starts.
+      - name: Check the seconds input
+        env:
+          FUZZ_SECONDS_INPUT: ${{ inputs.seconds }}
+        run: scripts/fuzz-ci.sh seconds
+      # The matrix below must list exactly the [[bin]] targets of fuzz/Cargo.toml.
+      - name: Check the target list
+        run: scripts/fuzz-ci.sh matrix
+      - name: Check the toolchain date
+        run: scripts/fuzz-ci.sh toolchain
+      - name: Self-test of scripts/fuzz-ci.sh
+        run: scripts/fuzz-ci-selftest.sh
+      # libFuzzer's runtime builds on stable; only the instrumentation needs nightly. This
+      # catches targets that no longer compile, without any fuzzing.
+      - name: Compile check
+        env:
+          RUSTFLAGS: --cfg fuzzing
+        run: cargo check --manifest-path fuzz/Cargo.toml --locked
+
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    # Never on pull requests: no fuzzing, no corpus, no cache there.
+    if: github.event_name != 'pull_request'
+    needs: [deny, check]
+    runs-on: ubuntu-26.04
+    # Install and build (up to ~25 minutes) plus at most 3600 seconds of fuzzing.
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep equal to the [[bin]] names of fuzz/Cargo.toml; the "check" job fails if it drifts.
+        target: [api_enroll, api_requests, pki_der, control_request, control_reply, store_blob, access_rows, restore_input, ui_headers]
+    env:
+      # Pinned downloads. The nightly manifest hash is the SHA-256 of
+      # https://static.rust-lang.org/dist/<FUZZ_NIGHTLY_DATE>/channel-rust-nightly.toml.
+      # The cargo-fuzz hash is the "cksum" of the crates.io index entry for that version.
+      FUZZ_NIGHTLY_MANIFEST_SHA256: 5f61c552c54b00b0576dd52fae2315e879bcc5e71a7a2d4a9d9b74d0a3486829
+      FUZZ_CARGO_FUZZ_VERSION: 0.13.2
+      FUZZ_CARGO_FUZZ_SHA256: 5acfd01930e49823e58c30dd8012d3338a620377d7c7d4cc140ca4b2169400e2
+      FUZZ_SECONDS_INPUT: ${{ inputs.seconds }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The pinned nightly. See the comment in scripts/fuzz-ci.sh for what the checks prove.
+      - name: Install the pinned nightly toolchain
+        run: scripts/fuzz-ci.sh install-nightly
+      - name: Install the pinned cargo-fuzz
+        run: scripts/fuzz-ci.sh install-cargo-fuzz
+      # Exit status of fuzz/run.sh: 0 clean, 1 a finding, 2 could not run. Both 1 and 2 fail the job.
+      # Nothing from OUT_DIR ($RUNNER_TEMP/fuzz-TARGET) or fuzz/corpus is printed, uploaded or cached.
+      - name: Fuzz
+        run: scripts/fuzz-ci.sh run "$TARGET"

@@ -7,9 +7,11 @@
 //! 3. `Enroll` passes without a certificate, with its own small limit on calls in
 //!    progress;
 //! 4. everything else needs a client certificate that rustls verified, which must follow
-//!    the Seraf profile and be one the store knows and accepts. Such a call counts against
-//!    the limit on calls in progress, which is applied only here, so callers without a
-//!    certificate cannot use it up;
+//!    the Seraf profile and be one the store knows and accepts. Such a call first takes a
+//!    permit of its identity (at most 16 at once, waiting up to 10 seconds, then
+//!    `too-many-requests`), then counts against the limit on calls in progress. Both are
+//!    applied only here, so callers without a certificate cannot use them up, and a call
+//!    that waits for its identity's permit holds no shared one;
 //! 5. the [`Principal`] goes into the request, and every response gets the server's
 //!    version and revision headers.
 //!
@@ -18,7 +20,9 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
+use seraf_core::IdentityId;
 use seraf_pki::{CaCertificate, parse_client_certificate};
 use seraf_proto::{
     API_REVISION, ENROLL_PATH, HEADER_API_REVISION, HEADER_SERVER_VERSION, MIN_CLIENT_API_REVISION,
@@ -30,11 +34,35 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::body::Body;
 use tonic::codegen::{BoxFuture, http};
 use tower::{Layer, Service};
-use tracing::error;
+use tracing::{error, warn};
 
-use super::Shared;
 use super::errors::ApiError;
 use super::listener::PeerInfo;
+use super::ratelimit::KeyPermit;
+use super::{IDENTITY_WAIT, MAX_IN_FLIGHT_PER_IDENTITY, Shared};
+
+/// How long the log line about an identity at its limit waits for the identity's name.
+const NAME_LOOKUP_WAIT: Duration = Duration::from_secs(2);
+
+tokio::task_local! {
+    /// The permits of the request that this task serves. [`Shared::blocking`] gives a
+    /// share of them to every piece of store work, see [`Admitted`].
+    static ADMITTED: Arc<Admitted>;
+}
+
+/// The permits of the request being served, if any.
+pub(super) fn current_permits() -> Option<Arc<Admitted>> {
+    ADMITTED.try_with(Arc::clone).ok()
+}
+
+/// The permits of a request. They are free again when the answer is made and the store
+/// work of the request has ended, whichever comes last: a client that cancels, or the
+/// request timeout, drops the request but not the work that is queued or running for it.
+pub(super) struct Admitted {
+    _calls: OwnedSemaphorePermit,
+    // Dropped after the shared permit.
+    _identity: Option<KeyPermit<IdentityId>>,
+}
 
 /// The layer; it wraps the routes.
 #[derive(Clone)]
@@ -90,9 +118,8 @@ where
         let mut inner = std::mem::replace(&mut self.inner, ready);
         let shared = Arc::clone(&self.shared);
         Box::pin(async move {
-            // The permit, if any, is held until the answer is made.
             let mut response = match shared.admit(&mut req).await {
-                Ok(_permit) => inner.call(req).await?,
+                Ok(permits) => ADMITTED.scope(permits, inner.call(req)).await?,
                 Err(refusal) => refusal.to_status().into_http(),
             };
             shared.check_access();
@@ -128,7 +155,7 @@ impl Shared {
 
     /// Applies steps 1 to 5 to a request. The permit it returns counts the request
     /// against the limit that applies to it.
-    async fn admit(&self, req: &mut http::Request<Body>) -> Result<OwnedSemaphorePermit, ApiError> {
+    async fn admit(&self, req: &mut http::Request<Body>) -> Result<Arc<Admitted>, ApiError> {
         check_revision(req.headers())?;
         if self.store.state() != SealState::Unsealed {
             return Err(ApiError::Sealed);
@@ -137,7 +164,10 @@ impl Shared {
             return Err(ApiError::AccessIntegrity);
         }
         if req.uri().path() == ENROLL_PATH {
-            return Self::permit(&self.enrolls).await;
+            return Ok(Arc::new(Admitted {
+                _calls: Self::permit(&self.enrolls).await?,
+                _identity: None,
+            }));
         }
         let peer = req.extensions().get::<PeerInfo>().cloned();
         let Some(peer) = peer else {
@@ -158,8 +188,24 @@ impl Shared {
             ApiError::UnknownCertificate
         })?;
         // Only callers with a verified certificate that follows the profile get this far,
-        // and only they share these permits.
-        let permit = Self::permit(&self.calls).await?;
+        // and only they share these permits. The identity's permit comes first, so a
+        // request that waits for it holds no shared permit. The answer does not depend on
+        // anything the store holds (no lookup has happened yet), so it cannot tell a
+        // caller whether a variable exists.
+        let Ok(identity_permit) = self
+            .identity_calls
+            .acquire(identity.id, self.identity_wait)
+            .await
+        else {
+            self.log_identity_limit(identity.id, peer.addr);
+            return Err(ApiError::TooManyRequests {
+                identity: identity.id.to_string(),
+            });
+        };
+        let permits = Arc::new(Admitted {
+            _calls: Self::permit(&self.calls).await?,
+            _identity: Some(identity_permit),
+        });
         let presented = PresentedCertificate {
             identity: identity.id,
             kind: identity.kind,
@@ -172,7 +218,7 @@ impl Shared {
         let addr = peer.addr;
         let now = crate::ca::now_secs();
         let principal = self
-            .blocking(move || {
+            .blocking_with(Some(Arc::clone(&permits)), move || {
                 let issuer_fingerprint = issuer_of(&store, &cert);
                 let presented = PresentedCertificate {
                     issuer_fingerprint,
@@ -183,7 +229,34 @@ impl Shared {
             .await?
             .map_err(|e| ApiError::from_access(&e, "authenticate", &who, None))?;
         req.extensions_mut().insert(principal);
-        Ok(permit)
+        Ok(permits)
+    }
+
+    /// Logs that an identity is at its limit, at most one line a minute. Only then is the
+    /// identity's name read, because that read goes through all identities. It runs on its
+    /// own, so a slow store delays neither the refusal nor, for long, the line: without a
+    /// name in time, the line has the id.
+    fn log_identity_limit(&self, id: IdentityId, addr: std::net::SocketAddr) {
+        if self.identity_log.check(Instant::now()).is_none() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        tokio::spawn(async move {
+            let lookup = tokio::task::spawn_blocking(move || {
+                let all = store.list_identities().ok()?;
+                all.into_iter().find(|i| i.id == id && i.verified)
+            });
+            let name = tokio::time::timeout(NAME_LOOKUP_WAIT, lookup)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .map_or_else(|| id.to_string(), |i| i.name.to_string());
+            warn!(
+                "identity {name} has {MAX_IN_FLIGHT_PER_IDENTITY} requests in progress, and another one was refused after {} seconds, last from {addr}: run fewer jobs at the same time with this identity, or give each runner its own identity",
+                IDENTITY_WAIT.as_secs()
+            );
+        });
     }
 }
 

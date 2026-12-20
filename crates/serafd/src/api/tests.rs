@@ -206,7 +206,8 @@ fn launch(
     tweak(&mut config);
     let api = start(Arc::clone(&store), config).unwrap();
     let control = api.control();
-    control.notifier.poke(true);
+    // No signal here: `start` opens the port by itself. A signal that comes after that would end
+    // the cycle, and port 0 would give the next one another port.
     Fixture {
         dir,
         store,
@@ -2685,3 +2686,9 @@ mod lifecycle;
 
 // Value formats on the runner API (ADR 0026).
 mod formats;
+
+// v0.5.0: the limit on requests in progress per identity, and the retry hint.
+mod limits;
+
+// The note of a variable never reaches a runner (ADR 0028).
+mod notes;

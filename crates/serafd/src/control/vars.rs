@@ -19,6 +19,7 @@ use seraf_store::{
     ListedVariable, SealState, SecuredChoice, SetOutcome, Store, StoreError, Target, TargetName,
     ValueChange, Withheld,
 };
+use tracing::error;
 use zeroize::Zeroizing;
 
 use super::protocol::{
@@ -56,6 +57,11 @@ pub(crate) fn handle(store: &Store, req: Request) -> Response {
             },
         ),
         Request::VarDelete { target, name } => delete(store, state, &target, &name),
+        Request::VarNote {
+            target,
+            name,
+            action,
+        } => super::notes::handle(store, state, &target, &name, action),
         Request::VarExpire {
             target,
             name,
@@ -77,7 +83,7 @@ pub(crate) fn handle(store: &Store, req: Request) -> Response {
 
 type Reply = Result<Response, Response>;
 
-fn fail(status: Status, state: WireState, message: impl Into<String>) -> Response {
+pub(super) fn fail(status: Status, state: WireState, message: impl Into<String>) -> Response {
     Response::new(status, state, message)
 }
 
@@ -96,7 +102,7 @@ fn store_failure(err: &StoreError, state: WireState) -> Response {
 }
 
 /// Refuses early unless the store is unsealed, so the answer does not depend on the request.
-fn require_unsealed(store: &Store, state: WireState) -> Result<(), Response> {
+pub(super) fn require_unsealed(store: &Store, state: WireState) -> Result<(), Response> {
     match store.state() {
         SealState::Unsealed => Ok(()),
         SealState::Sealed => Err(store_failure(&StoreError::Sealed, state)),
@@ -203,7 +209,10 @@ fn entry(listed: &ListedVariable, lifecycles: Option<&Lifecycles>) -> VarEntry {
             .file_name
             .clone()
             .filter(|_| listed.info.format == ValueFormat::File),
-        file_size: (listed.info.format == ValueFormat::File).then_some(listed.info.size_bytes),
+        file_size: listed
+            .info
+            .size_bytes
+            .filter(|_| listed.info.format == ValueFormat::File),
         // No row means the default: enabled, no expiry. `None` is for an untrusted store.
         lifecycle: lifecycles.map(|all| {
             let lc = all.get(&key).copied().unwrap_or(Lifecycle::DEFAULT);
@@ -344,7 +353,11 @@ fn lifecycle_failure(err: &LifecycleError, state: WireState, command: Command) -
 }
 
 /// The generic mapping of failed access operations. `name` is the variable of a change.
-fn access_failure(err: &AccessError, state: WireState, name: Option<&VariableName>) -> Response {
+pub(super) fn access_failure(
+    err: &AccessError,
+    state: WireState,
+    name: Option<&VariableName>,
+) -> Response {
     match err {
         AccessError::Sealed => store_failure(&StoreError::Sealed, state),
         AccessError::AccessIntegrity => fail(
@@ -434,6 +447,18 @@ fn set(
                  delete it with `serafd var rm` and set it again"
             ),
         )),
+        Err(AccessError::Store(StoreError::WasSecured)) => {
+            error!("{name} was not set: {}", StoreError::WasSecured);
+            Err(fail(
+                Status::Error,
+                state,
+                format!(
+                    "{name} was secured, but the database now marks it as plain: it was changed \
+                 outside serafd. Nothing was saved. Stop serafd and restore the database from a \
+                 backup, or delete the variable with `serafd var rm` and set it again."
+                ),
+            ))
+        }
         Err(AccessError::Lifecycle(e)) => Err(lifecycle_failure(&e, state, Command::Set)),
         Err(e) => Err(access_failure(&e, state, Some(name))),
     }
@@ -516,7 +541,7 @@ fn set_message(
 }
 
 /// The target in words, as the other messages word it.
-fn describe_target(target: &TargetName) -> String {
+pub(super) fn describe_target(target: &TargetName) -> String {
     match target {
         TargetName::Global => "global".to_owned(),
         TargetName::Repository(r) => format!("repository {r}"),
@@ -601,7 +626,7 @@ pub(crate) fn counts(store: &Store, now: i64) -> Option<super::records::VarCount
 
 /// The target of a lifecycle command, which never creates one: a missing repository or
 /// environment is refused with words that do not suggest `--create`.
-fn existing_target(
+pub(super) fn existing_target(
     store: &Store,
     state: WireState,
     selector: &Selector,
@@ -761,7 +786,7 @@ fn enable_message(
     clippy::items_after_statements
 )]
 mod tests {
-    use seraf_store::{KdfParams, RecoveryKey};
+    use seraf_store::{KdfParams, Passphrase, RecoveryKey};
 
     use super::*;
     use crate::control::protocol::decode_list;
@@ -961,6 +986,79 @@ mod tests {
             call(&s, Request::VarList(Selector::Global)).status,
             Status::Ok
         );
+    }
+
+    /// The secured flag is cleared in the file: `var set` without `--secured` notices it from
+    /// any intact version, and otherwise replaces the value as it always did.
+    #[test]
+    fn a_cleared_secured_flag_is_noticed_from_an_intact_version() {
+        const TEXT: &str = "DB_PASSWORD was secured, but the database now marks it as plain: it was changed outside serafd. Nothing was saved. Stop serafd and restore the database from a backup, or delete the variable with `serafd var rm` and set it again.";
+        let zero = "UPDATE variable_versions SET value_blob = zeroblob(120)";
+        let relabel = "UPDATE variable_versions SET format = 3";
+        for (damage, refused) in [
+            (String::new(), true),
+            (format!("{zero} WHERE version = 2;"), true),
+            (format!("{relabel} WHERE version = 2;"), true),
+            (format!("{zero} WHERE version = 1;"), true),
+            (format!("{zero};"), false),
+            (format!("{relabel};"), false),
+        ] {
+            for choice in [SecuredChoice::Keep, SecuredChoice::Plain] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("seraf.db");
+                let s = Store::open(&path).unwrap();
+                let key = RecoveryKey::generate().unwrap();
+                let init = Request::Init {
+                    passphrase: secret(PW),
+                    recovery_key: secret(key.to_text().expose_secret().as_bytes()),
+                };
+                assert_eq!(call(&s, init).status, Status::Ok);
+                let put = |s: &Store, c| set(s, Selector::Global, "DB_PASSWORD", c, false, b"v");
+                for _ in 0..2 {
+                    assert_eq!(put(&s, SecuredChoice::Keep).status, Status::Ok);
+                }
+                drop(s);
+                let count = || -> i64 {
+                    rusqlite::Connection::open(&path)
+                        .unwrap()
+                        .query_row(
+                            "SELECT (SELECT COUNT(*) FROM variable_versions) * 1000 \
+                             + (SELECT COUNT(*) FROM audit_log WHERE action LIKE 'variable.%')",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap()
+                };
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .execute_batch(&format!("{damage} UPDATE variables SET secured = 0;"))
+                    .unwrap();
+                let before = count();
+                let open = || {
+                    let s = Store::open(&path).unwrap();
+                    s.unseal(&Passphrase::from_bytes(PW).unwrap()).unwrap();
+                    s
+                };
+                let s = open();
+                let r = put(&s, choice);
+                if refused {
+                    assert_eq!((r.status, r.message.as_str()), (Status::Error, TEXT));
+                    drop(s);
+                    assert_eq!(count(), before, "{damage}");
+                    let s = open();
+                    // What the text advises works.
+                    let target = Selector::Global;
+                    let name = name("DB_PASSWORD");
+                    let r = call(&s, Request::VarDelete { target, name });
+                    assert_eq!(r.status, Status::Ok, "{}", r.message);
+                    let r = put(&s, SecuredChoice::Keep);
+                    assert!(r.message.ends_with("(secured, new)"), "{}", r.message);
+                } else {
+                    assert_eq!(r.status, Status::Ok, "{damage}: {}", r.message);
+                    assert!(r.message.contains("version 3 (plain)"), "{}", r.message);
+                }
+            }
+        }
     }
 
     #[test]

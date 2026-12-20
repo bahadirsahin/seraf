@@ -890,6 +890,16 @@ fn log_failure(report: &IntegrityReport) {
     );
 }
 
+/// Whether the access data of the database in `conn` is the data of `snap`.
+pub(crate) fn matches_snapshot(
+    conn: &rusqlite::Connection,
+    mk: &MasterKey,
+    snap: &snapshot::AccessSnapshot,
+) -> Result<bool, StoreError> {
+    let key = integrity::AccessKey::derive(mk)?;
+    Ok(snapshot::load(conn, &key)?.report.is_snapshot(snap))
+}
+
 /// Stored generation, whether it was verified (needs the key), and when it last changed.
 pub(crate) type SummaryFacts = (Option<u64>, Option<bool>, Option<i64>);
 

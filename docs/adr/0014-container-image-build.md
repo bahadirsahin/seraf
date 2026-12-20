@@ -32,5 +32,13 @@ Upcoming dependencies compile C code (`rusqlite` with bundled SQLite, `ring` or 
 - The release needs a step that joins the per-architecture digests.
 - If the data volume is forgotten, `/data` stays read-only and the server fails to start. It does not write to an anonymous volume that is lost at the next upgrade. `docker run -P` cannot publish the admin UI.
 - musl's allocator is slower under heavy concurrency. This is fine at the target scale.
-- Bit-for-bit reproducibility is prepared but not verified yet (`just reproduce` will do that later).
+- Bit-for-bit reproducibility is prepared but only partly verified: see the amendment below.
 - Two native jobs per build use more runner minutes than one cross build.
+
+## Amendments
+
+### Amendment 2026-12-19: how reproduction is checked
+
+- `scripts/image.sh` has a `reproduce` mode: the build part of `release` (a fresh builder, the same targets and outputs) without the smoke test, the scan and the image load, so a new advisory cannot fail a reproduction. `release` runs the same build part first.
+- `just reproduce VERSION` rebuilds a published release from its signed tag and compares it (`docs/release.md`, section 16). `scheduled.yml` builds `main` twice for each architecture on separate runners every week and compares the platform manifest digests and binaries.
+- v0.3.0 for linux/arm64 was rebuilt on 2026-12-19 on an arm64 Mac, and the platform manifest and both binaries matched. linux/amd64 has not been compared yet. This ADR does not claim that every build is reproducible; it claims that the inputs are fixed and that a check exists.

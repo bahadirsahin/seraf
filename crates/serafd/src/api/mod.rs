@@ -70,8 +70,10 @@ pub struct ApiConfig {
     pub shutdown_grace: Duration,
     /// The time source for certificate renewal.
     pub clock: Clock,
-    /// Most `Enroll` calls a minute from one source (an IPv4 address or an IPv6 /56).
-    /// Tests raise it; the production value is 3.
+    /// Most `Enroll` calls a minute over all callers (`--enroll-limit`).
+    pub enroll_per_minute: u32,
+    /// Most `Enroll` calls a minute from one source, an IPv4 address or an IPv6 /56
+    /// (`--enroll-limit-per-source`). Tests raise it.
     pub enroll_per_source: u32,
 }
 
@@ -91,6 +93,7 @@ impl ApiConfig {
             refresh_interval: Duration::from_secs(3600),
             shutdown_grace: Duration::from_secs(5),
             clock: Arc::new(crate::ca::now),
+            enroll_per_minute: ratelimit::ENROLLS_PER_MINUTE,
             enroll_per_source: ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
         }
     }
@@ -98,6 +101,11 @@ impl ApiConfig {
 
 /// Requests in progress at once from authenticated callers, over all connections.
 pub const MAX_IN_FLIGHT: usize = 64;
+/// Requests in progress at once from one identity: a quarter of [`MAX_IN_FLIGHT`], so
+/// one runner with stuck jobs cannot use every permit.
+pub const MAX_IN_FLIGHT_PER_IDENTITY: usize = MAX_IN_FLIGHT / 4;
+/// How long a request waits for a permit of its identity before it is refused.
+pub const IDENTITY_WAIT: Duration = Duration::from_secs(10);
 /// `Enroll` calls in progress at once. They come from callers without a certificate and
 /// have their own limit, so they never take permits that authenticated calls need.
 pub const MAX_ENROLLS_IN_FLIGHT: usize = 4;
@@ -114,10 +122,22 @@ pub struct Shared {
     enrolls: Arc<Semaphore>,
     /// The limit on `Enroll` calls per minute, over all callers.
     enroll_rate: ratelimit::TokenBucket,
+    /// What `enroll_rate` allows, for the log lines.
+    enroll_per_minute: u32,
     /// The limit on `Enroll` calls per minute from one source.
     enroll_source_rate: ratelimit::KeyedLimit<std::net::IpAddr>,
+    /// What `enroll_source_rate` allows, for the log lines.
+    enroll_per_source_per_minute: u32,
     /// The limit on `Renew` calls per identity.
     renew_rate: ratelimit::KeyedLimit<seraf_core::IdentityId>,
+    /// Permits per identity for authenticated requests. A request takes its identity's
+    /// permit before the shared one, so a waiting request holds no shared permit.
+    identity_calls: Arc<ratelimit::InFlightPerKey<seraf_core::IdentityId>>,
+    /// How long a request waits for its identity's permit; tests shorten it.
+    identity_wait: Duration,
+    /// The limit on the log lines about that limit being reached, apart from
+    /// `rate_log` so neither can suppress the other's lines.
+    identity_log: ratelimit::LogLimiter,
     /// The limit on the log lines about those limits being reached.
     rate_log: ratelimit::LogLimiter,
     /// The CAs of this cycle, which sign client certificates. None only in tests of the
@@ -134,9 +154,16 @@ impl Shared {
             wake,
             calls: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             enrolls: Arc::new(Semaphore::new(MAX_ENROLLS_IN_FLIGHT)),
-            enroll_rate: ratelimit::TokenBucket::enroll(),
-            enroll_source_rate: ratelimit::enroll_per_source(),
+            enroll_rate: ratelimit::TokenBucket::enroll(ratelimit::ENROLLS_PER_MINUTE),
+            enroll_per_minute: ratelimit::ENROLLS_PER_MINUTE,
+            enroll_source_rate: ratelimit::enroll_per_source(
+                ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
+            ),
+            enroll_per_source_per_minute: ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
             renew_rate: ratelimit::renew_per_identity(),
+            identity_calls: ratelimit::InFlightPerKey::new(MAX_IN_FLIGHT_PER_IDENTITY),
+            identity_wait: IDENTITY_WAIT,
+            identity_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
             rate_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
             ca: None,
         }
@@ -145,8 +172,24 @@ impl Shared {
     /// The same, with at most `per_minute` `Enroll` calls a minute from one source.
     #[must_use]
     pub fn with_enroll_per_source(mut self, per_minute: u32) -> Self {
-        self.enroll_source_rate =
-            ratelimit::KeyedLimit::new(per_minute, per_minute, Duration::from_secs(60));
+        self.enroll_source_rate = ratelimit::enroll_per_source(per_minute);
+        self.enroll_per_source_per_minute = per_minute;
+        self
+    }
+
+    /// The same, with at most `per_minute` `Enroll` calls a minute over all callers.
+    #[must_use]
+    pub fn with_enroll_per_minute(mut self, per_minute: u32) -> Self {
+        self.enroll_rate = ratelimit::TokenBucket::enroll(per_minute);
+        self.enroll_per_minute = per_minute;
+        self
+    }
+
+    /// The same, with requests waiting `wait` for their identity's permit (for tests; the
+    /// production wait is [`IDENTITY_WAIT`]).
+    #[must_use]
+    pub fn with_identity_wait(mut self, wait: Duration) -> Self {
+        self.identity_wait = wait;
         self
     }
 
@@ -157,7 +200,10 @@ impl Shared {
         self
     }
 
-    /// Runs store work on a blocking thread, so a slow disk never stalls the runtime.
+    /// Runs store work on a blocking thread, so a slow disk never stalls the runtime. The
+    /// work keeps the permits of the request it belongs to until it ends, even if the
+    /// request is cancelled meanwhile; otherwise cancelled requests could queue work
+    /// without limit.
     ///
     /// # Errors
     ///
@@ -167,9 +213,25 @@ impl Shared {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        tokio::task::spawn_blocking(work)
-            .await
-            .map_err(|e| ApiError::internal("blocking task", &e))
+        self.blocking_with(layer::current_permits(), work).await
+    }
+
+    /// [`Self::blocking`] with the permits given, for work before the request is served.
+    async fn blocking_with<T, F>(
+        &self,
+        permits: Option<Arc<layer::Admitted>>,
+        work: F,
+    ) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            let _permits = permits;
+            work()
+        })
+        .await
+        .map_err(|e| ApiError::internal("blocking task", &e))
     }
 }
 

@@ -206,7 +206,7 @@ It binds the row to its table and its key. A row cannot be forged, edited, moved
 
 It is stored with the generation in a one-row table. Every change of the access data increases the generation and rewrites the set MAC in the same transaction.
 
-**Use.** At unseal, serafd checks every row MAC and the set MAC and keeps the verified access data in memory. Every decision is made from that copy. A change is written to the database and the copy together. It is refused if the database's generation or set MAC no longer match the copy. Rows changed behind serafd's back while it runs therefore have no effect, and the next unseal or change detects them.
+**Use.** At unseal, serafd checks every row MAC and the set MAC and keeps the verified access data in memory. Every decision is made from that copy. A change is written to the database and the copy together. It is refused if the database's generation or set MAC no longer match the copy. Rows changed behind serafd's back while it runs therefore have no effect. The next unseal detects them, with one exception: a complete older copy passes the check (see "Limits"). While serafd runs, `serafd access verify` and an unsealed `serafd backup` detect what SQLite reads from the file. That can lag behind, because SQLite caches pages. A change detects only a changed generation or set MAC.
 
 **Failure.** If a check fails, unseal still succeeds, so the operator can work. Then:
 - the runner API answers every call with `access-integrity`;
@@ -223,6 +223,8 @@ Both are audited. A row that fails is never used, and nothing gets a new MAC wit
 **Limits.** A complete rollback passes the check: all protected tables and the set MAC taken from the same older copy. It can bring back a revoked identity or a removed rule. Nothing on the volume can prove freshness, which is why ADR 0015 accepts rollbacks too. A rollback shows up in two places outside the volume:
 - runners whose newer certificates the server no longer knows;
 - a generation lower than the last one in the container log, where serafd logs it at every unseal and change.
+
+A running server that notices a complete older copy refuses it, and `serafd access verify` reports it as not the data verified last. The refusal does not survive a restart.
 
 After restoring a backup, revoke again whatever was revoked since the backup was taken.
 
@@ -420,3 +422,9 @@ JSON and shell output are written by hand into zeroizing buffers.
   - **Records.** A new certificate record names the active CA. A request in flight across activation fails its transaction, and the client renews again at its next run.
   - **`pending`** also covers identities that must enroll again after `serafd ca replace`.
   - **Listener.** Every change of the CAs restarts the runner API cycle: open connections end, and clients retry.
+
+- 2026-12-19 (v0.5.0): limits on requests in progress, and a retry hint.
+  - **Per identity.** At most 16 requests in progress from one identity (a quarter of the 64 in total), counted by the identity id in the verified client certificate. A request waits up to 10 seconds for a place, holding no shared permit, then is refused with `RESOURCE_EXHAUSTED`. A request that is cancelled or times out keeps its place until its store work has ended, because that work cannot be cancelled and would otherwise queue up without limit. `Enroll` is not affected.
+  - **New reason `too-many-requests`**, exit code 4, instead of `rate-limited`. A client from before this change prints the enrollment text for every `rate-limited` answer, which would be wrong here. For a reason it does not know it prints the server's own message, which is right. The server sends no wait, because nobody knows when the identity's other requests end.
+  - **`seraf-retry-after`.** Every `rate-limited` answer carries this trailer: the seconds to wait, whole, rounded up, at least 1. A client that does not know it ignores it. It is additive and does not change the proto files.
+- 2026-12-19 (v0.5.0): the `Enroll` limits are configurable. `serafd serve --enroll-limit N` sets the total a minute (1 to 600) and `--enroll-limit-per-source N` the limit for one IPv4 address or IPv6 /56 (1 to 60); a value outside is refused at start. The defaults stay 10 and 3, the burst equals the limit, and the answers to clients do not change. Many machines that enroll from behind one NAT address would otherwise share the limit of 3; a limit per source above the total is allowed, and the total still applies. The limits survive a seal and unseal, and the warnings name the configured number and the option to raise.

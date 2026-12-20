@@ -27,6 +27,7 @@ pub(crate) mod action {
     pub(crate) const RECOVERY_ROTATE: &str = "recovery.rotate";
     pub(crate) const VARIABLE_SET: &str = "variable.set";
     pub(crate) const VARIABLE_DELETE: &str = "variable.delete";
+    pub(crate) const VARIABLE_NOTE: &str = "variable.note";
     pub(crate) const REPOSITORY_CREATE: &str = "repository.create";
     pub(crate) const ENVIRONMENT_CREATE: &str = "environment.create";
     pub(crate) const CA_CREATE: &str = "ca.create";

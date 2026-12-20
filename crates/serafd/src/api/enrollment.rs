@@ -27,7 +27,6 @@ use super::errors::ApiError;
 use super::identity::wire_kind;
 use super::listener::source_of;
 use super::pki::{self, CaSet};
-use super::ratelimit::ENROLLS_PER_MINUTE;
 use super::variables::peer_addr;
 use crate::ca;
 
@@ -52,21 +51,23 @@ impl Enrollment {
         // the total, so one source cannot use up the calls everyone else needs.
         let now = Instant::now();
         let source = source_of(peer.ip());
-        if !self.shared.enroll_source_rate.take(source, now) {
+        if let Err(retry_after) = self.shared.enroll_source_rate.try_take(source, now) {
             if self.shared.rate_log.check(now).is_some() {
+                let limit = self.shared.enroll_per_source_per_minute;
                 warn!(
-                    "enrollment rate limit for one source reached, last attempt from {peer}: if no enrollments are expected from there, find out who is connecting to the runner API"
+                    "enrollment rate limit for one source reached ({limit} per minute), last attempt from {peer}: if these are your machines, raise `--enroll-limit-per-source`; if no enrollments are expected from there, find out who is connecting to the runner API"
                 );
             }
-            return Err(ApiError::RateLimited);
+            return Err(ApiError::RateLimited { retry_after });
         }
-        if !self.shared.enroll_rate.take(now) {
+        if let Err(retry_after) = self.shared.enroll_rate.try_take(now) {
             if self.shared.rate_log.check(now).is_some() {
+                let limit = self.shared.enroll_per_minute;
                 warn!(
-                    "enrollment rate limit reached ({ENROLLS_PER_MINUTE} per minute), last attempt from {peer}: if no enrollments are expected, find out who is connecting to the runner API"
+                    "enrollment rate limit reached ({limit} per minute), last attempt from {peer}: if these are your machines, raise `--enroll-limit`; if no enrollments are expected, find out who is connecting to the runner API"
                 );
             }
-            return Err(ApiError::RateLimited);
+            return Err(ApiError::RateLimited { retry_after });
         }
         // The message zeroizes its token when it drops; the text moves into a buffer that
         // does the same.

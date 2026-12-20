@@ -30,3 +30,9 @@ jobs:
           allow-licenses: >-
             Apache-2.0, Apache-2.0 WITH LLVM-exception, MIT, BSD-2-Clause,
             BSD-3-Clause, ISC, Zlib, Unicode-3.0, CDLA-Permissive-2.0
+          # libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA" and is used only by the fuzz targets in
+          # fuzz/, never in a release. This setting skips the licence check of that one crate here;
+          # known vulnerabilities in it still fail. The exact licence is checked by
+          # `cargo deny --locked --manifest-path fuzz/Cargo.toml --config deny.toml`: the `deny` job of
+          # ci.yml runs it on every pull request (part of "CI OK") and fuzz.yml every night.
+          allow-dependencies-licenses: pkg:cargo/libfuzzer-sys

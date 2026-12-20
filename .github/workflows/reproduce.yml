@@ -1,0 +1,100 @@
+name: Reproduce a release
+
+# Run this by hand after a release (Actions, "Reproduce a release", main branch). It rebuilds the
+# release on a native runner for each architecture and compares the platform manifest digest, the
+# binaries and the archives with what was published (scripts/reproduce.sh; docs/release.md,
+# "Reproduce a release"). It reads only: no secrets, no OIDC token, nothing is pushed or signed.
+# Not part of "CI OK". The tag signature is checked with .github/allowed_signers of THIS checkout,
+# so the workflow runs from main only. Never use pull_request_target or workflow_run here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without the v, for example 0.3.0 or 0.3.0-rc.1"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  reproduce:
+    name: Reproduce (${{ matrix.arch }})
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+            cosign_sha256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            cosign_sha256: bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # the script checks that the tag's commit is on main
+      # The input is passed through the environment and checked here; scripts/reproduce.sh checks it again.
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
+          if [ "${#VERSION}" -gt 40 ] || ! [[ "$VERSION" =~ $re ]]; then
+            echo "::error::version must be X.Y.Z or X.Y.Z-rc.N"
+            exit 1
+          fi
+      # Official release binary, verified against a pinned SHA-256 (from cosign_checksums.txt of the
+      # release, itself checked with `cosign verify-blob` and its Sigstore bundle). Not cosign-installer.
+      # Update the version and both SHA-256 values together with release.yml.
+      - name: Install cosign
+        env:
+          COSIGN_VERSION: 3.1.6
+          COSIGN_ARCH: ${{ matrix.arch }}
+          COSIGN_SHA256: ${{ matrix.cosign_sha256 }}
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/cosign" "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-${COSIGN_ARCH}"
+          echo "${COSIGN_SHA256}  $RUNNER_TEMP/cosign" | sha256sum -c -
+          install -d "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/cosign" "$RUNNER_TEMP/bin/cosign"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Rebuild and compare
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -o pipefail
+          scripts/reproduce.sh "$VERSION" --arch "$ARCH" 2>&1 | tee "$RUNNER_TEMP/reproduce.log"
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            tail -n 40 "$RUNNER_TEMP/reproduce.log" 2>/dev/null || echo "no log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # The rebuilt files are public data (the release is public). Kept for diffoscope.
+      - name: Keep the rebuilt and the published files
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reproduce-${{ matrix.arch }}
+          path: |
+            target/reproduce/*/build
+            target/reproduce/*/dl
+            target/reproduce/*/pkg-out
+          if-no-files-found: ignore
+          retention-days: 7

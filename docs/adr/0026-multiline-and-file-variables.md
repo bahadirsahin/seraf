@@ -294,7 +294,7 @@ The approved v0.4.0 mockups (screens 1 to 8g) are the reference. Texts quoted he
 - **Counter:** "{lines} lines · {bytes} bytes" ("1 line" when there is one), counted as the server counts, after CRLF → LF. It stays visible while the box is hidden.
 - **Load from file…** reads a text file into the box without showing a secured box. A file that is not UTF-8 gets this text: "This file is not text. Choose File as the format."
 - **Warnings** appear under the box as the admin types or loads, with the texts of "Checks", and again in the notice after saving.
-- **Secured by default for Multiline and File.** Choosing either for a new variable ticks Secured, unless the admin has already changed the box. It can be unticked. Text keeps today's default (unticked).
+- **Secured by default for Multiline and File.** Choosing either for a new variable ticks Secured, unless the admin has already changed the box. It can be unticked. Text keeps today's default (unticked). *Changed on 2026-12-19 for v0.5.0: Secured is ticked for a new variable in every format, Text included, as on the command line.*
 - **Switching on edit** (screens 8c to 8g), with these hints:
   - Text ↔ Multiline: "The current value is kept. Text and Multiline text can be switched without a new value."
   - To File: "Changing the format to File needs a file. The current value is not kept."

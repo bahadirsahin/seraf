@@ -14,6 +14,10 @@ Every screen in `specs/screens.ts` (signed out, first sign-in, variables, accoun
 
 `specs/value-field.spec.ts` (project `behaviour`, desktop and light only: the viewport changes nothing there) drives the form of ADR 0026 the way a person does: the format choice, the secured box that hides when the focus leaves it, Load from file, Choose file and its size checks, a pasted line break, a submit while a file is still being read, the form after a refusal, and saving each format and reading it back. `fixtures/value-checks.json` holds texts (with `{BEGIN X}` and `{END X}` in place of key headers, so that no key header is in the repository) with their line and byte counts and warnings, file names with their shell words, and sizes with their KiB text. `src/valuefield.rs` checks the server's rules against the same file, and this spec checks the script. The variables the spec saves have names of their own and are deleted again, so that the screens never see them. A screen can set `noKeyboard` when it shows a state that changes on Tab (the secured box hides when the focus leaves it); the spec walks the keys there instead.
 
+## Behaviour of the note field
+
+`specs/note-field.spec.ts` (project `behaviour`) checks the live count of the note of a variable (ADR 0028, `assets/note-field.js`): for every accepted or too long text of `fixtures/note-checks.json`, the count in the browser equals the one in the fixture, and nothing typed is blocked or cut; then a note is saved with a variable, shown on its page and removed again. `seraf-core/src/note.rs` checks the server's rules against the same file. The screens `note-01-add` to `note-12-edit-damaged-note` are the twelve approved mockups, made with the real pages: the fixture's control `/note?name=REGION&state=none|old|text|damaged` sets the note of REGION for a screen and puts it back afterwards, without a history entry.
+
 ## How it runs
 
 ```
@@ -55,6 +59,8 @@ specs/screens.spec.ts the three checks per screen
 specs/vf.ts           helpers for Multiline and File values (fake keys and files built at run time)
 specs/value-field.spec.ts  how the value field behaves (project "behaviour", run once, deletes what it saves)
 fixtures/value-checks.json  texts, file names and sizes shared with the Rust test in src/valuefield.rs
+fixtures/note-checks.json   notes and their count and result, shared with seraf-core's note.rs
+specs/note-field.spec.ts    how the live count of the note behaves (project "behaviour")
 specs/a11y.ts         axe and its allowlist
 specs/keyboard.ts     keyboard checks
 baselines/            PNG baselines

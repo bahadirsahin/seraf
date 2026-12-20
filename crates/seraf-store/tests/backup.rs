@@ -458,7 +458,7 @@ fn restore_into_an_empty_directory_round_trips() {
     let target = private_dir();
     let db = target.path().join("seraf.db");
     let summary = restore_bytes(&bytes, &db).unwrap();
-    assert_eq!(summary.schema_version, 7);
+    assert_eq!(summary.schema_version, 8);
     assert_eq!(summary.generation, Some(live_generation));
     assert_eq!(summary.counts.variables, 2);
     assert_eq!(summary.recovery_key, Some(live.recovery.id()));
@@ -547,6 +547,16 @@ fn a_restored_store_stays_closed_until_the_access_data_is_accepted() {
     assert!(advice.contains("restored from a backup"), "{advice}");
     assert!(advice.contains("serafd access accept"), "{advice}");
     assert!(advice.contains("serafd access reset"), "{advice}");
+    assert!(
+        advice.contains(
+            "first block the runners' access to the port, because accepting opens the runner API"
+        ),
+        "{advice}"
+    );
+    assert!(
+        advice.contains("and revoke and remove again what was revoked or removed after the backup"),
+        "{advice}"
+    );
     // Changes to the access data are refused while it is failed.
     assert!(
         restored
@@ -687,7 +697,7 @@ fn restore_refuses_bad_inputs_without_leaving_files() {
         assert_refused_cleanly(&newer),
         StoreError::BackupTooNew {
             found: 99,
-            supported: 7
+            supported: 8
         }
     ));
     // Another application id.
@@ -858,7 +868,7 @@ fn old_schema_versions_restore_without_migration_and_migrate_on_open() {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(migrated, 7, "v{version}");
+        assert_eq!(migrated, 8, "v{version}");
     }
 }
 

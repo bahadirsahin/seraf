@@ -24,6 +24,7 @@ use crate::audit::{self, ACTOR_CONTAINER, Acting, AuditOutcome, action};
 use crate::crypto::{MasterKey, VALUE_OVERHEAD, open_value, seal_value};
 use crate::error::StoreError;
 use crate::lifecycle::{Lifecycle, LifecycleChange, Withheld};
+use crate::notes::{self, NoteChange};
 use crate::store::{Store, checkpoint};
 
 /// A repository, as returned by [`Store::ensure_repository`]: its internal id
@@ -80,7 +81,7 @@ pub enum Target {
 }
 
 impl Target {
-    fn scope(&self) -> Scope {
+    pub(crate) fn scope(&self) -> Scope {
         match self {
             Self::Global => Scope::Global,
             Self::Repository(_) => Scope::Repository,
@@ -88,7 +89,7 @@ impl Target {
         }
     }
 
-    fn repository_id(&self) -> Option<i64> {
+    pub(crate) fn repository_id(&self) -> Option<i64> {
         match self {
             Self::Global => None,
             Self::Repository(r) => Some(r.id),
@@ -97,7 +98,7 @@ impl Target {
     }
 
     /// The names the caller addressed this target by; bound into the context.
-    fn names(&self) -> Names {
+    pub(crate) fn names(&self) -> Names {
         match self {
             Self::Global => Names::none(),
             Self::Repository(r) => Names {
@@ -111,7 +112,7 @@ impl Target {
         }
     }
 
-    fn environment_id(&self) -> Option<i64> {
+    pub(crate) fn environment_id(&self) -> Option<i64> {
         match self {
             Self::Environment(e) => Some(e.id),
             _ => None,
@@ -213,6 +214,35 @@ pub struct SetOutcome {
     pub line_count: Option<u32>,
     /// The size of the content in bytes: the text, or the decoded file.
     pub size_bytes: u64,
+}
+
+/// The state of a variable a change was made for: its version, when it was created, which
+/// tells it from one deleted and created again, its lifecycle, which has no version, and the
+/// revision of its note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeenVariable {
+    /// The current version.
+    pub version: u32,
+    /// When it was created, Unix seconds.
+    pub created_at: i64,
+    /// Its lifecycle; `None` if that could not be read (the access data had failed its check).
+    /// Once it can be read again, that counts as a change.
+    pub lifecycle: Option<Lifecycle>,
+    /// The revision of its note: 0 if it never had one. Any other revision is a change, even
+    /// to the same text; the text itself is never compared.
+    pub note_revision: u32,
+}
+
+/// What must hold for a write to happen. Checked in one step with the write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteWhen {
+    /// Whatever is stored.
+    Always,
+    /// There is no such variable, else [`StoreError::VariableExists`].
+    New,
+    /// The variable is still as seen, else [`StoreError::VariableChanged`], or
+    /// [`StoreError::VariableNotFound`] if it is gone.
+    Same(SeenVariable),
 }
 
 /// What a write does with the value (ADR 0026).
@@ -334,8 +364,9 @@ pub struct VariableInfo {
     pub file_name: Option<FileName>,
     /// The size of the newest version in bytes, from the stored blob's length: nothing is
     /// decrypted. For a File it is three quarters of the base64, so it can be up to 2 bytes
-    /// above the file's size.
-    pub size_bytes: u64,
+    /// above the file's size. `None` only in the lists that tolerate damage
+    /// ([`Store::list_variables_tolerant`]), for a blob too short to hold a value.
+    pub size_bytes: Option<u64>,
     /// The number of lines of the newest version. `None` for a file that is not text, and
     /// for a version written before formats existed.
     pub line_count: Option<u32>,
@@ -344,8 +375,42 @@ pub struct VariableInfo {
 /// What a listing shows of the newest version of a variable, read without opening it.
 struct Shown {
     fmt: StoredFormat,
-    size_bytes: u64,
+    size_bytes: Option<u64>,
     line_count: Option<u32>,
+}
+
+/// What a listing does with a blob that is too short to hold a value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShortBlob {
+    /// The listing fails.
+    Refuse,
+    /// The variable is listed without a size.
+    List,
+}
+
+/// What [`Store::get_variable_or_damage`] read.
+#[derive(Debug)]
+pub enum ReadVariable {
+    /// The value authenticated.
+    Intact(Variable),
+    /// The stored value did not authenticate. Nothing of it is returned.
+    Damaged(DamagedVariable),
+}
+
+/// A variable whose stored value is damaged, or was changed outside serafd.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedVariable {
+    /// The flag of the row.
+    pub secured: bool,
+    /// Another version of the variable authenticates under that flag, so the flag is the one
+    /// serafd wrote. Without one, the flag may have been changed together with the value.
+    pub flag_confirmed: bool,
+    /// The version that was read.
+    pub version: u32,
+    /// The format of the version row.
+    pub format: ValueFormat,
+    /// The file name of the version row.
+    pub file_name: Option<FileName>,
 }
 
 /// The size shown for a value of `stored_len` plaintext bytes: the text itself, or three
@@ -366,19 +431,21 @@ impl Shown {
         file_name: Option<String>,
         line_count: Option<i64>,
         blob_len: Option<i64>,
+        short: ShortBlob,
     ) -> Result<Self, StoreError> {
         let format = format.ok_or(StoreError::Integrity)?;
         let fmt = StoredFormat::from_columns(format, file_name)?;
         let blob_len = u64::try_from(blob_len.ok_or(StoreError::Integrity)?)
             .map_err(|_| StoreError::Integrity)?;
         let overhead = u64::try_from(VALUE_OVERHEAD).map_err(|_| StoreError::Integrity)?;
-        let stored = blob_len
-            .checked_sub(overhead)
-            .ok_or(StoreError::Integrity)?;
+        let stored = blob_len.checked_sub(overhead);
+        if stored.is_none() && short == ShortBlob::Refuse {
+            return Err(StoreError::Integrity);
+        }
         // Display data that nothing authenticates: out of range is shown as unknown.
         let line_count = line_count.and_then(|n| u32::try_from(n).ok());
         Ok(Self {
-            size_bytes: shown_size(fmt.format, stored),
+            size_bytes: stored.map(|n| shown_size(fmt.format, n)),
             fmt,
             line_count,
         })
@@ -442,7 +509,7 @@ fn version_from(value: i64) -> Result<u32, StoreError> {
     u32::try_from(value).map_err(|_| StoreError::Integrity)
 }
 
-fn id_for_context(id: Option<i64>) -> Result<u64, StoreError> {
+pub(crate) fn id_for_context(id: Option<i64>) -> Result<u64, StoreError> {
     u64::try_from(id.unwrap_or(0)).map_err(|_| StoreError::Integrity)
 }
 
@@ -520,9 +587,9 @@ fn context(
 /// The repository slug and environment name bound into a value's context;
 /// empty where the scope has none.
 #[derive(PartialEq, Eq)]
-struct Names {
-    repository: String,
-    environment: String,
+pub(crate) struct Names {
+    pub(crate) repository: String,
+    pub(crate) environment: String,
 }
 
 impl Names {
@@ -581,7 +648,10 @@ pub fn variable_audit_subject(
 /// and [`StoreError::Integrity`] if the database holds different names for
 /// the ids: it was edited, and the caller's names must not be trusted to
 /// address those ids.
-fn verified_names(conn: &Connection, target: &Target) -> Result<Option<Names>, StoreError> {
+pub(crate) fn verified_names(
+    conn: &Connection,
+    target: &Target,
+) -> Result<Option<Names>, StoreError> {
     let slug = |repo: &RepositoryId| -> Result<Option<String>, StoreError> {
         Ok(conn
             .query_row(
@@ -684,7 +754,7 @@ impl RawRow {
     }
 }
 
-const IDENTITY: &str = "scope = ?1 AND ifnull(repository_id, 0) = ?2 \
+pub(crate) const IDENTITY: &str = "scope = ?1 AND ifnull(repository_id, 0) = ?2 \
                         AND ifnull(environment_id, 0) = ?3 AND name = ?4";
 
 fn find_repository_id(conn: &Connection, slug: &RepositorySlug) -> Result<Option<i64>, StoreError> {
@@ -865,6 +935,9 @@ impl Store {
         self.put_variable_in(target, name, &Change::Legacy(value), choice)
     }
 
+    /// Test support; the product calls [`Store::put_variable_change_as`], which also checks the
+    /// secured flag.
+    ///
     /// Writes a new version of a variable: a new value in a format (Text, Multiline or File,
     /// with its file name), the same value again, or a switch between Text and Multiline
     /// (ADR 0026). The rules of the format are enforced here on every new value, and the audit
@@ -883,6 +956,7 @@ impl Store {
     /// format, [`StoreError::FormatChange`] if a switch is not allowed, and
     /// [`StoreError::VariableNotFound`] for [`ValueChange::Keep`] or [`ValueChange::Switch`]
     /// on a variable that does not exist.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn put_variable_change(
         &self,
         target: &Target,
@@ -893,6 +967,7 @@ impl Store {
         self.put_variable_in(target, name, &change.into(), choice)
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     fn put_variable_in(
         &self,
         target: &Target,
@@ -976,9 +1051,9 @@ impl Store {
             actor,
             target,
             name,
-            &Change::of_value(value),
-            choice,
-            change,
+            (&Change::of_value(value), choice),
+            (change, NoteChange::Keep),
+            WriteWhen::Always,
         )
     }
 
@@ -1002,7 +1077,9 @@ impl Store {
     ///
     /// As [`Store::put_variable_change`] (inside [`AccessError::Store`]),
     /// [`AccessError::AccessIntegrity`], and [`AccessError::Lifecycle`] if the change is not
-    /// valid (the message says what to choose). Nothing is written after an error.
+    /// valid (the message says what to choose). [`StoreError::WasSecured`] if the variable would
+    /// stay plain although an intact version shows that it was secured: the current one, or any
+    /// if the current one is damaged. Nothing is written after an error.
     pub fn put_variable_change_as<'a>(
         &self,
         actor: impl Into<Acting<'a>>,
@@ -1012,7 +1089,62 @@ impl Store {
         choice: SecuredChoice,
         lifecycle: Option<&LifecycleChange>,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
-        self.put_variable_lifecycle_in(actor, target, name, &value.into(), choice, lifecycle)
+        let value = (&value.into(), choice);
+        let change = (lifecycle, NoteChange::Keep);
+        self.put_variable_lifecycle_in(actor, target, name, value, change, WriteWhen::Always)
+    }
+
+    /// [`Store::put_variable_change_as`] for a variable that must not exist yet: this is what
+    /// Add in the admin UI calls. The check and the write happen under one hold of the
+    /// connection, so of two callers that add the same name one gets the error. A disabled or
+    /// expired variable exists too.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_variable_change_as`], and [`StoreError::VariableExists`] if there is a
+    /// variable of this name at `target`; nothing is written then, not even an audit entry.
+    pub fn create_variable_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        value: ValueChange<'_>,
+        choice: SecuredChoice,
+        lifecycle: Option<&LifecycleChange>,
+    ) -> Result<(SetOutcome, Lifecycle), AccessError> {
+        self.put_variable_when_as(
+            actor,
+            target,
+            name,
+            (value, choice),
+            (lifecycle, NoteChange::Keep),
+            WriteWhen::New,
+        )
+    }
+
+    /// [`Store::put_variable_change_as`] that happens only `when` its condition holds, and that
+    /// also changes the note (ADR 0028): `lifecycle` and `note` are given as a pair. The
+    /// condition of [`WriteWhen::Same`] is checked in the transaction of the write, and covers
+    /// the revision of the note. Such a write keeps a variable plain only if an intact version
+    /// shows that it was plain. The note is changed in the same transaction as the new version,
+    /// audited as `variable.note`; the same text writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_variable_change_as`], those of [`WriteWhen`], and for
+    /// [`WriteWhen::Same`] [`StoreError::NoIntactVersion`], or [`StoreError::Integrity`] if the
+    /// secured flag was changed outside serafd; nothing is written then.
+    pub fn put_variable_when_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        (value, choice): (ValueChange<'_>, SecuredChoice),
+        change: (Option<&LifecycleChange>, NoteChange<'_>),
+        when: WriteWhen,
+    ) -> Result<(SetOutcome, Lifecycle), AccessError> {
+        let value = (&value.into(), choice);
+        self.put_variable_lifecycle_in(actor, target, name, value, change, when)
     }
 
     fn put_variable_lifecycle_in<'a>(
@@ -1020,9 +1152,9 @@ impl Store {
         actor: impl Into<Acting<'a>>,
         target: &TargetName,
         name: &VariableName,
-        value: &Change<'_>,
-        choice: SecuredChoice,
-        change: Option<&LifecycleChange>,
+        (value, choice): (&Change<'_>, SecuredChoice),
+        (change, note): (Option<&LifecycleChange>, NoteChange<'_>),
+        when: WriteWhen,
     ) -> Result<(SetOutcome, Lifecycle), AccessError> {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
@@ -1031,19 +1163,36 @@ impl Store {
                 Some(resolved) => stored_variable_exists(conn, &resolved, name)?,
                 None => false,
             };
+            if exists && when == WriteWhen::New {
+                return Err(StoreError::VariableExists.into());
+            }
             let mode = if exists { Mode::Update } else { Mode::Create };
             let key = target.lifecycle_key(name);
-            let (outcome, _, after) =
+            let current = self.current_lifecycle(&key);
+            let ((outcome, noted), _, after) =
                 self.with_lifecycle(mk, conn, (&actor, &suffix), &key, mode, change, |tx| {
+                    if let WriteWhen::Same(seen) = when {
+                        still_as_seen(tx, target, name, seen, current)?;
+                    }
                     let resolved = if value.has_value() {
                         Some(ensure_target(tx, &actor, &suffix, target)?)
                     } else {
                         find_target(tx, target)?
                     };
                     let resolved = resolved.ok_or(StoreError::VariableNotFound)?;
-                    write_in_tx(tx, mk, (&actor, &suffix), &resolved, name, value, choice)
+                    if choice != SecuredChoice::Secured {
+                        match when {
+                            WriteWhen::Same(_) => was_plain_or_secured(tx, mk, &resolved, name)?,
+                            WriteWhen::Always => not_known_secured(tx, mk, &resolved, name)?,
+                            WriteWhen::New => {}
+                        }
+                    }
+                    let outcome =
+                        write_in_tx(tx, mk, (&actor, &suffix), &resolved, name, value, choice)?;
+                    let noted = notes::apply(tx, mk, (&actor, &suffix), &resolved, name, note)?;
+                    Ok((outcome, noted))
                 })?;
-            if outcome.newly_secured {
+            if outcome.newly_secured || noted.replaced() {
                 checkpoint(conn);
             }
             Ok((outcome, after))
@@ -1112,6 +1261,84 @@ impl Store {
         })
     }
 
+    /// [`Store::get_variable`] for the admin UI: a value that does not authenticate is
+    /// reported as [`ReadVariable::Damaged`], without any of it, so that one damaged value
+    /// does not hide the variables next to it. Never use it to serve a value.
+    ///
+    /// Only the value is tolerated. The secured flag is part of what authenticates, so if any
+    /// version of the variable authenticates under the other flag, the flag was changed, and
+    /// that is an error. If none authenticates under either flag, nothing proves the flag: see
+    /// [`DamagedVariable::flag_confirmed`]. A row moved to another scope or name cannot be told from a damaged
+    /// value.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::get_variable`], except for a value that does not authenticate. A missing
+    /// row of the current version, a malformed row and a changed secured flag are
+    /// [`StoreError::Integrity`].
+    pub fn get_variable_or_damage(
+        &self,
+        target: &Target,
+        name: &VariableName,
+        version: Option<u32>,
+    ) -> Result<Option<ReadVariable>, StoreError> {
+        self.with_unsealed(|mk, conn| {
+            let scope = target.scope();
+            let (repo, env) = (target.repository_id(), target.environment_id());
+            let row: Option<(i64, i64, i64)> = conn
+                .query_row(
+                    &format!("SELECT id, secured, current_version FROM variables WHERE {IDENTITY}"),
+                    params![
+                        scope_tag(scope),
+                        repo.unwrap_or(0),
+                        env.unwrap_or(0),
+                        name.as_str()
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((id, secured, current)) = row else {
+                return Ok(None);
+            };
+            let names = verified_names(conn, target)?.ok_or(StoreError::Integrity)?;
+            let secured = flag(secured)?;
+            let wanted = match version {
+                Some(v) => v,
+                None => version_from(current)?,
+            };
+            let Some(StoredVersion { blob, fmt }) = stored_version(conn, id, i64::from(wanted))?
+            else {
+                return match version {
+                    Some(_) => Ok(None),
+                    None => Err(StoreError::Integrity),
+                };
+            };
+            let ctx = |secured, version, fmt: &StoredFormat| {
+                context(scope, repo, env, &names, name, secured, version, fmt)
+            };
+            let plain = open_or_damaged(mk, &ctx(secured, wanted, &fmt)?, &blob)?;
+            if let Some(value) = plain.as_ref().and_then(|p| secret_from(p).ok()) {
+                return Ok(Some(ReadVariable::Intact(Variable {
+                    name: name.clone(),
+                    value,
+                    secured,
+                    scope,
+                    version: wanted,
+                    format: fmt.format,
+                    file_name: fmt.file_name,
+                })));
+            }
+            let flag_confirmed = confirm_flag(conn, mk, id, secured, &ctx)?;
+            Ok(Some(ReadVariable::Damaged(DamagedVariable {
+                secured,
+                flag_confirmed,
+                version: wanted,
+                format: fmt.format,
+                file_name: fmt.file_name,
+            })))
+        })
+    }
+
     /// Deletes a variable and all its versions, and its lifecycle row. Returns whether it
     /// existed.
     ///
@@ -1161,6 +1388,23 @@ impl Store {
         target: &TargetName,
         name: &VariableName,
     ) -> Result<bool, StoreError> {
+        self.delete_variable_seen_as(actor, target, name, None)
+    }
+
+    /// [`Store::delete_variable_as`] for a variable that must still be as `seen`, checked in the
+    /// transaction that deletes it. One that is gone already is `false`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::delete_variable_as`], and [`StoreError::VariableChanged`]; nothing is deleted
+    /// then.
+    pub fn delete_variable_seen_as<'a>(
+        &self,
+        actor: impl Into<Acting<'a>>,
+        target: &TargetName,
+        name: &VariableName,
+        seen: Option<SeenVariable>,
+    ) -> Result<bool, StoreError> {
         let actor: Acting<'_> = actor.into();
         let (actor, suffix) = (actor.actor_text(), actor.suffix());
         self.with_unsealed(|mk, conn| {
@@ -1171,6 +1415,7 @@ impl Store {
                 return Ok(false);
             }
             let key = target.lifecycle_key(name);
+            let current = self.current_lifecycle(&key);
             let (deleted, ..) = self
                 .with_lifecycle(
                     mk,
@@ -1179,13 +1424,45 @@ impl Store {
                     &key,
                     Mode::Delete,
                     None,
-                    |tx| delete_in_tx(tx, (&actor, &suffix), &resolved, name),
+                    |tx| {
+                        if let Some(seen) = seen {
+                            still_as_seen(tx, target, name, seen, current)?;
+                        }
+                        delete_in_tx(tx, (&actor, &suffix), &resolved, name)
+                    },
                 )
                 .map_err(AccessError::into_store)?;
             if deleted {
                 checkpoint(conn);
             }
             Ok(deleted)
+        })
+    }
+
+    /// The state of the variable `name` as a later change can name it, or `None` if there is no
+    /// such variable. It reads no value, no note text and no other variable, so a damaged value
+    /// or note does not matter.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sealed`] / [`StoreError::NotInitialized`] unless unsealed, and
+    /// [`StoreError::Integrity`] for a malformed stored row.
+    pub fn variable_seen(
+        &self,
+        target: &TargetName,
+        name: &VariableName,
+    ) -> Result<Option<SeenVariable>, StoreError> {
+        self.with_unsealed(|_, conn| {
+            let Some((version, created_at, note_revision)) = stored_state(conn, target, name)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(SeenVariable {
+                version: version_from(version)?,
+                created_at,
+                lifecycle: self.current_lifecycle(&target.lifecycle_key(name)),
+                note_revision,
+            }))
         })
     }
 
@@ -1232,6 +1509,27 @@ impl Store {
     /// [`StoreError::Sealed`] / [`StoreError::NotInitialized`] unless
     /// unsealed, and [`StoreError::Integrity`] for a malformed stored row.
     pub fn list_variables(&self, target: &Target) -> Result<Vec<VariableInfo>, StoreError> {
+        self.list_variables_in(target, ShortBlob::Refuse)
+    }
+
+    /// [`Store::list_variables`] for the admin UI: a value cut so short that it has no size
+    /// does not fail the list. Everything else that is malformed still does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::list_variables`].
+    pub fn list_variables_tolerant(
+        &self,
+        target: &Target,
+    ) -> Result<Vec<VariableInfo>, StoreError> {
+        self.list_variables_in(target, ShortBlob::List)
+    }
+
+    fn list_variables_in(
+        &self,
+        target: &Target,
+        short: ShortBlob,
+    ) -> Result<Vec<VariableInfo>, StoreError> {
         self.with_unsealed(|_, conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT v.name, v.secured, v.scope, v.current_version, v.updated_at, v.created_at, \
@@ -1248,7 +1546,7 @@ impl Store {
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 let shown =
-                    Shown::from_columns(row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?)?;
+                    Shown::from_columns(row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, short)?;
                 out.push(shown.info(
                     parse_name(&row.get::<_, String>(0)?)?,
                     flag(row.get(1)?)?,
@@ -1274,6 +1572,20 @@ impl Store {
     /// [`StoreError::Sealed`] / [`StoreError::NotInitialized`] unless
     /// unsealed, and [`StoreError::Integrity`] for a malformed stored row.
     pub fn list_all_variables(&self) -> Result<Vec<ListedVariable>, StoreError> {
+        self.list_all_variables_in(ShortBlob::Refuse)
+    }
+
+    /// [`Store::list_all_variables`] for the admin UI, with the tolerance of
+    /// [`Store::list_variables_tolerant`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::list_all_variables`].
+    pub fn list_all_variables_tolerant(&self) -> Result<Vec<ListedVariable>, StoreError> {
+        self.list_all_variables_in(ShortBlob::List)
+    }
+
+    fn list_all_variables_in(&self, short: ShortBlob) -> Result<Vec<ListedVariable>, StoreError> {
         self.with_unsealed(|_, conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT v.scope, r.slug, e.name, v.name, v.secured, v.current_version, \
@@ -1311,8 +1623,13 @@ impl Store {
                 if !shape_ok {
                     return Err(StoreError::Integrity);
                 }
-                let shown =
-                    Shown::from_columns(row.get(10)?, row.get(11)?, row.get(12)?, row.get(13)?)?;
+                let shown = Shown::from_columns(
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
+                    short,
+                )?;
                 out.push(ListedVariable {
                     repository,
                     environment,
@@ -1912,6 +2229,55 @@ pub(crate) fn stored_variable_exists(
         .is_some())
 }
 
+/// The current version of the variable `name`, when it was created and the revision of its
+/// note, if it is stored.
+fn stored_state(
+    conn: &Connection,
+    spec: &TargetName,
+    name: &VariableName,
+) -> Result<Option<(i64, i64, u32)>, StoreError> {
+    let Some(target) = find_target(conn, spec)? else {
+        return Ok(None);
+    };
+    let row: Option<(i64, i64, i64)> = conn
+        .query_row(
+            &format!("SELECT id, current_version, created_at FROM variables WHERE {IDENTITY}"),
+            params![
+                scope_tag(target.scope()),
+                target.repository_id().unwrap_or(0),
+                target.environment_id().unwrap_or(0),
+                name.as_str()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(id, version, created_at)| Ok((version, created_at, notes::revision(conn, id)?)))
+        .transpose()
+}
+
+/// Fails unless the variable `name` at the target `spec` names is as `seen`. `current` is its
+/// lifecycle now, read under the connection lock the caller holds: every lifecycle change takes
+/// that lock, so it cannot change before the write. While it is not known (`None`), only a
+/// `seen` that did not know it either is the same: that write then changes no lifecycle.
+pub(crate) fn still_as_seen(
+    conn: &Connection,
+    spec: &TargetName,
+    name: &VariableName,
+    seen: SeenVariable,
+    current: Option<Lifecycle>,
+) -> Result<(), StoreError> {
+    let now = stored_state(conn, spec, name)?.ok_or(StoreError::VariableNotFound)?;
+    let (version, created_at, note_revision) = now;
+    if seen.lifecycle == current
+        && (i64::from(seen.version), seen.created_at, seen.note_revision)
+            == (version, created_at, note_revision)
+    {
+        Ok(())
+    } else {
+        Err(StoreError::VariableChanged)
+    }
+}
+
 /// Whether the variable `name` is stored at the target `spec` names.
 pub(crate) fn named_variable_exists(
     conn: &Connection,
@@ -2099,6 +2465,152 @@ fn stored_version(
         })
     })
     .transpose()
+}
+
+/// Whether `e` says that a stored value, and not the store, is at fault. The format version
+/// and the key id are the first bytes of the blob, which damage can change too.
+fn is_damage(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Integrity | StoreError::UnsupportedFormat(_) | StoreError::UnknownMasterKey(_)
+    )
+}
+
+/// The opened value, or `None` if it does not authenticate under `ctx`.
+pub(crate) fn open_or_damaged(
+    mk: &MasterKey,
+    ctx: &[u8],
+    blob: &[u8],
+) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+    match open_value(mk, ctx, blob) {
+        Ok(plain) => Ok(Some(plain)),
+        Err(e) if is_damage(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The id, secured flag and current version of a variable.
+pub(crate) fn flag_and_version(
+    conn: &Connection,
+    target: &Target,
+    name: &VariableName,
+) -> Result<Option<(i64, bool, i64)>, StoreError> {
+    let (repo, env) = (target.repository_id(), target.environment_id());
+    let row: Option<(i64, i64, i64)> = conn
+        .query_row(
+            &format!("SELECT id, secured, current_version FROM variables WHERE {IDENTITY}"),
+            params![
+                scope_tag(target.scope()),
+                repo.unwrap_or(0),
+                env.unwrap_or(0),
+                name.as_str()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(id, secured, version)| Ok((id, flag(secured)?, version)))
+        .transpose()
+}
+
+/// Refuses a variable stored as plain that an intact version shows to be secured. Reads only
+/// the current version, unless that one is damaged. Passes if no version is intact: a damaged
+/// value can be replaced by name.
+fn not_known_secured(
+    conn: &Connection,
+    mk: &MasterKey,
+    target: &Target,
+    name: &VariableName,
+) -> Result<(), StoreError> {
+    let Some((id, false, current)) = flag_and_version(conn, target, name)? else {
+        return Ok(());
+    };
+    let names = verified_names(conn, target)?.ok_or(StoreError::Integrity)?;
+    // Whether the version authenticates with this flag; not if its row is malformed.
+    let opens = |version: i64, secured: bool| -> Result<bool, StoreError> {
+        let read = || {
+            let Some(StoredVersion { blob, fmt }) = stored_version(conn, id, version)? else {
+                return Ok(false);
+            };
+            let (scope, number) = (target.scope(), version_from(version)?);
+            let (repo, env) = (target.repository_id(), target.environment_id());
+            let ctx = context(scope, repo, env, &names, name, secured, number, &fmt)?;
+            open_value(mk, &ctx, &blob).map(|_| true)
+        };
+        match read() {
+            Err(e) if is_damage(&e) => Ok(false),
+            other => other,
+        }
+    };
+    if opens(current, false)? {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT version FROM variable_versions WHERE variable_id = ?1 ORDER BY version DESC",
+    )?;
+    let versions = stmt
+        .query_map([id], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for version in versions {
+        if opens(version, true)? {
+            return Err(StoreError::WasSecured);
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a variable stored as plain is plain: an intact version must say so, and none may
+/// say otherwise. A variable stored as secured passes: it stays secured.
+fn was_plain_or_secured(
+    conn: &Connection,
+    mk: &MasterKey,
+    target: &Target,
+    name: &VariableName,
+) -> Result<(), StoreError> {
+    let (id, secured, _) =
+        flag_and_version(conn, target, name)?.ok_or(StoreError::VariableNotFound)?;
+    if secured {
+        return Ok(());
+    }
+    let scope = target.scope();
+    let (repo, env) = (target.repository_id(), target.environment_id());
+    let names = verified_names(conn, target)?.ok_or(StoreError::Integrity)?;
+    let ctx = |secured, version, fmt: &StoredFormat| {
+        context(scope, repo, env, &names, name, secured, version, fmt)
+    };
+    if confirm_flag(conn, mk, id, false, &ctx)? {
+        Ok(())
+    } else {
+        Err(StoreError::NoIntactVersion)
+    }
+}
+
+/// Whether a version of variable `id` authenticates under its flag `secured`. Refuses the
+/// variable if one authenticates under the other flag: then the flag was changed outside
+/// serafd, and the value may be a secret.
+fn confirm_flag(
+    conn: &Connection,
+    mk: &MasterKey,
+    id: i64,
+    secured: bool,
+    ctx: &ContextFn<'_>,
+) -> Result<bool, StoreError> {
+    let mut confirmed = false;
+    let mut stmt = conn.prepare("SELECT version FROM variable_versions WHERE variable_id = ?1")?;
+    let versions = stmt
+        .query_map([id], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for version in versions {
+        let Some(StoredVersion { blob, fmt }) = stored_version(conn, id, version)? else {
+            continue;
+        };
+        let version = version_from(version)?;
+        if open_or_damaged(mk, &ctx(!secured, version, &fmt)?, &blob)?.is_some() {
+            return Err(StoreError::Integrity);
+        }
+        confirmed =
+            confirmed || open_or_damaged(mk, &ctx(secured, version, &fmt)?, &blob)?.is_some();
+    }
+    Ok(confirmed)
 }
 
 /// Reads the value of one version of variable `id`, with the format and file name that go
@@ -2313,7 +2825,7 @@ pub(crate) fn resolve_info_in(
             )
             .optional()?
             .unwrap_or((None, None, None, None));
-        let shown = Shown::from_columns(shown.0, shown.1, shown.2, shown.3)?;
+        let shown = Shown::from_columns(shown.0, shown.1, shown.2, shown.3, ShortBlob::Refuse)?;
         out.push((
             shown.info(
                 name,
@@ -2371,7 +2883,15 @@ fn reencrypt_all(
     drop(rows);
     drop(stmt);
     for (version, blob, fmt) in versions {
-        let plain = open_value(mk, &ctx(false, version, &fmt)?, &blob)?;
+        let Some(plain) = open_or_damaged(mk, &ctx(false, version, &fmt)?, &blob)? else {
+            // Intact as a secured value: the flag was changed, which is more than damage.
+            let secret = open_or_damaged(mk, &ctx(true, version, &fmt)?, &blob)?.is_some();
+            return Err(if secret {
+                StoreError::Integrity
+            } else {
+                StoreError::VersionDamaged
+            });
+        };
         let fresh = seal_value(mk, &ctx(true, version, &fmt)?, &plain)?;
         tx.execute(
             "UPDATE variable_versions SET value_blob = ?1 WHERE variable_id = ?2 AND version = ?3",

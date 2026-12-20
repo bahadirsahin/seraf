@@ -87,7 +87,14 @@ pub fn serve(args: &ServeArgs) -> Result<(), ServeError> {
             return Err(e);
         }
     };
-    let runner_api = api::start(Arc::clone(&store), ApiConfig::new(args.listen, names))?;
+    let mut api_config = ApiConfig::new(args.listen, names);
+    api_config.enroll_per_minute = args.enroll_limit;
+    api_config.enroll_per_source = args.enroll_limit_per_source;
+    info!(
+        "enrollment limits: {} a minute in total, {} a minute from one source",
+        args.enroll_limit, args.enroll_limit_per_source
+    );
+    let runner_api = api::start(Arc::clone(&store), api_config)?;
     let server = server.with_runner_api(runner_api.control());
     let (server, ui_stop) = ui_start(server, ui)?;
     // The scheduler idles while the store is sealed, so it can run from the start. It is

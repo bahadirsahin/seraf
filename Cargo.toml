@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -69,6 +69,8 @@ tempfile = "3.27.0"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
+# `fuzzing` is set by cargo-fuzz (see fuzz/README.md); it never is in a normal build.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

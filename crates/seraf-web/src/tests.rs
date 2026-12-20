@@ -90,38 +90,58 @@ impl VariableStore for CountingVars {
         self.inner.overview()
     }
 
-    fn set(
+    fn look(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Option<crate::vars::SeenVariable>, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.look(t, name)
+    }
+
+    fn note(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Option<crate::vars::VariableNote>, crate::vars::VarStoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.note(t, name)
+    }
+
+    fn save(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
-        value: crate::vars::ValueEdit<'_>,
-        choice: SecuredChoice,
+        value: (crate::vars::ValueEdit<'_>, SecuredChoice),
         edit: &LifecycleEdit,
+        when: crate::vars::SaveWhen,
     ) -> Result<crate::vars::SetResult, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.set(who, t, name, value, choice, edit)
+        self.inner.save(who, t, name, value, edit, when)
     }
 
-    fn set_lifecycle(
+    fn set_lifecycle_seen(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
         edit: &LifecycleEdit,
+        seen: Option<crate::vars::SeenVariable>,
     ) -> Result<crate::vars::LifecycleResult, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.set_lifecycle(who, t, name, edit)
+        self.inner.set_lifecycle_seen(who, t, name, edit, seen)
     }
 
-    fn delete(
+    fn delete_seen(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
+        seen: Option<crate::vars::SeenVariable>,
     ) -> Result<bool, crate::vars::VarStoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.delete(who, t, name)
+        self.inner.delete_seen(who, t, name, seen)
     }
 
     fn history(
@@ -2023,6 +2043,12 @@ async fn delete_needs_the_typed_key() {
                 ("scope", "global"),
                 ("key", "OLD_KEY"),
                 ("confirm", "OLD_KEY"),
+                ("version_was", "1"),
+                ("created_was", "1700000000"),
+                ("note_was", "0"),
+                ("enabled_was", "on"),
+                ("expiry_was", ""),
+                ("reminders_was", ""),
             ],
         )
         .await;
@@ -3362,7 +3388,7 @@ async fn variable_edit_errors_name_the_failing_field() {
         .post(
             &env,
             "/variables/set",
-            &[("key", "SEALED_ONE"), ("value", "x"), ("scope", "global")],
+            &value_fields(&env, "SEALED_ONE", "x"),
         )
         .await;
     assert_error_summary(&r.body, &["v", "s"]);
@@ -3481,6 +3507,12 @@ async fn saving_and_deleting_a_variable_is_confirmed_with_the_next_step() {
                 ("scope", "global"),
                 ("key", "DB_PASSWORD"),
                 ("confirm", "DB_PASSWORD"),
+                ("version_was", "1"),
+                ("created_was", "1700000000"),
+                ("note_was", "0"),
+                ("enabled_was", "on"),
+                ("expiry_was", ""),
+                ("reminders_was", ""),
             ],
         )
         .await;
@@ -3614,8 +3646,85 @@ fn switch(on: bool) -> LifecycleEdit {
     }
 }
 
+/// Adds the hidden fields of a form for the global variable `key` as it is stored now, where a
+/// test did not give them: as the served form does, an edit says what it was opened at.
+fn opened_now<'a>(env: &Env, key: &str, f: &mut Vec<(&'a str, &'a str)>) {
+    let rows = env.vars.list(&TargetRef::Global).unwrap();
+    let Some(row) = rows.iter().find(|r| r.name.as_str() == key) else {
+        return;
+    };
+    let l = &row.lifecycle;
+    let days: Vec<String> = match l.expires_at {
+        None => vec!["30".to_owned(), "7".to_owned(), "1".to_owned()],
+        Some(_) => l.reminders.iter().map(ToString::to_string).collect(),
+    };
+    let mut fields = vec![
+        ("variable_was", format!("scope=global&name={key}")),
+        ("version_was", row.version.to_string()),
+        ("created_was", row.created_at.to_string()),
+        ("note_was", note_revision(env, key).to_string()),
+    ];
+    if l.known && f.contains(&("lifecycle", "1")) {
+        fields.extend([
+            (
+                "enabled_was",
+                if l.enabled { "on" } else { "off" }.to_owned(),
+            ),
+            (
+                "expiry_was",
+                l.expires_at.map_or_else(String::new, |t| t.to_string()),
+            ),
+            ("reminders_was", days.join(",")),
+        ]);
+    }
+    for (name, value) in fields {
+        if !f.iter().any(|(k, _)| *k == name) {
+            f.push((name, value.leak()));
+        }
+    }
+}
+
+/// The revision of the note of a global variable.
+fn note_revision(env: &Env, key: &str) -> u32 {
+    env.vars
+        .note(&TargetRef::Global, &name(key))
+        .unwrap()
+        .map_or(0, |n| n.revision)
+}
+
+/// The fields of the edit form for a global variable without its lifetime section.
+fn value_fields<'a>(env: &Env, key: &'a str, value: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut f = vec![("key", key), ("value", value), ("scope", "global")];
+    opened_now(env, key, &mut f);
+    f
+}
+
+/// Whether the Lifetime section of the form is shown open.
+fn lifetime_is_open(body: &str) -> bool {
+    let before = &body[..body.find("<summary><h2>Lifetime</h2>").unwrap()];
+    before[before.rfind("<details").unwrap()..].contains(" open")
+}
+
+/// The hidden fields of a page, as a browser sends them back.
+fn hidden(body: &str) -> Vec<(&'static str, &'static str)> {
+    let attr = |tag: &str, name: &str| -> &'static str {
+        let at = tag.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+        let v = &tag[at..at + tag[at..].find('"').unwrap()];
+        v.replace("&#38;", "&").leak()
+    };
+    let form = &body[body.find("<main").unwrap()..];
+    form.split("<input type=\"hidden\"")
+        .skip(1)
+        .map(|t| (attr(t, "name"), attr(t, "value")))
+        .collect()
+}
+
 /// The fields of the edit form for a global variable with a lifetime section.
-fn life_fields<'a>(key: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+fn life_fields<'a>(
+    env: &Env,
+    key: &'a str,
+    extra: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
     let mut f = vec![
         ("key", key),
         ("value", ""),
@@ -3627,6 +3736,9 @@ fn life_fields<'a>(key: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, 
             Some(slot) => slot.1 = v,
             None => f.push((k, v)),
         }
+    }
+    if extra.iter().any(|(k, _)| k.ends_with("_was")) {
+        opened_now(env, key, &mut f);
     }
     f
 }
@@ -3911,14 +4023,22 @@ async fn the_enable_and_disable_redirects_validate_names_and_targets() {
 #[tokio::test]
 async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
     let (env, mut c, now) = lifecycle_env(Role::Admin).await;
-    // 30 days from now, counted from saving, with the default reminders.
+    // 30 days from now, counted from saving, with the reminders the form has ticked.
     let r = c
         .post(
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "TOKEN",
-                &[("value", "v"), ("enabled", "on"), ("expiry", "30")],
+                &[
+                    ("value", "v"),
+                    ("enabled", "on"),
+                    ("expiry", "30"),
+                    ("remind_30", "on"),
+                    ("remind_7", "on"),
+                    ("remind_1", "on"),
+                ],
             ),
         )
         .await;
@@ -3938,8 +4058,10 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "TOKEN",
             &[
+                ("variable_was", "scope=global&name=TOKEN"),
                 ("enabled", "on"),
                 ("expiry", "custom"),
                 ("expiry_date", &crate::time::fmt_date(now + 40 * DAY)),
@@ -3963,7 +4085,15 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
     c.post(
         &env,
         "/variables/set",
-        &life_fields("TOKEN", &[("enabled", "on"), ("expiry", "90")]),
+        &life_fields(
+            &env,
+            "TOKEN",
+            &[
+                ("variable_was", "scope=global&name=TOKEN"),
+                ("enabled", "on"),
+                ("expiry", "90"),
+            ],
+        ),
     )
     .await;
     assert!(
@@ -3976,7 +4106,15 @@ async fn saving_with_a_lifetime_sets_the_expiry_the_reminders_and_the_switch() {
     c.post(
         &env,
         "/variables/set",
-        &life_fields("TOKEN", &[("expiry", "none"), ("remind_7", "on")]),
+        &life_fields(
+            &env,
+            "TOKEN",
+            &[
+                ("variable_was", "scope=global&name=TOKEN"),
+                ("expiry", "none"),
+                ("remind_7", "on"),
+            ],
+        ),
     )
     .await;
     let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
@@ -3993,12 +4131,8 @@ async fn a_request_without_the_lifetime_section_changes_the_value_only() {
     put(&env, "A", "old", false);
     set_life(&env, "A", &expiring_at(now + 5 * DAY));
     set_life(&env, "A", &switch(false));
-    c.post(
-        &env,
-        "/variables/set",
-        &[("key", "A"), ("value", "new"), ("scope", "global")],
-    )
-    .await;
+    c.post(&env, "/variables/set", &value_fields(&env, "A", "new"))
+        .await;
     let row = &env.vars.list(&TargetRef::Global).unwrap()[0];
     assert_eq!(row.plain_value.as_ref().unwrap().expose_secret(), "new");
     assert!(!row.lifecycle.enabled);
@@ -4015,8 +4149,10 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
+                    ("variable_was", "scope=global&name=A"),
                     ("enabled", "on"),
                     ("expiry", "custom"),
                     ("expiry_date", "2020-12-10"),
@@ -4041,7 +4177,7 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
     assert!(
         tag_of(&r.body, "r7").contains(" checked") && !tag_of(&r.body, "r30").contains(" checked")
     );
-    assert!(r.body.contains("No expiry set yet. Fix the date above."));
+    assert!(tag_of(&r.body, "life").contains(" open"));
     assert_eq!(env.vars.log().len(), before, "nothing was written");
     // More than ten years ahead.
     let r = c
@@ -4049,8 +4185,10 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
+                    ("variable_was", "scope=global&name=A"),
                     ("expiry", "custom"),
                     ("expiry_date", "2999-01-01"),
                     ("expiry_time", "00:00"),
@@ -4074,8 +4212,14 @@ async fn a_past_expiry_is_refused_with_the_servers_time_and_nothing_is_written()
                 &env,
                 "/variables/set",
                 &life_fields(
+                    &env,
                     "A",
-                    &[("expiry", "custom"), ("expiry_date", d), ("expiry_time", t)],
+                    &[
+                        ("variable_was", "scope=global&name=A"),
+                        ("expiry", "custom"),
+                        ("expiry_date", d),
+                        ("expiry_time", t),
+                    ],
                 ),
             )
             .await;
@@ -4108,8 +4252,10 @@ async fn an_unchanged_past_expiry_is_kept_when_the_value_is_saved() {
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
+                    ("variable_was", "scope=global&name=A"),
                     ("value", "new"),
                     ("enabled", "on"),
                     ("expiry", "custom"),
@@ -4140,8 +4286,10 @@ async fn an_unchanged_past_expiry_is_kept_when_the_value_is_saved() {
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
+                    ("variable_was", "scope=global&name=A"),
                     ("expiry", "custom"),
                     ("expiry_date", &minute[..10]),
                     ("expiry_time", "00:01"),
@@ -4157,19 +4305,18 @@ async fn the_edit_form_has_the_lifetime_section_in_every_state() {
     let (env, mut c, now) = lifecycle_env(Role::Admin).await;
     let new = c.get(&env, "/variables/edit?scope=global").await;
     for want in [
-        "<h2 class=\"gap\">Lifetime</h2>",
+        "<h2>Lifetime</h2><span class=\"sum\" id=\"life-sum\">Enabled \u{b7} No expiry</span>",
         "role=\"switch\"",
         "<legend>Expiry</legend>",
-        "Custom date and time (UTC)",
+        "Custom date",
         "<legend>Remind before expiry</legend>",
-        "30 days before",
-        "1 day before",
-        "No expiry. The value is served until you disable or delete it.",
-        "Reminders need an expiry. Choose one above first.",
+        "Shown in this UI, and sent to the webhook if one is set up.",
         "name=\"lifecycle\"",
     ] {
         assert!(new.body.contains(want), "{want}");
     }
+    // Folded until there is an expiry.
+    assert!(!tag_of(&new.body, "life").contains(" open"));
     // A new variable starts enabled with no expiry; nothing is disabled by script-less markup.
     assert!(tag_of(&new.body, "en").contains(" checked"));
     assert!(tag_of(&new.body, "x-none").contains(" checked"));
@@ -4186,11 +4333,6 @@ async fn the_edit_form_has_the_lifetime_section_in_every_state() {
     assert!(tag_of(&page.body, "x-custom").contains(" checked"));
     assert!(tag_of(&page.body, "r30").contains(" checked"));
     assert!(!tag_of(&page.body, "r14").contains(" checked"));
-    assert!(
-        page.body
-            .contains("An unchanged date is kept, even if it has passed.")
-    );
-    assert!(tag_of(&page.body, "xd").contains("aria-describedby=\"dh\""));
 }
 
 #[tokio::test]
@@ -4264,7 +4406,7 @@ async fn the_variable_page_shows_the_lifetime_and_the_history_to_admins_only() {
             && b.contains("Reminder sent")
     );
     assert!(b.contains("<td role=\"cell\" data-label=\"Actor\">system</td>"));
-    assert!(b.contains("Values are never recorded."));
+    assert!(b.contains("Values and notes are never recorded."));
     // A user gets the same page without the actions and without the history.
     let mut user = onboard(&env, "uma", Role::User).await;
     let page = user
@@ -4290,8 +4432,8 @@ async fn the_variable_page_shows_the_lifetime_and_the_history_to_admins_only() {
         .await;
     assert_eq!(
         env.store_calls.load(Ordering::SeqCst) - calls,
-        2,
-        "one list call and the notices, no history"
+        3,
+        "one list call, the note and the notices, no history"
     );
 }
 
@@ -4443,8 +4585,8 @@ async fn reminder_status_is_not_shown_while_the_access_data_fails_its_check() {
         .body;
     assert!(!b.contains("Reminder sent") && !b.contains("Webhook:") && !b.contains("pending"));
     assert!(b.contains("Unknown"));
-    // The notices were not even asked for: the list and the history only.
-    assert_eq!(env.store_calls.load(Ordering::SeqCst) - calls, 2);
+    // The notices were not even asked for: the list, the note and the history only.
+    assert_eq!(env.store_calls.load(Ordering::SeqCst) - calls, 3);
 }
 
 #[tokio::test]
@@ -4506,7 +4648,17 @@ async fn while_the_access_data_fails_its_check_changes_say_what_to_run() {
         .post(
             &env,
             "/variables/delete",
-            &[("scope", "global"), ("key", "A"), ("confirm", "A")],
+            &[
+                ("scope", "global"),
+                ("key", "A"),
+                ("confirm", "A"),
+                ("version_was", "1"),
+                ("created_was", "1700000000"),
+                ("note_was", "0"),
+                ("enabled_was", "on"),
+                ("expiry_was", ""),
+                ("reminders_was", ""),
+            ],
         )
         .await;
     assert!(r.body.contains(msg));
@@ -4514,7 +4666,7 @@ async fn while_the_access_data_fails_its_check_changes_say_what_to_run() {
         .post(
             &env,
             "/variables/set",
-            &life_fields("NEW", &[("value", "v"), ("expiry", "none")]),
+            &life_fields(&env, "NEW", &[("value", "v"), ("expiry", "none")]),
         )
         .await;
     assert!(
@@ -4522,11 +4674,7 @@ async fn while_the_access_data_fails_its_check_changes_say_what_to_run() {
             .contains("Cannot change NEW: the access data failed its integrity check.")
     );
     let r = c
-        .post(
-            &env,
-            "/variables/set",
-            &[("key", "A"), ("value", "again"), ("scope", "global")],
-        )
+        .post(&env, "/variables/set", &value_fields(&env, "A", "again"))
         .await;
     assert_eq!(
         r.target(),
@@ -4541,14 +4689,19 @@ async fn lifecycle_pages_use_the_mockups_texts_and_the_users_bare_changes_are_at
     let page = c.get(&env, "/variables").await;
     assert!(page.body.contains("Runners get &ldquo;not found&rdquo; for a disabled or expired variable, and it also hides broader-scope variables of the same name: runners do not fall back to them. Expiring soon means enabled, not expired, and expiring within 30 days. Secured values can be replaced, never read back."));
     let edit = c.get(&env, "/variables/edit?scope=global&name=A").await;
-    assert!(edit.body.contains("Runners get &ldquo;not found&rdquo; for a disabled or expired variable, also where a broader scope defines the same name: a disabled or expired variable hides the broader ones and runners do not fall back to them. Only this UI shows the real state."));
-    assert!(edit.body.contains("30, 90 and 365 days are counted from when you save. Runners can read the value until the expiry, then get &ldquo;not found&rdquo;."));
-    assert!(edit.body.contains("Each reminder is shown as an &ldquo;Expiring soon&rdquo; banner in this UI and sent to the webhook if one is set up in Settings. In the container: <code>serafd var ls --expiring</code>. Runners: <code>seraf ls --expiring</code>."));
+    assert!(
+        edit.body
+            .contains("Runners get &ldquo;not found&rdquo; for a disabled or expired variable.")
+    );
     // Every change by a user is attributed to the user with the peer and session.
     c.post(
         &env,
         "/variables/set",
-        &life_fields("A", &[("value", "w"), ("enabled", "on"), ("expiry", "30")]),
+        &life_fields(
+            &env,
+            "A",
+            &[("value", "w"), ("enabled", "on"), ("expiry", "30")],
+        ),
     )
     .await;
     for (actor, _) in env.vars.log().iter().skip(1) {
@@ -4564,7 +4717,7 @@ async fn lifecycle_pages_use_the_mockups_texts_and_the_users_bare_changes_are_at
 }
 
 #[tokio::test]
-async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
+async fn a_stale_edit_form_is_refused_after_a_disable_or_an_expiry_set_since() {
     let (env, mut c, now) = lifecycle_env(Role::Admin).await;
     put(&env, "A", "v", false);
     // The form is loaded: enabled, no expiry, no reminders.
@@ -4572,7 +4725,7 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
     for want in [
         "name=\"enabled_was\" value=\"on\"",
         "name=\"expiry_was\" value=\"\"",
-        "name=\"reminders_was\" value=\"\"",
+        "name=\"reminders_was\" value=\"30,7,1\"",
     ] {
         assert!(form.body.contains(want), "{want}");
     }
@@ -4585,45 +4738,62 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
         .unwrap()
         .remove(0)
         .lifecycle;
-    // The stale form is saved with a new value and nothing else changed.
-    let r = c
-        .post(
-            &env,
-            "/variables/set",
-            &life_fields(
-                "A",
-                &[
-                    ("value", "w"),
-                    ("enabled", "on"),
-                    ("expiry", "none"),
-                    ("enabled_was", "on"),
-                    ("expiry_was", ""),
-                    ("reminders_was", ""),
-                ],
-            ),
-        )
-        .await;
-    assert_eq!(
-        r.target(),
-        Some("/variables?scope=global&done=saved&name=A")
+    // The stale form is refused, whatever it changes: a value, the lifetime or nothing.
+    let stale = [
+        ("enabled", "on"),
+        ("expiry", "none"),
+        ("enabled_was", "on"),
+        ("expiry_was", ""),
+        ("reminders_was", "30,7,1"),
+        ("remind_30", "on"),
+        ("remind_7", "on"),
+        ("remind_1", "on"),
+    ];
+    for change in [("value", "w"), ("expiry", "90"), ("remind_14", "on")] {
+        let mut fields = life_fields(&env, "A", &stale);
+        fields.retain(|(k, _)| *k != change.0);
+        fields.push(change);
+        let r = c.post(&env, "/variables/set", &fields).await;
+        assert_eq!(r.target(), None, "{change:?}");
+        let text = crate::valuefield::LIFETIME_OUTDATED;
+        assert!(r.body.contains(text), "{change:?}: {}", r.body);
+        let row = env.vars.list(&TargetRef::Global).unwrap().remove(0);
+        assert_eq!(row.plain_value.as_ref().unwrap().expose_secret(), "v");
+        assert_eq!(row.lifecycle, before, "{change:?}");
+        // The form starts again from the lifetime stored now, so the next save goes through.
+        assert!(r.body.contains("name=\"enabled_was\" value=\"off\""));
+        let at = format!("name=\"expiry_was\" value=\"{}\"", now + 20 * DAY);
+        assert!(r.body.contains(&at), "{}", r.body);
+        assert!(!tag_of(&r.body, "en").contains(" checked"));
+        assert!(lifetime_is_open(&r.body), "{change:?}");
+        assert!(tag_of(&r.body, "x-custom").contains(" checked"));
+        assert!(!tag_of(&r.body, "r14").contains(" checked"));
+    }
+    // Without an expiry again.
+    set_life(
+        &env,
+        "A",
+        &LifecycleEdit {
+            expiry: crate::vars::ExpiryChoice::Never,
+            ..LifecycleEdit::default()
+        },
     );
-    let row = env.vars.list(&TargetRef::Global).unwrap().remove(0);
-    assert_eq!(row.plain_value.as_ref().unwrap().expose_secret(), "w");
-    assert!(!row.lifecycle.enabled, "still disabled");
-    assert_eq!(row.lifecycle.expires_at, before.expires_at, "expiry kept");
-    assert_eq!(row.lifecycle.reminders, before.reminders);
     // What the user did change is still sent: ticking the switch enables it.
     c.post(
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
                 ("enabled", "on"),
                 ("expiry", "none"),
                 ("enabled_was", "off"),
                 ("expiry_was", ""),
-                ("reminders_was", ""),
+                ("reminders_was", "30,7,1"),
+                ("remind_30", "on"),
+                ("remind_7", "on"),
+                ("remind_1", "on"),
             ],
         ),
     )
@@ -4631,10 +4801,12 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
     let row = env.vars.list(&TargetRef::Global).unwrap().remove(0);
     assert!(row.lifecycle.enabled);
     // ... and choosing No expiry on a form loaded with an expiry removes it.
+    set_life(&env, "A", &expiring_at(now + 20 * DAY));
     c.post(
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
                 ("enabled", "on"),
@@ -4658,6 +4830,7 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
                 ("value", "x"),
@@ -4665,18 +4838,25 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
                 ("expiry", "none"),
                 ("enabled_was", "on"),
                 ("expiry_was", ""),
-                ("reminders_was", ""),
+                ("reminders_was", "30,7,1"),
+                ("remind_30", "on"),
+                ("remind_7", "on"),
+                ("remind_1", "on"),
             ],
         ),
     )
     .await;
     assert_eq!(env.vars.log().len(), log + 1, "only the value");
     // A form shown again after a refusal keeps the state it was first loaded with.
+    set_life(&env, "A", &switch(false));
+    set_life(&env, "A", &expiring_at(now + 20 * DAY));
+    let at = (now + 20 * DAY).to_string();
     let r = c
         .post(
             &env,
             "/variables/set",
             &life_fields(
+                &env,
                 "A",
                 &[
                     ("enabled", "on"),
@@ -4684,38 +4864,79 @@ async fn a_stale_edit_form_does_not_undo_a_disable_or_an_expiry_set_since() {
                     ("expiry_date", "2020-01-01"),
                     ("expiry_time", "09:00"),
                     ("enabled_was", "off"),
-                    ("expiry_was", "123"),
-                    ("reminders_was", "7,1"),
+                    ("expiry_was", &at),
+                    ("reminders_was", "30,7,1"),
                 ],
             ),
         )
         .await;
     assert!(r.body.contains("name=\"enabled_was\" value=\"off\""));
-    assert!(r.body.contains("name=\"expiry_was\" value=\"123\""));
-    assert!(r.body.contains("name=\"reminders_was\" value=\"7,1\""));
+    assert!(
+        r.body
+            .contains(&format!("name=\"expiry_was\" value=\"{at}\""))
+    );
+    assert!(r.body.contains("name=\"reminders_was\" value=\"30,7,1\""));
 }
 
 #[tokio::test]
-async fn a_stale_form_that_changes_the_expiry_still_keeps_what_it_did_not_touch() {
+async fn a_first_expiry_gets_the_reminders_the_form_shows() {
+    let (env, mut c, _) = lifecycle_env(Role::Admin).await;
+    let loaded = [
+        ("enabled", "on"),
+        ("expiry", "90"),
+        ("enabled_was", "on"),
+        ("expiry_was", ""),
+        ("reminders_was", "30,7,1"),
+    ];
+    let default = [("remind_30", "on"), ("remind_7", "on"), ("remind_1", "on")];
+    let edit = |ticks: &[(&'static str, &'static str)]| [&loaded[..], ticks].concat();
+    // A new variable, with nothing loaded.
+    let bare = vec![("value", "v"), ("enabled", "on"), ("expiry", "90")];
+    let cases = [
+        ("A", edit(&default), vec![30, 7, 1]),
+        ("B", edit(&[]), vec![]),
+        ("C", bare, vec![]),
+        ("D", edit(&[("remind_14", "on")]), vec![14]),
+    ];
+    for (key, form, want) in cases {
+        if key != "C" {
+            put(&env, key, "v", false);
+        }
+        let r = c
+            .post(&env, "/variables/set", &life_fields(&env, key, &form))
+            .await;
+        assert!(r.target().is_some(), "{key}: {}", r.body);
+        let rows = env.vars.list(&TargetRef::Global).unwrap();
+        let l = &rows
+            .iter()
+            .find(|r| r.name.as_str() == key)
+            .unwrap()
+            .lifecycle;
+        assert!(l.expires_at.is_some(), "{key}");
+        assert_eq!(l.reminders, want, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn a_form_that_changes_the_expiry_keeps_what_it_did_not_touch() {
     let (env, mut c, now) = lifecycle_env(Role::Admin).await;
     put(&env, "A", "v", false);
     let at = (now + 10 * DAY).div_euclid(60) * 60 + 11;
     set_life(&env, "A", &expiring_at(at));
     let minute = crate::time::fmt_minute(at);
-    // Loaded with this expiry; disabled since. The same expiry saved: still disabled, the
-    // expiry keeps its seconds.
+    // Loaded with this expiry, disabled. The same expiry saved keeps its seconds.
     set_life(&env, "A", &switch(false));
     c.post(
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
-                ("enabled", "on"),
                 ("expiry", "custom"),
                 ("expiry_date", &minute[..10]),
                 ("expiry_time", &minute[11..]),
-                ("enabled_was", "on"),
+                ("enabled_was", "off"),
                 ("expiry_was", &at.to_string()),
                 ("reminders_was", "30,7,1"),
                 ("remind_30", "on"),
@@ -4739,11 +4960,11 @@ async fn a_stale_form_that_changes_the_expiry_still_keeps_what_it_did_not_touch(
         &env,
         "/variables/set",
         &life_fields(
+            &env,
             "A",
             &[
-                ("enabled", "on"),
                 ("expiry", "90"),
-                ("enabled_was", "on"),
+                ("enabled_was", "off"),
                 ("expiry_was", &at.to_string()),
                 ("reminders_was", "30,7,1"),
                 ("remind_30", "on"),
@@ -4810,11 +5031,7 @@ async fn while_the_access_data_fails_its_check_nothing_is_shown_as_enabled() {
     assert!(tag_of(&r.body, "x-30").contains(" disabled"));
     // Saving the value alone still works; a forged lifetime in it is refused.
     let r = c
-        .post(
-            &env,
-            "/variables/set",
-            &[("key", "A"), ("value", "n"), ("scope", "global")],
-        )
+        .post(&env, "/variables/set", &value_fields(&env, "A", "n"))
         .await;
     assert_eq!(
         r.target(),
@@ -5328,6 +5545,7 @@ async fn the_settings_page_shows_the_webhook_and_never_the_secret() {
             !r.body
                 .replace("<script src=\"/static/htmx.min.js\" defer>", "")
                 .replace("<script src=\"/static/value-field.js\" defer>", "")
+                .replace("<script src=\"/static/note-field.js\" defer>", "")
                 .contains(forbidden),
             "{forbidden}"
         );
@@ -6006,6 +6224,10 @@ mod formats {
     async fn set(env: &Env, c: &mut Client, fields: &[(&str, &str)]) -> Resp {
         let mut all = vec![("scope", "global")];
         all.extend_from_slice(fields);
+        let key = fields.iter().find(|(f, _)| *f == "key").unwrap().1;
+        if fields.iter().any(|(k, _)| k.ends_with("_was")) {
+            super::opened_now(env, key, &mut all);
+        }
         c.post(env, "/variables/set", &all).await
     }
 
@@ -6015,16 +6237,12 @@ mod formats {
         let body = edit(&env, &mut c, "").await;
         for text in [
             "<legend>Format</legend>",
-            "Choose what kind of value this is.",
             "A single line, such as a host name or a token.",
             "Several lines, such as a private key or a certificate.",
             "A file of any type, up to 48 KiB, such as a keystore. Runners can save it as a file.",
             "Load from file…",
             "Choose file…",
-            "Required for a new variable.",
-            "Up to 64 KiB. Windows line endings (CRLF) are converted to Unix line endings (LF), and the final newline is kept.",
             "The value is hidden when you leave this field. Select Show to check it.",
-            "Up to 48 KiB, because a file is stored as base64 and the stored value is limited to 64 KiB.",
             "No file chosen.",
             "0 lines · 0 bytes",
         ] {
@@ -6191,9 +6409,6 @@ mod formats {
         let body = edit(&env, &mut c, "REGION").await;
         assert!(body.contains("value=\"eu-central-1\""));
         assert!(body.contains("placeholder=\"Leave empty to keep the current value.\""));
-        assert!(
-            body.contains("Leave empty to keep the current value. Secured values are never shown.")
-        );
         let body = edit(&env, &mut c, "TOKEN").await;
         assert!(!body.contains("hunter2-fixture"));
     }
@@ -6255,7 +6470,7 @@ mod formats {
             out
         };
         let body = edit(&env, &mut c, "TXT").await;
-        assert_eq!(shown(group(&body, "text")), ["default"]);
+        assert!(shown(group(&body, "text")).is_empty());
         // The other groups carry the hint that applies once they are chosen (8c, 8d).
         assert_eq!(shown(group(&body, "multiline")), ["switch"]);
         assert_eq!(shown(group(&body, "file")), ["to-file"]);
@@ -7068,6 +7283,7 @@ mod formats {
             ("format_was", "text"),
             ("version_was", "1"),
             ("created_was", "1700000000"),
+            ("note_was", "0"),
             ("variable_was", "scope=global&name=K"),
             ("value", value),
         ];
@@ -7189,9 +7405,789 @@ mod formats {
         let k = row(&env, "K");
         assert_eq!(k.version, 3);
         assert_eq!(k.plain_value.unwrap().expose_secret(), "first");
-        // Another variable's version is not compared.
-        let form = opened_at_1("typed", &[("variable_was", "scope=global&name=L")]);
-        assert!(set(&env, &mut c, &form).await.target().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_add_for_a_name_that_exists_is_refused() {
+        const TAKEN: &str =
+            "A variable with this name already exists in this scope. Nothing was saved.";
+        let (env, mut c) = admin().await;
+        let off = LifecycleEdit {
+            enabled: Some(false),
+            ..LifecycleEdit::default()
+        };
+        store(&env, "K", "first", ValueFormat::Text, true, None);
+        store(&env, "OFF", "first", ValueFormat::Text, false, None);
+        set_life(&env, "OFF", &off);
+        let now = 1_700_000_000;
+        env.vars.set_now(now);
+        store(&env, "OLD", "first", ValueFormat::Text, false, None);
+        set_life(&env, "OLD", &expiring_at(now + 86_400));
+        env.vars.set_now(now + 2 * 86_400);
+        let text = [("format", "text"), ("value", "typed-value")];
+        let file = [
+            ("format", "file"),
+            ("file_b64", "dHlwZWQtdmFsdWU="),
+            ("file_name", "typed-name"),
+        ];
+        for (key, value, again) in [
+            (
+                "K",
+                &text[..],
+                "Your new value was not saved. Enter it again.",
+            ),
+            (
+                "OFF",
+                &text[..],
+                "Your new value was not saved. Enter it again.",
+            ),
+            (
+                "OLD",
+                &text[..],
+                "Your new value was not saved. Enter it again.",
+            ),
+            ("K", &file[..], crate::valuefield::FILE_AGAIN),
+        ] {
+            let mut form = vec![("key", key)];
+            form.extend_from_slice(value);
+            let r = set(&env, &mut c, &form).await;
+            assert_eq!(r.target(), None, "{key}");
+            assert!(r.body.contains(TAKEN) && r.body.contains(again), "{key}");
+            let link =
+                format!("<a href=\"/variables/edit?scope=global&#38;name={key}\">Edit {key}</a>");
+            assert!(r.body.contains(&link), "{key}: {}", r.body);
+            // Still the Add form: no field of the other variable, and nothing typed.
+            assert!(r.body.contains("<h1>Add variable</h1>"), "{key}");
+            for not in ["_was\"", "typed-", "dHlwZWQ", "/variables/delete", "first"] {
+                assert!(!r.body.contains(not), "{key}: {not}");
+            }
+            let row = row(&env, key);
+            assert_eq!(row.version, 1, "{key}");
+            assert_eq!(row.lifecycle.enabled, key != "OFF");
+        }
+        // The same name in another scope is another variable.
+        let mut other = vec![("key", "K"), ("scope", "repository"), ("repo", "payments")];
+        other.extend_from_slice(&text);
+        let r = c.post(&env, "/variables/set", &other).await;
+        assert!(r.target().is_some(), "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn the_add_form_after_a_deletion_does_not_replace_a_variable_made_since() {
+        let (env, mut c) = admin().await;
+        // An edit of a variable that is gone comes back as Add, without what it was opened for.
+        let r = set(&env, &mut c, &opened_at_1("typed", &[])).await;
+        assert!(r.body.contains("<h1>Add variable</h1>"), "{}", r.body);
+        assert!(!r.body.contains("_was\""));
+        store(&env, "K", "theirs", ValueFormat::Text, false, None);
+        let r = set(&env, &mut c, &[("key", "K"), ("value", "mine")]).await;
+        assert!(
+            r.body
+                .contains("already exists in this scope. Nothing was saved.")
+        );
+        assert_eq!(row(&env, "K").version, 1);
+    }
+
+    #[tokio::test]
+    async fn a_name_added_by_somebody_else_at_the_same_time_is_not_replaced() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "theirs", ValueFormat::Text, false, None);
+        // This request looked before the other one wrote: the store finds the name.
+        env.vars.set_list_stale();
+        let r = set(&env, &mut c, &[("key", "K"), ("value", "mine")]).await;
+        assert_eq!(r.target(), None);
+        assert!(
+            r.body
+                .contains("already exists in this scope. Nothing was saved.")
+        );
+        assert!(
+            r.body
+                .contains("Your new value was not saved. Enter it again.")
+        );
+        assert!(r.body.contains("<h1>Add variable</h1>") && !r.body.contains("theirs"));
+        let row = row(&env, "K");
+        assert_eq!(row.plain_value.unwrap().expose_secret(), "theirs");
+        assert_eq!(row.version, 1);
+    }
+
+    /// What somebody else may have done to `K`, which is still there.
+    const LATER: [&str; 4] = ["edited", "created again", "disabled", "given an expiry"];
+
+    /// What somebody else does to `K` between the look and the write of the request under test.
+    fn others(what: &str) -> Box<dyn FnOnce(&crate::MemoryVariables) + Send> {
+        let what = what.to_owned();
+        Box::new(move |vars| {
+            let (t, k) = (TargetRef::Global, name("K"));
+            let life = match what.as_str() {
+                "disabled" => Some(super::switch(false)),
+                "given an expiry" => Some(super::expiring_at(1_700_000_000 + 40 * 86_400)),
+                _ => None,
+            };
+            if let Some(life) = life {
+                vars.set_lifecycle(&who(), &t, &k, &life).unwrap();
+                return;
+            }
+            if what != "edited" {
+                assert!(vars.delete(&who(), &t, &k).unwrap());
+            }
+            if what == "created again" {
+                vars.set_now(1_700_000_009);
+            }
+            if what != "deleted" {
+                let theirs = SecretValue::new("theirs".to_owned()).unwrap();
+                vars.set(
+                    &who(),
+                    &t,
+                    &k,
+                    crate::vars::ValueEdit::text(&theirs),
+                    SecuredChoice::Plain,
+                    &LifecycleEdit::default(),
+                )
+                .unwrap();
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_change_between_the_look_and_the_write_is_never_overwritten() {
+        let value = opened_at_1("my-own-value", &[]);
+        let lifetime = [
+            ("lifecycle", "1"),
+            ("enabled", "on"),
+            ("expiry", "90"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        let lifetime = opened_at_1("", &lifetime);
+        for what in LATER.into_iter().chain(["deleted"]) {
+            for (case, form) in [("value", &value), ("lifetime", &lifetime)] {
+                let (env, mut c) = admin().await;
+                store(&env, "K", "first", ValueFormat::Text, false, None);
+                env.vars.before_next_write(others(what));
+                let r = set(&env, &mut c, form).await;
+                assert_eq!(r.target(), None, "{what}, {case}");
+                let text = if what == "deleted" {
+                    crate::valuefield::DELETED
+                } else {
+                    crate::valuefield::OUTDATED_PLAIN
+                };
+                let life = matches!(what, "disabled" | "given an expiry");
+                let text = if life {
+                    crate::valuefield::LIFETIME_OUTDATED
+                } else {
+                    text
+                };
+                assert!(!life || super::lifetime_is_open(&r.body), "{what}, {case}");
+                let text = text.replace('\'', "&#39;");
+                assert!(r.body.contains(&text), "{what}, {case}: {}", r.body);
+                assert!(!r.body.contains("my-own-value"), "{what}, {case}");
+                let rows = env.vars.list(&TargetRef::Global).unwrap();
+                let k = rows.iter().find(|r| r.name.as_str() == "K");
+                assert_eq!(k.is_none(), what == "deleted", "{what}, {case}");
+                if let Some(k) = k {
+                    let v = k.plain_value.as_ref().unwrap().expose_secret();
+                    assert_eq!(v, if life { "first" } else { "theirs" }, "{what}, {case}");
+                    assert_eq!(k.lifecycle.enabled, what != "disabled", "{what}, {case}");
+                    let theirs = (what == "given an expiry").then_some(1_700_000_000 + 40 * 86_400);
+                    assert_eq!(k.lifecycle.expires_at, theirs, "{what}, {case}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outdated_form_without_a_value_leaves_a_recreated_variable_alone() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        others("created again")(&env.vars);
+        let before = row(&env, "K");
+        // Nothing typed; Enabled switched off, an expiry chosen and Secured ticked.
+        let form = [
+            ("lifecycle", "1"),
+            ("expiry", "90"),
+            ("secured", "on"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        let r = set(&env, &mut c, &opened_at_1("", &form)).await;
+        assert_eq!(r.target(), None);
+        let text = crate::valuefield::OUTDATED_PLAIN.replace('\'', "&#39;");
+        assert!(r.body.contains(&text), "{}", r.body);
+        let now = row(&env, "K");
+        assert_eq!((now.version, now.secured), (before.version, false));
+        assert!(now.lifecycle.enabled);
+        assert_eq!(now.lifecycle.expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn only_the_version_the_delete_page_was_opened_for_is_deleted() {
+        const TEXT: &str = "This variable was changed after you opened this page, and nothing was deleted. Check it, then type the key again to delete it.";
+        let body = |opened: bool| {
+            let mut f = vec![("scope", "global"), ("key", "K"), ("confirm", "K")];
+            if opened {
+                f.extend([
+                    ("version_was", "1"),
+                    ("created_was", "1700000000"),
+                    ("note_was", "0"),
+                    ("enabled_was", "on"),
+                    ("expiry_was", ""),
+                    ("reminders_was", ""),
+                ]);
+            }
+            f
+        };
+        // Before the request and during it.
+        for what in LATER {
+            for during in [false, true] {
+                let (env, mut c) = admin().await;
+                store(&env, "K", "first", ValueFormat::Text, false, None);
+                let page = c.get(&env, "/variables/delete?scope=global&name=K").await;
+                assert!(page.body.contains("name=\"version_was\" value=\"1\""));
+                if during {
+                    env.vars.before_next_write(others(what));
+                } else {
+                    others(what)(&env.vars);
+                }
+                let r = c.post(&env, "/variables/delete", &body(true)).await;
+                assert!(r.body.contains(TEXT), "{what}: {}", r.body);
+                let k = row(&env, "K");
+                // The page names the version there is now, so typing the key again works.
+                let now = format!("name=\"version_was\" value=\"{}\"", k.version);
+                assert!(r.body.contains(&now), "{what}: {}", r.body);
+                // It links to the variable, and shows no value itself.
+                let link = "<a href=\"/variables/view?scope=global&#38;name=K\">View K</a>";
+                assert!(r.body.contains(link), "{what}: {}", r.body);
+                assert!(!r.body.contains("theirs"), "{what}");
+                // Typing the key again deletes the version the page names now.
+                let mut again = hidden(&r.body);
+                again.push(("confirm", "K"));
+                let r = c.post(&env, "/variables/delete", &again).await;
+                assert!(r.target().unwrap().contains("done=deleted"), "{what}");
+                assert!(env.vars.overview().unwrap().is_empty(), "{what}");
+            }
+        }
+        // A page that names no version deletes nothing; one for a variable that is gone is done.
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        let r = c.post(&env, "/variables/delete", &body(false)).await;
+        assert!(r.body.contains(TEXT));
+        env.vars.before_next_write(others("deleted"));
+        let r = c.post(&env, "/variables/delete", &body(true)).await;
+        assert!(r.target().unwrap().contains("done=deleted"));
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_names_no_version_or_lifetime_is_refused_as_outdated() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        let form = [
+            ("scope", "global"),
+            ("lifecycle", "1"),
+            ("enabled", "on"),
+            ("expiry", "90"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        let form = opened_at_1("my-own-value", &form);
+        let text = crate::valuefield::OUTDATED_PLAIN.replace('\'', "&#39;");
+        let fields = [
+            "version_was",
+            "created_was",
+            "enabled_was",
+            "expiry_was",
+            "reminders_was",
+        ];
+        for field in fields {
+            for bad in [None, Some("x")] {
+                let mut form = form.clone();
+                form.retain(|(k, _)| *k != field);
+                form.extend(bad.map(|b| (field, b)));
+                let text = if ["version_was", "created_was"].contains(&field) {
+                    text.as_str()
+                } else {
+                    crate::valuefield::LIFETIME_OUTDATED
+                };
+                let r = c.post(&env, "/variables/set", &form).await;
+                assert_eq!(r.target(), None, "{field} {bad:?}");
+                assert!(r.body.contains(text), "{field} {bad:?}: {}", r.body);
+                assert!(!r.body.contains("my-own-value"), "{field} {bad:?}");
+                let k = row(&env, "K");
+                assert_eq!((k.version, k.lifecycle.expires_at), (1, None));
+            }
+        }
+        // With all of them it is saved.
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(r.target().is_some(), "{}", r.body);
+    }
+
+    /// Secured and not expiring: its value is never shown and its Lifetime section is closed.
+    #[tokio::test]
+    async fn a_lifetime_changed_meanwhile_is_said_for_a_secured_variable_too() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, true, None);
+        let form = [
+            ("secured", "on"),
+            ("lifecycle", "1"),
+            ("expiry", "none"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        // A new value, and Enabled switched off. The reminders are somebody else's.
+        let form = opened_at_1("my-own-value", &form);
+        env.vars
+            .set_lifecycle(
+                &who(),
+                &TargetRef::Global,
+                &name("K"),
+                &super::switch(false),
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let r = set(&env, &mut c, &form).await;
+            assert_eq!(r.target(), None);
+            let text = crate::valuefield::LIFETIME_OUTDATED;
+            assert!(r.body.contains(text), "{}", r.body);
+            assert!(super::lifetime_is_open(&r.body));
+            assert!(!r.body.contains("my-own-value"));
+            assert_eq!(row(&env, "K").version, 1);
+            env.vars
+                .set_lifecycle(
+                    &who(),
+                    &TargetRef::Global,
+                    &name("K"),
+                    &super::expiring_at(1_800_000_000),
+                )
+                .unwrap();
+        }
+        // Only a newer value: the text and the section are as they were.
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, true, None);
+        store(&env, "K", "second", ValueFormat::Text, true, None);
+        let r = set(&env, &mut c, &form).await;
+        assert!(r.body.contains(crate::valuefield::OUTDATED_SECURED));
+        assert!(!super::lifetime_is_open(&r.body));
+    }
+
+    /// The access data is verified again between the look and the write: the admin never saw the
+    /// lifetime they would change.
+    #[tokio::test]
+    async fn a_lifetime_that_becomes_known_before_the_write_is_not_changed() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        let form = [
+            ("lifecycle", "1"),
+            ("enabled", "on"),
+            ("expiry", "90"),
+            ("enabled_was", "on"),
+            ("expiry_was", ""),
+            ("reminders_was", "30,7,1"),
+        ];
+        let form = opened_at_1("", &form);
+        env.vars.set_access_failed(true);
+        env.vars.before_next_write(|vars| {
+            vars.set_access_failed(false);
+            others("disabled")(vars);
+        });
+        let r = set(&env, &mut c, &form).await;
+        assert_eq!(r.target(), None);
+        assert!(
+            r.body.contains(crate::valuefield::LIFETIME_OUTDATED),
+            "{}",
+            r.body
+        );
+        let l = row(&env, "K").lifecycle;
+        assert_eq!((l.enabled, l.expires_at), (false, None));
+        // Also if it is as it was when the form was opened: what was typed is not shown as the
+        // current state.
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        env.vars.set_access_failed(true);
+        env.vars
+            .before_next_write(|vars| vars.set_access_failed(false));
+        let r = set(&env, &mut c, &form).await;
+        assert!(r.body.contains(crate::valuefield::LIFETIME_OUTDATED));
+        assert!(!super::tag_of(&r.body, "x-90").contains(" checked"));
+        assert!(super::tag_of(&r.body, "x-none").contains(" checked"));
+    }
+
+    #[tokio::test]
+    async fn the_form_after_was_deleted_never_replaces_a_variable_created_since() {
+        let deleted = crate::valuefield::DELETED;
+        // Deleted before the request, and during it. Created again while the page is made.
+        for during in [false, true] {
+            let (env, mut c) = admin().await;
+            store(&env, "K", "first", ValueFormat::Text, false, None);
+            let again = |vars: &crate::MemoryVariables| {
+                vars.after_next_list(|vars| {
+                    let theirs = SecretValue::new("theirs".to_owned()).unwrap();
+                    vars.set_now(1_700_000_009);
+                    let value = crate::vars::ValueEdit::text(&theirs);
+                    let (t, k) = (TargetRef::Global, name("K"));
+                    let (plain, life) = (SecuredChoice::Plain, LifecycleEdit::default());
+                    vars.set(&who(), &t, &k, value, plain, &life).unwrap();
+                });
+            };
+            if during {
+                env.vars.before_next_write(move |vars| {
+                    others("deleted")(vars);
+                    again(vars);
+                });
+            } else {
+                others("deleted")(&env.vars);
+                again(&env.vars);
+            }
+            let form = opened_at_1("mine", &[("scope", "global")]);
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert!(r.body.contains(deleted), "{during}: {}", r.body);
+            assert_eq!(row(&env, "K").version, 1, "it is there again");
+            assert!(!r.body.contains("theirs"), "{during}");
+            // It is an Add: it names no variable it was opened for ...
+            let mut form = hidden(&r.body);
+            assert!(!form.iter().any(|(k, _)| k.ends_with("_was")), "{form:?}");
+            // ... so a value entered in it, as the page asks, does not replace the new one.
+            form.extend([("key", "K"), ("format", "text"), ("value", "mine")]);
+            if !form.iter().any(|(k, _)| *k == "scope") {
+                form.push(("scope", "global"));
+            }
+            let r = c.post(&env, "/variables/set", &form).await;
+            let taken =
+                "A variable with this name already exists in this scope. Nothing was saved.";
+            assert!(r.body.contains(taken), "{during}: {}", r.body);
+            let k = row(&env, "K");
+            assert_eq!(k.plain_value.unwrap().expose_secret(), "theirs");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_value_does_not_keep_the_delete_page_from_working() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        env.vars.set_damaged(true);
+        let page = c.get(&env, "/variables/delete?scope=global&name=K").await;
+        assert!(
+            page.body.contains("<h2 id=\"h\">Delete K?</h2>"),
+            "{}",
+            page.body
+        );
+        let mut form = hidden(&page.body);
+        form.push(("confirm", "K"));
+        // Also after a refusal, which looks at the variable again.
+        others("disabled")(&env.vars);
+        let r = c.post(&env, "/variables/delete", &form).await;
+        assert!(r.body.contains("nothing was deleted"), "{}", r.body);
+        let mut form = hidden(&r.body);
+        form.push(("confirm", "K"));
+        let r = c.post(&env, "/variables/delete", &form).await;
+        assert!(r.target().unwrap().contains("done=deleted"));
+        env.vars.set_damaged(false);
+        assert!(env.vars.list(&TargetRef::Global).unwrap().is_empty());
+    }
+
+    const DAMAGED_NOTE: &str = "The current value is damaged or was changed outside serafd, so it cannot be shown or kept. Enter a new value.";
+    const DAMAGED_SECURED: &str = "This variable cannot be secured, because a stored version of its value is damaged. Delete the variable, then add it again as secured.";
+
+    const NO_INTACT: &str = "No stored version of this value is intact, so it cannot be replaced here. Delete the variable, then add it again.";
+
+    /// K with an intact version 1 and a damaged version 2.
+    fn damaged_k(env: &Env, format: ValueFormat) {
+        store(env, "K", "older", format, false, None);
+        store(env, "K", "canary", format, false, None);
+        env.vars.damage_value("K", 2);
+    }
+
+    #[tokio::test]
+    async fn the_list_opens_with_a_damaged_value_and_marks_only_that_one() {
+        let (env, mut c) = admin().await;
+        store(&env, "BAD", "canary-bad", ValueFormat::Text, false, None);
+        store(&env, "GOOD", "canary-good", ValueFormat::Text, false, None);
+        env.vars.damage_value("BAD", 1);
+        let r = c.get(&env, "/variables").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body.matches(">Damaged</span>").count(), 1);
+        assert!(r.body.contains("canary-good") && !r.body.contains("canary-bad"));
+        for link in ["edit", "disable", "delete"] {
+            let href = format!("/variables/{link}?scope=global&#38;name=BAD");
+            assert!(r.body.contains(&href), "{link}: {}", r.body);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_of_a_damaged_variable_says_what_to_do_and_shows_none_of_it() {
+        let (env, mut c) = admin().await;
+        damaged_k(&env, ValueFormat::Multiline);
+        let url = "/variables/view?scope=global&name=K";
+        let first = "The value of this variable is damaged or was changed outside serafd, so it is not shown.";
+        let fails = "Runner requests that include it fail.";
+        let r = c.get(&env, url).await;
+        assert!(r.body.contains(&format!(
+            "{first} {fails} Select Edit to enter a new value or to delete the variable."
+        )));
+        assert!(
+            r.body
+                .contains("<dt>Value</dt><dd><span class=\"badge bad\">Damaged</span></dd>")
+        );
+        assert!(
+            r.body
+                .contains("<dd>An error: every request that includes this variable fails.</dd>")
+        );
+        assert!(!r.body.contains("<dt>Size</dt>") && !r.body.contains("canary"));
+        let mut user = onboard(&env, "vera", Role::User).await;
+        let r = user.get(&env, url).await;
+        let text = format!("{first} {fails} Ask an admin to replace it.");
+        assert!(r.body.contains(&text), "{}", r.body);
+        // A disabled variable is "not found" for runners, whatever its value.
+        others("disabled")(&env.vars);
+        let r = c.get(&env, url).await;
+        assert!(
+            r.body.contains(first) && !r.body.contains(fails),
+            "{}",
+            r.body
+        );
+        assert!(r.body.contains("while it is disabled or expired"));
+    }
+
+    #[tokio::test]
+    async fn the_edit_page_of_a_damaged_variable_asks_for_a_new_value() {
+        let (env, mut c) = admin().await;
+        damaged_k(&env, ValueFormat::Text);
+        let body = edit(&env, &mut c, "K").await;
+        for fmt in ["text", "multiline"] {
+            let g = group(&body, fmt);
+            assert!(g.contains(DAMAGED_NOTE), "{fmt}");
+            assert!(
+                !g.contains("keep the current") && !g.contains("is kept"),
+                "{fmt}"
+            );
+            assert!(
+                g.contains(&format!("aria-describedby=\"vd-{fmt} vh-{fmt}")),
+                "{fmt}"
+            );
+        }
+        assert!(!group(&body, "file").contains(DAMAGED_NOTE));
+        assert!(!body.contains("canary"));
+        // A new value repairs it.
+        let mut form = value_fields(&env, "K", "fresh");
+        form.push(("format", "text"));
+        form.push(("format_was", "text"));
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(
+            r.target().is_some_and(|t| t.contains("done=saved")),
+            "{}",
+            r.body
+        );
+        let k = row(&env, "K");
+        assert_eq!((k.version, k.damaged), (3, false));
+        assert_eq!(k.plain_value.unwrap().expose_secret(), "fresh");
+        assert!(!edit(&env, &mut c, "K").await.contains(DAMAGED_NOTE));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_secured_value_or_file_is_marked_and_can_only_be_replaced() {
+        let (env, mut c) = admin().await;
+        store(&env, "S", "canary", ValueFormat::Text, true, None);
+        store(&env, "M", "canary\n", ValueFormat::Multiline, true, None);
+        store(
+            &env,
+            "F",
+            "Y2FuYXJ5",
+            ValueFormat::File,
+            true,
+            Some("a.jks"),
+        );
+        for key in ["S", "M", "F"] {
+            env.vars.damage_value(key, 1);
+        }
+        let r = c.get(&env, "/variables").await;
+        assert_eq!(r.body.matches(">Damaged</span>").count(), 3);
+        for (key, fmt) in [("S", "text"), ("M", "multiline"), ("F", "file")] {
+            let body = edit(&env, &mut c, key).await;
+            let g = group(&body, fmt);
+            assert!(
+                g.contains(&format!("id=\"vd-{fmt}\">{DAMAGED_NOTE}")),
+                "{g}"
+            );
+            assert_eq!(body.matches("data-state=\"existing\"").count(), 0, "{key}");
+            assert!(!body.contains("is kept unless"), "{key}");
+            let url = format!("/variables/view?scope=global&name={key}");
+            let page = c.get(&env, &url).await.body;
+            assert!(page.contains(">Damaged</span>") && !page.contains("<dt>Size</dt>"));
+            // The tick of a secured variable is no request to secure it.
+            let mut form = value_fields(&env, key, "fresh");
+            form.extend([
+                ("format", "text"),
+                ("format_was", "text"),
+                ("secured", "on"),
+            ]);
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert!(r.target().is_some(), "{key}: {}", r.body);
+            assert!(!row(&env, key).damaged, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_variable_with_no_intact_version_can_only_be_deleted_or_change_its_lifetime() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "canary", ValueFormat::Text, false, None);
+        env.vars.damage_value("K", 1);
+        let page = c.get(&env, "/variables/view?scope=global&name=K").await;
+        assert!(page.body.contains(&format!("include it fail. {NO_INTACT}")));
+        assert!(!page.body.contains("Select Edit"));
+        let body = edit(&env, &mut c, "K").await;
+        assert!(body.contains(NO_INTACT) && !body.contains(DAMAGED_NOTE));
+        for control in [
+            "name=\"value\"",
+            "name=\"format\"",
+            "name=\"secured\"",
+            "name=\"file_b64\"",
+        ] {
+            assert!(!body.contains(control), "{control}");
+        }
+        assert!(body.contains("/variables/delete?scope=global&#38;name=K"));
+        // A request made by hand is refused, whatever it asks for.
+        let hand: [&[(&str, &str)]; 5] = [
+            &[("value", "typed-canary")],
+            &[("value", "typed-canary"), ("secured", "on")],
+            &[("secured", "on")],
+            &[("format", "multiline"), ("format_was", "text")],
+            &[("format", "file"), ("file_b64", "eA=="), ("file_name", "a")],
+        ];
+        for extra in hand {
+            let mut form = value_fields(&env, "K", "");
+            form.retain(|(k, _)| !extra.iter().any(|(e, _)| e == k));
+            form.extend_from_slice(extra);
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert!(
+                r.body.contains(&format!("<a href=\"#v\">{NO_INTACT}</a>")),
+                "{extra:?}: {}",
+                r.body
+            );
+            assert!(!r.body.contains("canary"));
+            assert_unique_ids(&r.body);
+            assert_eq!((row(&env, "K").version, row(&env, "K").secured), (1, false));
+        }
+        // What the form itself sends: the lifetime.
+        let mut form = hidden(&body);
+        form.extend([("enabled", "on"), ("expiry", "30")]);
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        let k = row(&env, "K");
+        assert!(k.lifecycle.expires_at.is_some() && k.damaged && k.version == 1);
+        // Deleted meanwhile, the form adds, and Secured is ticked.
+        let form = hidden(&edit(&env, &mut c, "K").await)
+            .into_iter()
+            .chain([("enabled", "on"), ("expiry", "none")])
+            .collect::<Vec<_>>();
+        env.vars
+            .delete(&who(), &TargetRef::Global, &VariableName::new("K").unwrap())
+            .unwrap();
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(r.body.contains("<h1>Add variable</h1>"), "{}", r.body);
+        assert!(attrs(&r.body, "s").contains(" checked"));
+    }
+
+    #[tokio::test]
+    async fn secured_is_ticked_for_a_new_variable_only() {
+        let (env, mut c) = admin().await;
+        store(&env, "PLAIN", "v", ValueFormat::Text, false, None);
+        for (key, ticked) in [("", true), ("NEW", true), ("PLAIN", false)] {
+            let body = edit(&env, &mut c, key).await;
+            assert_eq!(attrs(&body, "s").contains(" checked"), ticked, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_value_is_never_kept_under_a_new_format_or_flag() {
+        let (env, mut c) = admin().await;
+        damaged_k(&env, ValueFormat::Text);
+        let switch = "The current value is damaged. Enter a new value to change the format.";
+        for (format, secured, value, at, text) in [
+            ("multiline", false, "", "v", switch),
+            ("text", true, "", "s", DAMAGED_SECURED),
+            // Not with a new value either: the damaged version stays in the history.
+            ("text", true, "typed-canary", "s", DAMAGED_SECURED),
+            ("multiline", true, "", "s", DAMAGED_SECURED),
+            ("file", true, "", "s", DAMAGED_SECURED),
+        ] {
+            let mut form = value_fields(&env, "K", value);
+            form.push(("format", format));
+            form.push(("format_was", "text"));
+            if secured {
+                form.push(("secured", "on"));
+            }
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert!(r.body.contains(text), "{format} {value}: {}", r.body);
+            assert!(
+                r.body.contains(&format!("<a href=\"#{at}\">")),
+                "{}",
+                r.body
+            );
+            assert_eq!(
+                r.body.contains("Your new value was not saved"),
+                !value.is_empty()
+            );
+            assert!(!r.body.contains("canary"), "{}", r.body);
+            assert_unique_ids(&r.body);
+            let k = row(&env, "K");
+            assert_eq!((k.version, k.secured, k.damaged), (2, false, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lifetime_of_a_damaged_variable_can_change_and_an_older_damage_blocks_securing() {
+        let (env, mut c) = admin().await;
+        damaged_k(&env, ValueFormat::Text);
+        let life = [("enabled", "on"), ("enabled_was", "on"), ("expiry", "30")];
+        let form = life_fields(&env, "K", &life);
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(
+            r.target().is_some_and(|t| t.contains("done=saved")),
+            "{}",
+            r.body
+        );
+        let k = row(&env, "K");
+        assert!(k.lifecycle.expires_at.is_some() && k.damaged && k.version == 2);
+        // The value is replaced; version 2 is still damaged.
+        store(&env, "K", "second", ValueFormat::Text, false, None);
+        let mut form = value_fields(&env, "K", "");
+        form.push(("secured", "on"));
+        let r = c.post(&env, "/variables/set", &form).await;
+        assert!(r.body.contains(DAMAGED_SECURED), "{}", r.body);
+        assert!(!row(&env, "K").secured);
+    }
+
+    #[tokio::test]
+    async fn an_edit_cannot_write_another_variable() {
+        let (env, mut c) = admin().await;
+        store(&env, "K", "first", ValueFormat::Text, false, None);
+        let renamed = opened_at_1("typed", &[("key", "L")]);
+        let moved = [("scope", "repository"), ("repo", "payments")];
+        let moved = opened_at_1("typed", &moved);
+        // An older form says that the variable exists, but not which one it is.
+        let mut unnamed = opened_at_1("typed", &[]);
+        unnamed.retain(|(k, _)| *k != "variable_was");
+        for (case, mut form) in [("key", renamed), ("scope", moved), ("older", unnamed)] {
+            if !form.iter().any(|(k, _)| *k == "scope") {
+                form.push(("scope", "global"));
+            }
+            let r = c.post(&env, "/variables/set", &form).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{case}");
+            assert!(r.body.contains("This form expired"), "{case}: {}", r.body);
+            assert!(!r.body.contains("typed"), "{case}");
+        }
+        assert_eq!(env.vars.overview().unwrap().len(), 1, "no second variable");
+        assert_eq!(row(&env, "K").version, 1);
+        // The page has no field for either.
+        let body = edit(&env, &mut c, "K").await;
+        for field in ["key", "scope", "repo", "env"] {
+            let hidden = format!("<input type=\"hidden\" name=\"{field}\"");
+            assert!(body.contains(&hidden), "{field}");
+            assert_eq!(body.matches(&format!(" name=\"{field}\"")).count(), 1);
+        }
+        assert!(body.contains("<span class=\"mono\">K</span> &middot; Global"));
     }
 
     #[tokio::test]
@@ -7289,9 +8285,13 @@ mod formats {
         let r = set(&env, &mut c, &opened_at_1("typed", &shown)).await;
         assert!(r.body.contains("This variable was deleted"), "{}", r.body);
         assert!(!r.body.contains("enabled_was"), "nothing is stored to keep");
-        // Also if the old state is still sent.
+        // Also if it does not say at what version it was opened.
         let mut form = opened_at_1("typed", &shown);
-        form.retain(|(k, _)| !matches!(*k, "version_was" | "created_was" | "variable_was"));
+        form.retain(|(k, _)| !matches!(*k, "version_was" | "created_was"));
+        let r = set(&env, &mut c, &form).await;
+        assert!(r.body.contains("This variable was deleted"), "{}", r.body);
+        // The page is an Add now, with that lifetime.
+        form.retain(|(k, _)| !k.ends_with("_was"));
         let r = set(&env, &mut c, &form).await;
         assert!(r.target().is_some(), "{}", r.body);
         let l = row(&env, "K").lifecycle;
@@ -7623,5 +8623,815 @@ mod formats {
             .await
             .body;
         assert!(page.contains("The content of a file is never shown.") && !page.contains("Zm9v"));
+    }
+}
+
+/// The note of a variable (ADR 0028): the form, the page, the refusals and the saves.
+mod notes {
+    #![allow(clippy::many_single_char_names)]
+    use super::*;
+    use crate::vars::{NoteEdit, NoteState, VariableNote};
+    use seraf_core::Note;
+
+    const MARKER: &str = "marker-note-text-7731";
+    const OUTDATED: &str = "The note of this variable was changed after you opened this form, and nothing was saved. The field now shows the current note. Make your change again, and enter any new value again.";
+    const DAMAGED_FORM: &str = "The current note is damaged or was changed outside serafd, so it cannot be shown. Saving replaces it with what you enter here, or removes it if the field is empty.";
+    const DAMAGED_PAGE: &str = "The note is damaged or was changed outside serafd, so it is not shown. Runners are not affected.";
+
+    async fn admin() -> (Env, Client) {
+        let env = Env::new();
+        let c = onboard(&env, "ada", Role::Admin).await;
+        (env, c)
+    }
+
+    fn note(text: &str) -> NoteEdit {
+        NoteEdit::Set(Note::new(text).unwrap().unwrap())
+    }
+
+    /// Changes the note of a global variable, as another admin or the container would.
+    fn set_note(env: &Env, key: &str, edit: NoteEdit) {
+        env.vars
+            .set_lifecycle(
+                &who(),
+                &TargetRef::Global,
+                &name(key),
+                &LifecycleEdit {
+                    note: edit,
+                    ..LifecycleEdit::default()
+                },
+            )
+            .unwrap();
+    }
+
+    fn stored(env: &Env, key: &str) -> VariableNote {
+        env.vars
+            .note(&TargetRef::Global, &name(key))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn stored_text(env: &Env, key: &str) -> Option<String> {
+        match stored(env, key).state {
+            NoteState::Text(t) => Some(t.as_str().to_owned()),
+            _ => None,
+        }
+    }
+
+    fn row(env: &Env, key: &str) -> crate::vars::VariableRow {
+        env.vars
+            .list(&TargetRef::Global)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name.as_str() == key)
+            .unwrap()
+    }
+
+    async fn edit_page(env: &Env, c: &mut Client, key: &str) -> String {
+        let r = c
+            .get(env, &format!("/variables/edit?scope=global&name={key}"))
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        r.body
+    }
+
+    /// What the note field of a page holds (escaped as in the page).
+    fn field_text(body: &str) -> &str {
+        let at = body.find("<textarea id=\"nt\"").unwrap();
+        let rest = &body[at..];
+        let start = rest.find('>').unwrap() + 1;
+        let text = &rest[start..rest.find("</textarea>").unwrap()];
+        text.strip_prefix('\n').unwrap_or(text)
+    }
+
+    /// A save of the form of `key`, as it is opened now, with this note typed. Hidden fields
+    /// the test gives win over what is added.
+    async fn save_note(
+        env: &Env,
+        c: &mut Client,
+        key: &str,
+        text: &str,
+        more: &[(&str, &str)],
+    ) -> Resp {
+        let mut f = vec![("key", key), ("scope", "global"), ("note", text)];
+        f.extend_from_slice(more);
+        opened_now(env, key, &mut f);
+        c.post(env, "/variables/set", &f).await
+    }
+
+    fn put_plain(env: &Env, key: &str) {
+        put(env, key, "the-value", false);
+    }
+
+    fn logged(env: &Env, action: &str) -> usize {
+        env.vars.log().iter().filter(|(_, a)| a == action).count()
+    }
+
+    #[tokio::test]
+    async fn the_add_form_has_the_note_between_the_value_and_the_lifetime() {
+        let (env, mut c) = admin().await;
+        let body = edit_page(&env, &mut c, "").await;
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}"));
+        assert!(
+            at("<h2 id=\"h-value\">Value</h2>") < at("<label for=\"nt\">Note</label>")
+                && at("<label for=\"nt\">Note</label>") < at("<h2>Lifetime</h2>")
+        );
+        for text in [
+            "Do not enter passwords, tokens or keys here. Every signed-in user can read the note.",
+            "Optional. For example, where the value comes from or who to ask. Up to 500 characters. Runners never get it.",
+            "0 of 500 characters",
+            "data-template=\"{n} of 500 characters\"",
+        ] {
+            assert!(body.contains(text), "{text}");
+        }
+        // A new variable has no revision to name, no maxlength, and no inline style or script.
+        assert!(!body.contains("note_was") && !body.contains("maxlength"));
+        assert!(!body.contains(" style=") && !body.contains("<script>"));
+        assert!(body.contains("<script src=\"/static/note-field.js\" defer>"));
+        for id in ["nt-warn", "nt-hint", "nt-count"] {
+            assert!(body.contains(&format!("id=\"{id}\"")), "{id}");
+        }
+        assert_described_by_targets_exist(&body);
+    }
+
+    #[tokio::test]
+    async fn the_edit_form_shows_the_stored_note_escaped_with_its_revision() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        let body = edit_page(&env, &mut c, "K").await;
+        assert!(body.contains("name=\"note_was\" value=\"0\""));
+        assert_eq!(field_text(&body), "");
+        assert!(body.contains("0 of 500 characters"));
+        let text = "<script>alert(1)</script> \"q\" 'a' & b\nline two";
+        set_note(&env, "K", note(text));
+        let body = edit_page(&env, &mut c, "K").await;
+        assert!(body.contains("name=\"note_was\" value=\"1\""));
+        let shown = field_text(&body);
+        assert!(shown.contains("&#60;script&#62;alert(1)&#60;/script&#62;"));
+        assert!(shown.contains("&#34;q&#34;") && shown.contains("&#39;a&#39;"));
+        assert!(!body.contains("<script>alert"));
+        assert!(body.contains(&format!("{} of 500 characters", text.chars().count())));
+        assert!(!body.contains("id=\"nt-damaged\"") && !body.contains("id=\"nt-error\""));
+        assert_described_by_targets_exist(&body);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_note_shows_a_notice_and_an_empty_field_that_saving_replaces() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        set_note(&env, "K", note("old"));
+        env.vars.damage_note("K");
+        let body = edit_page(&env, &mut c, "K").await;
+        assert!(body.contains(DAMAGED_FORM));
+        assert!(body.contains("id=\"nt-damaged\""));
+        assert_eq!(field_text(&body), "");
+        assert_described_by_targets_exist(&body);
+        // Saving what is entered replaces it.
+        let r = save_note(&env, &mut c, "K", "fresh", &[]).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        assert_eq!(stored_text(&env, "K").as_deref(), Some("fresh"));
+        // Left empty, it is removed.
+        env.vars.damage_note("K");
+        let r = save_note(&env, &mut c, "K", "  \r\n ", &[]).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        assert_eq!(stored(&env, "K").state, NoteState::None);
+    }
+
+    #[tokio::test]
+    async fn the_note_section_is_there_when_no_value_version_is_intact() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        env.vars.damage_value("K", 1);
+        let body = edit_page(&env, &mut c, "K").await;
+        assert!(body.contains(crate::valuefield::NO_INTACT_VERSION));
+        assert!(body.contains("<label for=\"nt\">Note</label>"));
+        // Its note can still be changed; the value cannot.
+        let r = save_note(&env, &mut c, "K", "who to ask", &[]).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        assert_eq!(stored_text(&env, "K").as_deref(), Some("who to ask"));
+        assert_eq!(row(&env, "K").version, 1);
+    }
+
+    #[tokio::test]
+    async fn a_note_only_save_writes_no_value_version_and_leaves_updated_unchanged() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        let before = row(&env, "K");
+        let sets = logged(&env, "variable.set");
+        env.vars.set_now(before.updated_at + 5_000);
+        let r = save_note(
+            &env,
+            &mut c,
+            "K",
+            "Region of the runners.\r\nAsk platform.",
+            &[],
+        )
+        .await;
+        assert_eq!(
+            r.target(),
+            Some("/variables?scope=global&done=saved&name=K&kind=note")
+        );
+        let after = row(&env, "K");
+        assert_eq!(
+            (after.version, after.updated_at),
+            (before.version, before.updated_at)
+        );
+        assert_eq!(
+            stored_text(&env, "K").as_deref(),
+            Some("Region of the runners.\nAsk platform.")
+        );
+        assert_eq!(logged(&env, "variable.set"), sets);
+        assert_eq!(logged(&env, "variable.note"), 1);
+        // Changed, then cleared by emptying the field.
+        let r = save_note(&env, &mut c, "K", "second", &[]).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        let r = save_note(&env, &mut c, "K", "", &[]).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        assert_eq!(stored(&env, "K").state, NoteState::None);
+        assert_eq!(stored(&env, "K").revision, 3);
+        assert_eq!(row(&env, "K").version, 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_note_again_or_nothing_to_clear_writes_nothing() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        set_note(&env, "K", note("same"));
+        let logs = env.vars.log().len();
+        let r = save_note(&env, &mut c, "K", "same\r\n", &[]).await;
+        assert_eq!(
+            r.target(),
+            Some("/variables?scope=global&done=saved&name=K")
+        );
+        assert_eq!(stored(&env, "K").revision, 1);
+        set_note(&env, "K", NoteEdit::Clear);
+        let logs2 = env.vars.log().len();
+        let r = save_note(&env, &mut c, "K", "", &[]).await;
+        assert_eq!(
+            r.target(),
+            Some("/variables?scope=global&done=saved&name=K")
+        );
+        assert_eq!(env.vars.log().len(), logs2);
+        assert!(logs2 > logs);
+    }
+
+    #[tokio::test]
+    async fn a_new_variable_can_be_added_with_a_note_and_a_value_save_keeps_the_note() {
+        let (env, mut c) = admin().await;
+        edit_page(&env, &mut c, "").await;
+        let r = c
+            .post(
+                &env,
+                "/variables/set",
+                &[
+                    ("key", "NEW"),
+                    ("scope", "global"),
+                    ("value", "v1"),
+                    ("note", "who to ask"),
+                ],
+            )
+            .await;
+        assert!(r.target().is_some(), "{}", r.body);
+        assert_eq!(stored_text(&env, "NEW").as_deref(), Some("who to ask"));
+        assert_eq!(row(&env, "NEW").version, 1);
+        // A new value, with the note as the form showed it: a version, and the note stays.
+        let r = save_note(&env, &mut c, "NEW", "who to ask", &[("value", "v2")]).await;
+        assert_eq!(
+            r.target(),
+            Some("/variables?scope=global&done=saved&name=NEW")
+        );
+        assert_eq!(row(&env, "NEW").version, 2);
+        assert_eq!(stored(&env, "NEW").revision, 1);
+        // A form without a note section leaves the note alone.
+        let mut f = vec![("key", "NEW"), ("scope", "global"), ("value", "v3")];
+        opened_now(&env, "NEW", &mut f);
+        let r = c.post(&env, "/variables/set", &f).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        assert_eq!(stored_text(&env, "NEW").as_deref(), Some("who to ask"));
+    }
+
+    #[tokio::test]
+    async fn a_note_that_is_too_long_or_has_a_hidden_character_is_refused_and_stays_in_the_field() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        let long = format!("{MARKER} {}", "x".repeat(500));
+        let r = save_note(&env, &mut c, "K", &long, &[("value", "typed-value")]).await;
+        assert_eq!(r.target(), None);
+        let total = long.chars().count();
+        assert!(r.body.contains(&format!(
+            "The note must be 500 characters or shorter. It has {total}."
+        )));
+        assert!(r.body.contains(&format!("{total} of 500 characters")));
+        // Once, in the field; not in a message, and no second copy below it. The value is not
+        // echoed.
+        assert_eq!(r.body.matches(MARKER).count(), 1);
+        assert!(!r.body.contains("note-typed") && !r.body.contains("typed-value"));
+        assert!(r.body.contains(crate::valuefield::VALUE_AGAIN));
+        assert!(r.body.contains("aria-invalid=\"true\""));
+        assert!(r.body.contains("href=\"#nt\""));
+        assert_eq!(stored(&env, "K").state, NoteState::None);
+        // Hidden: the code point and the line, never the text.
+        let hidden = format!("line one\n{MARKER} a\u{200B}b");
+        let r = save_note(&env, &mut c, "K", &hidden, &[]).await;
+        assert_eq!(r.target(), None);
+        assert!(r.body.contains(
+            "The note contains a hidden character (U+200B, line 2). Type that line again and save."
+        ));
+        assert_eq!(r.body.matches(MARKER).count(), 1);
+        assert_eq!(stored(&env, "K").state, NoteState::None);
+        // The lifetime and the value are untouched, and no version was written.
+        assert_eq!(row(&env, "K").version, 1);
+        // An Add is refused the same way, and nothing is created.
+        let r = c
+            .post(
+                &env,
+                "/variables/set",
+                &[
+                    ("key", "ADDED"),
+                    ("scope", "global"),
+                    ("value", "v"),
+                    ("note", &hidden),
+                ],
+            )
+            .await;
+        assert_eq!(r.target(), None);
+        assert!(r.body.contains("U+200B, line 2"));
+        assert!(
+            env.vars
+                .list(&TargetRef::Global)
+                .unwrap()
+                .iter()
+                .all(|r| r.name.as_str() != "ADDED")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_for_another_reason_keeps_the_typed_note_in_the_field() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        // The expiry is in the past.
+        let r = save_note(
+            &env,
+            &mut c,
+            "K",
+            "typed note",
+            &[
+                ("lifecycle", "1"),
+                ("expiry", "custom"),
+                ("expiry_date", "2001-01-01"),
+                ("expiry_time", "00:00"),
+            ],
+        )
+        .await;
+        assert_eq!(r.target(), None, "{}", r.body);
+        assert_eq!(field_text(&r.body), "typed note");
+        assert!(!r.body.contains("note-typed"));
+        assert_eq!(stored(&env, "K").state, NoteState::None);
+        // An Add of a name that exists.
+        let r = c
+            .post(
+                &env,
+                "/variables/set",
+                &[
+                    ("key", "K"),
+                    ("scope", "global"),
+                    ("value", "v"),
+                    ("note", "typed note"),
+                ],
+            )
+            .await;
+        assert!(r.body.contains("already exists"));
+        assert_eq!(field_text(&r.body), "typed note");
+    }
+
+    #[tokio::test]
+    async fn a_note_changed_since_the_form_was_opened_refuses_the_save_and_shows_both() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        set_note(&env, "K", note("first"));
+        let body = edit_page(&env, &mut c, "K").await;
+        assert!(body.contains("name=\"note_was\" value=\"1\""));
+        set_note(&env, "K", note("changed by someone else"));
+        let sets = logged(&env, "variable.note");
+        let r = c
+            .post(
+                &env,
+                "/variables/set",
+                &[
+                    ("key", "K"),
+                    ("scope", "global"),
+                    ("value", "typed-value"),
+                    ("note", "my own <b>text</b>"),
+                    ("note_was", "1"),
+                    ("version_was", "1"),
+                    ("created_was", "1700000000"),
+                    ("variable_was", "scope=global&name=K"),
+                ],
+            )
+            .await;
+        assert_eq!(r.target(), None);
+        assert!(r.body.contains(OUTDATED), "{}", r.body);
+        // The field shows the stored note; the typed one is below it, escaped; the form now
+        // names the new revision; no value is echoed.
+        assert_eq!(field_text(&r.body), "changed by someone else");
+        assert!(r.body.contains("The note you entered:"));
+        assert!(r.body.contains("my own &#60;b&#62;text&#60;/b&#62;"));
+        assert!(r.body.contains("name=\"note_was\" value=\"2\""));
+        assert!(!r.body.contains("typed-value"));
+        assert_eq!(logged(&env, "variable.note"), sets);
+        assert_eq!(
+            stored_text(&env, "K").as_deref(),
+            Some("changed by someone else")
+        );
+        // Made again with the form as it is now, it is saved.
+        let r = save_note(&env, &mut c, "K", "my own text", &[]).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        assert_eq!(stored_text(&env, "K").as_deref(), Some("my own text"));
+    }
+
+    #[tokio::test]
+    async fn a_note_cleared_and_set_again_meanwhile_is_still_a_change() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        set_note(&env, "K", note("same"));
+        set_note(&env, "K", NoteEdit::Clear);
+        set_note(&env, "K", note("same"));
+        // Opened at revision 1, the text is the same now, but the revision is 3.
+        let r = save_note(&env, &mut c, "K", "x", &[("note_was", "1")]).await;
+        assert!(r.body.contains(OUTDATED), "{}", r.body);
+        // The typed note below is shown only if it differs from the stored one.
+        assert!(r.body.contains("The note you entered:"));
+        let r = save_note(&env, &mut c, "K", "same", &[("note_was", "1")]).await;
+        assert!(r.body.contains(OUTDATED));
+        assert!(!r.body.contains("The note you entered:"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_malformed_note_revision_on_an_edit_counts_as_outdated() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        for bad in [None, Some(""), Some("x"), Some("-1"), Some("99999999999")] {
+            let mut f = vec![
+                ("key", "K"),
+                ("scope", "global"),
+                ("note", "typed"),
+                ("variable_was", "scope=global&name=K"),
+                ("version_was", "1"),
+                ("created_was", "1700000000"),
+            ];
+            f.extend(bad.map(|b| ("note_was", b)));
+            let r = c.post(&env, "/variables/set", &f).await;
+            assert_eq!(r.target(), None, "{bad:?}");
+            assert!(r.body.contains(OUTDATED), "{bad:?}");
+            assert_eq!(stored(&env, "K").state, NoteState::None, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_outdated_form_keeps_the_typed_note_in_the_field() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        let opened = [("note_was", "0"), ("version_was", "1")];
+        // A newer value was saved meanwhile.
+        put(&env, "K", "newer", false);
+        let r = save_note(
+            &env,
+            &mut c,
+            "K",
+            "typed note",
+            &[("value", "mine"), opened[0], opened[1]],
+        )
+        .await;
+        assert_eq!(r.target(), None);
+        assert!(r.body.contains("was changed after you opened this form"));
+        assert!(!r.body.contains(OUTDATED));
+        assert_eq!(field_text(&r.body), "typed note");
+        assert!(!r.body.contains("note-typed"));
+    }
+
+    #[tokio::test]
+    async fn a_note_changed_between_the_look_and_the_write_is_never_overwritten() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        env.vars.before_next_write(|v| {
+            v.set_lifecycle(
+                &who(),
+                &TargetRef::Global,
+                &name("K"),
+                &LifecycleEdit {
+                    note: note("somebody else"),
+                    ..LifecycleEdit::default()
+                },
+            )
+            .unwrap();
+        });
+        let r = save_note(&env, &mut c, "K", "mine", &[]).await;
+        assert_eq!(r.target(), None);
+        assert!(r.body.contains(OUTDATED), "{}", r.body);
+        assert_eq!(stored_text(&env, "K").as_deref(), Some("somebody else"));
+        assert!(r.body.contains("The note you entered:"));
+    }
+
+    #[tokio::test]
+    async fn the_delete_page_names_the_note_and_an_outdated_one_deletes_nothing() {
+        const TEXT: &str = "This variable was changed after you opened this page, and nothing was deleted. Check it, then type the key again to delete it.";
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        set_note(&env, "K", note("first"));
+        let page = c.get(&env, "/variables/delete?scope=global&name=K").await;
+        assert!(page.body.contains("name=\"note_was\" value=\"1\""));
+        let mut form = hidden(&page.body);
+        form.push(("confirm", "K"));
+        set_note(&env, "K", note("second"));
+        let r = c.post(&env, "/variables/delete", &form).await;
+        assert_eq!(r.target(), None);
+        assert!(r.body.contains(TEXT));
+        assert!(r.body.contains("name=\"note_was\" value=\"2\""));
+        assert_eq!(env.vars.list(&TargetRef::Global).unwrap().len(), 1);
+        // A page that does not name the note is outdated too.
+        let mut form = hidden(
+            &c.get(&env, "/variables/delete?scope=global&name=K")
+                .await
+                .body,
+        );
+        form.retain(|(k, _)| *k != "note_was");
+        form.push(("confirm", "K"));
+        let r = c.post(&env, "/variables/delete", &form).await;
+        assert!(r.body.contains(TEXT));
+        assert_eq!(env.vars.list(&TargetRef::Global).unwrap().len(), 1);
+        // With the page as it is now, it goes.
+        let mut form = hidden(
+            &c.get(&env, "/variables/delete?scope=global&name=K")
+                .await
+                .body,
+        );
+        form.push(("confirm", "K"));
+        let r = c.post(&env, "/variables/delete", &form).await;
+        assert_eq!(
+            r.target(),
+            Some("/variables?scope=global&done=deleted&name=K")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_who_is_not_an_admin_cannot_write_a_note_by_hand() {
+        let env = Env::new();
+        let mut admin = onboard(&env, "ada", Role::Admin).await;
+        let mut user = onboard(&env, "uma", Role::User).await;
+        put_plain(&env, "K");
+        set_note(&env, "K", note("original"));
+        let logs = env.vars.log().len();
+        for (path, fields) in [
+            (
+                "/variables/set",
+                vec![
+                    ("key", "K"),
+                    ("scope", "global"),
+                    ("note", "by hand"),
+                    ("note_was", "1"),
+                ],
+            ),
+            (
+                "/variables/set",
+                vec![
+                    ("key", "NEW"),
+                    ("scope", "global"),
+                    ("value", "v"),
+                    ("note", "by hand"),
+                ],
+            ),
+            (
+                "/variables/delete",
+                vec![
+                    ("key", "K"),
+                    ("scope", "global"),
+                    ("confirm", "K"),
+                    ("note_was", "1"),
+                ],
+            ),
+        ] {
+            let r = user.post(&env, path, &fields).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+            assert!(r.body.contains(REFUSE_VARIABLES));
+            assert!(!r.body.contains("by hand"));
+        }
+        assert_eq!(stored_text(&env, "K").as_deref(), Some("original"));
+        assert_eq!(env.vars.log().len(), logs);
+        // The edit form is refused too, and the note is on the page the user may read.
+        let r = user.get(&env, "/variables/edit?scope=global&name=K").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert!(!r.body.contains("original"));
+        let r = user.get(&env, "/variables/view?scope=global&name=K").await;
+        assert!(r.body.contains("original"));
+        let _ = admin.get(&env, "/variables").await;
+    }
+
+    #[tokio::test]
+    async fn the_note_can_be_saved_while_the_access_data_fails_its_check() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        env.vars.set_access_failed(true);
+        let body = edit_page(&env, &mut c, "K").await;
+        assert!(body.contains("The value and the note can still be saved."));
+        assert!(!body.contains("The value can still be saved."));
+        assert!(body.contains("<label for=\"nt\">Note</label>"));
+        // The locked form carries no lifetime; the note is saved.
+        let r = save_note(&env, &mut c, "K", "kept while locked", &[]).await;
+        assert!(r.target().is_some(), "{}", r.body);
+        assert_eq!(stored_text(&env, "K").as_deref(), Some("kept while locked"));
+        // A lifetime change still is refused, and a new variable too.
+        let r = save_note(
+            &env,
+            &mut c,
+            "K",
+            "x",
+            &[("lifecycle", "1"), ("expiry", "30")],
+        )
+        .await;
+        assert_eq!(r.target(), None);
+        assert_eq!(stored_text(&env, "K").as_deref(), Some("kept while locked"));
+        let r = c
+            .post(
+                &env,
+                "/variables/set",
+                &[
+                    ("key", "NEW"),
+                    ("scope", "global"),
+                    ("value", "v"),
+                    ("note", "n"),
+                ],
+            )
+            .await;
+        assert_eq!(r.target(), None);
+        assert!(r.body.contains("failed its integrity check"));
+    }
+
+    #[tokio::test]
+    async fn the_variable_page_shows_the_note_escaped_the_lack_of_one_and_a_damaged_one() {
+        let env = Env::new();
+        let mut admin = onboard(&env, "ada", Role::Admin).await;
+        let mut user = onboard(&env, "uma", Role::User).await;
+        put_plain(&env, "K");
+        let url = "/variables/view?scope=global&name=K";
+        for c in [&mut admin, &mut user] {
+            let b = c.get(&env, url).await.body;
+            assert!(b.contains("<dt>Note</dt><dd><span class=\"muted\">No note</span></dd>"));
+            assert!(!b.contains("class=\"notice warn\""));
+        }
+        let text = "<script>alert(1)</script> \"q\" 'a'\nsecond line";
+        set_note(&env, "K", note(text));
+        for c in [&mut admin, &mut user] {
+            let b = c.get(&env, url).await.body;
+            assert!(b.contains("<dt>Note</dt><dd><div class=\"note-text\" dir=\"auto\">&#60;script&#62;alert(1)&#60;/script&#62; &#34;q&#34; &#39;a&#39;\nsecond line</div></dd>"), "{b}");
+            assert!(!b.contains("<script>alert"));
+            // Above Created.
+            assert!(b.find("<dt>Note</dt>").unwrap() < b.find("<dt>Created</dt>").unwrap());
+        }
+        env.vars.damage_note("K");
+        let b = admin.get(&env, url).await.body;
+        assert!(b.contains(&format!(
+            "{DAMAGED_PAGE} Select Edit to replace or remove it."
+        )));
+        assert!(b.contains("<dt>Note</dt><dd><span class=\"badge bad\">Damaged</span></dd>"));
+        let b = user.get(&env, url).await.body;
+        assert!(b.contains(&format!("{DAMAGED_PAGE} Ask an admin to replace it.")));
+        assert!(!b.contains("Select Edit to replace or remove it."));
+        assert!(b.contains("<span class=\"badge bad\">Damaged</span>"));
+    }
+
+    #[tokio::test]
+    async fn the_history_names_each_note_event_and_never_the_text() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        set_note(&env, "K", note(MARKER));
+        set_note(&env, "K", note("other"));
+        env.vars.damage_note("K");
+        set_note(&env, "K", NoteEdit::Clear);
+        let b = c
+            .get(&env, "/variables/view?scope=global&name=K")
+            .await
+            .body;
+        for text in [
+            "Note added",
+            "Note changed",
+            "Note removed",
+            "The old note was damaged",
+        ] {
+            assert!(b.contains(text), "{text}");
+        }
+        assert!(b.contains("Values and notes are never recorded."));
+        assert!(!b.contains(MARKER));
+        for e in env
+            .vars
+            .history(&TargetRef::Global, &name("K"), 50)
+            .unwrap()
+        {
+            assert!(
+                !e.detail.contains(MARKER) && !e.detail.contains("other"),
+                "{e:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_text_of_a_note_is_in_no_list_log_or_message() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        set_note(&env, "K", note(MARKER));
+        let b = c.get(&env, "/variables?scope=global").await.body;
+        assert!(b.contains(">K<") && !b.contains(MARKER));
+        for state in ["expiring", "expired", "disabled"] {
+            let b = c
+                .get(&env, &format!("/variables?scope=global&state={state}"))
+                .await
+                .body;
+            assert!(!b.contains(MARKER));
+        }
+        let r = save_note(&env, &mut c, "K", &format!("{MARKER} next"), &[]).await;
+        let b = c.get(&env, r.target().unwrap()).await.body;
+        assert!(!b.contains(MARKER));
+        assert!(!format!("{:?}", env.vars.log()).contains(MARKER));
+        assert!(!format!("{:?}", env.vars.details()).contains(MARKER));
+        let b = c.get(&env, "/audit").await.body;
+        assert!(!b.contains(MARKER));
+    }
+
+    #[tokio::test]
+    async fn the_confirmation_of_a_note_save_claims_nothing_about_runners() {
+        let (env, mut c) = admin().await;
+        put_plain(&env, "K");
+        let saved = c
+            .get(&env, "/variables?scope=global&done=saved&name=K")
+            .await
+            .body;
+        assert!(saved.contains("Runners get it on their next request."));
+        let noted = c
+            .get(&env, "/variables?scope=global&done=saved&name=K&kind=note")
+            .await
+            .body;
+        assert!(noted.contains("Variable K saved"));
+        assert!(!noted.contains("Runners get it on their next request."));
+        // A disabled variable still says what runners get.
+        env.vars
+            .set_lifecycle(
+                &who(),
+                &TargetRef::Global,
+                &name("K"),
+                &LifecycleEdit {
+                    enabled: Some(false),
+                    ..LifecycleEdit::default()
+                },
+            )
+            .unwrap();
+        let noted = c
+            .get(&env, "/variables?scope=global&done=saved&name=K&kind=note")
+            .await
+            .body;
+        assert!(noted.contains("K is disabled, so runners get"));
+    }
+
+    #[test]
+    fn the_count_of_the_server_follows_the_four_steps_of_the_rules() {
+        for raw in [
+            "",
+            "  \t\n ",
+            "\u{FEFF}",
+            "\u{FEFF}  hi",
+            "a\r\nb\rc",
+            "\t\n\r\n hi \r\n\t",
+            "\u{a0}hi",
+            "s\u{327}",
+            "\u{26a0}\u{fe0f}",
+            "\u{1F9D1}\u{200D}\u{1F4BB}",
+        ] {
+            let want = Note::new(raw).unwrap();
+            let got = crate::pages::note_normalized(raw);
+            assert_eq!(got, want.as_ref().map_or("", Note::as_str), "{raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_script_is_served_and_is_plain_text_work_only() {
+        let (env, mut c) = admin().await;
+        let r = c.get(&env, "/static/note-field.js").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            r.header("content-type"),
+            Some("text/javascript; charset=utf-8")
+        );
+        // It counts code points with the four steps, and writes with textContent only.
+        assert!(r.body.contains("[...text].length") && r.body.contains("textContent"));
+        for forbidden in [
+            "innerHTML",
+            "eval(",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            ".trim()",
+            "maxlength",
+        ] {
+            assert!(!r.body.contains(forbidden), "{forbidden}");
+        }
+        let login = env.send(get("/login", None)).await;
+        assert!(!login.body.contains("note-field.js"));
     }
 }

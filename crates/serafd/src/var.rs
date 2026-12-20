@@ -1,5 +1,5 @@
-//! `serafd var set`, `ls`, `rm`, `expire`, `enable` and `disable`: the client side of the
-//! variable requests.
+//! `serafd var set`, `ls`, `rm`, `expire`, `enable`, `disable` and `note`: the client side of
+//! the variable requests.
 //!
 //! A value is read only from the terminal (typed twice, never shown) or from
 //! standard input with `--stdin`; it is never an argument. It lives in
@@ -21,21 +21,22 @@ use std::path::Path;
 
 use base64ct::{Base64, Encoding};
 use seraf_core::{
-    FileName, MAX_FILE_BYTES, MAX_VALUE_LEN, ValueFormat, ValueRuleError, VariableName,
-    check_new_value, format_utc, has_line_break,
+    FileName, MAX_FILE_BYTES, MAX_VALUE_LEN, Note, StoredNote, ValueFormat, ValueRuleError,
+    VariableName, check_new_value, format_utc, has_line_break,
 };
 use zeroize::Zeroizing;
 
 use crate::cli::{
-    DEFAULT_WITHIN_DAYS, VarExpireArgs, VarLsArgs, VarRmArgs, VarSetArgs, VarSwitchArgs,
+    DEFAULT_WITHIN_DAYS, VarExpireArgs, VarLsArgs, VarNoteArgs, VarNoteSetArgs, VarRmArgs,
+    VarSetArgs, VarSwitchArgs,
 };
 use crate::commands::{
     EXIT_DENIED, EXIT_ERROR, EXIT_OK, Kind, exit_code_for_error, exit_code_for_response,
 };
-use crate::control::protocol::{SetSummary, decode_list};
+use crate::control::protocol::{MAX_NOTE_WIRE, SetSummary, decode_list};
 use crate::control::{
-    ClientError, Request, Response, Secret, Selector, Status, Timeouts, VarEntry, VarLifecycle,
-    VarListing, call_with,
+    ClientError, NoteAction, NoteBody, Request, Response, Secret, Selector, Status, Timeouts,
+    VarEntry, VarLifecycle, VarListing, call_with,
 };
 use crate::expiry::{self, texts};
 use crate::interactive::{Attempts, MAX_ATTEMPTS, tty_exit};
@@ -1176,6 +1177,139 @@ fn rm(args: &VarRmArgs) -> Result<u8, u8> {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// `var note` (ADR 0028).
+// ---------------------------------------------------------------------------
+
+/// Empty input never clears a note.
+pub(crate) const NOTE_EMPTY: &str =
+    "the note is empty, so nothing was changed: to remove a note, run `serafd var note clear`";
+/// The input is not text.
+pub(crate) const NOTE_NOT_UTF8: &str = "the note is not UTF-8 text: check the file and try again";
+/// Input over what any note can take. The rules count characters; this only bounds the memory.
+const NOTE_TOO_LONG: &str = "the note is too long: use at most 500 characters";
+/// A note on the command line. It is not repeated: it may be a secret.
+const NOTE_ARGUMENT: &str = "the note is never taken from the command line; nothing was changed. If it held a secret, it is now in your shell history and the process list: rotate it. Run the command again and type the note when asked, or pipe it in.";
+
+/// The note in `bytes` as the rules make of it; the same check runs in the client and the
+/// daemon. The messages never hold the note.
+pub(crate) fn parse_note(bytes: &[u8]) -> Result<Note, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| NOTE_NOT_UTF8.to_owned())?;
+    match Note::new(text) {
+        Ok(Some(note)) => Ok(note),
+        Ok(None) => Err(NOTE_EMPTY.to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Asks the daemon for the note. A refusal is reported and returned as the exit code.
+fn ask_note(args: &VarNoteArgs, name: &VariableName) -> Result<(String, NoteBody), u8> {
+    let request = Request::VarNote {
+        target: args.scope.selector(),
+        name: name.clone(),
+        action: NoteAction::Show,
+    };
+    match call_with(&args.socket, &request, Timeouts::INTERACTIVE) {
+        Ok(resp) if resp.status == Status::Ok => match NoteBody::decode(&resp.body) {
+            Ok(body) => Ok((resp.message, body)),
+            Err(e) => {
+                eprintln!("serafd: {}", ClientError::Protocol(e));
+                Err(EXIT_ERROR)
+            }
+        },
+        Ok(resp) => Err(refused(Kind::VarSet, &resp)),
+        Err(e) => {
+            eprintln!("serafd: {e}");
+            Err(exit_code_for_error(Kind::VarSet, &e))
+        }
+    }
+}
+
+/// `serafd var note show`: the note on standard output, escaped for a terminal; the messages on
+/// standard error. A variable without a note exits 0, a damaged note 1.
+#[must_use]
+pub fn run_note_show(args: &VarNoteArgs) -> u8 {
+    let shown = parse_name(&args.name).and_then(|name| ask_note(args, &name));
+    match shown {
+        Ok((message, NoteBody::None)) => {
+            eprintln!("{message}");
+            EXIT_OK
+        }
+        Ok((_, NoteBody::Text(text))) => {
+            say(&StoredNote::new(text).for_terminal());
+            EXIT_OK
+        }
+        Ok((message, NoteBody::Damaged)) => fail(&message),
+        Err(code) => code,
+    }
+}
+
+/// `serafd var note clear`.
+#[must_use]
+pub fn run_note_clear(args: &VarNoteArgs) -> u8 {
+    let Ok(name) = parse_name(&args.name) else {
+        return EXIT_USAGE;
+    };
+    let request = Request::VarNote {
+        target: args.scope.selector(),
+        name,
+        action: NoteAction::Clear,
+    };
+    conclude(
+        Kind::VarSet,
+        call_with(&args.socket, &request, Timeouts::INTERACTIVE),
+    )
+}
+
+/// `serafd var note set`: the note is read from standard input to its end.
+#[must_use]
+pub fn run_note_set(args: &VarNoteSetArgs) -> u8 {
+    note_set(args).unwrap_or_else(|code| code)
+}
+
+fn note_set(args: &VarNoteSetArgs) -> Result<u8, u8> {
+    if !args.extra.is_empty() {
+        eprintln!("serafd: {NOTE_ARGUMENT}");
+        return Err(EXIT_USAGE);
+    }
+    let args = &args.variable;
+    let name = parse_name(&args.name)?;
+    // The daemon is asked first, so a typo or a sealed store shows before anything is typed.
+    ask_note(args, &name)?;
+    if io::stdin().is_terminal() {
+        eprintln!(
+            "Type the note of {name}, then press Ctrl-D on an empty line. Do not enter secrets: every signed-in user can read it."
+        );
+    }
+    // A duplicate of fd 0 read directly, as for a value: the standard library's stdin keeps a
+    // buffer that is not zeroized.
+    let fd = nix::unistd::dup(io::stdin()).map_err(|e| {
+        fail(&format!(
+            "cannot read stdin: {e}: check the pipe or file and try again"
+        ))
+    })?;
+    let text = match read_limited(File::from(fd), MAX_NOTE_WIRE) {
+        Ok(text) => text,
+        Err(ValueReadError::TooLong) => return Err(fail(NOTE_TOO_LONG)),
+        Err(ValueReadError::Io(e)) => {
+            return Err(fail(&format!(
+                "cannot read stdin: {e}: check the pipe or file and try again"
+            )));
+        }
+    };
+    // The daemon checks it again; this only spares a round trip.
+    parse_note(&text).map_err(|why| fail(&why))?;
+    let request = Request::VarNote {
+        target: args.scope.selector(),
+        name,
+        action: NoteAction::Set(text),
+    };
+    Ok(conclude(
+        Kind::VarSet,
+        call_with(&args.socket, &request, Timeouts::INTERACTIVE),
+    ))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::assert_is_empty,
@@ -1210,6 +1344,35 @@ mod tests {
                 enabled: true,
                 expires_at: None,
             }),
+        }
+    }
+
+    #[test]
+    fn a_note_is_checked_like_the_daemon_checks_it() {
+        let note = |text: &str| parse_note(text.as_bytes()).map(|n| n.as_str().to_owned());
+        assert_eq!(note("  a\r\nb \n"), Ok("a\nb".to_owned()));
+        assert_eq!(
+            note("\u{15F} s\u{327} \u{1F468}\u{200D}\u{1F4BB}")
+                .unwrap()
+                .chars()
+                .count(),
+            8
+        );
+        assert_eq!(note(""), Err(NOTE_EMPTY.to_owned()));
+        assert_eq!(note(" \n\t"), Err(NOTE_EMPTY.to_owned()));
+        assert_eq!(parse_note(&[0xff]), Err(NOTE_NOT_UTF8.to_owned()));
+        assert_eq!(
+            note("one\ntwo\u{200B}"),
+            Err("the note contains a hidden character (U+200B, line 2): type that line again, then run the command again".to_owned())
+        );
+        assert!(note(&"x".repeat(500)).is_ok());
+        assert_eq!(
+            note(&"x".repeat(501)),
+            Err("the note is too long: use at most 500 characters".to_owned())
+        );
+        // No message holds the text.
+        for bad in ["marker\u{200B}", &"marker".repeat(100)] {
+            assert!(!note(bad).unwrap_err().contains("marker"));
         }
     }
 

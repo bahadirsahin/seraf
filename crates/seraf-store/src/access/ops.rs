@@ -469,6 +469,32 @@ impl Store {
         }
     }
 
+    /// For a backup made while unsealed: the verified copy its data must equal, `None` while
+    /// the state is sealed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::BackupAccessUnverified`] while the access data has failed its check.
+    pub(crate) fn backup_baseline(&self) -> Result<Option<Arc<AccessSnapshot>>, StoreError> {
+        match self.ready() {
+            Ok(snap) => Ok(Some(snap)),
+            Err(AccessError::AccessIntegrity) => Err(StoreError::BackupAccessUnverified),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Stops using the access data after a backup found the database different from `snap`.
+    pub(crate) fn refuse_after_backup(
+        &self,
+        mk: &MasterKey,
+        conn: &Connection,
+        snap: &Arc<AccessSnapshot>,
+    ) {
+        if let Ok(key) = AccessKey::derive(mk) {
+            self.fail_from_database(conn, &key, snap);
+        }
+    }
+
     /// The copy that was verified last, while the access data is in the failed state and
     /// this process held one.
     fn last_verified(&self) -> Option<Arc<AccessSnapshot>> {
@@ -774,7 +800,13 @@ impl Store {
 
     // ---- integrity ----
 
-    /// Re-reads the database and checks every row MAC and the set MAC.
+    /// Re-reads the database and checks every row MAC and the set MAC, and that it is still
+    /// the data this server verified.
+    ///
+    /// The report is never ok while the server refuses the access data, even if the database
+    /// verifies on its own: that is what a complete older copy does. If the generation or the
+    /// set MAC is not the one this server verified, and the server has not noticed yet, it
+    /// refuses the access data from now on, as it would at the next change.
     ///
     /// # Errors
     ///
@@ -783,13 +815,23 @@ impl Store {
         self.with_unsealed(|mk, conn| {
             let key = AccessKey::derive(mk)?;
             let mut loaded = load(conn, &key)?;
-            if let AccessState::Ready(s) = &*self
+            if let Ok(snap) = self.ready()
+                && !loaded.report.is_snapshot(&snap)
+            {
+                self.fail_from_database(conn, &key, &snap);
+            }
+            let (refused, verified) = match &*self
                 .access
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
             {
-                loaded.report.differences_from_memory = Some(loaded.data.differences(&s.data));
-            }
+                AccessState::Ready(s) => (false, Some(Arc::clone(s))),
+                AccessState::Failed(_, last) => (true, last.clone()),
+                AccessState::Sealed => (true, None),
+            };
+            loaded.report.refused = refused;
+            loaded.report.differences_from_memory =
+                verified.map(|v| loaded.data.differences(&v.data));
             Ok(loaded.report)
         })
     }
@@ -872,17 +914,31 @@ impl Store {
                 return Err(AccessError::CaRowsChanged);
             }
             check_ca_set(&loaded.data.cas).map_err(AccessError::CaSetDamaged)?;
-            let generation = current.max(self.memory_generation()) + 1;
+            // Above the generation this process verified last too, so that accepting an older
+            // copy never repeats a generation.
+            let generation = current
+                .max(self.last_verified().map_or(0, |v| v.generation))
+                .checked_add(1)
+                .ok_or(AccessError::AccessIntegrity)?;
             let set = set_mac(&key, generation, &loaded.data.macs(&key)?)?;
             rewrite_all_macs(&tx, &loaded.data, &key)?;
             write_integrity(&tx, generation, &set, now)?;
+            let below = self
+                .last_verified()
+                .filter(|v| reviewed_generation < v.generation)
+                .map_or_else(String::new, |v| {
+                    format!(
+                        "; the accepted generation is below generation {}, which this server verified last",
+                        v.generation
+                    )
+                });
             audit::record_as(
                 &tx,
                 &actor,
                 action::ACCESS_ACCEPT,
                 AuditOutcome::Success,
                 &format!(
-                    "accepted the data of generation {reviewed_generation} with fingerprint {}; generation {generation}{suffix}",
+                    "accepted the data of generation {reviewed_generation} with fingerprint {}; generation {generation}{below}{suffix}",
                     loaded.report.fingerprint()
                 ),
             )?;
@@ -1115,7 +1171,8 @@ impl Store {
     }
 
     /// The access data to show an operator: the verified copy, or after a failed check
-    /// the rows as they are in the database with the keys of those that failed.
+    /// the rows as they are in the database with the keys of those that failed or differ
+    /// from the copy verified last.
     fn data_for_review(
         &self,
         mk: &MasterKey,
@@ -1125,7 +1182,16 @@ impl Store {
             Ok(snap) => Ok((snap.data.clone(), HashSet::new())),
             Err(AccessError::AccessIntegrity) => {
                 let loaded = load(conn, &AccessKey::derive(mk)?)?;
-                let bad = loaded.report.failed_rows.into_iter().collect();
+                let mut bad: HashSet<(Table, String)> =
+                    loaded.report.failed_rows.iter().cloned().collect();
+                // Rows that differ from the copy verified last are marked too; with no such
+                // copy, or a set MAC that does not match, every row is.
+                match self.last_verified() {
+                    Some(last) if loaded.report.set_mac_ok => {
+                        bad.extend(loaded.data.differing_rows(&last.data));
+                    }
+                    _ => bad.extend(loaded.data.differing_rows(&AccessData::default())),
+                }
                 Ok((loaded.data, bad))
             }
             Err(e) => Err(e),

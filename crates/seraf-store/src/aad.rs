@@ -19,7 +19,7 @@ const VALUE_LABEL: &[u8] = b"seraf/value";
 const VARIABLE_LABEL: &[u8] = b"variable";
 
 /// Appends `lp8(x)`.
-fn put_lp8(out: &mut Vec<u8>, x: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn put_lp8(out: &mut Vec<u8>, x: &[u8]) -> Result<(), StoreError> {
     let len = u8::try_from(x.len()).map_err(|_| StoreError::Integrity)?;
     out.push(len);
     out.extend_from_slice(x);

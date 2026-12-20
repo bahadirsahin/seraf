@@ -2,7 +2,8 @@
 //! `seraf_web::VariableStore`.
 //!
 //! No method here returns a secured value. `list` decrypts only rows listed as plain, and
-//! drops the value of any row that turned out secured in between.
+//! drops the value of any row that turned out secured in between. A damaged value marks its
+//! row and does not fail the list; nothing else that is malformed is tolerated.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,15 +11,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use seraf_core::{FileName, Scope, ValueFormat, VariableName};
 use seraf_store::{
-    AccessError, Delivery, ExpirySpec, Lifecycle, LifecycleChange, NoticeState, Reminders,
-    SealState, SkipReason, Store, StoreError, Target, TargetName, ValueChange,
-    variable_audit_subject,
+    AccessError, Delivery, ExpirySpec, Lifecycle, LifecycleChange, NoteChange, NoticeState,
+    ReadVariable, Reminders, SealState, SkipReason, Store, StoreError, Target, TargetName,
+    ValueChange, WriteWhen, variable_audit_subject,
 };
 use seraf_web::{
-    ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeDelivery,
-    NoticeOutcome, NoticeView, OverviewItem, RepositoryEntry, SecuredChoice, SetResult,
-    StoreStatus, TargetRef, UiActor, ValueEdit, VarStoreError, VariableRow, VariableStore,
-    WithheldNow,
+    ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoteEdit, NoteState,
+    NoticeDelivery, NoticeOutcome, NoticeView, OverviewItem, RepositoryEntry, SaveWhen,
+    SecuredChoice, SeenLifetime, SeenVariable, SetResult, StoreStatus, TargetRef, UiActor,
+    ValueEdit, VarStoreError, VariableNote, VariableRow, VariableStore, WithheldNow,
 };
 use tracing::{error, warn};
 
@@ -62,11 +63,38 @@ fn name_of(t: &TargetRef) -> TargetName {
     }
 }
 
+fn seen_of(s: &SeenVariable) -> Result<seraf_store::SeenVariable, VarStoreError> {
+    let lifecycle = s.lifetime.as_ref().map(|l| {
+        Ok::<_, VarStoreError>(Lifecycle {
+            enabled: l.enabled,
+            expires_at: l.expires_at,
+            reminders: Reminders::from_days(&l.reminders)
+                .map_err(|e| VarStoreError::Refused(e.to_string()))?,
+        })
+    });
+    Ok(seraf_store::SeenVariable {
+        version: s.version,
+        created_at: s.created_at,
+        lifecycle: lifecycle.transpose()?,
+        note_revision: s.note_revision,
+    })
+}
+
 fn map_err(e: &StoreError) -> VarStoreError {
     match e {
         StoreError::Sealed | StoreError::NotInitialized => VarStoreError::Sealed,
         StoreError::CannotUnsecure => VarStoreError::CannotUnsecure,
+        StoreError::VersionDamaged => {
+            error!("a variable was not made secured: {e}");
+            VarStoreError::VersionDamaged
+        }
         StoreError::VariableNotFound => VarStoreError::NotFound,
+        StoreError::VariableExists => VarStoreError::Exists,
+        StoreError::VariableChanged => VarStoreError::Changed,
+        StoreError::NoIntactVersion => {
+            error!("a value was not replaced: {e}");
+            VarStoreError::NoIntactVersion
+        }
         StoreError::AccessIntegrity => VarStoreError::AccessCheck,
         // The approved texts of ADR 0026; they name a size or a file name at most, never
         // content.
@@ -163,6 +191,15 @@ fn change_of(edit: &LifecycleEdit) -> Result<Option<LifecycleChange>, VarStoreEr
     }))
 }
 
+/// The store's change of the note for what the UI asks.
+fn note_of(edit: &NoteEdit) -> NoteChange<'_> {
+    match edit {
+        NoteEdit::Keep => NoteChange::Keep,
+        NoteEdit::Set(n) => NoteChange::Set(n),
+        NoteEdit::Clear => NoteChange::Clear,
+    }
+}
+
 /// The store's actor with the session detail; a detail that cannot be built fails the
 /// request, so no change is written without its attribution.
 fn acting_of(who: &UiActor) -> Result<seraf_store::Acting<'_>, VarStoreError> {
@@ -220,6 +257,8 @@ struct Shown {
     format: ValueFormat,
     file_name: Option<FileName>,
     plain_value: Option<seraf_core::SecretValue>,
+    damaged: bool,
+    no_intact_version: bool,
 }
 
 impl VariableStore for StoreVariables {
@@ -265,7 +304,7 @@ impl VariableStore for StoreVariables {
         };
         let infos = self
             .store
-            .list_variables(&target)
+            .list_variables_tolerant(&target)
             .map_err(|e| map_err(&e))?;
         let lifecycles = self.lifecycles()?;
         let mut rows = Vec::with_capacity(infos.len());
@@ -276,17 +315,30 @@ impl VariableStore for StoreVariables {
                 format: info.format,
                 file_name: info.file_name.clone(),
                 plain_value: None,
+                // Too short to be a value: known without reading it, for every format.
+                damaged: info.size_bytes.is_none(),
+                no_intact_version: false,
             };
-            // The content of a file is never read for the UI, and a secured value never is.
-            if !row.secured && row.format != ValueFormat::File {
+            // The content of a file is never read for the UI, and a secured value never is. For a
+            // plain file that is damaged, this only asks whether another version is intact.
+            if !row.secured && (row.format != ValueFormat::File || row.damaged) {
                 match self
                     .store
-                    .get_variable(&target, &info.name, None)
+                    .get_variable_or_damage(&target, &info.name, None)
                     .map_err(|e| map_err(&e))?
                 {
                     // Deleted between the listing and the read.
                     None => continue,
-                    Some(v) => {
+                    Some(ReadVariable::Damaged(d)) => {
+                        row.damaged = true;
+                        row.no_intact_version = !d.secured && !d.flag_confirmed;
+                        row.secured = d.secured;
+                        row.version = d.version;
+                        row.format = d.format;
+                        row.file_name = d.file_name;
+                    }
+                    Some(ReadVariable::Intact(v)) => {
+                        row.damaged = false;
                         row.secured = v.secured;
                         row.version = v.version;
                         row.format = v.format;
@@ -309,13 +361,61 @@ impl VariableStore for StoreVariables {
                 created_at: info.created_at,
                 format: row.format,
                 file_name: row.file_name,
-                size_bytes: counted.then_some(info.size_bytes),
+                size_bytes: info.size_bytes.filter(|_| counted),
                 line_count: info.line_count.filter(|_| counted),
                 plain_value: row.plain_value,
+                damaged: row.damaged,
+                no_intact_version: row.no_intact_version,
                 lifecycle,
             });
         }
+        let damaged = rows.iter().filter(|r| r.damaged).count();
+        if damaged > 0 {
+            warn!(
+                "{damaged} value(s) in a scope failed their integrity check: the UI marks them as damaged, and runner requests for them fail. Check the database file, or restore a backup"
+            );
+        }
         Ok(rows)
+    }
+
+    fn look(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Option<SeenVariable>, VarStoreError> {
+        let seen = self
+            .store
+            .variable_seen(&name_of(t), name)
+            .map_err(|e| map_err(&e))?;
+        Ok(seen.map(|s| SeenVariable {
+            version: s.version,
+            created_at: s.created_at,
+            lifetime: s.lifecycle.map(|l| SeenLifetime {
+                enabled: l.enabled,
+                expires_at: l.expires_at,
+                reminders: l.reminders.days(),
+            }),
+            note_revision: s.note_revision,
+        }))
+    }
+
+    fn note(
+        &self,
+        t: &TargetRef,
+        name: &VariableName,
+    ) -> Result<Option<VariableNote>, VarStoreError> {
+        let note = self
+            .store
+            .variable_note(&name_of(t), name)
+            .map_err(|e| map_err(&e))?;
+        Ok(note.map(|n| VariableNote {
+            revision: n.revision,
+            state: match n.state {
+                seraf_store::NoteState::None => NoteState::None,
+                seraf_store::NoteState::Text(t) => NoteState::Text(t),
+                seraf_store::NoteState::Damaged => NoteState::Damaged,
+            },
+        }))
     }
 
     fn plain_value_at(
@@ -328,18 +428,22 @@ impl VariableStore for StoreVariables {
             return Ok(None);
         };
         // `secured` is the variable's flag now, also for an old version.
-        Ok(self
+        let read = self
             .store
-            .get_variable(&target, name, Some(version))
-            .map_err(|e| map_err(&e))?
-            .filter(|v| !v.secured && v.format != ValueFormat::File)
-            .map(|v| v.value))
+            .get_variable_or_damage(&target, name, Some(version))
+            .map_err(|e| map_err(&e))?;
+        Ok(match read {
+            Some(ReadVariable::Intact(v)) if !v.secured && v.format != ValueFormat::File => {
+                Some(v.value)
+            }
+            _ => None,
+        })
     }
 
     fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError> {
         let lifecycles = self.lifecycles()?;
         self.store
-            .list_all_variables()
+            .list_all_variables_tolerant()
             .map_err(|e| map_err(&e))?
             .into_iter()
             .map(|v| {
@@ -361,41 +465,49 @@ impl VariableStore for StoreVariables {
             .collect()
     }
 
-    fn set(
+    fn save(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
-        value: ValueEdit<'_>,
-        choice: SecuredChoice,
+        (value, choice): (ValueEdit<'_>, SecuredChoice),
         edit: &LifecycleEdit,
+        when: SaveWhen,
     ) -> Result<SetResult, VarStoreError> {
         let choice = match choice {
             SecuredChoice::Secured => seraf_store::SecuredChoice::Secured,
             SecuredChoice::Plain => seraf_store::SecuredChoice::Plain,
         };
         let change = change_of(edit)?;
+        let value = match value {
+            ValueEdit::Keep => ValueChange::Keep,
+            ValueEdit::Switch(to) => ValueChange::Switch(to),
+            ValueEdit::New {
+                value,
+                format,
+                file_name,
+            } => ValueChange::New {
+                value,
+                format,
+                file_name,
+            },
+        };
+        let (who, target, change) = (acting_of(who)?, name_of(t), change.as_ref());
+        let when = match when {
+            SaveWhen::Always => WriteWhen::Always,
+            SaveWhen::New => WriteWhen::New,
+            SaveWhen::Same(seen) => WriteWhen::Same(seen_of(&seen)?),
+        };
+        let value = (value, choice);
         let (out, lifecycle) = self
             .store
-            .put_variable_change_as(
-                acting_of(who)?,
-                &name_of(t),
+            .put_variable_when_as(
+                who,
+                &target,
                 name,
-                match value {
-                    ValueEdit::Keep => ValueChange::Keep,
-                    ValueEdit::Switch(to) => ValueChange::Switch(to),
-                    ValueEdit::New {
-                        value,
-                        format,
-                        file_name,
-                    } => ValueChange::New {
-                        value,
-                        format,
-                        file_name,
-                    },
-                },
-                choice,
-                change.as_ref(),
+                value,
+                (change, note_of(&edit.note)),
+                when,
             )
             .map_err(access_err)?;
         // Without a change the lifecycle is not consulted and the store reports the default:
@@ -416,33 +528,52 @@ impl VariableStore for StoreVariables {
         })
     }
 
-    fn set_lifecycle(
+    fn set_lifecycle_seen(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
         edit: &LifecycleEdit,
+        seen: Option<SeenVariable>,
     ) -> Result<LifecycleResult, VarStoreError> {
-        let Some(change) = change_of(edit)? else {
-            return Ok(LifecycleResult { withheld: None });
+        let change = match (change_of(edit)?, &edit.note) {
+            (Some(change), _) => change,
+            (None, NoteEdit::Keep) => return Ok(LifecycleResult { withheld: None }),
+            // A change of the note alone.
+            (None, _) => LifecycleChange::default(),
         };
         let out = self
             .store
-            .set_variable_lifecycle_as(acting_of(who)?, &name_of(t), name, &change)
+            .set_variable_lifecycle_seen_as(
+                acting_of(who)?,
+                &name_of(t),
+                name,
+                &change,
+                note_of(&edit.note),
+                seen.as_ref().map(seen_of).transpose()?,
+            )
             .map_err(access_err)?;
-        Ok(LifecycleResult {
-            withheld: withheld_of(&out.after),
-        })
+        // As in `save`: without a lifetime change the store reports the default, so ask.
+        let withheld = if change.is_empty() {
+            self.store
+                .variable_lifecycle(&name_of(t), name)
+                .map_or(Some(WithheldNow::Unknown), |l| withheld_of(&l))
+        } else {
+            withheld_of(&out.after)
+        };
+        Ok(LifecycleResult { withheld })
     }
 
-    fn delete(
+    fn delete_seen(
         &self,
         who: &UiActor,
         t: &TargetRef,
         name: &VariableName,
+        seen: Option<SeenVariable>,
     ) -> Result<bool, VarStoreError> {
+        let seen = seen.as_ref().map(seen_of).transpose()?;
         self.store
-            .delete_variable_as(acting_of(who)?, &name_of(t), name)
+            .delete_variable_seen_as(acting_of(who)?, &name_of(t), name, seen)
             .map_err(|e| map_err(&e))
     }
 

@@ -22,8 +22,8 @@
 //! | token | `lp8(token text)`, `expires_at`, `lp8(pin)`, `lp8(first server name)` |
 //! | rule change | change (0 added, 1 updated, 2 unchanged), warned (0 or 1) |
 //! | generation | u64 |
-//! | rekey plan | `master_key_id`, values, credentials, `ca_keys` (u32 each), generation (u64), `unused_tokens` (u32), `users_signed_out` (u32), `database_bytes` (u64), free flag (0 or 1), `free_bytes` (u64, zero without the flag), then three text lists: token identities, signed-out users, blockers |
-//! | rekey outcome | previous and new `master_key_id` (u32), previous-key flag (0 or 1), previous recovery id (4 bytes, zero without the flag), new recovery id (4 bytes), `passphrase_kept` (0 or 1), values, credentials, `ca_keys` (u32 each), generation (u64), `users_signed_out` (u32), `recovery_codes_deleted` (u32), then two text lists: deleted-token identities, signed-out users |
+//! | rekey plan | `master_key_id`, values, notes, credentials, `ca_keys` (u32 each), generation (u64), `unused_tokens` (u32), `users_signed_out` (u32), `database_bytes` (u64), free flag (0 or 1), `free_bytes` (u64, zero without the flag), then three text lists: token identities, signed-out users, blockers |
+//! | rekey outcome | previous and new `master_key_id` (u32), previous-key flag (0 or 1), previous recovery id (4 bytes, zero without the flag), new recovery id (4 bytes), `passphrase_kept` (0 or 1), values, notes, credentials, `ca_keys` (u32 each), generation (u64), `users_signed_out` (u32), `recovery_codes_deleted` (u32), then two text lists: deleted-token identities, signed-out users |
 //! | backup summary | `lp16(path)`, schema version (u32), `master_key_id` (u32), recovery flag (0 or 1) and id (4 bytes), `passphrase_set_at` (`i64`), generation flag, generation (u64), verified flag, `access_changed_at` flag and value (`i64`), `newest_audit_at` flag and value (`i64`), five counts (u64: repositories, environments, variables, identities, audit entries), bytes (u64); a value is zero when its flag is clear |
 //!
 //! A text list is a u32 count, then per text a u16 length and the UTF-8 bytes.
@@ -966,6 +966,8 @@ pub struct RekeyPlanRecord {
     pub master_key_id: u32,
     /// Value versions that will be re-encrypted.
     pub values: u32,
+    /// Notes of variables that will be re-encrypted.
+    pub notes: u32,
     /// Encrypted credential blobs of UI users.
     pub credentials: u32,
     /// CA keys that will be re-sealed.
@@ -996,6 +998,7 @@ impl RekeyPlanRecord {
         Self {
             master_key_id: plan.master_key_id,
             values: plan.values,
+            notes: plan.notes,
             credentials: plan.credentials,
             ca_keys: plan.ca_keys,
             generation: plan.generation,
@@ -1023,6 +1026,7 @@ impl RekeyPlanRecord {
         for n in [
             self.master_key_id,
             self.values,
+            self.notes,
             self.credentials,
             self.ca_keys,
         ] {
@@ -1049,6 +1053,7 @@ impl RekeyPlanRecord {
         let mut c = Cursor { rest: body };
         let master_key_id = get_u32(&mut c)?;
         let values = get_u32(&mut c)?;
+        let notes = get_u32(&mut c)?;
         let credentials = get_u32(&mut c)?;
         let ca_keys = get_u32(&mut c)?;
         let generation = get_u64(&mut c)?;
@@ -1067,6 +1072,7 @@ impl RekeyPlanRecord {
         Ok(Self {
             master_key_id,
             values,
+            notes,
             credentials,
             ca_keys,
             generation,
@@ -1096,6 +1102,8 @@ pub struct RekeyOutcomeRecord {
     pub passphrase_kept: bool,
     /// Value versions re-encrypted.
     pub values: u32,
+    /// Notes re-encrypted.
+    pub notes: u32,
     /// Credential blobs re-encrypted.
     pub credentials: u32,
     /// CA keys re-sealed.
@@ -1125,6 +1133,7 @@ impl RekeyOutcomeRecord {
             recovery_key: outcome.recovery_key.to_bytes(),
             passphrase_kept: outcome.passphrase_kept,
             values: outcome.values,
+            notes: outcome.notes,
             credentials: outcome.credentials,
             ca_keys: outcome.ca_keys,
             generation: outcome.generation,
@@ -1153,7 +1162,7 @@ impl RekeyOutcomeRecord {
         out.extend_from_slice(&self.previous_recovery_key.unwrap_or([0; 4]));
         out.extend_from_slice(&self.recovery_key);
         out.push(u8::from(self.passphrase_kept));
-        for n in [self.values, self.credentials, self.ca_keys] {
+        for n in [self.values, self.notes, self.credentials, self.ca_keys] {
             out.extend_from_slice(&n.to_be_bytes());
         }
         out.extend_from_slice(&self.generation.to_be_bytes());
@@ -1181,6 +1190,7 @@ impl RekeyOutcomeRecord {
         let recovery_key: [u8; 4] = bad(c.array())?;
         let passphrase_kept = get_bool(&mut c)?;
         let values = get_u32(&mut c)?;
+        let notes = get_u32(&mut c)?;
         let credentials = get_u32(&mut c)?;
         let ca_keys = get_u32(&mut c)?;
         let generation = get_u64(&mut c)?;
@@ -1196,6 +1206,7 @@ impl RekeyOutcomeRecord {
             recovery_key,
             passphrase_kept,
             values,
+            notes,
             credentials,
             ca_keys,
             generation,
@@ -1946,6 +1957,7 @@ mod tests {
         RekeyPlanRecord {
             master_key_id: 3,
             values: 12,
+            notes: 3,
             credentials: 4,
             ca_keys: 1,
             generation: 42,
@@ -1967,6 +1979,7 @@ mod tests {
             recovery_key: [5, 6, 7, 8],
             passphrase_kept: true,
             values: 12,
+            notes: 3,
             credentials: 4,
             ca_keys: 1,
             generation: 43,
@@ -2040,7 +2053,7 @@ mod tests {
         assert_eq!(decoded.users_signed_out.len(), MAX_LISTED);
         assert_eq!(decoded.users_signed_out_count, 250);
         let mut body = plan_record().encode().unwrap();
-        let at = 16 + 8 + 4 + 4 + 8 + 1 + 8;
+        let at = 20 + 8 + 4 + 4 + 8 + 1 + 8;
         body[at..at + 4].copy_from_slice(&[0xff; 4]);
         assert!(RekeyPlanRecord::decode(&body).is_err());
     }

@@ -26,6 +26,7 @@ use proptest::prelude::*;
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
 use seraf_auth::AuthError;
+use seraf_auth::audit::Actor;
 use seraf_auth::clock::{Clock, ManualClock};
 use seraf_auth::consts::{TEMP_DEFAULT, TOTP_PERIOD};
 use seraf_auth::password::PasswordParams;
@@ -37,11 +38,11 @@ use seraf_auth::store::UserStore;
 use seraf_auth::temp::TempPassword;
 use seraf_auth::totp::{self, TotpSecret};
 use seraf_auth::types::{Role, UserState, Username};
-use seraf_core::{Context, IdentityKind, IdentityName, Scope};
+use seraf_core::{Context, IdentityKind, IdentityName, Note, Scope, StoredNote};
 use seraf_store::{
-    AccessStatus, AuditOutcome, AuthStore, CaKey, CaRecord, CaState, NewCertificate, Passphrase,
-    Pattern, PresentedCertificate, RecoveryKey, RecoveryStatus, RekeyBlocker, RekeyFault, Rule,
-    SealState, Store, StoreError, Target,
+    AccessStatus, AuditOutcome, AuthStore, CaKey, CaRecord, CaState, NewCertificate, NoteState,
+    Passphrase, Pattern, PresentedCertificate, RecoveryKey, RecoveryStatus, RekeyBlocker,
+    RekeyFault, Rule, SealState, Store, StoreError, Target, TargetName,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -88,6 +89,8 @@ struct Expected {
         String,
         bool,
     )>,
+    /// `(target, name, text)` of the notes: one on a plain and one on a secured variable.
+    notes: Vec<(TargetName, &'static str, &'static str)>,
     ca_key: Vec<u8>,
     ca_cert: Vec<u8>,
 }
@@ -265,7 +268,36 @@ fn populate(store: &Store) -> Expected {
         .set_environment_protected(&slug("web"), &env("prod"), true)
         .unwrap();
     assert!(store.verify_access().unwrap().is_ok());
+    // Notes: one on a secured and one on a plain variable, one set twice, one cleared again.
+    let notes = vec![
+        (
+            TargetName::Repository(slug("web")),
+            "DB_URL",
+            "in the vault \u{15f} section",
+        ),
+        (
+            TargetName::Environment(slug("web"), env("prod")),
+            "MODE",
+            "ask the \u{1F9D1}\u{200D}\u{1F4BB} on call",
+        ),
+    ];
+    for (target, var, text) in &notes {
+        store
+            .set_variable_note_as(&Actor::Container, target, &name(var), &note(text), None)
+            .unwrap();
+    }
+    let (g, region) = (TargetName::Global, name("LOG_LEVEL"));
+    store
+        .set_variable_note_as(&Actor::Container, &g, &region, &note("first"), None)
+        .unwrap();
+    store
+        .set_variable_note_as(&Actor::Container, &g, &region, &note("second"), None)
+        .unwrap();
+    store
+        .clear_variable_note_as(&Actor::Container, &g, &region, None)
+        .unwrap();
     Expected {
+        notes,
         values,
         ca_key: CA_KEY.to_vec(),
         ca_cert: CA_CERT.to_vec(),
@@ -309,6 +341,29 @@ fn check_values(store: &Store, expected: &Expected) {
         assert_eq!(got.secured, *secured);
         assert_eq!(got.version, *version);
     }
+    check_notes(store, expected);
+}
+
+/// Every note reads back as set, and the cleared one is still none, with its revision.
+fn check_notes(store: &Store, expected: &Expected) {
+    for (target, var, text) in &expected.notes {
+        let got = store.variable_note(target, &name(var)).unwrap().unwrap();
+        assert_eq!(got.revision, 1, "{var}");
+        assert_eq!(
+            got.state,
+            NoteState::Text(StoredNote::new(note(text).as_str().to_owned())),
+            "{var}"
+        );
+    }
+    let cleared = store
+        .variable_note(&TargetName::Global, &name("LOG_LEVEL"))
+        .unwrap()
+        .unwrap();
+    assert_eq!((cleared.revision, cleared.state), (3, NoteState::None));
+}
+
+fn note(text: &str) -> Note {
+    Note::new(text).unwrap().unwrap()
 }
 
 fn check_ca(store: &Store, expected: &Expected) {
@@ -468,9 +523,26 @@ fn rekey_re_encrypts_every_value_and_moves_every_blob_to_the_new_key_id() {
     assert_eq!(outcome.previous_master_key_id, 1);
     assert_eq!(outcome.master_key_id, 2);
     assert_eq!(outcome.values as usize, expected.values.len());
+    assert_eq!(outcome.notes as usize, expected.notes.len());
     assert_eq!(outcome.ca_keys, 2);
     check_values(&store, &expected);
     drop(store);
+
+    // Notes moved to the new key; the cleared one has no blob, and no revision changed.
+    for (format, id) in blob_header(
+        &path,
+        "SELECT note_blob FROM variable_notes WHERE note_blob IS NOT NULL",
+    ) {
+        assert_eq!((format, id), (1, 2));
+    }
+    assert_eq!(query_i64(&path, "SELECT count(*) FROM variable_notes"), 3);
+    assert_eq!(
+        query_i64(
+            &path,
+            "SELECT count(*) FROM variable_notes WHERE note_blob IS NULL AND revision = 3"
+        ),
+        1
+    );
 
     for (format, id) in blob_header(&path, "SELECT value_blob FROM variable_versions") {
         assert_eq!((format, id), (1, 2));
@@ -883,6 +955,7 @@ fn a_failure_at_any_stage_changes_nothing() {
         RekeyFault::AfterValues(1),
         RekeyFault::AfterValues(5),
         RekeyFault::AfterValues(11),
+        RekeyFault::AfterNotes,
         RekeyFault::AfterCredentials,
         RekeyFault::AfterKeystore,
         RekeyFault::BeforeCommit,
@@ -993,6 +1066,105 @@ fn a_value_that_does_not_decrypt_stops_the_rekey_and_names_the_value() {
         audit_rows(&path)
             .iter()
             .any(|(a, o)| a == "keystore.rekey" && o == "error")
+    );
+}
+
+#[test]
+fn a_note_that_does_not_decrypt_stops_the_rekey_and_names_the_note() {
+    for (damage, clear) in [
+        // Damaged text: the command to remove it is named.
+        (
+            "UPDATE variable_notes SET note_blob = randomblob(length(note_blob)) \
+             WHERE variable_id = (SELECT id FROM variables WHERE name = 'DB_URL')",
+            Some("serafd var note clear --repo web DB_URL"),
+        ),
+        // Moved to another variable: it does not authenticate there.
+        (
+            "UPDATE variable_notes SET note_blob = (SELECT note_blob FROM variable_notes \
+             WHERE variable_id = (SELECT id FROM variables WHERE name = 'MODE')) \
+             WHERE variable_id = (SELECT id FROM variables WHERE name = 'DB_URL')",
+            Some("serafd var note clear --repo web DB_URL"),
+        ),
+    ] {
+        let (_dir, path, expected, _) = file_world();
+        edit(&path, damage);
+        let before = dump(&path);
+        let store = open_unsealed(&path);
+
+        let plan = store.rekey_plan().unwrap();
+        assert!(!plan.can_proceed());
+        assert_eq!(plan.blockers.len(), 1, "{:?}", plan.blockers);
+        let text = plan.blockers[0].to_string();
+        assert_eq!(
+            text,
+            format!(
+                "the note of DB_URL (repository web) does not decrypt, so nothing was changed: remove it with `{}`, then run `serafd rekey` again",
+                clear.unwrap()
+            )
+        );
+        let err = store
+            .rekey(&pass(), &new_pass(), &recovery(), params())
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::RekeyRefused(RekeyBlocker::Note { .. })),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), text);
+        assert_eq!(store.state(), SealState::Unsealed);
+        // The values are untouched and the other note still reads.
+        for (scope, repo, env_name, var, version, value, _) in &expected.values {
+            let target = target_of(&store, *scope, *repo, *env_name);
+            let got = store
+                .get_variable(&target, &name(var), Some(*version))
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.value.expose_secret(), value);
+        }
+        drop(store);
+        assert_eq!(dump(&path), before);
+        assert!(
+            audit_rows(&path)
+                .iter()
+                .any(|(a, o)| a == "keystore.rekey" && o == "error")
+        );
+        // Removing the note, as the text says, lets the rekey go ahead.
+        let store = open_unsealed(&path);
+        store
+            .clear_variable_note_as(
+                &Actor::Container,
+                &TargetName::Repository(slug("web")),
+                &name("DB_URL"),
+                None,
+            )
+            .unwrap();
+        store
+            .rekey(&pass(), &new_pass(), &recovery(), params())
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_note_with_names_that_do_not_parse_is_named_escaped_without_a_command() {
+    let (_dir, path, _, _) = file_world();
+    edit(
+        &path,
+        "UPDATE repositories SET slug = 'Bad Slug' WHERE slug = 'web'",
+    );
+    let store = open_unsealed(&path);
+    let plan = store.rekey_plan().unwrap();
+    let texts: Vec<String> = plan.blockers.iter().map(ToString::to_string).collect();
+    let note = texts
+        .iter()
+        .find(|t| t.starts_with("the note of"))
+        .unwrap_or_else(|| panic!("{texts:?}"));
+    assert!(
+        note.contains("\"Bad Slug\"") || note.contains("Bad Slug"),
+        "{note}"
+    );
+    assert!(!note.contains("serafd var note clear"), "{note}");
+    assert!(
+        note.contains("restore the database from a backup"),
+        "{note}"
     );
 }
 
@@ -1187,6 +1359,7 @@ fn the_plan_counts_what_a_rekey_will_do() {
     assert!(plan.can_proceed(), "{:?}", plan.blockers);
     assert_eq!(plan.master_key_id, 1);
     assert_eq!(plan.values as usize, expected.values.len());
+    assert_eq!(plan.notes as usize, expected.notes.len());
     assert_eq!(plan.ca_keys, 2);
     assert_eq!(plan.unused_tokens, 2);
     assert_eq!(plan.token_identities, vec![iname("r2"), iname("r3")]);
@@ -1267,6 +1440,14 @@ fn exactly_one_audit_entry_and_no_secret_in_any_entry() {
     let detail = &rekeys[0].detail;
     assert!(detail.contains("master key 1 replaced by 2"), "{detail}");
     assert!(detail.contains("passphrase replaced"), "{detail}");
+    assert!(
+        detail.contains(&format!(
+            "{} values, {} notes, ",
+            expected.values.len(),
+            expected.notes.len()
+        )),
+        "{detail}"
+    );
     assert!(detail.contains("generation"), "{detail}");
 
     let mut secrets: Vec<String> = vec![
@@ -1285,6 +1466,7 @@ fn exactly_one_audit_entry_and_no_secret_in_any_entry() {
             .map(|v| v.5.clone())
             .filter(|v| v.len() > 4),
     );
+    secrets.extend(expected.notes.iter().map(|n| n.2.to_owned()));
     for e in &events {
         let line = format!("{} {} {}", e.actor, e.action, e.detail);
         for s in secrets.iter().filter(|s| s.len() > 4) {
@@ -1328,6 +1510,11 @@ const COLUMNS: &[(&str, &str, &str)] = &[
         "variable_versions",
         "value_blob",
         "re-encrypted: rekey::reencrypt_values",
+    ),
+    (
+        "variable_notes",
+        "note_blob",
+        "re-encrypted: notes::reencrypt_notes (ADR 0028)",
     ),
     (
         "variable_versions",
@@ -1752,9 +1939,11 @@ fn every_use_of_the_master_key_is_known_to_rekey() {
             "access/ops/ca_replace.rs",  // the new CA key of a replace: the same
             "access/ops/ca_rollover.rs", // the next CA key of a rotate: the same
             "auth.rs",                   // credentials: auth_rekey::rekey_credentials
-            "role_merge.rs",             // ADR 0025: same key, new role in the context, at unseal
-            "variables.rs",              // values: rekey::reencrypt_values
-            "webhook.rs", // the webhook's URL and secret: webhook::rekey_webhook (ADR 0024)
+            "fuzzing.rs",    // only under cfg(fuzzing): a fixed test key, nothing stored
+            "notes.rs",      // notes: notes::reencrypt_notes (ADR 0028)
+            "role_merge.rs", // ADR 0025: same key, new role in the context, at unseal
+            "variables.rs",  // values: rekey::reencrypt_values
+            "webhook.rs",    // the webhook's URL and secret: webhook::rekey_webhook (ADR 0024)
         ]
     );
     // Functions of `crypto.rs` that take a master key: each is a way to use it.
@@ -1927,7 +2116,8 @@ fn untrusted_names_are_never_put_in_a_command_or_printed_raw() {
     let store = open_unsealed(&path);
     let plan = store.rekey_plan().unwrap();
     let texts: Vec<String> = plan.blockers.iter().map(ToString::to_string).collect();
-    assert_eq!(texts.len(), 2, "{texts:?}");
+    // The value, its note, and the account.
+    assert_eq!(texts.len(), 3, "{texts:?}");
     for t in &texts {
         assert!(
             !t.contains('\n') && !t.contains('\u{1b}'),
@@ -1940,6 +2130,7 @@ fn untrusted_names_are_never_put_in_a_command_or_printed_raw() {
             .any(|t| t.contains("restore the database from a backup"))
     );
     assert!(texts.iter().all(|t| !t.contains("var rm")));
+    assert!(texts.iter().all(|t| !t.contains("var note clear")));
     assert!(texts.iter().all(|t| !t.contains("user reset")));
     assert!(plan.blockers.iter().any(|b| matches!(
         b,
@@ -1948,4 +2139,9 @@ fn untrusted_names_are_never_put_in_a_command_or_printed_raw() {
             ..
         }
     )));
+    assert!(
+        plan.blockers
+            .iter()
+            .any(|b| matches!(b, RekeyBlocker::Note { clear: None, .. }))
+    );
 }

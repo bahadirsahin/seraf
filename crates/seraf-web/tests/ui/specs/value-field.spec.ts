@@ -6,9 +6,11 @@ import {
   editForm,
   expand,
   expectOneMainControl,
+  expectState,
   fakePem,
   keystore,
   loadChecks,
+  openLifetime,
   removeVariable,
   sentFields,
   serverAnswers,
@@ -210,32 +212,21 @@ test('unticking Secured opens a hidden box', async ({ page }) => {
   expect(await stateOf(page, 'multiline')).toBe('open');
 });
 
-test('Secured is ticked for Multiline and File unless the admin touched the box', async ({ page }) => {
+test('Secured is ticked for a new variable in every format, and only the admin changes it', async ({ page }) => {
   await addForm(page);
   const secured = page.locator('#s');
-  await expect(secured).not.toBeChecked();
-  await page.check('#f-multiline');
+  const formats = ['#f-multiline', '#f-text', '#f-file', '#f-multiline', '#f-text'];
   await expect(secured).toBeChecked();
-  await page.check('#f-text');
-  await expect(secured).not.toBeChecked();
-  await page.check('#f-file');
-  await expect(secured).toBeChecked();
-  await page.check('#f-multiline');
-  await expect(secured).toBeChecked();
-  await page.check('#f-text');
-  await expect(secured).not.toBeChecked();
-  // The admin ticks it for Text: going to Multiline and back leaves it as chosen.
-  await page.check('#s');
-  await page.check('#f-multiline');
-  await page.check('#f-text');
-  await expect(secured).toBeChecked();
-  // The admin unticks it for Multiline: File does not tick it again.
-  await page.check('#f-multiline');
+  for (const f of formats) {
+    await page.check(f);
+    await expect(secured).toBeChecked();
+  }
   await page.uncheck('#s');
-  await page.check('#f-file');
-  await expect(secured).not.toBeChecked();
-  // A form shown again after a refusal counts as touched.
-  await page.check('#f-text');
+  for (const f of formats) {
+    await page.check(f);
+    await expect(secured).not.toBeChecked();
+  }
+  // A form shown again after a refusal keeps the choice.
   await page.fill('#k', '1BAD');
   await page.fill('#v', 'x');
   await page.evaluate(() => ((document.querySelector('form[action="/variables/set"]') as HTMLFormElement).noValidate = true));
@@ -261,7 +252,7 @@ test('an existing secured value: Replace, the hints, and back to the stored valu
   await expect(page.locator('#v')).toHaveValue('');
   await expect(page.locator('#v')).toBeFocused();
   const hints = await page.locator('#vh-multiline [data-hint]:not([hidden])').evaluateAll((l) => l.map((e) => e.getAttribute('data-hint')));
-  expect(hints).toEqual(['default', 'secured', 'existing']);
+  expect(hints).toEqual(['secured', 'existing']);
   expect(await sentFields(page)).toContain('value');
   // Typed: the "keeps" hint goes. Cleared and away and back: the stored value is shown again.
   await page.fill('#v', 'new');
@@ -292,7 +283,7 @@ test('an existing file: Replace, and the format hints of the other groups', asyn
   await expect(page.locator('#fs-file')).toHaveText('No file chosen.');
   await expect(page.locator('#fr-file')).toBeHidden();
   await page.setInputFiles('#v', { name: 'other.p12', mimeType: 'application/octet-stream', buffer: binary(100) });
-  expect(await stateOf(page, 'file')).toBe('chosen');
+  await expectState(page, 'file', 'chosen');
   await expect(page.locator('#fs-file')).toHaveText('other.p12 · 0.1 KiB · binary');
   await expect(page.locator('[data-for="file"] [data-slot="runner-command"]')).toHaveText('seraf get KEYSTORE --to-file other.p12');
   // Away and back: the chosen file stays, it is not the stored one again.
@@ -325,7 +316,7 @@ test('Load from file: text goes into the box, other files are refused with the a
   await input.setInputFiles({ name: 'key.pem', mimeType: 'text/plain', buffer: Buffer.from(text.replace(/\n/g, '\r\n')) });
   await expect(page.locator('#v-error')).toBeHidden();
   await expect(page.locator('#v')).not.toHaveAttribute('aria-invalid', 'true');
-  expect(await stateOf(page, 'multiline')).toBe('hidden');
+  await expectState(page, 'multiline', 'hidden');
   await expect(page.locator('#vcb-multiline')).toHaveText(counterLine(5, text.length));
   await expect(page.locator('#vw-multiline [data-warning="private-key"]')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Show value' })).toBeFocused();
@@ -333,8 +324,8 @@ test('Load from file: text goes into the box, other files are refused with the a
   await page.uncheck('#s');
   await page.getByRole('button', { name: 'Load from file…' }).click({ trial: true }).catch(() => undefined);
   await input.setInputFiles({ name: 'plain.txt', mimeType: 'text/plain', buffer: Buffer.from('one\ntwo\n') });
-  expect(await stateOf(page, 'multiline')).toBe('open');
   await expect(page.locator('#v')).toHaveValue('one\ntwo\n');
+  await expectState(page, 'multiline', 'open');
   await expect(page.locator('#v')).toBeFocused();
   // The file input is empty again, so the same file can be chosen twice.
   expect(await input.evaluate((e: HTMLInputElement) => e.files?.length)).toBe(0);
@@ -506,6 +497,7 @@ for (const key of ['LOG_LEVEL', 'REGISTRY_TOKEN', 'SIGNING_KEY']) {
 test('a new value lost to an error of another field stops the next save', async ({ page }) => {
   await editForm(page, 'REGISTRY_TOKEN');
   await page.fill('#v', 'rotated');
+  await openLifetime(page);
   await page.check('#x-custom');
   await page.fill('#xd', '2020-12-10');
   await page.fill('#xt', '09:00');
@@ -609,7 +601,7 @@ test('after a refusal the form works again, with no second set of listeners', as
   await page.check('#f-file');
   await expectOneMainControl(page);
   await page.setInputFiles('#v', { name: 'a.bin', mimeType: 'application/octet-stream', buffer: binary(10) });
-  expect(await stateOf(page, 'file')).toBe('chosen');
+  await expectState(page, 'file', 'chosen');
   const after = await page.evaluate(() => ({ ...(window as unknown as { listenerCounts: Record<string, number> }).listenerCounts }));
   expect(after).toEqual(before);
   // A second refusal in a row, from the new form.
@@ -630,6 +622,9 @@ test('the value is in its own control only', async ({ page }) => {
   await page.getByRole('button', { name: 'Show value' }).click();
   await page.check('#f-file');
   await page.setInputFiles('#v', { name: 'f.bin', mimeType: 'application/octet-stream', buffer: binary(300) });
+  // The page reads the file first: only then is it in the form.
+  await expect(page.locator('#fs-file')).toHaveText(/^f\.bin · 0\.3 KiB · /);
+  await expectState(page, 'file', 'chosen');
   const b64 = binary(300).toString('base64');
   const where = await page.evaluate(
     ([marker, content]) => {
@@ -754,7 +749,7 @@ test('the Tab key walks through the box in each state, and leaving it hides a se
       return a.getAttribute('data-action') ?? a.id;
     });
   // Open (typed, not left yet): the box, then Hide is not there, Load and Secured follow.
-  await page.locator('#k').focus();
+  await page.locator('#sc').focus();
   expect(await stateOf(page, 'multiline')).toBe('hidden');
   await page.keyboard.press('Tab');
   expect(await who()).toBe('f-multiline');

@@ -206,10 +206,13 @@ pub struct Badge {
     pub class: &'static str,
 }
 
+#[allow(clippy::struct_excessive_bools)] // what the template shows or hides
 pub struct VarRow {
     pub name: String,
     /// What the Value column shows; `None` is the mask.
     pub value: Option<String>,
+    /// The stored value is damaged: a badge instead of the value.
+    pub damaged: bool,
     /// `text`, `multiline`, `file` or `file .jks`.
     pub format_tag: String,
     pub secured: bool,
@@ -289,6 +292,21 @@ pub struct Opened {
     pub variable: String,
 }
 
+/// The note section of the edit form.
+pub struct NoteField {
+    /// What the field holds.
+    pub text: String,
+    /// The count shown with it: as the script counts, and the server decides.
+    pub count: usize,
+    /// The stored note is damaged: a notice, and the field is empty.
+    pub damaged: bool,
+    /// What was typed, below the stored note: the note was changed after the form was opened.
+    pub typed: Option<String>,
+    /// The revision of the note the form was opened at; `None` for a variable that is not
+    /// stored.
+    pub was: Option<u32>,
+}
+
 #[derive(Template)]
 #[template(path = "variable_edit.html")]
 #[allow(clippy::struct_excessive_bools)] // what the template shows or hides
@@ -303,6 +321,9 @@ pub struct VariableEdit {
     pub opened: Option<Opened>,
     pub existing: bool,
     pub key: String,
+    /// The value cannot be replaced: this text instead of Format, Value and Secured.
+    pub no_value: Option<&'static str>,
+    pub note: NoteField,
     /// The Format radio buttons and the value control.
     pub vf: ValueField,
     pub secured: bool,
@@ -312,8 +333,16 @@ pub struct VariableEdit {
     pub expiry_date: String,
     pub expiry_time: String,
     pub reminders: Vec<ReminderOpt>,
-    /// The line under Expiry, for the state the form was rendered in.
-    pub result: String,
+    /// The Lifetime section is open: an expiry is set, it has an error, or it is locked.
+    pub life_open: bool,
+    /// The lifetime in one line, shown while the section is folded.
+    pub life_line: String,
+    /// `global`, `repository` or `environment`.
+    pub scope: &'static str,
+    /// The page of the variable that has the name of a refused Add.
+    pub taken_href: Option<String>,
+    /// Where the variable is, in words.
+    pub place: String,
     pub scopes: Vec<ScopeOpt>,
     pub repo: String,
     pub env: String,
@@ -370,6 +399,8 @@ pub struct VariableDetail {
     pub repo: String,
     pub env: String,
     pub value: Option<String>,
+    /// The stored value is damaged: a badge instead of it, and what to do about it.
+    pub damaged: Option<String>,
     /// The value is a File: its content is never shown.
     pub is_file: bool,
     /// The value is shown as a block (plain Multiline).
@@ -389,6 +420,10 @@ pub struct VariableDetail {
     pub expires: Option<String>,
     pub reminders: Vec<ReminderLine>,
     pub runners_see: &'static str,
+    /// The note, if the variable has one that can be read.
+    pub note: Option<String>,
+    /// The notice for a damaged note; its presence is the state.
+    pub note_damaged: Option<String>,
     /// `None` for a role without access to the audit log.
     pub history: Option<Vec<HistoryRow>>,
 }
@@ -404,6 +439,15 @@ pub struct DisableConfirm {
     pub back_href: String,
 }
 
+/// The state of a variable as hidden fields.
+pub struct SeenFields {
+    pub version: u32,
+    pub created: i64,
+    /// The revision of the note.
+    pub note: u32,
+    pub was: WasFields,
+}
+
 #[derive(Template)]
 #[template(path = "delete_confirm.html")]
 pub struct DeleteConfirm {
@@ -413,6 +457,10 @@ pub struct DeleteConfirm {
     pub repo: String,
     pub env: String,
     pub key: String,
+    /// What the page was opened at; `None` if there is no such variable.
+    pub seen: Option<SeenFields>,
+    /// The variable's page, next to the refusal that asks to check it.
+    pub view_href: Option<String>,
     pub back_href: String,
 }
 

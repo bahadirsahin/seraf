@@ -57,11 +57,11 @@ export default defineConfig({
       dependencies: ['setup'],
       use: { viewport: mobile, colorScheme: 'dark' },
     },
-    // How the value field behaves (specs/value-field.spec.ts). Once is enough: the viewport and
+    // How the variable form behaves (variable-form.spec.ts, value-field.spec.ts, note-field.spec.ts). Once is enough: the viewport and
     // the colour scheme change nothing here. It runs last and deletes what it saves.
     {
       name: 'behaviour',
-      testMatch: /value-field\.spec\.ts/,
+      testMatch: /(variable-form|value-field|note-field)\.spec\.ts/,
       dependencies: ['setup'],
       use: { viewport: desktop, colorScheme: 'light' },
     },

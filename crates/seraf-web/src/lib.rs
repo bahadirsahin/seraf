@@ -13,6 +13,8 @@
 mod assets;
 #[cfg(feature = "ui")]
 mod cookie;
+#[cfg(all(fuzzing, feature = "ui"))]
+pub mod fuzzing;
 #[cfg(feature = "ui")]
 mod guard;
 #[cfg(feature = "ui")]
@@ -63,8 +65,8 @@ pub use state::AppState;
 pub use vars::MemoryVariables;
 #[cfg(feature = "ui")]
 pub use vars::{
-    ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeDelivery,
-    NoticeOutcome, NoticeView, OverviewItem, REMINDER_DAYS, RepositoryEntry, SecuredChoice,
-    SetResult, StoreStatus, TargetRef, ValueEdit, VarStoreError, VariableRow, VariableStore,
-    WithheldNow,
+    ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoteEdit, NoteState,
+    NoticeDelivery, NoticeOutcome, NoticeView, OverviewItem, REMINDER_DAYS, RepositoryEntry,
+    SaveWhen, SecuredChoice, SeenLifetime, SeenVariable, SetResult, StoreStatus, TargetRef,
+    ValueEdit, VarStoreError, VariableNote, VariableRow, VariableStore, WithheldNow,
 };
