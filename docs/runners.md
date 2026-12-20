@@ -237,7 +237,7 @@ Do not put an enrollment token in a pipeline file, a variable of the CI platform
 | 1 | Any other error, including a refused variable name and a secured value on a terminal |
 | 2 | Not found |
 | 3 | Denied, not enrolled, revoked, or the certificate is no longer valid |
-| 4 | The server is sealed, unreachable or rate-limiting |
+| 4 | The server is sealed, unreachable or rate-limiting, or too many requests at once for this identity (run fewer jobs at the same time with it, or give each runner its own identity) |
 | 5 | The server's API is incompatible with this `seraf` |
 | 64 | Usage error (2 already means "not found") |
 | 126, 127 | `seraf run` only: the command could not be executed, or was not found. Otherwise the command's own code |
