@@ -25,6 +25,8 @@ the nightly.
 | `access_rows` | the seven tables of access data and the integrity row, with a fixed test key | the volume, a backup |
 | `restore_input` | `restore` on a file, then `Store::open` on the result | a backup file (ADR 0022) |
 | `ui_headers` | `Cookie` and `Host` handling, session token, password hash text | the UI socket |
+| `oidc_token` | a job's identity token: parsing, then the signature and claim checks with a throwaway key | anyone who can open a connection |
+| `oidc_documents` | an issuer's key set (JWKS) and discovery document | the issuer's server |
 
 Properties: no panic, no unbounded allocation from a length field, and where an encoder exists,
 decode then encode gives the same bytes. A fixed test key and the cheapest KDF parameters are
@@ -32,10 +34,13 @@ used; there are no real secrets. `restore_input` works in a private temporary di
 removes it after every run. It opens the restored file but does not unseal it, because a restored
 file may name the full 128 MiB KDF cost.
 
-Not covered: `Origin`, `Sec-Fetch-Site` and the form content type of the UI (private functions
-of `seraf-web`, which `ui_headers` cannot reach without changing that crate); the MAC input
-encoding is reached only through loading rows; the form bodies of the UI (tested in-process
-with proptest instead); `client.toml` and the runner-side files.
+Not covered: `Origin`, `Sec-Fetch-Site` and the form content type of the UI (private functions of
+`seraf-web`, which `ui_headers` cannot reach without changing that crate); the MAC input encoding
+is reached only through loading rows; the check of `jwks_uri` as a URL (done in `serafd`, not in
+`seraf-oidc`) and the fetching of the documents over HTTP, which `oidc_documents` does not reach;
+checking an RSA signature (the key sets of `oidc_token` hold only EC keys);
+the form bodies of the UI (tested in-process with proptest instead); `client.toml` and the
+runner-side files.
 
 Internals that targets need are exposed by one small module per crate, compiled only with
 `--cfg fuzzing` (which cargo-fuzz sets). A normal, test or release build does not contain them.

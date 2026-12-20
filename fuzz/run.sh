@@ -51,16 +51,17 @@ repo=$(dirname "$here")
 declare -A MAX_LEN=(
   [api_enroll]=66000 [api_requests]=65536 [pki_der]=8192 [control_request]=70000
   [control_reply]=65536 [store_blob]=70000 [access_rows]=4096 [restore_input]=262144
-  [ui_headers]=4096
+  [ui_headers]=4096 [oidc_token]=8300 [oidc_documents]=66000
 )
 declare -A TIMEOUT=(
   [api_enroll]=20 [api_requests]=20 [pki_der]=20 [control_request]=20 [control_reply]=20
   [store_blob]=20 [access_rows]=20 [restore_input]=60 [ui_headers]=20
+  [oidc_token]=20 [oidc_documents]=20
 )
 declare -A DICT=(
   [api_enroll]=api.dict [api_requests]=api.dict [pki_der]=pki.dict
   [control_request]=control.dict [control_reply]=control.dict [store_blob]=store.dict
-  [ui_headers]=ui.dict
+  [ui_headers]=ui.dict [oidc_token]=oidc.dict [oidc_documents]=oidc.dict
 )
 RSS_LIMIT_MB=512
 # AddressSanitizer keeps freed memory in a 256 MiB quarantine by default, which alone would

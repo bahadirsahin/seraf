@@ -49,9 +49,16 @@ use serafd::control::{UserEntry, VarLifecycle, decode_users, encode_users};
 use tonic_prost::prost::Message;
 use zeroize::Zeroizing;
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use base64ct::{Base64UrlUnpadded, Encoding};
+use seraf_oidc::{
+    Algorithm, ClaimMap, Field, IssuerRules, KeySet, Presence, UnverifiedToken, parse_discovery,
+};
+
 /// The targets that have seeds. `access_rows` has none: its input is a stream of choices for
 /// the columns of a table, which only the fuzzer writes usefully.
-const TARGETS: [&str; 8] = [
+const TARGETS: [&str; 10] = [
     "api_enroll",
     "api_requests",
     "pki_der",
@@ -60,6 +67,8 @@ const TARGETS: [&str; 8] = [
     "store_blob",
     "restore_input",
     "ui_headers",
+    "oidc_token",
+    "oidc_documents",
 ];
 
 fn seeds_dir() -> PathBuf {
@@ -656,6 +665,160 @@ fn ui_seeds(out: &mut Vec<Seed>) {
     }
 }
 
+// ---- OIDC tokens and documents -------------------------------------------------------------
+
+// These repeat the layout and the rules of `fuzz/fuzz_targets/oidc_token.rs`: change both together.
+const OIDC_ISSUER: &str = "https://issuer.test";
+const OIDC_AUDIENCE: &str = "seraf.test";
+const OIDC_NOW_BASE: u64 = 1_799_999_000;
+const OIDC_SETTINGS_LEN: usize = 11;
+const OIDC_IAT: u64 = 1_800_000_000;
+
+fn ec_pair() -> EcdsaKeyPair {
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            .unwrap();
+    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap()
+}
+
+/// The public half of a key as a JWK member (never the private half).
+fn ec_jwk(kid: &str, pair: &EcdsaKeyPair) -> String {
+    let point = pair.public_key().as_ref();
+    format!(
+        r#"{{"kty":"EC","crv":"P-256","kid":"{kid}","use":"sig","x":"{}","y":"{}"}}"#,
+        Base64UrlUnpadded::encode_string(&point[1..33]),
+        Base64UrlUnpadded::encode_string(&point[33..]),
+    )
+}
+
+fn oidc_claim_map() -> ClaimMap {
+    ClaimMap::new("repository_id")
+        .and_then(|m| m.with(Field::Owner, "owner_id", Presence::Optional))
+        .and_then(|m| m.with(Field::Ref, "ref", Presence::Optional))
+        .and_then(|m| m.with(Field::Environment, "environment", Presence::Optional))
+        .and_then(|m| m.with(Field::Pipeline, "pipeline", Presence::Optional))
+        .and_then(|m| m.with(Field::Step, "step", Presence::Optional))
+        .and_then(|m| m.with(Field::Trigger, "event_name", Presence::Optional))
+        .unwrap()
+}
+
+fn oidc_header() -> &'static str {
+    r#"{"alg":"ES256","kid":"key-1","typ":"JWT"}"#
+}
+
+fn oidc_payload() -> String {
+    format!(
+        r#"{{"iss":"{OIDC_ISSUER}","aud":"{OIDC_AUDIENCE}","sub":"job-1","jti":"jti-1","exp":{},"iat":{OIDC_IAT},"repository_id":"repo-1","owner_id":"owner-1","ref":"refs/heads/main","event_name":"push"}}"#,
+        OIDC_IAT + 600
+    )
+}
+
+/// Settings of mode 2: `now` is 10 s after `iat`, skew 60, age limit 900, lifetime limit 86400.
+fn oidc_settings() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(
+        &u16::try_from(OIDC_IAT + 10 - OIDC_NOW_BASE)
+            .unwrap()
+            .to_be_bytes(),
+    );
+    out.push(60);
+    out.extend_from_slice(&899_u32.to_be_bytes());
+    out.extend_from_slice(&86_399_u32.to_be_bytes());
+    out
+}
+
+fn oidc_seeds(out: &mut Vec<Seed>) {
+    // Mode 1: header, payload and a signature of made-up bytes, all plain.
+    let mut plain = vec![1];
+    plain.extend_from_slice(oidc_header().as_bytes());
+    plain.push(0xff);
+    plain.extend_from_slice(oidc_payload().as_bytes());
+    plain.push(0xff);
+    plain.extend_from_slice(&[0x5a; 64]);
+    out.push(seed("oidc_token", "plain-parts", plain));
+    // Mode 2: settings, header and payload; the harness signs them.
+    let mut signed = vec![2];
+    signed.extend_from_slice(&oidc_settings());
+    signed.extend_from_slice(oidc_header().as_bytes());
+    signed.push(0xff);
+    signed.extend_from_slice(oidc_payload().as_bytes());
+    out.push(seed("oidc_token", "signed-by-harness", signed));
+
+    let (a, b) = (ec_pair(), ec_pair());
+    let one = format!(r#"{{"keys":[{}]}}"#, ec_jwk("key-1", &a));
+    out.push(seed(
+        "oidc_documents",
+        "keys-one",
+        with_prefix(0, one.as_bytes()),
+    ));
+    let two = format!(
+        r#"{{"keys":[{},{},{{"kty":"oct","kid":"skipped"}}]}}"#,
+        ec_jwk("key-1", &a),
+        ec_jwk("key-2", &b)
+    );
+    out.push(seed(
+        "oidc_documents",
+        "keys-two",
+        with_prefix(0, two.as_bytes()),
+    ));
+    let doc = format!(
+        r#"{{"issuer":"{OIDC_ISSUER}","jwks_uri":"{OIDC_ISSUER}/jwks","response_types_supported":["id_token"],"id_token_signing_alg_values_supported":["ES256","RS256"]}}"#
+    );
+    out.push(seed(
+        "oidc_documents",
+        "discovery",
+        with_prefix(1, doc.as_bytes()),
+    ));
+}
+
+/// Mode 2: the plain bytes must turn into a token that a fresh key signs and that passes every
+/// check (signature, issuer, audience, times, claim map).
+fn oidc_signed_passes(rest: &[u8]) -> bool {
+    let Some((settings, body)) = rest.split_at_checked(OIDC_SETTINGS_LEN) else {
+        return false;
+    };
+    let number = |b: &[u8]| b.iter().fold(0u64, |acc, x| (acc << 8) | u64::from(*x));
+    let now = OIDC_NOW_BASE + number(&settings[0..2]);
+    let skew = u64::from(settings[2]) % 301;
+    let limit = 7 * 86_400;
+    let age = 1 + number(&settings[3..7]) % limit;
+    let lifetime = 1 + number(&settings[7..11]) % limit;
+    let Ok(rules) = IssuerRules::new(
+        OIDC_ISSUER,
+        OIDC_AUDIENCE,
+        &[Algorithm::Rs256, Algorithm::Ps256, Algorithm::Es256],
+        oidc_claim_map(),
+    )
+    .and_then(|r| r.with_time_limits(skew, age, lifetime)) else {
+        return false;
+    };
+    let mut parts = body.splitn(2, |b| *b == 0xff);
+    let (Some(header), Some(payload)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let pair = ec_pair();
+    let Ok(keys) = KeySet::parse(format!(r#"{{"keys":[{}]}}"#, ec_jwk("key-1", &pair)).as_bytes())
+    else {
+        return false;
+    };
+    let signed = format!(
+        "{}.{}",
+        Base64UrlUnpadded::encode_string(header),
+        Base64UrlUnpadded::encode_string(payload)
+    );
+    let signature = pair.sign(&SystemRandom::new(), signed.as_bytes()).unwrap();
+    let token = format!(
+        "{signed}.{}",
+        Base64UrlUnpadded::encode_string(signature.as_ref())
+    );
+    let Ok(parsed) = UnverifiedToken::parse(token.as_bytes()) else {
+        return false;
+    };
+    parsed
+        .verify(&rules, &keys, now)
+        .is_ok_and(|v| v.repository() == "repo-1" && v.owner() == Some("owner-1"))
+}
+
 fn all_seeds() -> Vec<Seed> {
     let mut out = Vec::new();
     network_seeds(&mut out);
@@ -663,6 +826,7 @@ fn all_seeds() -> Vec<Seed> {
     control_seeds(&mut out);
     store_seeds(&mut out);
     ui_seeds(&mut out);
+    oidc_seeds(&mut out);
     out
 }
 
@@ -737,6 +901,28 @@ fn decodes(target: &str, name: &str, bytes: &[u8]) -> bool {
             3 => seraf_auth::SessionToken::parse(&String::from_utf8_lossy(rest)).is_some(),
             4 => String::from_utf8_lossy(rest).starts_with("$argon2id$"),
             _ => false,
+        },
+        "oidc_token" => match kind % 3 {
+            1 => {
+                let mut parts = rest.splitn(3, |b| *b == 0xff);
+                let (Some(h), Some(p), Some(sig)) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return false;
+                };
+                let token = format!(
+                    "{}.{}.{}",
+                    Base64UrlUnpadded::encode_string(h),
+                    Base64UrlUnpadded::encode_string(p),
+                    Base64UrlUnpadded::encode_string(sig)
+                );
+                UnverifiedToken::parse(token.as_bytes()).is_ok()
+            }
+            2 => oidc_signed_passes(rest),
+            _ => false,
+        },
+        "oidc_documents" => match kind % 2 {
+            0 => KeySet::parse(rest).is_ok_and(|k| !k.is_empty()),
+            _ => parse_discovery(rest, OIDC_ISSUER).is_ok(),
         },
         _ => false,
     }

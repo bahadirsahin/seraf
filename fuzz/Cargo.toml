@@ -15,9 +15,12 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
+base64ct = { version = "1.8.3", features = ["alloc"] }
 libfuzzer-sys = "0.4.13"
 prost = "0.14.6"
 seraf-auth = { path = "../crates/seraf-auth" }
+seraf-oidc = { path = "../crates/seraf-oidc" }
 seraf-pki = { path = "../crates/seraf-pki" }
 seraf-proto = { path = "../crates/seraf-proto" }
 seraf-store = { path = "../crates/seraf-store" }
@@ -86,6 +89,20 @@ bench = false
 [[bin]]
 name = "ui_headers"
 path = "fuzz_targets/ui_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_token"
+path = "fuzz_targets/oidc_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_documents"
+path = "fuzz_targets/oidc_documents.rs"
 test = false
 doc = false
 bench = false

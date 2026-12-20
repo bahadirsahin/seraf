@@ -1562,9 +1562,12 @@ dependencies = [
 name = "seraf-fuzz"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64ct",
  "libfuzzer-sys",
  "prost",
  "seraf-auth",
+ "seraf-oidc",
  "seraf-pki",
  "seraf-proto",
  "seraf-store",
