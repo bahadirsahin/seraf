@@ -3,7 +3,8 @@ name: Fuzz
 # Coverage-guided fuzzing (cargo-fuzz, see fuzz/README.md).
 #
 # - Every night, and by hand: cargo deny on fuzz/ (advisories change without any commit), then one
-#   job per target (5 minutes each).
+#   job per target (5 minutes each; 30 minutes for the slow ones, access_rows, restore_input and
+#   store_blob).
 # - Pull requests that touch fuzz/, the crates, the root manifests, deny.toml or this workflow: a
 #   compile check of the targets only. A pull request runs NO fuzzing and writes no cache. The
 #   licence check of fuzz/ (libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA", which
@@ -27,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       seconds:
-        description: "Seconds per target: a whole number from 10 to 3600 (empty: 300)"
+        description: "Seconds per target: a whole number from 10 to 3600 (empty: 300, or 1800 for access_rows, restore_input and store_blob)"
         required: false
         default: ""
         type: string

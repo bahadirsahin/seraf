@@ -41,6 +41,9 @@ use crate::fail::{self, Fail, write_all};
 use crate::run::Cmd;
 
 const DEFAULT_SECONDS: u32 = 300;
+/// Targets that open a database or derive keys, so they make far fewer runs per second than the others.
+const SLOW_TARGETS: [&str; 3] = ["access_rows", "restore_input", "store_blob"];
+const SLOW_DEFAULT_SECONDS: u32 = 1800;
 const MIN_SECONDS: u32 = 10;
 const MAX_SECONDS: u32 = 3600;
 
@@ -149,10 +152,19 @@ fn read_text(path: &Path) -> Result<String, Fail> {
 
 // ---- seconds -------------------------------------------------------------------------------------
 
+/// How long a target runs when the seconds input is empty, as it is every night.
+fn default_seconds(target: &str) -> u32 {
+    if SLOW_TARGETS.contains(&target) {
+        SLOW_DEFAULT_SECONDS
+    } else {
+        DEFAULT_SECONDS
+    }
+}
+
 /// Empty means the default; otherwise a whole number without leading zeros, from 10 to 3600.
-fn seconds_from(value: &str) -> Option<u32> {
+fn seconds_from(value: &str, default: u32) -> Option<u32> {
     if value.is_empty() {
-        return Some(DEFAULT_SECONDS);
+        return Some(default);
     }
     if !re("^[1-9][0-9]{0,3}$").is_match(value) {
         return None;
@@ -163,8 +175,8 @@ fn seconds_from(value: &str) -> Option<u32> {
         .filter(|n| (MIN_SECONDS..=MAX_SECONDS).contains(n))
 }
 
-fn parse_seconds() -> Result<u32, Fail> {
-    seconds_from(&var("FUZZ_SECONDS_INPUT")).ok_or_else(|| {
+fn parse_seconds(default: u32) -> Result<u32, Fail> {
+    seconds_from(&var("FUZZ_SECONDS_INPUT"), default).ok_or_else(|| {
         fail(
             1,
             &format!(
@@ -174,8 +186,10 @@ fn parse_seconds() -> Result<u32, Fail> {
     })
 }
 
+/// Only checks the input, before any target starts. The number it prints for an empty input is the
+/// usual default; nothing reads it, and `run` picks the one for its target.
 fn cmd_seconds() -> Result<(), Fail> {
-    emit("seconds", &parse_seconds()?.to_string())
+    emit("seconds", &parse_seconds(DEFAULT_SECONDS)?.to_string())
 }
 
 // ---- matrix --------------------------------------------------------------------------------------
@@ -668,7 +682,7 @@ fn cmd_run(args: &[OsString]) -> Result<(), Fail> {
         return Err(fail(1, "not a target name"));
     }
     let temp = need_runner_temp()?;
-    let seconds = parse_seconds()?;
+    let seconds = parse_seconds(default_seconds(&target))?;
     let mut out_dir = temp;
     out_dir.push(format!("/fuzz-{target}"));
     // stderr is dropped: run.sh keeps it empty on purpose, and nothing from it may reach the log.
@@ -775,9 +789,10 @@ mod tests {
     // The cases of fuzz-ci-selftest.sh, "seconds".
     #[test]
     fn seconds_from_the_input() {
-        assert_eq!(seconds_from(""), Some(300));
+        assert_eq!(seconds_from("", 300), Some(300));
+        assert_eq!(seconds_from("", 1800), Some(1800));
         for ok in ["10", "300", "3600", "1234"] {
-            assert_eq!(seconds_from(ok), ok.parse().ok(), "{ok}");
+            assert_eq!(seconds_from(ok, 1800), ok.parse().ok(), "{ok}");
         }
         for bad in [
             "0",
@@ -803,8 +818,22 @@ mod tests {
             "+30",
             "30\n",
         ] {
-            assert_eq!(seconds_from(bad), None, "{bad:?}");
+            assert_eq!(seconds_from(bad, 300), None, "{bad:?}");
         }
+    }
+
+    /// A renamed target would otherwise fall back to the short time without a word.
+    #[test]
+    fn the_slow_targets_exist_and_run_longer() {
+        let listed = manifest_targets(include_str!("../../fuzz/Cargo.toml"));
+        for target in listed.lines() {
+            let slow = SLOW_TARGETS.contains(&target);
+            assert_eq!(default_seconds(target), if slow { 1800 } else { 300 });
+        }
+        for target in SLOW_TARGETS {
+            assert!(listed.lines().any(|l| l == target), "{target}");
+        }
+        assert!((MIN_SECONDS..=MAX_SECONDS).contains(&SLOW_DEFAULT_SECONDS));
     }
 
     // fuzz-ci-selftest.sh, "matrix": the manifest and the workflow, at function level.
