@@ -13,6 +13,7 @@ description = "Maintainer tools for the seraf repository (`cargo xtask`). Not pa
 
 [dependencies]
 regex = { version = "1.13.2", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.3", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

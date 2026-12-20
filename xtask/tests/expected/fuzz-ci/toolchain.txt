@@ -1,0 +1,163 @@
+=== toolchain equal ===
+exit: 0
+--- stdout
+toolchain=nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain into the step output ===
+exit: 0
+--- stdout
+toolchain=nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+tmp/gh-output:
+toolchain=nightly-2026-12-16
+=== toolchain date differs ===
+exit: 1
+--- stdout
+::error::the nightly date differs: fuzz/rust-toolchain.toml says 2026-12-16 and .github/workflows/fuzz.yml pins 2026-12-17. Change both together, and FUZZ_NIGHTLY_MANIFEST_SHA256 with them.
+--- stderr
+--- calls
+--- files
+=== toolchain bad pinned date ===
+exit: 1
+--- stdout
+::error::FUZZ_NIGHTLY_DATE in .github/workflows/fuzz.yml must be a date like 2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain no pinned date ===
+exit: 1
+--- stdout
+::error::FUZZ_NIGHTLY_DATE in .github/workflows/fuzz.yml must be a date like 2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain pinned date with a day too few ===
+exit: 1
+--- stdout
+::error::FUZZ_NIGHTLY_DATE in .github/workflows/fuzz.yml must be a date like 2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain no channel line ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain empty file ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain two channel lines ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain blanks around the equals and after the quote ===
+exit: 0
+--- stdout
+toolchain=nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain no spaces around the equals ===
+exit: 0
+--- stdout
+toolchain=nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain crlf ===
+exit: 0
+--- stdout
+toolchain=nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain comment after the channel ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain no final newline ===
+exit: 0
+--- stdout
+toolchain=nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain hostile channel ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain hostile pinned date ===
+exit: 1
+--- stdout
+::error::FUZZ_NIGHTLY_DATE in .github/workflows/fuzz.yml must be a date like 2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain bad channel [nightly] ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain bad channel [stable] ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain bad channel [nightly-2026-12-1] ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain bad channel [nightly-2026-12-16x] ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain bad channel [1.85] ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain bad channel [] ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+=== toolchain bad channel [Nightly-2026-12-16] ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files

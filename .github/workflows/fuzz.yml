@@ -19,7 +19,7 @@ name: Fuzz
 #
 # Downloads: cargo-deny (as in ci.yml), the nightly toolchain and cargo-fuzz. Each is pinned by
 # version and SHA-256 below. Bump the nightly in fuzz/rust-toolchain.toml AND FUZZ_NIGHTLY_DATE and
-# FUZZ_NIGHTLY_MANIFEST_SHA256 here in one pull request (scripts/fuzz-ci.sh checks they agree).
+# FUZZ_NIGHTLY_MANIFEST_SHA256 here in one pull request (`cargo xtask fuzz-ci toolchain` checks they agree).
 on:
   schedule:
     # 03:23 UTC every day: off the full hour, and not at the time of scheduled.yml (Mondays 05:41).
@@ -41,8 +41,8 @@ on:
       - "Cargo.lock"
       - "deny.toml"
       - ".github/workflows/fuzz.yml"
-      - "scripts/fuzz-ci.sh"
-      - "scripts/fuzz-ci-selftest.sh"
+      # The steps below run the program built from xtask/ (its sources, tests and saved results).
+      - "xtask/**"
 
 permissions: {}
 
@@ -53,7 +53,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # Must equal the channel in fuzz/rust-toolchain.toml (scripts/fuzz-ci.sh toolchain checks it).
+  # Must equal the channel in fuzz/rust-toolchain.toml (`cargo xtask fuzz-ci toolchain` checks it).
   FUZZ_NIGHTLY_DATE: "2026-12-16"
 
 jobs:
@@ -88,7 +88,7 @@ jobs:
       # Licences, sources, bans and advisories of the fuzz workspace, with the repository's deny.toml.
       # (--locked and --config are options of cargo-deny itself, so they come before `check`.)
       # RUSTUP_TOOLCHAIN: the repository's own toolchain. Without it, fuzz/rust-toolchain.toml would make
-      # rustup download the nightly here, without the checksum check of scripts/fuzz-ci.sh.
+      # rustup download the nightly here, without the checksum check of `cargo xtask fuzz-ci install-nightly`.
       - name: Check the fuzz crates
         run: |
           RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)"
@@ -112,18 +112,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The program of the steps below, built from the repository's own checkout with the repository's
+      # own toolchain (rust-toolchain.toml in the root) and run from target/xtask. (`cargo xtask ...`
+      # is not used: it would build in the same step.) No nightly is installed in this job.
+      - name: Build the fuzz-ci program
+        run: cargo build --quiet --locked --manifest-path xtask/Cargo.toml --target-dir target/xtask
       # Fails early on a bad "seconds" input, before any target job starts.
       - name: Check the seconds input
         env:
           FUZZ_SECONDS_INPUT: ${{ inputs.seconds }}
-        run: scripts/fuzz-ci.sh seconds
+        run: target/xtask/debug/xtask fuzz-ci seconds
       # The matrix below must list exactly the [[bin]] targets of fuzz/Cargo.toml.
       - name: Check the target list
-        run: scripts/fuzz-ci.sh matrix
+        run: target/xtask/debug/xtask fuzz-ci matrix
       - name: Check the toolchain date
-        run: scripts/fuzz-ci.sh toolchain
-      - name: Self-test of scripts/fuzz-ci.sh
-        run: scripts/fuzz-ci-selftest.sh
+        run: target/xtask/debug/xtask fuzz-ci toolchain
+      # The install step of the `fuzz` job, run by this runner's own rustup against a dist server made
+      # of local files, with a throwaway RUSTUP_HOME and CARGO_HOME. It fails if a program of the new
+      # toolchain runs during the install, so a runner image with another rustup is normally noticed
+      # here, before the `fuzz` job (which needs this job) installs anything. The grep fails the step
+      # when the test did not run at all.
+      - name: Check the toolchain install with this runner's rustup
+        run: |
+          cargo test --manifest-path xtask/Cargo.toml --locked --test it the_real_rustup_installs_without_running_the_new_rustc | tee "$RUNNER_TEMP/real-rustup.log"
+          grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/real-rustup.log"
       # libFuzzer's runtime builds on stable; only the instrumentation needs nightly. This
       # catches targets that no longer compile, without any fuzzing.
       - name: Compile check
@@ -162,12 +174,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The pinned nightly. See the comment in scripts/fuzz-ci.sh for what the checks prove.
+      # The program of the steps below, built from the repository's own checkout with the repository's
+      # own toolchain (rust-toolchain.toml in the root) and run from target/xtask. This step is before
+      # the nightly is installed, so that the hash checks are made by a program that was built without
+      # it. (`cargo xtask ...` is not used: it would build in the same step.)
+      - name: Build the fuzz-ci program
+        run: cargo build --quiet --locked --manifest-path xtask/Cargo.toml --target-dir target/xtask
+      # The pinned nightly. rustup downloads the manifest again itself, so its content is not known to
+      # be the pinned one until this code has compared the hash rustup recorded for it (the first 20
+      # hex digits of its SHA-256) with the pin; no program of the toolchain runs before that
+      # comparison, because the install names no toolchain on its command line (rustup 1.29; a test
+      # in the `check` job checks this with the installed rustup).
       - name: Install the pinned nightly toolchain
-        run: scripts/fuzz-ci.sh install-nightly
+        run: target/xtask/debug/xtask fuzz-ci install-nightly
       - name: Install the pinned cargo-fuzz
-        run: scripts/fuzz-ci.sh install-cargo-fuzz
+        run: target/xtask/debug/xtask fuzz-ci install-cargo-fuzz
       # Exit status of fuzz/run.sh: 0 clean, 1 a finding, 2 could not run. Both 1 and 2 fail the job.
       # Nothing from OUT_DIR ($RUNNER_TEMP/fuzz-TARGET) or fuzz/corpus is printed, uploaded or cached.
       - name: Fuzz
-        run: scripts/fuzz-ci.sh run "$TARGET"
+        run: target/xtask/debug/xtask fuzz-ci run "$TARGET"

@@ -1,11 +1,12 @@
 //! Maintainer tools for the seraf repository, run as `cargo xtask COMMAND`.
 //!
-//! Commands: `docs-check`, `clippy-linux`, `ui`. The helper modules are what later commands are built
-//! from.
+//! Commands: `docs-check`, `clippy-linux`, `ui`, `fuzz-ci`. The helper modules are what later
+//! commands are built from.
 
 pub mod clippy_linux;
 pub mod docs_check;
 pub mod fail;
+pub mod fuzz_ci;
 pub mod repo;
 pub mod run;
 pub mod scratch;
@@ -41,6 +42,9 @@ pub fn run(args: &[OsString]) -> Result<(), Fail> {
     }
     if first == "ui" {
         return ui::run(rest);
+    }
+    if first == "fuzz-ci" {
+        return fuzz_ci::run(rest);
     }
     Err(Fail::usage(format!(
         "unknown command '{}'",

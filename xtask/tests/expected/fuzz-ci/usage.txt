@@ -1,0 +1,70 @@
+=== usage no command ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files
+=== usage unknown [frobnicate] ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files
+=== usage unknown [Seconds] ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files
+=== usage unknown [--help] ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files
+=== usage unknown [-h] ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files
+=== usage unknown [] ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files
+=== usage unknown [seconds2] ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files
+=== usage unknown [run2] ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files
+=== usage unknown [install] ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files
+=== usage hostile command ===
+exit: 2
+--- stdout
+::error::usage: cargo xtask fuzz-ci seconds|matrix|toolchain|install-nightly|install-cargo-fuzz|run TARGET
+--- stderr
+--- calls
+--- files

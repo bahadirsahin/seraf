@@ -260,6 +260,24 @@ impl Cmd {
             .to_owned())
     }
 
+    /// Run it like `out=$(program 2>/dev/null) || status=$?`: stdout as `capture` gives it, even if the
+    /// program failed afterwards, and the exit code instead of an error. Stderr goes to the null
+    /// device. A program that cannot be started gives 127 or 126 and no output, as a shell does.
+    #[must_use]
+    pub fn capture_hidden(&self) -> (u8, String) {
+        let mut quiet = self.clone();
+        quiet.quiet = true;
+        match quiet.start_and_wait(&mut quiet.build(), true) {
+            Ok((status, stdout)) => (
+                code_of(status),
+                String::from_utf8_lossy(&stdout)
+                    .trim_end_matches('\n')
+                    .to_owned(),
+            ),
+            Err(fail) => (fail.code(), String::new()),
+        }
+    }
+
     fn start_and_wait(
         &self,
         command: &mut Command,
@@ -331,15 +349,21 @@ impl Cmd {
     }
 }
 
-fn exit_result(status: std::process::ExitStatus) -> Result<(), Fail> {
+/// The exit code as bash reports it: 128 plus the signal for a program ended by one.
+fn code_of(status: std::process::ExitStatus) -> u8 {
     use std::os::unix::process::ExitStatusExt;
-    if status.success() {
-        return Ok(());
-    }
     let code = status
         .code()
         .map_or_else(|| status.signal().map_or(1, |s| 128 + s), |c| c & 0xff);
-    Err(Fail::silent(u8::try_from(code).unwrap_or(1)))
+    u8::try_from(code).unwrap_or(1)
+}
+
+fn exit_result(status: std::process::ExitStatus) -> Result<(), Fail> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Fail::silent(code_of(status)))
+    }
 }
 
 #[cfg(test)]
@@ -492,6 +516,28 @@ mod tests {
             .capture()
             .unwrap_err();
         assert_eq!(fail, Fail::silent(3));
+    }
+
+    #[test]
+    fn capture_hidden_keeps_stdout_and_the_code_and_drops_stderr() {
+        let sh = |script: &str| Cmd::new("/bin/sh").args(["-c", script]).capture_hidden();
+        assert_eq!(sh("echo out; echo err >&2; exit 3"), (3, "out".to_owned()));
+        assert_eq!(sh("printf 'a\\nb\\n\\n'"), (0, "a\nb".to_owned()));
+        assert_eq!(sh("kill -TERM $$"), (143, String::new()));
+        // Nothing on stderr is passed on: it goes to the null device, not to a pipe or this process.
+        assert_eq!(sh("echo SECRET >&2"), (0, String::new()));
+    }
+
+    #[test]
+    fn capture_hidden_gives_the_shells_codes_for_a_program_that_cannot_start() {
+        assert_eq!(
+            Cmd::new("/nonexistent/tool").capture_hidden(),
+            (127, String::new())
+        );
+        assert_eq!(
+            Cmd::new("/etc/hosts").capture_hidden(),
+            (126, String::new())
+        );
     }
 
     #[test]

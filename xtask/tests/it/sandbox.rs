@@ -66,6 +66,8 @@ pub const ALLOWED: &[&str] = &[
     "ssh-keygen",
     "find",
     "shasum",
+    "comm",
+    "sha256sum",
     "openssl",
     "printf",
     "true",

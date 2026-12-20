@@ -1,0 +1,212 @@
+=== matrix equal ===
+exit: 0
+--- stdout
+the matrix lists the 2 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix order does not matter ===
+exit: 0
+--- stdout
+the matrix lists the 2 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix extra in workflow ===
+exit: 1
+--- stdout
+::error::the target list of fuzz.yml and the [[bin]] list of fuzz/Cargo.toml differ. Only in fuzz.yml: extra . Only in fuzz/Cargo.toml: none. Change fuzz.yml (matrix) to match.
+--- stderr
+--- calls
+--- files
+=== matrix missing in workflow ===
+exit: 1
+--- stdout
+::error::the target list of fuzz.yml and the [[bin]] list of fuzz/Cargo.toml differ. Only in fuzz.yml: none. Only in fuzz/Cargo.toml: bb_c . Change fuzz.yml (matrix) to match.
+--- stderr
+--- calls
+--- files
+=== matrix duplicate ===
+exit: 1
+--- stdout
+::error::fuzz.yml lists a target twice: aa 
+--- stderr
+--- calls
+--- files
+=== matrix exclude ===
+exit: 1
+--- stdout
+::error::fuzz.yml must not use matrix exclude or include: every target in the list runs
+--- stderr
+--- calls
+--- files
+=== matrix include ===
+exit: 1
+--- stdout
+::error::fuzz.yml must not use matrix exclude or include: every target in the list runs
+--- stderr
+--- calls
+--- files
+=== matrix exclude with no indent ===
+exit: 1
+--- stdout
+::error::fuzz.yml must not use matrix exclude or include: every target in the list runs
+--- stderr
+--- calls
+--- files
+=== matrix comment is not an include ===
+exit: 0
+--- stdout
+the matrix lists the 2 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix include with a space before the colon is not one ===
+exit: 0
+--- stdout
+the matrix lists the 2 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix no line ===
+exit: 1
+--- stdout
+--- stderr
+--- calls
+--- files
+=== matrix two lines ===
+exit: 1
+--- stdout
+--- stderr
+--- calls
+--- files
+=== matrix no space after the colon ===
+exit: 1
+--- stdout
+--- stderr
+--- calls
+--- files
+=== matrix capital letter in the list ===
+exit: 1
+--- stdout
+--- stderr
+--- calls
+--- files
+=== matrix no indent ===
+exit: 1
+--- stdout
+--- stderr
+--- calls
+--- files
+=== matrix no bins ===
+exit: 1
+--- stdout
+::error::no [[bin]] targets found in fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix bins only in other tables ===
+exit: 1
+--- stdout
+::error::no [[bin]] targets found in fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix tab indent and trailing blanks ===
+exit: 0
+--- stdout
+the matrix lists the 2 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix blanks inside the list ===
+exit: 0
+--- stdout
+the matrix lists the 2 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix crlf in the workflow ===
+exit: 0
+--- stdout
+the matrix lists the 2 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix empty name in the list ===
+exit: 1
+--- stdout
+::error::the target list of fuzz.yml and the [[bin]] list of fuzz/Cargo.toml differ. Only in fuzz.yml:  . Only in fuzz/Cargo.toml: none. Change fuzz.yml (matrix) to match.
+--- stderr
+--- calls
+--- files
+=== matrix empty names twice ===
+exit: 1
+--- stdout
+::error::fuzz.yml lists a target twice:  
+--- stderr
+--- calls
+--- files
+=== matrix name without spaces around the equals ===
+exit: 0
+--- stdout
+the matrix lists the 2 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix table header with a suffix still starts a bin ===
+exit: 0
+--- stdout
+the matrix lists the 1 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix name after another table is not a bin ===
+exit: 0
+--- stdout
+the matrix lists the 1 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix a trailing comment stays in the name ===
+exit: 1
+--- stdout
+::error::the target list of fuzz.yml and the [[bin]] list of fuzz/Cargo.toml differ. Only in fuzz.yml: aa . Only in fuzz/Cargo.toml: aa????c . Change fuzz.yml (matrix) to match.
+--- stderr
+--- calls
+--- files
+=== matrix crlf in the manifest ===
+exit: 1
+--- stdout
+::error::the target list of fuzz.yml and the [[bin]] list of fuzz/Cargo.toml differ. Only in fuzz.yml: aa . Only in fuzz/Cargo.toml: aa?? . Change fuzz.yml (matrix) to match.
+--- stderr
+--- calls
+--- files
+=== matrix duplicate bin in the manifest ===
+exit: 1
+--- stdout
+::error::the target list of fuzz.yml and the [[bin]] list of fuzz/Cargo.toml differ. Only in fuzz.yml: none. Only in fuzz/Cargo.toml: aa . Change fuzz.yml (matrix) to match.
+--- stderr
+--- calls
+--- files
+=== matrix odd names are made safe in the message ===
+exit: 1
+--- stdout
+::error::the target list of fuzz.yml and the [[bin]] list of fuzz/Cargo.toml differ. Only in fuzz.yml: none. Only in fuzz/Cargo.toml: ??b???error??pwn ?? . Change fuzz.yml (matrix) to match.
+--- stderr
+--- calls
+--- files
+=== matrix no final newline ===
+exit: 0
+--- stdout
+the matrix lists the 1 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files
+=== matrix nine targets ===
+exit: 0
+--- stdout
+the matrix lists the 9 targets of fuzz/Cargo.toml
+--- stderr
+--- calls
+--- files

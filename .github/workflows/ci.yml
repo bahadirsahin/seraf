@@ -219,7 +219,7 @@ jobs:
       # step is what still checks it, on every pull request. fuzz.yml repeats it every night for new
       # advisories. --locked and --config are options of cargo-deny itself, so they precede `check`.
       # RUSTUP_TOOLCHAIN: the repository's own toolchain. Without it, fuzz/rust-toolchain.toml would make
-      # rustup download the nightly here, without the checksum check of scripts/fuzz-ci.sh.
+      # rustup download the nightly here, without the checksum check of `cargo xtask fuzz-ci install-nightly`.
       - name: Check the fuzz crates
         run: |
           RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)"

@@ -1,0 +1,587 @@
+=== nightly works ===
+exit: 0
+--- stdout
+nightly 2026-12-16: manifest checked, rustup installed from the pinned manifest
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly works with RUSTUP_HOME ===
+exit: 0
+--- stdout
+nightly 2026-12-16: manifest checked, rustup installed from the pinned manifest
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly hash only under HOME is not found with RUSTUP_HOME ===
+exit: 1
+--- stdout
+::error::rustup left no update hash for the installed nightly, so the manifest it used cannot be checked
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly update hash with a final newline and blanks ===
+exit: 0
+--- stdout
+nightly 2026-12-16: manifest checked, rustup installed from the pinned manifest
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly bad channel in the toolchain file ===
+exit: 1
+--- stdout
+::error::fuzz/rust-toolchain.toml must name one dated nightly, like nightly-2026-12-16
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== nightly pinned date differs ===
+exit: 1
+--- stdout
+::error::the nightly date differs: fuzz/rust-toolchain.toml says 2026-12-16 and .github/workflows/fuzz.yml pins 2026-12-17. Change both together, and FUZZ_NIGHTLY_MANIFEST_SHA256 with them.
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== nightly runner temp unset ===
+exit: 1
+--- stdout
+::error::RUNNER_TEMP is not set to an existing directory
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== nightly runner temp empty ===
+exit: 1
+--- stdout
+::error::RUNNER_TEMP is not set to an existing directory
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== nightly runner temp is not a folder ===
+exit: 1
+--- stdout
+::error::RUNNER_TEMP is not set to an existing directory
+--- stderr
+--- calls
+--- files
+tmp/rt/
+=== nightly download fails ===
+exit: 1
+--- stdout
+::error::download failed: https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+=== nightly pin is empty ===
+exit: 1
+--- stdout
+::error::the pinned SHA-256 for the nightly channel manifest of 2026-12-16 in fuzz.yml must be 64 lower-case hex digits
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly pin has upper case ===
+exit: 1
+--- stdout
+::error::the pinned SHA-256 for the nightly channel manifest of 2026-12-16 in fuzz.yml must be 64 lower-case hex digits
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly pin is one digit short ===
+exit: 1
+--- stdout
+::error::the pinned SHA-256 for the nightly channel manifest of 2026-12-16 in fuzz.yml must be 64 lower-case hex digits
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly pin is one digit too long ===
+exit: 1
+--- stdout
+::error::the pinned SHA-256 for the nightly channel manifest of 2026-12-16 in fuzz.yml must be 64 lower-case hex digits
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly hostile pin ===
+exit: 1
+--- stdout
+::error::the pinned SHA-256 for the nightly channel manifest of 2026-12-16 in fuzz.yml must be 64 lower-case hex digits
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly manifest does not match the pin ===
+exit: 1
+--- stdout
+::error::the nightly channel manifest of 2026-12-16 does not match the SHA-256 pinned in .github/workflows/fuzz.yml
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly manifest lacks the date line ===
+exit: 1
+--- stdout
+::error::the nightly manifest does not carry the date 2026-12-16
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+[pkg.rust]
+version = "1"
+=== nightly manifest has another date ===
+exit: 1
+--- stdout
+::error::the nightly manifest does not carry the date 2026-12-16
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-15"
+=== nightly manifest date line only inside other lines ===
+exit: 1
+--- stdout
+::error::the nightly manifest does not carry the date 2026-12-16
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+xdate = "2026-12-16"
+date = "2026-12-16" 
+=== nightly manifest date line is the last, without a newline ===
+exit: 0
+--- stdout
+nightly 2026-12-16: manifest checked, rustup installed from the pinned manifest
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+[a]
+date = "2026-12-16"
+\ no newline at end
+=== nightly mktemp fails ===
+exit: 1
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+--- files
+tmp/rt/
+=== nightly rustup install fails ===
+exit: 1
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly rustup install fails with another code ===
+exit: 3
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly rustc -vV fails ===
+exit: 2
+--- stdout
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly no host line ===
+exit: 1
+--- stdout
+::error::could not read the host triple of the repository's toolchain
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly empty host ===
+exit: 1
+--- stdout
+::error::could not read the host triple of the repository's toolchain
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly host with a capital letter ===
+exit: 1
+--- stdout
+::error::could not read the host triple of the repository's toolchain
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly host with a space ===
+exit: 1
+--- stdout
+::error::could not read the host triple of the repository's toolchain
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly two host lines ===
+exit: 1
+--- stdout
+::error::could not read the host triple of the repository's toolchain
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly host line must start the line ===
+exit: 1
+--- stdout
+::error::could not read the host triple of the repository's toolchain
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly hostile host ===
+exit: 1
+--- stdout
+::error::could not read the host triple of the repository's toolchain
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly another host ===
+exit: 0
+--- stdout
+nightly 2026-12-16: manifest checked, rustup installed from the pinned manifest
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly update hash is missing ===
+exit: 1
+--- stdout
+::error::rustup left no update hash for the installed nightly, so the manifest it used cannot be checked
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly update hash file is a folder ===
+exit: 1
+--- stdout
+::error::rustup left no update hash for the installed nightly, so the manifest it used cannot be checked
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly update hash differs by one digit ===
+exit: 1
+--- stdout
+::error::the manifest rustup installed from is not the one whose SHA-256 is pinned in .github/workflows/fuzz.yml
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly update hash file is empty ===
+exit: 1
+--- stdout
+::error::the manifest rustup installed from is not the one whose SHA-256 is pinned in .github/workflows/fuzz.yml
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly update hash holds only white space ===
+exit: 1
+--- stdout
+::error::the manifest rustup installed from is not the one whose SHA-256 is pinned in .github/workflows/fuzz.yml
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly update hash is one digit short ===
+exit: 1
+--- stdout
+::error::the manifest rustup installed from is not the one whose SHA-256 is pinned in .github/workflows/fuzz.yml
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly update hash is the whole hash ===
+exit: 1
+--- stdout
+::error::the manifest rustup installed from is not the one whose SHA-256 is pinned in .github/workflows/fuzz.yml
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"
+=== nightly update hash with white space inside is read without it ===
+exit: 0
+--- stdout
+nightly 2026-12-16: manifest checked, rustup installed from the pinned manifest
+--- stderr
+--- calls
+mktemp [-d] [<SANDBOX>/tmp/rt/fuzz-nightly.XXXXXX]
+curl [--proto] [=https] [--tlsv1.2] [-fsSL] [--retry] [3] [-o] [<SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml] [https://static.rust-lang.org/dist/2026-12-16/channel-rust-nightly.toml]
+rustc [-vV] toolchain=1.100.1 in <SANDBOX>/work
+rustup [toolchain] [install] [--profile] [minimal] [--no-self-update] toolchain=nightly-2026-12-16 in <SANDBOX>/tmp/rt/fuzz-nightly.AAAAAA
+--- files
+tmp/rt/
+tmp/rt/fuzz-nightly.AAAAAA/
+tmp/rt/fuzz-nightly.AAAAAA/channel-rust-nightly.toml:
+date = "2026-12-16"
+[pkg.rust]
+version = "1.100.0-nightly"

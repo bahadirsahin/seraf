@@ -1,0 +1,300 @@
+=== seconds default ===
+exit: 0
+--- stdout
+seconds=300
+--- stderr
+--- calls
+--- files
+=== seconds unset ===
+exit: 0
+--- stdout
+seconds=300
+--- stderr
+--- calls
+--- files
+=== seconds extra arguments are ignored ===
+exit: 0
+--- stdout
+seconds=45
+--- stderr
+--- calls
+--- files
+=== seconds into the step output ===
+exit: 0
+--- stdout
+seconds=45
+--- stderr
+--- calls
+--- files
+tmp/gh-output:
+old=1
+seconds=45
+=== seconds 10 ===
+exit: 0
+--- stdout
+seconds=10
+--- stderr
+--- calls
+--- files
+=== seconds 300 ===
+exit: 0
+--- stdout
+seconds=300
+--- stderr
+--- calls
+--- files
+=== seconds 3600 ===
+exit: 0
+--- stdout
+seconds=3600
+--- stderr
+--- calls
+--- files
+=== seconds 1234 ===
+exit: 0
+--- stdout
+seconds=1234
+--- stderr
+--- calls
+--- files
+=== seconds bad [0
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [9
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [3601
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [99999
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [007
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [05
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [0100
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [08
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [-5
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [1e3
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [abc
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [30 
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [ 30
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [3.5
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [0x20
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [30
+X
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [30x
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [300; id
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [$(id)
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [+30
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [30] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [\u{663}\u{660}
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [00
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [10000
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [-
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds bad [ 
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds not echoed [::error::pwn
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds not echoed [::warning::pwn
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds not echoed [pwn
+::error::x
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
+=== seconds not echoed [##[error]pwn
+\ no newline at end] ===
+exit: 1
+--- stdout
+::error::the seconds input must be a whole number from 10 to 3600
+--- stderr
+--- calls
+--- files
