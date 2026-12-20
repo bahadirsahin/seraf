@@ -60,19 +60,61 @@ pub fn check(script: &Script, spec: &Spec) {
         a: &command,
         b: &command,
     };
-    let text = render(&observe_side(&case, &command));
-    let expected = expected_path(script, spec.name);
+    check_text(
+        script,
+        spec.name,
+        &render_for(script, &observe_side(&case, &command)),
+    );
+}
+
+/// Run a case that is not one command line with `env` (it has files, or the arguments go through a
+/// shell): check what the command did, which `case.b` says, and give it back.
+///
+/// # Panics
+/// A difference.
+pub fn check_case(script: &Script, name: &str, case: &Case) -> Observed {
+    let b = observe_side(case, case.b);
+    check_text(script, name, &render_for(script, &b));
+    b
+}
+
+/// `render`, and for `release-*` also without the pseudo-refs (`HEAD`, `AUTO_MERGE`) in the log of
+/// ref updates: which of them a version of git writes is its own business. (The files of the other
+/// commands keep what they have.)
+fn render_for(script: &Script, o: &Observed) -> String {
+    let text = render(o);
+    if !script.command.starts_with("release-") {
+        return text;
+    }
+    let mut out = String::new();
+    let mut in_log = false;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("file ") || line.starts_with("dir ") {
+            in_log = line.ends_with(" ref-updates.log\n");
+        } else if in_log && line.starts_with("  | ") {
+            let mut parts = line[4..].split(' ');
+            if !parts.nth(1).is_some_and(|r| r.starts_with("refs/")) {
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn check_text(script: &Script, name: &str, text: &str) {
+    let text = text.to_owned();
+    let expected = expected_path(script, name);
     if std::env::var_os("XTASK_BLESS").is_some() {
         fs::create_dir_all(expected.parent().unwrap()).unwrap();
         fs::write(&expected, &text).unwrap();
     }
     let kept = fs::read_to_string(&expected)
-        .unwrap_or_else(|e| panic!("{}: {}: {e}", spec.name, expected.display()));
+        .unwrap_or_else(|e| panic!("{name}: {}: {e}", expected.display()));
     assert_eq!(
         kept,
         text,
-        "{}: {} differs from what the command did",
-        spec.name,
+        "{name}: {} differs from what the command did",
         expected.display()
     );
 }
@@ -136,7 +178,6 @@ pub fn render(o: &Observed) -> String {
 /// `norm A` leaves the text of `A` in `$N`; `$@` is as the fake was called. Everything here is plain
 /// `sh`; tools used by `body` must be in the sandbox's `PATH`.
 pub fn logging_fake(sandbox: &Sandbox, name: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let script = format!(
         r#"#!/bin/sh
 nl='
@@ -158,17 +199,12 @@ printf '%s\n' "$line" >> "$SANDBOX_CALLS"
 {body}
 "#
     );
-    let path = sandbox.root().join("bin").join(name);
-    let _ = fs::remove_file(&path);
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    sandbox.install_script(name, &script);
 }
 
 /// Write an executable file.
 pub fn write_exec(path: &std::path::Path, content: &str) {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = fs::remove_file(path);
-    fs::write(path, content).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::sandbox::write_program(path, content.as_ref());
 }

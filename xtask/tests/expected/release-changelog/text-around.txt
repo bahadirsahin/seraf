@@ -1,0 +1,21 @@
+exit: 0
+dir 755 home
+dir 755 tmp
+dir 755 work
+file 640 work/CHANGELOG.md
+  | top
+  | 
+  | - a list outside (#7)
+  | ## [0.9.0]
+  | - x (#5)
+  | ## [1.0.0]
+  | 
+  | ### Other
+  | 
+  | - a (#1)
+  | 
+  | ## [0.8.0]
+  | ### Added
+  | - y
+  | 
+  | bottom

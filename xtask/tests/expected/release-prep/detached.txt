@@ -1,0 +1,66 @@
+exit: 1
+stderr| release-prep: switch to main first
+call| release-plz 1 --version
+dir 755 home
+file 644 ref-updates.log
+  | work refs/heads/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9
+  | origin refs/heads/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 61b5f43af998ac75816669603c5d951a2d5e7cd9
+  | work refs/heads/main 61b5f43af998ac75816669603c5d951a2d5e7cd9 000456555d3cf21c9e4ea53a453a5e86fb99ac76
+  | origin refs/heads/main 61b5f43af998ac75816669603c5d951a2d5e7cd9 000456555d3cf21c9e4ea53a453a5e86fb99ac76
+  | work refs/remotes/origin/main 0000000000000000000000000000000000000000 000456555d3cf21c9e4ea53a453a5e86fb99ac76
+dir 755 tmp
+dir 755 work
+file 644 work/CHANGELOG.md
+  | # Changelog
+  | 
+  | ## [0.5.0] - 2026-01-01
+  | 
+  | ### Added
+  | 
+  | - old ([#1](u))
+file 644 work/Cargo.lock
+  | version = 4
+  | 
+  | [[package]]
+  | name = \"seraf\"
+  | version = \"0.5.0\"
+  | 
+  | [[package]]
+  | name = \"serde\"
+  | version = \"1.0.1\"
+  | source = \"registry+https://github.com/rust-lang/crates.io-index\"
+  | checksum = \"abc\"
+file 644 work/Cargo.toml
+  | [workspace]
+  | members = []
+  | 
+  | [workspace.package]
+  | version = \"0.5.0\"
+repo origin head:
+  | exit 0
+  | refs/heads/main
+repo origin head id:
+  | exit 0
+  | 000456555d3cf21c9e4ea53a453a5e86fb99ac76
+repo origin refs:
+  | exit 0
+  | refs/heads/main 000456555d3cf21c9e4ea53a453a5e86fb99ac76 commit  
+repo work head:
+  | exit 0
+  | HEAD
+repo work head id:
+  | exit 0
+  | 000456555d3cf21c9e4ea53a453a5e86fb99ac76
+repo work refs:
+  | exit 0
+  | refs/heads/main 000456555d3cf21c9e4ea53a453a5e86fb99ac76 commit  
+  | refs/remotes/origin/main 000456555d3cf21c9e4ea53a453a5e86fb99ac76 commit  
+repo work status:
+  | exit 0
+repo work worktrees:
+  | exit 0
+  | worktree <SANDBOX>/work
+  | HEAD 000456555d3cf21c9e4ea53a453a5e86fb99ac76
+  | detached
+  | 

@@ -1,0 +1,12 @@
+exit: 1
+stderr| release-changelog: unexpected line in a release section: a \\ b é
+stderr| release-changelog: could not merge the CHANGELOG.md sections for 1.0.0
+dir 755 home
+dir 755 tmp
+dir 755 work
+file 640 work/CHANGELOG.md
+  | ## [1.0.0]
+  | ### Added
+  | - a (#1)
+  | a \\ b é
+  | ## [0.9.0]

@@ -348,8 +348,7 @@ impl Sandbox {
             "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nwhile read -r old new ref; do\n  printf '%s %s %s %s\\n' '{label}' \"$ref\" \"$old\" \"$new\" >> \"$SANDBOX_REFLOG\"\ndone\n"
         );
         let path = hooks.join("reference-transaction");
-        fs::write(&path, script).expect("write hook");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+        write_program(&path, script.as_ref());
     }
 
     /// Everything the harness insists on before a run: see `check_toplevel` and `check_remotes`.
@@ -463,13 +462,37 @@ impl Sandbox {
             writeln!(rows, "{}\t{code}\t{stdout}", key.trim_start()).expect("write to a string");
         }
         fs::write(self.root.join("fakes").join(format!("{name}.tsv")), rows).expect("write table");
-        let script = FAKE
+        self.install(name, &format!("{FAKE_HEAD}{FAKE_TABLE}"), stdin);
+    }
+
+    /// A fake that logs its call as `fake` does and then runs `body` (`/bin/sh` code), for a tool that
+    /// has to change files, like `release-plz`. `$SANDBOX_FAKES` is the folder for its settings.
+    pub fn fake_script(&self, name: &str, body: &str) {
+        self.install(name, &format!("{FAKE_HEAD}{body}\n"), false);
+    }
+
+    /// Install `script` (with `@NAME@` and `@STDIN@` filled in) as `name` in `bin`.
+    fn install(&self, name: &str, script: &str, stdin: bool) {
+        assert!(
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "bad fake name {name:?}"
+        );
+        let (shebang, rest) = script
+            .split_once('\n')
+            .expect("a fake is a script of several lines");
+        assert_eq!(shebang, "#!/bin/sh", "a fake is a /bin/sh script");
+        // The same guard in every fake, whoever wrote it.
+        let script = format!("{shebang}\n{FAKE_GUARD}{rest}")
             .replace("@NAME@", name)
             .replace("@STDIN@", if stdin { "1" } else { "0" });
         let path = self.root.join("bin").join(name);
         let _ = fs::remove_file(&path);
-        fs::write(&path, script).expect("write fake");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake");
+        write_program(&path, script.as_ref());
+    }
+
+    /// Install `script` as `name` in `bin`, as it is (a fake that logs in its own way).
+    pub fn install_script(&self, name: &str, script: &str) {
+        self.install(name, script, false);
     }
 
     /// The calls to fakes so far, in order, one `call_line` (or `stdin_line`) each.
@@ -513,8 +536,43 @@ fn lossless(bytes: &[u8]) -> String {
     out
 }
 
-/// The fake. Pure `/bin/sh`: it needs no tool from the sandbox's `bin`.
-const FAKE: &str = r#"#!/bin/sh
+/// The start of every fake: a fake that ends up calling itself (a fake `sed` that runs `sed`, found
+/// again on the sandbox's `PATH`) would start processes until the machine is full. The depth is
+/// counted in the environment; above 20 the call ends.
+const FAKE_GUARD: &str = r#"SANDBOX_FAKE_DEPTH=$(( ${SANDBOX_FAKE_DEPTH:-0} + 1 )); export SANDBOX_FAKE_DEPTH
+if [ "$SANDBOX_FAKE_DEPTH" -gt 20 ]; then echo "fake @NAME@: calls itself" >&2; exit 97; fi
+"#;
+
+/// Write an executable file, through a process of its own. On Linux a program cannot be started while
+/// any process has it open for writing, and a test that runs at the same time passes every open file on
+/// to the programs it starts, for a moment. So this process never opens a program for writing.
+///
+/// # Panics
+/// The file cannot be written.
+pub fn write_program(path: &Path, content: &[u8]) {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start sh");
+    child
+        .stdin
+        .take()
+        .expect("stdin of sh")
+        .write_all(content)
+        .expect("write a program");
+    assert!(
+        child.wait().expect("wait for sh").success(),
+        "cannot write {}",
+        path.display()
+    );
+}
+
+/// The fake. Pure `/bin/sh`: it needs no tool from the sandbox's `bin`. The first part logs the call;
+/// what follows answers it.
+const FAKE_HEAD: &str = r#"#!/bin/sh
 # Fake @NAME@: log the call, answer from the table.
 nl='
 '
@@ -551,7 +609,10 @@ if [ @STDIN@ = 1 ]; then
   esc "$data"
   printf '%s stdin %s\n' '@NAME@' "$ESC" >> "$SANDBOX_CALLS"
 fi
-while IFS="$tab" read -r want code out; do
+"#;
+
+/// The answer of a fake that has a table.
+const FAKE_TABLE: &str = r#"while IFS="$tab" read -r want code out; do
   if [ "$want" = "$key" ]; then printf '%b' "$out"; exit "$code"; fi
 done < "$SANDBOX_FAKES/@NAME@.tsv"
 echo "fake @NAME@: unexpected call: $key" >&2
@@ -697,6 +758,39 @@ mod tests {
         assert_eq!(
             sandbox.calls(),
             ["gh 2 api repos/x/y", "gh 2 auth status", "gh 3 pr merge 1"]
+        );
+    }
+
+    #[test]
+    fn a_fake_that_calls_itself_is_stopped() {
+        let sandbox = Sandbox::new(&[]);
+        // Every kind of fake: one that calls the fake of the same name again.
+        sandbox.fake("one", &[(&["x"], 0, "")]);
+        sandbox.fake_with_stdin("two", &[(&["x"], 0, "")]);
+        sandbox.fake_script("three", "three \"$@\"");
+        sandbox.install_script("four", "#!/bin/sh\nfour \"$@\"\n");
+        for name in ["three", "four"] {
+            let out = sandbox.exec(&[name, "x"]);
+            assert_eq!(out.code, 97, "{name}: {}", out.stderr);
+            assert!(
+                out.stderr
+                    .ends_with(&format!("fake {name}: calls itself\n")),
+                "{}",
+                out.stderr
+            );
+        }
+        // A table fake that is called by a chain of 21 fakes of its own kind.
+        let depth = sandbox.exec(&["env", "SANDBOX_FAKE_DEPTH=20", "one", "x"]);
+        assert_eq!(depth.code, 97, "{}", depth.stderr);
+        assert_eq!(depth.stderr, "fake one: calls itself\n");
+        let depth = sandbox.exec(&["env", "SANDBOX_FAKE_DEPTH=20", "two", "x"]);
+        assert_eq!(depth.code, 97, "{}", depth.stderr);
+        // At 19 it still answers.
+        assert_eq!(
+            sandbox
+                .exec(&["env", "SANDBOX_FAKE_DEPTH=19", "one", "x"])
+                .code,
+            0
         );
     }
 
@@ -886,12 +980,7 @@ mod tests {
         sandbox.init_repo();
         let script = sandbox.work().join("scripts/tag-here.sh");
         fs::create_dir_all(script.parent().unwrap()).unwrap();
-        fs::write(
-            &script,
-            "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")/..\"\ngit tag -a sandbox-only-tag -m x\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&script, "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")/..\"\ngit tag -a sandbox-only-tag -m x\n".as_ref());
 
         let real_tags = real_repo_tags();
         let out = sandbox.exec(&[&sandbox.expand("{repo}/scripts/tag-here.sh")]);

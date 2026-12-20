@@ -84,6 +84,12 @@ pub fn compare_case(case: &Case) -> Result<(), String> {
     diff(&a, &b)
 }
 
+/// What each side did, for a test that checks more than that they agree.
+#[must_use]
+pub fn observe_both(case: &Case) -> (Observed, Observed) {
+    (observe_side(case, case.a), observe_side(case, case.b))
+}
+
 /// Run `argv` in a sandbox built for `case` and record what happened.
 pub fn observe_side(case: &Case, argv: &[&str]) -> Observed {
     let sandbox = Sandbox::new(case.tools);

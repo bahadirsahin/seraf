@@ -1,0 +1,8 @@
+exit: 1
+stderr| release-changelog: usage: cargo xtask release-changelog VERSION
+dir 755 home
+dir 755 tmp
+dir 755 work
+file 640 work/CHANGELOG.md
+  | ## [1.0.0]
+  | - a (#1)
