@@ -2,7 +2,7 @@
 //! tables with their generation, how they are loaded and checked against their
 //! MACs, and how a change is written back.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -1237,24 +1237,33 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
     );
     oidc::rows::read_tables(conn, key, &mut scan)?;
     // A row that breaks a link rule is a failed row, whatever its MAC says.
-    for violation in oidc::check_links(&scan.data) {
-        let already = scan
-            .failed
-            .iter()
-            .any(|(t, k)| *t == violation.table && *k == violation.key);
-        if !already {
-            scan.failed.push((violation.table, violation.key.clone()));
-            scan.details.push(format!(
-                "breaks a rule of the job-token data: {}",
-                violation.rule.text()
-            ));
+    let violations = oidc::check_links(&scan.data);
+    if !violations.is_empty() {
+        // Looked up in sets and maps, so that the cost grows with the rows and not with the
+        // rows times the rows that fail.
+        let mut failed: HashSet<(Table, String)> = scan.failed.iter().cloned().collect();
+        let mut first_of_key: HashMap<(Table, &str), usize> = HashMap::new();
+        for (i, info) in scan.oidc.iter().enumerate() {
+            first_of_key.entry((info.table, &*info.key)).or_insert(i);
         }
-        if let Some(info) = scan
-            .oidc
-            .iter_mut()
-            .find(|i| i.table == violation.table && i.key == violation.key)
-        {
-            info.state = OidcRowState::Failed;
+        let mut to_fail = Vec::new();
+        for violation in violations {
+            if let Some(&i) = first_of_key.get(&(violation.table, violation.key.as_str())) {
+                to_fail.push(i);
+            }
+            let key = (violation.table, violation.key);
+            if !failed.contains(&key) {
+                scan.failed.push(key.clone());
+                scan.details.push(format!(
+                    "breaks a rule of the job-token data: {}",
+                    violation.rule.text()
+                ));
+                failed.insert(key);
+            }
+        }
+        drop(first_of_key);
+        for i in to_fail {
+            scan.oidc[i].state = OidcRowState::Failed;
         }
     }
     let integrity = read_integrity(conn)?;

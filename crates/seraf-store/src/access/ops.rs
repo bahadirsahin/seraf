@@ -918,7 +918,7 @@ impl Store {
         let broken_before = oidc::check_links(&snap.data);
         if let Some(new) = oidc::check_links(&data)
             .into_iter()
-            .find(|v| !broken_before.contains(v))
+            .find(|v| broken_before.binary_search(v).is_err())
         {
             return Err(AccessError::OidcLink(new.rule));
         }
