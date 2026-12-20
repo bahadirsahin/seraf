@@ -212,32 +212,21 @@ test('unticking Secured opens a hidden box', async ({ page }) => {
   expect(await stateOf(page, 'multiline')).toBe('open');
 });
 
-test('Secured is ticked for Multiline and File unless the admin touched the box', async ({ page }) => {
+test('Secured is ticked for a new variable in every format, and only the admin changes it', async ({ page }) => {
   await addForm(page);
   const secured = page.locator('#s');
-  await expect(secured).not.toBeChecked();
-  await page.check('#f-multiline');
+  const formats = ['#f-multiline', '#f-text', '#f-file', '#f-multiline', '#f-text'];
   await expect(secured).toBeChecked();
-  await page.check('#f-text');
-  await expect(secured).not.toBeChecked();
-  await page.check('#f-file');
-  await expect(secured).toBeChecked();
-  await page.check('#f-multiline');
-  await expect(secured).toBeChecked();
-  await page.check('#f-text');
-  await expect(secured).not.toBeChecked();
-  // The admin ticks it for Text: going to Multiline and back leaves it as chosen.
-  await page.check('#s');
-  await page.check('#f-multiline');
-  await page.check('#f-text');
-  await expect(secured).toBeChecked();
-  // The admin unticks it for Multiline: File does not tick it again.
-  await page.check('#f-multiline');
+  for (const f of formats) {
+    await page.check(f);
+    await expect(secured).toBeChecked();
+  }
   await page.uncheck('#s');
-  await page.check('#f-file');
-  await expect(secured).not.toBeChecked();
-  // A form shown again after a refusal counts as touched.
-  await page.check('#f-text');
+  for (const f of formats) {
+    await page.check(f);
+    await expect(secured).not.toBeChecked();
+  }
+  // A form shown again after a refusal keeps the choice.
   await page.fill('#k', '1BAD');
   await page.fill('#v', 'x');
   await page.evaluate(() => ((document.querySelector('form[action="/variables/set"]') as HTMLFormElement).noValidate = true));

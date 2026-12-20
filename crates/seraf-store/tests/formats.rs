@@ -215,12 +215,18 @@ fn every_format_is_stored_served_and_listed_with_its_format() {
     assert_eq!(by("TEXT").format, ValueFormat::Text);
     assert_eq!(
         (by("TEXT").size_bytes, by("TEXT").line_count),
-        (11, Some(1))
+        (Some(11), Some(1))
     );
     assert_eq!(by("ML").format, ValueFormat::Multiline);
-    assert_eq!((by("ML").size_bytes, by("ML").line_count), (18, Some(2)));
+    assert_eq!(
+        (by("ML").size_bytes, by("ML").line_count),
+        (Some(18), Some(2))
+    );
     assert_eq!(by("FILE").format, ValueFormat::File);
-    assert_eq!((by("FILE").size_bytes, by("FILE").line_count), (6, None));
+    assert_eq!(
+        (by("FILE").size_bytes, by("FILE").line_count),
+        (Some(6), None)
+    );
     assert_eq!(
         by("FILE").file_name.as_ref().map(FileName::as_str),
         Some("release.jks")
@@ -233,7 +239,7 @@ fn every_format_is_stored_served_and_listed_with_its_format() {
         .find(|l| l.info.name.as_str() == "FILE")
         .unwrap();
     assert_eq!(file.info.format, ValueFormat::File);
-    assert_eq!(file.info.size_bytes, 6);
+    assert_eq!(file.info.size_bytes, Some(6));
     assert!(file.info.created_at > 0);
 }
 

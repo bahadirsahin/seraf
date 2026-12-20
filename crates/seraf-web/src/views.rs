@@ -206,10 +206,13 @@ pub struct Badge {
     pub class: &'static str,
 }
 
+#[allow(clippy::struct_excessive_bools)] // what the template shows or hides
 pub struct VarRow {
     pub name: String,
     /// What the Value column shows; `None` is the mask.
     pub value: Option<String>,
+    /// The stored value is damaged: a badge instead of the value.
+    pub damaged: bool,
     /// `text`, `multiline`, `file` or `file .jks`.
     pub format_tag: String,
     pub secured: bool,
@@ -303,6 +306,8 @@ pub struct VariableEdit {
     pub opened: Option<Opened>,
     pub existing: bool,
     pub key: String,
+    /// The value cannot be replaced: this text instead of Format, Value and Secured.
+    pub no_value: Option<&'static str>,
     /// The Format radio buttons and the value control.
     pub vf: ValueField,
     pub secured: bool,
@@ -378,6 +383,8 @@ pub struct VariableDetail {
     pub repo: String,
     pub env: String,
     pub value: Option<String>,
+    /// The stored value is damaged: a badge instead of it, and what to do about it.
+    pub damaged: Option<String>,
     /// The value is a File: its content is never shown.
     pub is_file: bool,
     /// The value is shown as a block (plain Multiline).

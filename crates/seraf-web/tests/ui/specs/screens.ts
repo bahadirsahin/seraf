@@ -49,6 +49,21 @@ async function submitBad(page: Page, form: string) {
   await page.waitForSelector('.error-summary');
 }
 
+/**
+ * Opens a page while the value of the global variable REGION is damaged, then repairs it: the
+ * page stays as it was served, and no other screen sees the damage.
+ */
+const damaged = (role: Role, path: string, then?: (page: Page) => Promise<void>, how = '') => async (page: Page) => {
+  await signIn(page, creds()[role]);
+  await control(`/damage?name=REGION${how}`);
+  try {
+    await page.goto(path);
+    if (then) await then(page);
+  } finally {
+    await control('/damage');
+  }
+};
+
 /** The add form with a fake key typed into a Multiline box, after the focus has left it. */
 async function typedKey(page: Page) {
   await addForm(page);
@@ -236,6 +251,45 @@ export const screens: Screen[] = [
       await p.fill('#xt', '09:00');
       await submitBad(p, 'form[action="/variables/set"]');
     },
+  },
+  { id: 'damaged-list', prepare: damaged('admin', '/variables') },
+  { id: 'damaged-detail', prepare: damaged('admin', '/variables/view?scope=global&name=REGION') },
+  { id: 'damaged-detail-user', prepare: damaged('user', '/variables/view?scope=global&name=REGION') },
+  { id: 'damaged-edit', prepare: damaged('admin', '/variables/edit?scope=global&name=REGION') },
+  {
+    id: 'damaged-edit-switch',
+    errors: true,
+    prepare: damaged('admin', '/variables/edit?scope=global&name=REGION', async (p) => {
+      await p.check('#f-multiline');
+      await submitBad(p, 'form[action="/variables/set"]');
+    }),
+  },
+  {
+    id: 'damaged-edit-secured',
+    errors: true,
+    prepare: damaged('admin', '/variables/edit?scope=global&name=REGION', async (p) => {
+      await p.check('#s');
+      await submitBad(p, 'form[action="/variables/set"]');
+    }),
+  },
+  // No version of it is intact.
+  { id: 'damaged-all-detail', prepare: damaged('admin', '/variables/view?scope=global&name=REGION', undefined, '&all=1') },
+  { id: 'damaged-all-edit', prepare: damaged('admin', '/variables/edit?scope=global&name=REGION', undefined, '&all=1') },
+  {
+    id: 'damaged-all-edit-refused',
+    errors: true,
+    // A request made by hand: the form has no field for a value.
+    prepare: damaged(
+      'admin',
+      '/variables/edit?scope=global&name=REGION',
+      async (p) => {
+        await p.locator('form[action="/variables/set"]').evaluate((f) => {
+          f.insertAdjacentHTML('beforeend', '<input type="hidden" name="value" value="new">');
+        });
+        await submitBad(p, 'form[action="/variables/set"]');
+      },
+      '&all=1',
+    ),
   },
   { id: 'disable-confirm', prepare: as('admin', '/variables/disable?scope=global&name=LOG_LEVEL') },
   { id: 'delete-confirm', prepare: as('admin', '/variables/delete?scope=global&name=LOG_LEVEL') },

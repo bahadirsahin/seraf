@@ -203,7 +203,10 @@ fn entry(listed: &ListedVariable, lifecycles: Option<&Lifecycles>) -> VarEntry {
             .file_name
             .clone()
             .filter(|_| listed.info.format == ValueFormat::File),
-        file_size: (listed.info.format == ValueFormat::File).then_some(listed.info.size_bytes),
+        file_size: listed
+            .info
+            .size_bytes
+            .filter(|_| listed.info.format == ValueFormat::File),
         // No row means the default: enabled, no expiry. `None` is for an untrusted store.
         lifecycle: lifecycles.map(|all| {
             let lc = all.get(&key).copied().unwrap_or(Lifecycle::DEFAULT);

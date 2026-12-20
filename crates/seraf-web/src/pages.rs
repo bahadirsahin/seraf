@@ -1295,6 +1295,7 @@ fn var_row(t: &TargetRef, r: &VariableRow, now: i64) -> VarRow {
     VarRow {
         name: r.name.to_string(),
         value: valuefield::list_value(r),
+        damaged: r.damaged,
         format_tag: valuefield::format_tag(r),
         secured: r.secured,
         created: stamp(r.created_at),
@@ -1782,7 +1783,8 @@ fn reminder_opts(checked: &[u32]) -> Vec<ReminderOpt> {
 struct EditShown<'a> {
     errors: Errors,
     /// What Secured shows for a variable that does not exist yet.
-    secured_default: bool,
+    /// What the Secured box showed; `None` for a form that is opened.
+    secured_default: Option<bool>,
     /// The lifetime just submitted, or `None` to show the stored one.
     life: Option<LifeForm>,
     /// The format ticked and the stored format the form was loaded with.
@@ -1812,6 +1814,7 @@ fn lifetime_told(errors: &Errors) -> bool {
 
 /// The edit form. A plain variable's value is shown; a secured one never is, and a typed value
 /// never comes back.
+#[allow(clippy::too_many_lines)] // fills the form once
 async fn edit_view(
     st: &AppState,
     cx: &ErrCtx,
@@ -1828,7 +1831,7 @@ async fn edit_view(
         adding,
     } = shown;
     let target = parse_target(scope, repo, env).ok();
-    let mut secured = secured_default;
+    let mut secured = secured_default.unwrap_or(false);
     let mut stored = None;
     let mut was = None;
     let mut row = None;
@@ -1849,6 +1852,7 @@ async fn edit_view(
         }
     }
     let existing = row.is_some();
+    secured |= secured_default.is_none() && !existing;
     let vf = valuefield::build(
         name.unwrap_or(""),
         row.as_ref(),
@@ -1902,6 +1906,10 @@ async fn edit_view(
         opened,
         existing,
         key: name.unwrap_or("").to_owned(),
+        no_value: row
+            .as_ref()
+            .filter(|r| r.no_intact_version)
+            .map(|_| valuefield::NO_INTACT_VERSION),
         vf,
         secured,
         enabled: life.enabled,
@@ -1940,7 +1948,8 @@ async fn variable_edit_get(
         ),
         EditShown {
             errors: Errors::default(),
-            secured_default: false,
+            // A new variable is secured unless the admin unticks it, in every format.
+            secured_default: None,
             life: None,
             format: FormatState {
                 chosen: None,
@@ -2206,7 +2215,8 @@ async fn set_again(
         (&f.scope, &f.repo, &f.env),
         EditShown {
             errors,
-            secured_default: f.secured.is_some(),
+            // Also ticked when an edit turns into an add: that form had no say in it.
+            secured_default: Some(f.secured.is_some() || deleted),
             life,
             format,
             opened: f.opened().filter(|_| !outdated),
@@ -2355,6 +2365,8 @@ fn store_refusal(e: &VarStoreError, name: &str) -> Option<(&'static str, String)
             "s",
             "A secured variable cannot be made plain. Delete it and create it again.".to_owned(),
         ),
+        VarStoreError::NoIntactVersion => ("v", valuefield::NO_INTACT_VERSION.to_owned()),
+        VarStoreError::VersionDamaged => ("s", valuefield::DAMAGED_SECURED.to_owned()),
         VarStoreError::Value(m) => ("v", m.clone()),
         VarStoreError::Invalid(m) => ("k", (*m).to_owned()),
         VarStoreError::Refused(m) => ("xd", m.clone()),
@@ -2444,6 +2456,7 @@ fn save_errors(field: &'static str, message: &str, at_value: Option<&'static str
     errors
 }
 
+#[allow(clippy::too_many_lines)] // one save, step by step
 async fn variable_set(
     State(st): State<AppState>,
     Ex(info): Ex<ReqInfo>,
@@ -2485,15 +2498,31 @@ async fn variable_set(
     if adding && stored.is_some() {
         return show_again("k", KEY_TAKEN, f.value_again(), false).await;
     }
+    // Also with a new value: the damaged version stays, and securing writes every version again.
+    let blocked = secured && stored.as_ref().is_some_and(|r| r.damaged && !r.secured);
+    // Nothing but the lifetime can change, and the form has no control for anything else.
+    let dead = stored.as_ref().is_some_and(|r| r.no_intact_version);
     let SavePlan {
         value: plan,
         at_value,
         outdated,
     } = match plan_save(&st, &cx, &f, &target, &name, stored.as_ref()).await? {
+        Err(r) if dead && !r.outdated => {
+            return show_again("v", valuefield::NO_INTACT_VERSION, None, false).await;
+        }
+        Ok(p) if dead && (secured || !matches!(p.value, ValuePlan::Keep { switch: None })) => {
+            return show_again("v", valuefield::NO_INTACT_VERSION, None, false).await;
+        }
+        Err(r) if blocked && !r.outdated => {
+            return show_again("s", valuefield::DAMAGED_SECURED, f.value_again(), false).await;
+        }
         Ok(p) => p,
         Err(r) => return show_again(r.field, &r.message, None, r.outdated).await,
     };
     let again = |field: &'static str, message: &str| show_again(field, message, at_value, outdated);
+    if blocked {
+        return again("s", valuefield::DAMAGED_SECURED).await;
+    }
     let edit = if f.lifecycle == "1" {
         match lifecycle_edit(&f, stored.as_ref().map(|r| &r.lifecycle)) {
             Ok(e) => e,
@@ -2951,6 +2980,41 @@ async fn notices_of(
         .map_err(|e| store_error(e, cx))
 }
 
+/// What the page of a variable with a damaged value says. Runners are told that a withheld
+/// variable does not exist, without its value being read, so their requests do not fail.
+fn damaged_notice(r: &VariableRow, withheld: bool, can_write: bool) -> String {
+    let mut s =
+        "The value of this variable is damaged or was changed outside serafd, so it is not shown."
+            .to_owned();
+    if !withheld {
+        s.push_str(" Runner requests that include it fail.");
+    }
+    s.push(' ');
+    s.push_str(if !can_write {
+        "Ask an admin to replace it."
+    } else if r.no_intact_version {
+        valuefield::NO_INTACT_VERSION
+    } else {
+        "Select Edit to enter a new value or to delete the variable."
+    });
+    s
+}
+
+/// What runners get for the variable, for its page.
+fn runners_see(r: &VariableRow, withheld: bool) -> &'static str {
+    if !r.lifecycle.known {
+        "Nothing: runners are refused until the access data is checked."
+    } else if r.damaged && withheld {
+        "\u{201c}Not found\u{201d} while it is disabled or expired. After that, an error, because the value is damaged."
+    } else if r.damaged {
+        "An error: every request that includes this variable fails."
+    } else if r.lifecycle.expires_at.is_some() {
+        "The value, until the expiry. After that, or while disabled: \u{201c}not found\u{201d}, and broader-scope variables of the same name stay hidden too."
+    } else {
+        "The value, until you disable or delete it. While disabled: \u{201c}not found\u{201d}, and broader-scope variables of the same name stay hidden too."
+    }
+}
+
 /// The value the detail page may show: never a secured one, never a file.
 fn shown_value(row: &VariableRow) -> Option<String> {
     if row.secured || row.format == ValueFormat::File {
@@ -3031,6 +3095,8 @@ async fn variable_view_get(
     };
     let l = &row.lifecycle;
     let state = vstate(l, now);
+    let withheld = matches!(state, VState::Disabled | VState::Expired);
+    let can_write = allows(a.user.role, Permission::VariablesWrite);
     let (repo, env) = target_parts(&target);
     let qs = target_qs(&target);
     let view = VariableDetail {
@@ -3039,7 +3105,7 @@ async fn variable_view_get(
         name: name.to_string(),
         scope_label: scope_label(&target),
         back_href: format!("/variables?{qs}"),
-        can_write: allows(a.user.role, Permission::VariablesWrite),
+        can_write,
         edit_href: format!("/variables/edit?{qs}&name={name}"),
         disable_href: format!("/variables/disable?{qs}&name={name}"),
         can_disable: matches!(state, VState::Expiring | VState::Plain),
@@ -3048,11 +3114,14 @@ async fn variable_view_get(
         repo,
         env,
         value: shown_value(&row),
+        damaged: row
+            .damaged
+            .then(|| damaged_notice(&row, withheld, can_write)),
         is_file: row.format == ValueFormat::File,
         is_block: row.format == ValueFormat::Multiline,
         format_label: valuefield::format_label(row.format),
         file_name: row.file_name.as_ref().map(ToString::to_string),
-        size: valuefield::size_text(&row),
+        size: valuefield::size_text(&row).filter(|_| !row.damaged),
         runner_command: (row.format == ValueFormat::File)
             .then(|| valuefield::runner_command(name.as_str(), row.file_name.as_ref())),
         created: format!("{} UTC", fmt_minute(row.created_at)),
@@ -3062,13 +3131,7 @@ async fn variable_view_get(
         badge: badge_of(l, now),
         expires: l.expires_at.map(fmt_minute),
         reminders: reminder_lines(l, &notices, now),
-        runners_see: if !l.known {
-            "Nothing: runners are refused until the access data is checked."
-        } else if l.expires_at.is_some() {
-            "The value, until the expiry. After that, or while disabled: \u{201c}not found\u{201d}, and broader-scope variables of the same name stay hidden too."
-        } else {
-            "The value, until you disable or delete it. While disabled: \u{201c}not found\u{201d}, and broader-scope variables of the same name stay hidden too."
-        },
+        runners_see: runners_see(&row, withheld),
         history,
     };
     Ok(page(

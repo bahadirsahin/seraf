@@ -2,7 +2,8 @@
 //! `seraf_web::VariableStore`.
 //!
 //! No method here returns a secured value. `list` decrypts only rows listed as plain, and
-//! drops the value of any row that turned out secured in between.
+//! drops the value of any row that turned out secured in between. A damaged value marks its
+//! row and does not fail the list; nothing else that is malformed is tolerated.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use seraf_core::{FileName, Scope, ValueFormat, VariableName};
 use seraf_store::{
-    AccessError, Delivery, ExpirySpec, Lifecycle, LifecycleChange, NoticeState, Reminders,
-    SealState, SkipReason, Store, StoreError, Target, TargetName, ValueChange, WriteWhen,
-    variable_audit_subject,
+    AccessError, Delivery, ExpirySpec, Lifecycle, LifecycleChange, NoticeState, ReadVariable,
+    Reminders, SealState, SkipReason, Store, StoreError, Target, TargetName, ValueChange,
+    WriteWhen, variable_audit_subject,
 };
 use seraf_web::{
     ExpiryChoice, HistoryEntry, LifecycleEdit, LifecycleResult, LifecycleView, NoticeDelivery,
@@ -82,9 +83,17 @@ fn map_err(e: &StoreError) -> VarStoreError {
     match e {
         StoreError::Sealed | StoreError::NotInitialized => VarStoreError::Sealed,
         StoreError::CannotUnsecure => VarStoreError::CannotUnsecure,
+        StoreError::VersionDamaged => {
+            error!("a variable was not made secured: {e}");
+            VarStoreError::VersionDamaged
+        }
         StoreError::VariableNotFound => VarStoreError::NotFound,
         StoreError::VariableExists => VarStoreError::Exists,
         StoreError::VariableChanged => VarStoreError::Changed,
+        StoreError::NoIntactVersion => {
+            error!("a value was not replaced: {e}");
+            VarStoreError::NoIntactVersion
+        }
         StoreError::AccessIntegrity => VarStoreError::AccessCheck,
         // The approved texts of ADR 0026; they name a size or a file name at most, never
         // content.
@@ -238,6 +247,8 @@ struct Shown {
     format: ValueFormat,
     file_name: Option<FileName>,
     plain_value: Option<seraf_core::SecretValue>,
+    damaged: bool,
+    no_intact_version: bool,
 }
 
 impl VariableStore for StoreVariables {
@@ -283,7 +294,7 @@ impl VariableStore for StoreVariables {
         };
         let infos = self
             .store
-            .list_variables(&target)
+            .list_variables_tolerant(&target)
             .map_err(|e| map_err(&e))?;
         let lifecycles = self.lifecycles()?;
         let mut rows = Vec::with_capacity(infos.len());
@@ -294,17 +305,30 @@ impl VariableStore for StoreVariables {
                 format: info.format,
                 file_name: info.file_name.clone(),
                 plain_value: None,
+                // Too short to be a value: known without reading it, for every format.
+                damaged: info.size_bytes.is_none(),
+                no_intact_version: false,
             };
-            // The content of a file is never read for the UI, and a secured value never is.
-            if !row.secured && row.format != ValueFormat::File {
+            // The content of a file is never read for the UI, and a secured value never is. For a
+            // plain file that is damaged, this only asks whether another version is intact.
+            if !row.secured && (row.format != ValueFormat::File || row.damaged) {
                 match self
                     .store
-                    .get_variable(&target, &info.name, None)
+                    .get_variable_or_damage(&target, &info.name, None)
                     .map_err(|e| map_err(&e))?
                 {
                     // Deleted between the listing and the read.
                     None => continue,
-                    Some(v) => {
+                    Some(ReadVariable::Damaged(d)) => {
+                        row.damaged = true;
+                        row.no_intact_version = !d.secured && !d.flag_confirmed;
+                        row.secured = d.secured;
+                        row.version = d.version;
+                        row.format = d.format;
+                        row.file_name = d.file_name;
+                    }
+                    Some(ReadVariable::Intact(v)) => {
+                        row.damaged = false;
                         row.secured = v.secured;
                         row.version = v.version;
                         row.format = v.format;
@@ -327,11 +351,19 @@ impl VariableStore for StoreVariables {
                 created_at: info.created_at,
                 format: row.format,
                 file_name: row.file_name,
-                size_bytes: counted.then_some(info.size_bytes),
+                size_bytes: info.size_bytes.filter(|_| counted),
                 line_count: info.line_count.filter(|_| counted),
                 plain_value: row.plain_value,
+                damaged: row.damaged,
+                no_intact_version: row.no_intact_version,
                 lifecycle,
             });
+        }
+        let damaged = rows.iter().filter(|r| r.damaged).count();
+        if damaged > 0 {
+            warn!(
+                "{damaged} value(s) in a scope failed their integrity check: the UI marks them as damaged, and runner requests for them fail. Check the database file, or restore a backup"
+            );
         }
         Ok(rows)
     }
@@ -366,18 +398,22 @@ impl VariableStore for StoreVariables {
             return Ok(None);
         };
         // `secured` is the variable's flag now, also for an old version.
-        Ok(self
+        let read = self
             .store
-            .get_variable(&target, name, Some(version))
-            .map_err(|e| map_err(&e))?
-            .filter(|v| !v.secured && v.format != ValueFormat::File)
-            .map(|v| v.value))
+            .get_variable_or_damage(&target, name, Some(version))
+            .map_err(|e| map_err(&e))?;
+        Ok(match read {
+            Some(ReadVariable::Intact(v)) if !v.secured && v.format != ValueFormat::File => {
+                Some(v.value)
+            }
+            _ => None,
+        })
     }
 
     fn overview(&self) -> Result<Vec<OverviewItem>, VarStoreError> {
         let lifecycles = self.lifecycles()?;
         self.store
-            .list_all_variables()
+            .list_all_variables_tolerant()
             .map_err(|e| map_err(&e))?
             .into_iter()
             .map(|v| {

@@ -1224,6 +1224,109 @@ fn the_variable_adapter_fails_closed_while_the_access_check_fails() {
     assert_eq!(r.withheld, Some(WithheldNow::Unknown));
 }
 
+/// A damaged value marks its own row: the list opens, nothing of it comes out, and it can be
+/// replaced and deleted. A secured flag that was changed still fails the list.
+#[test]
+fn the_variable_adapter_marks_a_damaged_value_and_still_refuses_a_changed_flag() {
+    use seraf_core::{SecretValue, VariableName};
+    use seraf_web::{
+        LifecycleEdit, SecuredChoice, TargetRef, UiActor, ValueEdit, VarStoreError, VariableStore,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seraf.db");
+    let open = || {
+        let store = Store::open(&path).unwrap();
+        store.unseal(&Passphrase::from_bytes(PW).unwrap()).unwrap();
+        ui::StoreVariables::new(Arc::new(store))
+    };
+    let sql = |q: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(q, []).unwrap();
+    };
+    let who = UiActor::bare(Actor::User(Username::parse("alice").unwrap()));
+    let key = |n: &str| VariableName::new(n).unwrap();
+    let set = |vars: &ui::StoreVariables, n: &str, v: &str, choice| {
+        let value = SecretValue::new(v.to_owned()).unwrap();
+        vars.set(
+            &who,
+            &TargetRef::Global,
+            &key(n),
+            ValueEdit::text(&value),
+            choice,
+            &LifecycleEdit::default(),
+        )
+    };
+    {
+        let store = Store::open(&path).unwrap();
+        store
+            .initialize(
+                &Passphrase::from_bytes(PW).unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        let vars = ui::StoreVariables::new(Arc::new(store));
+        for n in ["BAD", "CUT", "GOOD"] {
+            set(&vars, n, "canary-value", SecuredChoice::Plain).unwrap();
+        }
+        set(&vars, "SECRET", "canary-secret", SecuredChoice::Secured).unwrap();
+    }
+    let of = |n: &str| format!("variable_id = (SELECT id FROM variables WHERE name = '{n}')");
+    sql(&format!(
+        "UPDATE variable_versions SET value_blob = zeroblob(120) WHERE {}",
+        of("BAD")
+    ));
+    for n in ["CUT", "SECRET"] {
+        sql(&format!(
+            "UPDATE variable_versions SET value_blob = x'01' WHERE {}",
+            of(n)
+        ));
+    }
+    let vars = open();
+    let rows = vars.list(&TargetRef::Global).unwrap();
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|r| (r.name.as_str(), r.damaged, r.plain_value.is_some()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("BAD", true, false),
+            ("CUT", true, false),
+            ("GOOD", false, true),
+            // Never read, but too short to be a value.
+            ("SECRET", true, false),
+        ]
+    );
+    assert_eq!(vars.overview().unwrap().len(), 4);
+    let old = vars.plain_value_at(&TargetRef::Global, &key("BAD"), 1);
+    assert!(matches!(old, Ok(None)));
+    // Securing needs every version, deleting none. `set` writes without a look at the variable;
+    // what the pages do is in `a_cleared_flag_never_lets_the_ui_write_a_plain_value`.
+    let r = set(&vars, "BAD", "fresh", SecuredChoice::Secured);
+    assert!(matches!(r, Err(VarStoreError::VersionDamaged)), "{r:?}");
+    set(&vars, "BAD", "fresh", SecuredChoice::Plain).unwrap();
+    assert!(vars.delete(&who, &TargetRef::Global, &key("CUT")).unwrap());
+    set(&vars, "SECRET", "canary-secret", SecuredChoice::Secured).unwrap();
+    let rows = vars.list(&TargetRef::Global).unwrap();
+    assert!(rows.len() == 3 && rows.iter().all(|r| !r.damaged));
+    drop(vars);
+
+    // Damage inside a secured value does not show, because it is never read.
+    sql(&format!(
+        "UPDATE variable_versions SET value_blob = zeroblob(120) WHERE version = 2 AND {}",
+        of("SECRET")
+    ));
+    let rows = open().list(&TargetRef::Global).unwrap();
+    assert!(rows.iter().all(|r| !r.damaged));
+    set(&open(), "SECRET", "canary-secret", SecuredChoice::Secured).unwrap();
+
+    sql("UPDATE variables SET secured = 0 WHERE name = 'SECRET'");
+    let r = open().list(&TargetRef::Global);
+    assert!(matches!(r, Err(VarStoreError::Unavailable)));
+}
+
 /// The history is read by subject: other variables' rows never crowd it out, the audited reads
 /// of a secured value are left out, and it is newest first and bounded by the limit.
 #[test]
@@ -1735,6 +1838,7 @@ fn a_multiline_value_goes_through_the_form_into_the_real_store() {
     // New: CRLF in, LF stored, the audit entry says what was done and never the value.
     let form = browser
         .edit_form("HOSTS")
+        .untick("secured")
         .put("format", "multiline")
         .put("value", "# hosts\r\nbuild-01\r\nbuild-02\r\n");
     browser.save(&form);
@@ -2030,4 +2134,84 @@ fn a_file_goes_through_the_form_into_the_real_store() {
     );
     assert!(r.contains("href=\"#f-text\""), "{r}");
     assert!(handle.stop(ui::STOP_WAIT));
+}
+
+/// The saves of the pages on a secured variable whose flag was cleared in the file: nothing is
+/// written, whatever else was damaged.
+#[test]
+fn a_cleared_flag_never_lets_the_ui_write_a_plain_value() {
+    use seraf_core::{SecretValue, ValueFormat, VariableName};
+    use seraf_web::{
+        LifecycleEdit, SaveWhen, SecuredChoice, TargetRef, UiActor, ValueEdit, VarStoreError,
+        VariableStore,
+    };
+    // What is damaged, and what the list shows: None for an error, else the marks
+    // "damaged" and "no intact version".
+    let cases = [
+        ("value_blob = zeroblob(120)", "", Some((true, true))),
+        ("value_blob = x'01'", "", Some((true, true))),
+        // The content of a file is not read for the list.
+        ("format = 3", "", Some((false, false))),
+        ("format = 3, value_blob = x'01'", "", Some((true, true))),
+        ("value_blob = zeroblob(120)", "version = 1 AND", None),
+        ("format = 3", "version = 2 AND", Some((false, false))),
+    ];
+    let who = UiActor::bare(Actor::User(Username::parse("alice").unwrap()));
+    let key = VariableName::new("K").unwrap();
+    let value = SecretValue::new("canary".to_owned()).unwrap();
+    let (at, edit) = (TargetRef::Global, LifecycleEdit::default());
+    for (damage, which, shown) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seraf.db");
+        let store = Store::open(&path).unwrap();
+        store
+            .initialize(
+                &Passphrase::from_bytes(PW).unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        let vars = ui::StoreVariables::new(Arc::new(store));
+        for _ in 0..2 {
+            let new = ValueEdit::text(&value);
+            vars.set(&who, &at, &key, new, SecuredChoice::Secured, &edit)
+                .unwrap();
+        }
+        drop(vars);
+        let of = "variable_id = (SELECT id FROM variables WHERE name = 'K')";
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE variable_versions SET {damage} WHERE {which} {of};
+                 UPDATE variables SET secured = 0 WHERE name = 'K';"
+            ))
+            .unwrap();
+        let store = Store::open(&path).unwrap();
+        store.unseal(&Passphrase::from_bytes(PW).unwrap()).unwrap();
+        let vars = ui::StoreVariables::new(Arc::new(store));
+
+        let row = vars.list(&at).ok().map(|rows| {
+            assert!(rows[0].plain_value.is_none(), "{damage} {which}");
+            (rows[0].damaged, rows[0].no_intact_version)
+        });
+        assert_eq!(row, shown, "{damage} {which}");
+        let seen = || vars.look(&at, &key).unwrap().unwrap();
+        for choice in [SecuredChoice::Plain, SecuredChoice::Secured] {
+            for new in [
+                ValueEdit::text(&value),
+                ValueEdit::Keep,
+                ValueEdit::Switch(ValueFormat::Multiline),
+            ] {
+                let when = SaveWhen::Same(seen());
+                let r = vars.save(&who, &at, &key, (new, choice), &edit, when);
+                let wanted = match (&r, choice, which) {
+                    (Err(VarStoreError::NoIntactVersion), SecuredChoice::Plain, "") => true,
+                    (Err(_), _, w) => choice == SecuredChoice::Secured || !w.is_empty(),
+                    (Ok(_), ..) => false,
+                };
+                assert!(wanted, "{damage} {which} {choice:?}");
+            }
+        }
+        assert_eq!(seen().version, 2, "{damage} {which}");
+    }
 }
