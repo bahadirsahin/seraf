@@ -1,0 +1,27 @@
+exit: 0
+stdout| docs-check: ok
+call| mdbook 1 --version m <SANDBOX>/work
+call| lychee 1 --version l <SANDBOX>/work
+call| mdbook 1 build m <SANDBOX>/work
+call| lychee 6 --offline --include-fragments --no-progress --root-dir <SANDBOX>/work/target/book <SANDBOX>/work/target/book l <SANDBOX>/work
+dir 755 home
+dir 755 tmp
+dir 755 work
+dir 755 work/.tools
+dir 755 work/.tools/bin
+file 755 work/.tools/bin/lychee (127 bytes)
+file 755 work/.tools/bin/mdbook (220 bytes)
+dir 755 work/target
+dir 755 work/target/book
+file 644 work/target/book/index.html
+  | <a href=\"https://example.com/\">x</a>
+  | <a href=\"//example.com/\">y</a>
+  | <img src=\"/local.png\">
+  | <link href=\"style.css\" rel=\"stylesheet\">
+  | <script src=\"a.js\"></script>
+file 644 work/target/book/logo.svg
+  | <image href=\"https://x/y.png\"/>
+file 644 work/target/book/no-newline.html
+  | <p>no newline at the end</p>
+file 644 work/target/book/notes.txt
+  | <script src=\"https://x/y.js\"></script>

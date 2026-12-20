@@ -2,9 +2,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod cli;
+mod clippy_linux;
 mod commit_msg;
+mod docs_check;
 mod guards;
 mod parity;
+mod ported;
 mod sandbox;
 mod scratch;
 

@@ -1,5 +1,5 @@
 # Clippy for Linux, for checks on a Mac: code behind cfg(target_os = "linux") is not compiled
-# there, so plain Clippy never sees it. Built and run by scripts/clippy-linux.sh (`just
+# there, so plain Clippy never sees it. Built and run by `cargo xtask clippy-linux` (`just
 # clippy-linux`), never published. The source is mounted at run time; the image holds only the
 # toolchain and the crates of Cargo.lock, so Clippy needs no network.
 

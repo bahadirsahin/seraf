@@ -28,7 +28,7 @@ clippy:
 
 # Lint the Linux-only code on a Mac, in a container without a network. Skipped, with a message, if Docker is not running
 clippy-linux:
-    scripts/clippy-linux.sh
+    cargo xtask clippy-linux
 
 # Run unit, integration and doc tests
 test:
@@ -141,9 +141,9 @@ release-prep version="":
 release-tag *args:
     scripts/release-tag.sh {{quote(args)}}
 
-# Build the docs site (mdBook) and check its links; `scripts/docs-check.sh --fetch` gets the pinned tools
+# Build the docs site (mdBook) and check its links; `cargo xtask docs-check --fetch` gets the pinned tools
 docs-check:
-    scripts/docs-check.sh
+    cargo xtask docs-check
 
 # Read-only check that the published releases are still what was signed (ADR 0021): tags, signatures, files, signing runs, registry tags. Needs gh, cosign 3, curl, jq. Run it from main. Optional: --version X.Y.Z
 release-watch *args:

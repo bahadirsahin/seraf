@@ -1,8 +1,12 @@
 //! Maintainer tools for the seraf repository, run as `cargo xtask COMMAND`.
 //!
-//! No command has real behaviour yet; the helper modules are what later commands are built from.
+//! Commands: `docs-check`, `clippy-linux`. The helper modules are what later commands are built
+//! from.
 
+pub mod clippy_linux;
+pub mod docs_check;
 pub mod fail;
+pub mod repo;
 pub mod run;
 pub mod scratch;
 pub mod text;
@@ -26,6 +30,13 @@ pub fn run(args: &[OsString]) -> Result<(), Fail> {
     if first == SCRATCH_HELPER && args.len() == 1 {
         scratch::cleanup_helper(std::io::stdin().lock());
         return Ok(());
+    }
+    let rest = &args[1..];
+    if first == "docs-check" {
+        return docs_check::run(rest);
+    }
+    if first == "clippy-linux" {
+        return clippy_linux::run(rest);
     }
     Err(Fail::usage(format!(
         "unknown command '{}'",

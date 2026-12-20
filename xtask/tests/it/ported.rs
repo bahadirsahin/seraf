@@ -1,0 +1,171 @@
+//! What the tests of a ported command share: running one case in a sandbox, and the files that hold
+//! what the old bash script did.
+//!
+//! Each case runs `cargo xtask COMMAND` in a sandbox (`parity.rs`) and compares everything it did
+//! (exit code, both streams, files, calls to fakes, repositories) with `xtask/tests/expected/
+//! <command>/<case>.txt`. Those files are the output of the bash scripts that the commands replaced,
+//! made by running the same cases against them (bash 3.2 and bash 5 gave the same), except for the
+//! texts that name a deleted file, which the port says differently (design 7.4, number 1). A change
+//! of behaviour on purpose is made by running the tests with `XTASK_BLESS=1`, which rewrites the
+//! files, and reading the diff.
+
+use std::fs;
+use std::path::PathBuf;
+
+use crate::parity::{Case, Observed, observe_side};
+use crate::sandbox::Sandbox;
+use crate::{XTASK, repo_root};
+
+/// A ported command.
+pub struct Script {
+    /// `docs-check`, `clippy-linux`, `ui`.
+    pub command: &'static str,
+}
+
+/// One case.
+pub struct Spec<'a> {
+    pub name: &'a str,
+    /// The tools of the sandbox's `PATH`; `bash` is always added.
+    pub tools: &'a [&'a str],
+    pub setup: &'a dyn Fn(&Sandbox),
+    /// The arguments after the command.
+    pub args: &'a [&'a str],
+    /// `NAME=value` for the environment of the program.
+    pub env: &'a [&'a str],
+}
+
+fn expected_path(script: &Script, name: &str) -> PathBuf {
+    repo_root()
+        .join("xtask/tests/expected")
+        .join(script.command)
+        .join(format!("{name}.txt"))
+}
+
+/// Run the case, and check what the command did.
+///
+/// # Panics
+/// A difference.
+pub fn check(script: &Script, spec: &Spec) {
+    let tools: Vec<&str> = spec.tools.to_vec();
+    let command: Vec<&str> = std::iter::once("env")
+        .chain(spec.env.iter().copied())
+        .chain([XTASK, script.command])
+        .chain(spec.args.iter().copied())
+        .collect();
+    let case = Case {
+        tools: &tools,
+        files: &[],
+        setup: spec.setup,
+        stdin: "",
+        a: &command,
+        b: &command,
+    };
+    let text = render(&observe_side(&case, &command));
+    let expected = expected_path(script, spec.name);
+    if std::env::var_os("XTASK_BLESS").is_some() {
+        fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        fs::write(&expected, &text).unwrap();
+    }
+    let kept = fs::read_to_string(&expected)
+        .unwrap_or_else(|e| panic!("{}: {}: {e}", spec.name, expected.display()));
+    assert_eq!(
+        kept,
+        text,
+        "{}: {} differs from what the command did",
+        spec.name,
+        expected.display()
+    );
+}
+
+/// What a program did, as text: one line per fact, so that a difference is easy to read in a diff.
+///
+/// The content of an executable file is left out (a fake that the test made, or a tool that the
+/// command copied: the size says enough).
+#[must_use]
+pub fn render(o: &Observed) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("exit: {}\n", o.code);
+    let mut block = |label: &str, bytes: &[u8]| {
+        for line in String::from_utf8_lossy(bytes).split_inclusive('\n') {
+            writeln!(
+                out,
+                "{label}| {}",
+                line.trim_end_matches('\n').escape_debug()
+            )
+            .unwrap();
+        }
+    };
+    block("stdout", &o.stdout);
+    block("stderr", &o.stderr);
+    for call in &o.calls {
+        writeln!(out, "call| {}", call.escape_debug()).unwrap();
+    }
+    for (path, (mode, content)) in &o.files {
+        match content {
+            None => writeln!(out, "dir {mode:o} {path}").unwrap(),
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) if text.len() < 4096 && mode & 0o111 == 0 => {
+                    writeln!(out, "file {mode:o} {path}").unwrap();
+                    for line in text.lines() {
+                        writeln!(out, "  | {}", line.escape_debug()).unwrap();
+                    }
+                }
+                _ => writeln!(out, "file {mode:o} {path} ({} bytes)", bytes.len()).unwrap(),
+            },
+        }
+    }
+    for ((repo, probe), text) in &o.repos {
+        // The local configuration has `core.ignorecase` and `precomposeunicode` on a Mac only.
+        if probe == "config" {
+            continue;
+        }
+        writeln!(out, "repo {repo} {probe}:").unwrap();
+        for line in text.lines() {
+            writeln!(out, "  | {}", line.escape_debug()).unwrap();
+        }
+    }
+    out
+}
+
+/// A `/bin/sh` fake that logs its call (a work folder that a command made for itself, `tmp.XXXX` from
+/// `mktemp` or `seraf-xtask-...` from xtask, is written `<TMP>`, so that the two look alike; the sandbox is `<SANDBOX>`, as in the other logs) and then runs `body`.
+///
+/// `norm A` leaves the text of `A` in `$N`; `$@` is as the fake was called. Everything here is plain
+/// `sh`; tools used by `body` must be in the sandbox's `PATH`.
+pub fn logging_fake(sandbox: &Sandbox, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        r#"#!/bin/sh
+nl='
+'
+ROOT="$(cd "$SANDBOX_FAKES/.." && pwd)"
+norm() {{
+  N="$1"
+  while :; do
+    case "$N" in *"$nl"*) N="${{N%%"$nl"*}}\\n${{N#*"$nl"}}" ;; *) break ;; esac
+  done
+  while :; do
+    case "$N" in *"$ROOT"*) N="${{N%%"$ROOT"*}}<SANDBOX>${{N#*"$ROOT"}}" ;; *) break ;; esac
+  done
+  N="$(printf '%s' "$N" | /usr/bin/sed -e 's#[^ ]*/tmp/seraf-xtask-[0-9-]*#<TMP>#' -e 's#[^ ]*/tmp\.[A-Za-z0-9]*#<TMP>#')"
+}}
+line="{name} $#"
+for a in "$@"; do norm "$a"; line="$line [$N]"; done
+echo "$line" >> "$SANDBOX_CALLS"
+{body}
+"#
+    );
+    let path = sandbox.root().join("bin").join(name);
+    let _ = fs::remove_file(&path);
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Write an executable file.
+pub fn write_exec(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = fs::remove_file(path);
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}

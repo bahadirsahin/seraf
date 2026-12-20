@@ -84,7 +84,8 @@ pub fn compare_case(case: &Case) -> Result<(), String> {
     diff(&a, &b)
 }
 
-fn observe_side(case: &Case, argv: &[&str]) -> Observed {
+/// Run `argv` in a sandbox built for `case` and record what happened.
+pub fn observe_side(case: &Case, argv: &[&str]) -> Observed {
     let sandbox = Sandbox::new(case.tools);
     for file in case.files {
         sandbox.copy_from_repo(file);
@@ -97,6 +98,12 @@ fn observe_side(case: &Case, argv: &[&str]) -> Observed {
     let fix = |bytes: &[u8]| replace_bytes(bytes, root.as_bytes(), b"<SANDBOX>");
     let mut files = BTreeMap::new();
     walk(sandbox.root(), "", &mut files);
+    // A file a program wrote may name the sandbox, as its output does.
+    for (_, content) in files.values_mut() {
+        if let Some(bytes) = content {
+            *bytes = fix(bytes);
+        }
+    }
     Observed {
         code: out.code,
         stdout: fix(&out.stdout_raw),
@@ -187,15 +194,15 @@ fn walk(dir: &Path, name: &str, files: &mut Files) {
             walk(&entry.path(), &path, files);
         } else if meta.is_symlink() {
             let target = fs::read_link(entry.path()).expect("read link");
+            // A link's own mode is 755 on a Mac and 777 on Linux, and means nothing.
             files.insert(
                 path,
-                (mode, Some(format!("-> {}", target.display()).into_bytes())),
+                (0o777, Some(format!("-> {}", target.display()).into_bytes())),
             );
         } else {
-            files.insert(
-                path,
-                (mode, Some(fs::read(entry.path()).expect("read file"))),
-            );
+            // A program may leave a file that nobody can read (mode 000): say so, do not fail.
+            let content = fs::read(entry.path()).unwrap_or_else(|_| b"(unreadable)".to_vec());
+            files.insert(path, (mode, Some(content)));
         }
     }
 }

@@ -98,6 +98,30 @@ pub fn write_all(out: &mut impl Write, text: &str) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Print `line` on stderr, for a message that does not end the command. A closed stderr is ignored.
+pub fn warn(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
+/// Print `line` on stdout and flush it, so that it comes before what a program started next writes.
+///
+/// # Errors
+/// As `write_all`.
+pub fn say(line: &str) -> Result<(), Fail> {
+    write_all(&mut io::stdout(), &format!("{line}\n"))
+}
+
+/// What a `$(...)` that may fail gives inside a word of a command (not in an assignment): the output
+/// when it worked, else nothing. The program's own error text was already shown on stderr; an error of
+/// ours (no such program) is shown here.
+#[must_use]
+pub fn or_empty(result: Result<String, Fail>) -> String {
+    result.unwrap_or_else(|fail| {
+        fail.report();
+        String::new()
+    })
+}
+
 /// `text` for use inside a message: printable ASCII only (anything else becomes `?`).
 #[must_use]
 pub fn clean(text: &str) -> String {
