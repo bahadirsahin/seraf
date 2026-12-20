@@ -423,10 +423,13 @@ jobs:
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-llvm-cov,cargo-nextest
+      # pipefail: without it, `tee` hides failing tests. The job is not required, but red when it has no figure.
       - name: Measure coverage
         run: |
+          set -o pipefail
           cargo llvm-cov nextest --workspace --all-features --locked --no-tests=pass --summary-only \
             | tee coverage.txt
+          grep -qE '^TOTAL .*[0-9]%' coverage.txt || { echo "::error::no coverage figure" >&2; exit 1; }
           {
             echo "## Test coverage"
             echo '```'
