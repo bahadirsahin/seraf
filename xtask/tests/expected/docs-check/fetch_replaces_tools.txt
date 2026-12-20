@@ -11,15 +11,16 @@ call| shasum stdin [1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd4395
 call| mdbook 1 --version fetched <SANDBOX>/work
 call| lychee 1 --version fetched <SANDBOX>/work
 call| mdbook 1 build fetched <SANDBOX>/work
-call| lychee 6 --offline --include-fragments --no-progress --root-dir <SANDBOX>/work/target/book <SANDBOX>/work/target/book fetched <SANDBOX>/work
+call| lychee 6 --offline --include-fragments --no-progress --root-dir <SANDBOX>/work/target/book <SANDBOX>/work/target/book/seraf fetched <SANDBOX>/work
 dir 755 home
 dir 755 tmp
 dir 755 work
 dir 755 work/.tools
 dir 755 work/.tools/bin
 file 755 work/.tools/bin/lychee (133 bytes)
-file 755 work/.tools/bin/mdbook (226 bytes)
+file 755 work/.tools/bin/mdbook (237 bytes)
 dir 755 work/target
 dir 755 work/target/book
-file 644 work/target/book/index.html
+dir 755 work/target/book/seraf
+file 644 work/target/book/seraf/index.html
   | <p>x</p>

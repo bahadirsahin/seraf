@@ -1,6 +1,6 @@
 exit: 1
 stdout| 1:<link href=\"//x/y.css\" rel=stylesheet>
-stderr| docs-check: <SANDBOX>/work/target/book/index.html loads something from another origin
+stderr| docs-check: <SANDBOX>/work/target/book/seraf/index.html loads something from another origin
 call| mdbook 1 --version m <SANDBOX>/work
 call| lychee 1 --version l <SANDBOX>/work
 call| mdbook 1 build m <SANDBOX>/work
@@ -10,8 +10,9 @@ dir 755 work
 dir 755 work/.tools
 dir 755 work/.tools/bin
 file 755 work/.tools/bin/lychee (127 bytes)
-file 755 work/.tools/bin/mdbook (220 bytes)
+file 755 work/.tools/bin/mdbook (231 bytes)
 dir 755 work/target
 dir 755 work/target/book
-file 644 work/target/book/index.html
+dir 755 work/target/book/seraf
+file 644 work/target/book/seraf/index.html
   | <link href=\"//x/y.css\" rel=stylesheet>

@@ -12,4 +12,4 @@ dir 755 tmp
 dir 755 work
 dir 755 work/.tools
 dir 755 work/.tools/bin
-file 755 work/.tools/bin/mdbook (226 bytes)
+file 755 work/.tools/bin/mdbook (237 bytes)

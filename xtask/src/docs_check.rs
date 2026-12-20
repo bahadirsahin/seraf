@@ -1,12 +1,13 @@
 //! `cargo xtask docs-check`: build the docs site and check it (ported from `scripts/docs-check.sh`).
 //! Run it from the repository root (`just docs-check` does).
 //!
-//! 1. `mdbook build` (`book.toml`, `docs/SUMMARY.md`) into `target/book`;
+//! 1. `mdbook build` (`book.toml`, `docs/SUMMARY.md`) into `target/book/seraf`;
 //! 2. the built site loads nothing from another origin (script, stylesheet, font, image, frame, CSS
 //!    `url()`): the site has no tracking and works offline;
 //! 3. `lychee --offline` over the built HTML: broken internal links, anchors and images fail. A link
 //!    from a page to a repository file that the site does not contain also fails there: write those as
-//!    full `https://github.com/bahadirsahin/seraf/...` URLs.
+//!    full `https://github.com/bahadirsahin/seraf/...` URLs. The site is in a folder named like its path
+//!    on GitHub Pages, so a link that leaves `/seraf/` fails too.
 //!
 //! Tools: the official mdBook and lychee release binaries, pinned below. `--fetch` downloads them into
 //! `.tools/bin` (git-ignored) after checking their SHA-256; without it the command uses `.tools/bin`,
@@ -24,6 +25,8 @@ use crate::scratch::Scratch;
 
 const MDBOOK_VERSION: &str = "0.5.4";
 const LYCHEE_VERSION: &str = "0.24.2";
+/// The path of the site on GitHub Pages, and the folder in `target/book` that `book.toml` builds into.
+const SITE: &str = "seraf";
 
 /// A download: the archive names and the SHA-256 of both archives.
 struct Pinned {
@@ -127,7 +130,7 @@ pub fn run(args: &[OsString]) -> Result<(), Fail> {
             "--root-dir",
         ])
         .arg(&out)
-        .arg(&out)
+        .arg(out.join(SITE))
         .run()?;
     say("docs-check: ok")
 }
@@ -295,6 +298,18 @@ mod tests {
             ("", ""),
         ] {
             assert!(pinned(other.0, other.1).is_none(), "{other:?}");
+        }
+    }
+
+    /// The link check only sees what GitHub Pages serves if `book.toml` uses the same folder and path.
+    #[test]
+    fn the_book_is_built_into_the_folder_that_is_checked() {
+        let book = include_str!("../../book.toml");
+        for line in [
+            format!("build-dir = \"target/book/{SITE}\""),
+            format!("site-url = \"/{SITE}/\""),
+        ] {
+            assert!(book.lines().any(|l| l == line), "{line}");
         }
     }
 

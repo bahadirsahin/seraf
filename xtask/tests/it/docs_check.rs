@@ -2,7 +2,7 @@
 //! tools' places, and `--fetch` with a fake `curl` (nothing is downloaded).
 //!
 //! The fakes: `mdbook` and `lychee` are scripts that log their call and answer `--version`; `mdbook
-//! build` copies the site that the case set up (`fakes/site`) to `target/book`. `curl` copies an
+//! build` copies the site that the case set up (`fakes/site`) to `target/book/seraf`. `curl` copies an
 //! archive that the case made; `shasum` is the real one, except where a case needs the pinned
 //! checksums to pass.
 
@@ -29,8 +29,8 @@ echo "mdbook $# $* {marker} $PWD" >> "$SANDBOX_CALLS"
 case "$1" in
   --version) echo "{version}"; exit {version_code} ;;
   build)
-    mkdir -p target
-    cp -R "$SANDBOX_FAKES/site" target/book
+    mkdir -p target/book
+    cp -R "$SANDBOX_FAKES/site" target/book/seraf
     {after}
     exit {build_code} ;;
 esac
@@ -408,7 +408,7 @@ fn files_listed_before_find_fails_are_still_checked() {
             on_path(
                 s,
                 "find",
-                "#!/bin/sh\necho \"$1/index.html\"\necho 'find: broke off' >&2\nexit 1\n",
+                "#!/bin/sh\necho \"$1/seraf/index.html\"\necho 'find: broke off' >&2\nexit 1\n",
             );
         },
         &[],
@@ -489,7 +489,7 @@ fn a_file_that_cannot_be_read_is_reported_by_grep_and_passes() {
                     "mdbook v0.5.4",
                     0,
                     0,
-                    "chmod 000 target/book/secret.html",
+                    "chmod 000 target/book/seraf/secret.html",
                 ),
             );
         },

@@ -1,5 +1,5 @@
 # The docs site (mdBook). Markdown stays in docs/, so links on GitHub keep working.
-# Build: `just docs-check`. Output: target/book. No preprocessors, no plugins, no custom theme.
+# Build: `just docs-check`. Output: target/book/seraf. No preprocessors, no plugins, no custom theme.
 [book]
 title = "seraf"
 description = "Documentation for seraf, a self-hosted secrets and config server for CI runners"
@@ -7,7 +7,8 @@ language = "en"
 src = "docs"
 
 [build]
-build-dir = "target/book"
+# The folder is named like the path of the site on GitHub Pages, so the link check sees the same layout.
+build-dir = "target/book/seraf"
 create-missing = false
 
 [output.html]
@@ -16,6 +17,8 @@ create-missing = false
 additional-css = ["book-theme/seraf-docs.css"]
 theme = "book-theme"
 no-section-label = true
+# Where the site lives on GitHub Pages: only the 404 page needs it, to find its styles from any address.
+site-url = "/seraf/"
 default-theme = "light"
 preferred-dark-theme = "navy"
 # One link to the source repository in the page header. Nothing is loaded from it.
