@@ -8,6 +8,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/bahadirsahin/seraf/releases/tag/v0.5.0) - 2026-12-20
+
+### Upgrade notes
+
+- **Before you upgrade, write down the generation.** This applies to 0.4.1 and older. `serafd access verify` can miss an older copy of the database that was put back while the server runs. So note the generation that `serafd status` shows, and compare it with `status` after you have upgraded and unsealed. If it is lower, the server is using an older copy: run `serafd access reset`, unless you know the reason, such as a restore, and check your variables, because they can be older too.
+- **Back up first.** Take `docker exec serafd /serafd backup > seraf-before-upgrade.db` before you switch images (`docs/release.md`, "Upgrading and rolling back"). This release adds database migration 0008 (notes), and migrations only go forward: an older image cannot open the upgraded database. **To go back you need that backup**, restored with the old image.
+- **Refused access data stays refused after a restart.** When the server finds that its access data is not what it verified last, it saves that beside the database in `seraf.db-access-refused`. Only `serafd access accept` or `serafd access reset` ends it. Do not delete the file.
+- **The database path may not be a symbolic link.** serafd refuses to start on one. Move the real file to that path first, together with its `-wal` file if there is one.
+- **At most 16 requests in progress for each runner identity.** Further requests wait up to 10 seconds and are then refused with the new reason `too-many-requests` (exit code 4). An older `seraf` prints the server's message.
+- **Enrollment limits can be set.** `serve --enroll-limit` (1 to 600) and `--enroll-limit-per-source` (1 to 60), or `SERAF_ENROLL_LIMIT` and `SERAF_ENROLL_LIMIT_PER_SOURCE` for `run.sh deploy`. The defaults stay 10 and 3 a minute.
+- **The admin UI no longer replaces a variable when you add one.** Adding a name that already exists in the same scope is refused; change it on its Edit page. `serafd var set` still replaces.
+- **New variables are secured by default in the admin UI,** in every format, as with `serafd var set`. Untick Secured to keep a value readable.
+- **`serafd var set` can refuse to make a secured variable plain.** Without `--secured`, or with `--plain`, it checks the stored versions first. If the current one is damaged and an intact one was secured, nothing is written and the exit code is 1.
+- **Notes.** Each variable can have a note that says what it is for. Runners never get it. Don't put secrets in it: every signed-in user can read it.
+- **Each log event is one line.** Control characters and text direction marks in it are escaped, and an event is cut off at 8 KiB. Check tools that parse the log.
+- **Control protocol v10.** The `serafd` command and the running server must be the same version. Both come from the same image.
+
+### Added
+
+- *(release)* let run.sh deploy set the enrollment limits ([#165](https://github.com/bahadirsahin/seraf/pull/165))
+- *(store)* remember refused access data across a restart ([#164](https://github.com/bahadirsahin/seraf/pull/164))
+- add an optional note to each variable ([#155](https://github.com/bahadirsahin/seraf/pull/155))
+- *(web)* open the variable list when a value in it is damaged ([#148](https://github.com/bahadirsahin/seraf/pull/148))
+- *(web)* check the version more strictly when editing and deleting ([#142](https://github.com/bahadirsahin/seraf/pull/142))
+- *(web)* refuse to add a variable whose name already exists ([#141](https://github.com/bahadirsahin/seraf/pull/141))
+- *(web)* shorten the variable form to one page with three sections ([#135](https://github.com/bahadirsahin/seraf/pull/135))
+- *(serafd)* make the enrollment limits configurable ([#132](https://github.com/bahadirsahin/seraf/pull/132))
+- *(serafd)* limit the requests in progress of one identity ([#131](https://github.com/bahadirsahin/seraf/pull/131))
+
+### Fixed
+
+- *(serafd)* say in status when the runner API is starting ([#163](https://github.com/bahadirsahin/seraf/pull/163))
+- *(serafd)* write every log event on one line ([#157](https://github.com/bahadirsahin/seraf/pull/157))
+- *(serafd)* check the stored versions in var set ([#149](https://github.com/bahadirsahin/seraf/pull/149))
+
+### Other
+
+- update the pinned Rust builder images ([#167](https://github.com/bahadirsahin/seraf/pull/167))
+- *(seraf-store)* keep random ids out of the note length check ([#166](https://github.com/bahadirsahin/seraf/pull/166))
+- *(docs)* record that v0.4.1 was rebuilt and matched on both Linux platforms ([#162](https://github.com/bahadirsahin/seraf/pull/162))
+- *(serafd)* wait for the runner API to open again after ca activate ([#161](https://github.com/bahadirsahin/seraf/pull/161))
+- check the fuzz crates locally without the nightly ([#160](https://github.com/bahadirsahin/seraf/pull/160))
+- *(docs)* describe the v0.5.0 changes in the operations guide ([#159](https://github.com/bahadirsahin/seraf/pull/159))
+- *(serafd)* allow for the time the enrollment limit tests take ([#156](https://github.com/bahadirsahin/seraf/pull/156))
+- *(store)* upgrade databases made by every release ([#154](https://github.com/bahadirsahin/seraf/pull/154))
+- *(ci)* fuzz the parsers every night ([#143](https://github.com/bahadirsahin/seraf/pull/143))
+- rebuild a published release and compare it ([#139](https://github.com/bahadirsahin/seraf/pull/139))
+- *(ci)* check the published releases every day ([#138](https://github.com/bahadirsahin/seraf/pull/138))
+- add fuzz targets for the parsers of untrusted bytes ([#136](https://github.com/bahadirsahin/seraf/pull/136))
+- lint the Linux-only code in just check on a Mac ([#133](https://github.com/bahadirsahin/seraf/pull/133))
+- *(docs)* add an mdBook docs site with a link and origin check ([#130](https://github.com/bahadirsahin/seraf/pull/130))
+
 ## [0.5.0-rc.1](https://github.com/bahadirsahin/seraf/releases/tag/v0.5.0-rc.1) - 2026-12-20
 
 ### Upgrade notes

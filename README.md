@@ -57,7 +57,7 @@ You need a Linux host with Docker, [cosign](https://github.com/sigstore/cosign/r
 **1. Download and verify the release.** Pick the version, then fetch three files from its [release page](https://github.com/bahadirsahin/seraf/releases):
 
 ```bash
-VERSION=0.4.1   # the version you want to install
+VERSION=0.5.0   # the version you want to install
 BASE=https://github.com/bahadirsahin/seraf/releases/download/v$VERSION
 curl -fLO "$BASE/SHA256SUMS"
 curl -fLO "$BASE/SHA256SUMS.sigstore.json"
@@ -385,8 +385,8 @@ seraf is pre-1.0.
 | M4 · v0.2.0 | Admin UI | done |
 | M5 · v0.3.0 | Variable expiry and reminders, the signed webhook, planned CA rotation | done |
 | v0.4.0 | Multiline and file variables | done |
-| v0.5.0 | Fuzzing, per-identity request limits, transparency-log monitoring, reproducible builds, a documentation site | planned |
-| M6 · **v1.0.0** | Stable API and storage format, OIDC job tokens for GitHub Actions (other CI systems follow) | planned |
+| v0.5.0 | Fuzzing, per-identity request limits, transparency-log monitoring, reproducible builds | done |
+| M6 · **v1.0.0** | Stable API and storage format, OIDC job tokens for GitHub Actions (other CI systems follow), a documentation site | planned |
 
 
 -----
