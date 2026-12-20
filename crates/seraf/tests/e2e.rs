@@ -969,6 +969,8 @@ fn env_names(out: &[u8]) -> BTreeSet<String> {
         .lines()
         .filter_map(|line| line.split_once('='))
         .map(|(name, _)| name)
+        // A program built for coverage sets this itself when it starts. No other name is left out.
+        .filter(|name| *name != "__LLVM_PROFILE_RT_INIT_ONCE")
         .filter(|name| {
             !name.is_empty()
                 && name
