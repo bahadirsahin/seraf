@@ -47,9 +47,9 @@ msrv:
 deny: deny-fuzz
     cargo deny --all-features check
 
-# Uses the repository's toolchain, as CI does: by itself, rustup would follow
-# fuzz/rust-toolchain.toml and download the nightly. RUSTUP_AUTO_INSTALL=0 makes a missing toolchain
-# an error.
+# Names the repository's toolchain, as CI does: `cargo-deny` called directly, or cargo run inside
+# fuzz/, would follow fuzz/rust-toolchain.toml and download the nightly. RUSTUP_AUTO_INSTALL=0 makes
+# a missing toolchain an error.
 # Check the dependencies of the fuzz crates (their own workspace)
 deny-fuzz:
     export RUSTUP_AUTO_INSTALL=0; \
