@@ -22,7 +22,7 @@ use seraf_store::{
 const PASSPHRASE: &str = "seraf upgrade fixture passphrase"; // gitleaks:allow
 const NEW_PASSPHRASE: &str = "seraf upgrade fixture passphrase, rekeyed"; // gitleaks:allow
 /// The schema version of this code.
-const CURRENT_SCHEMA: i64 = 8;
+const CURRENT_SCHEMA: i64 = 9;
 /// The expiry the fixtures give their expiring variable, Unix seconds.
 const EXPIRES_AT: i64 = 2_000_000_000;
 
@@ -525,9 +525,9 @@ fn the_releases_are_listed_oldest_first_one_per_schema() {
     sorted.dedup();
     assert_eq!(schemas, sorted, "list the releases oldest first, once each");
     assert_eq!(schemas.first(), Some(&4));
-    // 0.4.0 is the newest release; schema 8 (the notes) is made by this code and has no
-    // release yet. Once one is tagged, make its database and list it here.
-    assert_eq!(schemas.last().copied(), Some(CURRENT_SCHEMA - 1));
+    // 0.4.0 is the newest release; the schemas 8 (the notes) and 9 (the job tokens) are made by
+    // this code and have no release yet. Once one is tagged, make its database and list it here.
+    assert_eq!(schemas.last().copied(), Some(CURRENT_SCHEMA - 2));
     for pair in schemas.windows(2) {
         assert_eq!(pair[1], pair[0] + 1);
     }

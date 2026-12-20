@@ -13,12 +13,22 @@
 //!  5 certificates             serial (16) | identity_id (16) | ca_id (u32) | state (u8) | issued_at | not_after | opt(first_used_at) | opt(revoked_at)
 //!  6 enrollment_tokens        id (10) | identity_id (16) | kind (u8) | verifier (32) | created_at | expires_at | opt(used_at) | lp8(created_by)
 //!  7 variable_lifecycle       scope (u8) | lp8(repository) | lp8(environment) | lp8(name) | enabled (u8) | opt(expires_at) | remind_mask (u8) | updated_at
+//!  8 oidc_issuers             id (16) | lp16(name) | lp16(url) | lp16(preset) | enabled (u8) | lp16(audience) | algorithms (u8)
+//!                             | skew (i64) | max_token_age (i64) | max_lifetime (i64) | keys | claims | set(triggers) | created_at | updated_at
+//!                             keys   = 0x01 | allow_private (u8)   or   0x02 | lp32(key set bytes)
+//!                             claims = count (u8) | per mapped field, by code: field (u8) | required (u8) | lp16(claim)
+//!  9 oidc_repositories        issuer_id (16) | lp16(external_id) | lp16(owner_id) | lp16(repository) | created_at
+//! 10 oidc_trust               id (16) | issuer_id (16) | lp16(external_id) | identity_id (16) | ref_kind (u8) | lp16(ref_value)
+//!                             | environment_kind (u8) | lp16(environment_claim) | lp16(environment)
+//!                             | step_kind (u8) | lp16(step_value) | set(triggers) | created_at
+//!                             set(x) = count (u16) | lp16(item), items sorted bytewise, no duplicates
 //! set_mac = MAC(lp8("seraf/access-set") | 0x01 | generation (u64)
-//!               | for each table 1..=7 with rows: table (u8) | count (u32) | row MACs sorted bytewise)
+//!               | for each table 1..=10 with rows: table (u8) | count (u32) | row MACs sorted bytewise)
 //! ```
 //!
 //! Empty tables contribute nothing, so a later table can be added without changing
-//! existing MACs. Sorting by MAC avoids any dependence on SQLite collation.
+//! existing MACs. Sorting by MAC avoids any dependence on SQLite collation. The field codes of
+//! the claim map and the algorithm bits are in `oidc.rs`.
 
 use std::fmt;
 
@@ -28,6 +38,7 @@ use blake2::digest::{FixedOutput, KeyInit, Update};
 use secrecy::{ExposeSecret, SecretBox};
 use subtle::ConstantTimeEq;
 
+use super::oidc::{IssuerKeys, IssuerRow, RepositoryRow, TrustRow, field_code};
 use super::snapshot::{CaRow, CertRow, IdentityRow, LifecycleRow, ProtectedRow, RuleRow, TokenRow};
 use crate::crypto::MasterKey;
 use crate::error::StoreError;
@@ -40,9 +51,10 @@ pub(crate) const TOKEN_KEY_LABEL: &[u8] = b"seraf/enrollment-token-key";
 const ROW_LABEL: &[u8] = b"seraf/access-row";
 const SET_LABEL: &[u8] = b"seraf/access-set";
 const REFUSAL_LABEL: &[u8] = b"seraf/access-refusal";
+const ROW_ID_LABEL: &[u8] = b"seraf/oidc-row-id";
 const VERSION: u8 = 0x01;
 
-/// The seven protected tables, in MAC order.
+/// The ten protected tables, in MAC order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Table {
     /// `certificate_authorities`.
@@ -59,11 +71,20 @@ pub enum Table {
     EnrollmentTokens,
     /// `variable_lifecycle` (ADR 0024).
     VariableLifecycle,
+    /// `oidc_issuers` (ADR 0027).
+    OidcIssuers,
+    /// `oidc_repositories` (ADR 0027).
+    OidcRepositories,
+    /// `oidc_trust` (ADR 0027).
+    OidcTrust,
 }
 
 impl Table {
+    /// How many protected tables there are.
+    pub const COUNT: usize = 10;
+
     /// All tables, in order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; Self::COUNT] = [
         Self::CertificateAuthorities,
         Self::Identities,
         Self::AccessRules,
@@ -71,9 +92,12 @@ impl Table {
         Self::Certificates,
         Self::EnrollmentTokens,
         Self::VariableLifecycle,
+        Self::OidcIssuers,
+        Self::OidcRepositories,
+        Self::OidcTrust,
     ];
 
-    /// The table's tag in the MAC encodings: 1 to 7.
+    /// The table's tag in the MAC encodings: 1 to 10.
     #[must_use]
     pub const fn tag(self) -> u8 {
         match self {
@@ -84,6 +108,9 @@ impl Table {
             Self::Certificates => 5,
             Self::EnrollmentTokens => 6,
             Self::VariableLifecycle => 7,
+            Self::OidcIssuers => 8,
+            Self::OidcRepositories => 9,
+            Self::OidcTrust => 10,
         }
     }
 
@@ -98,6 +125,9 @@ impl Table {
             Self::Certificates => "certificates",
             Self::EnrollmentTokens => "enrollment_tokens",
             Self::VariableLifecycle => "variable_lifecycle",
+            Self::OidcIssuers => "oidc_issuers",
+            Self::OidcRepositories => "oidc_repositories",
+            Self::OidcTrust => "oidc_trust",
         }
     }
 
@@ -182,6 +212,25 @@ impl Enc {
     fn lp16(&mut self, bytes: &[u8]) -> Result<&mut Self, StoreError> {
         let len = u16::try_from(bytes.len()).map_err(|_| StoreError::Integrity)?;
         Ok(self.put(&len.to_be_bytes()).put(bytes))
+    }
+
+    fn lp32(&mut self, bytes: &[u8]) -> Result<&mut Self, StoreError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| StoreError::Integrity)?;
+        Ok(self.put(&len.to_be_bytes()).put(bytes))
+    }
+
+    /// `count (u16) | lp16(item)`; the items come sorted bytewise and without duplicates (a
+    /// `BTreeSet` of strings is).
+    fn set<'a>(
+        &mut self,
+        items: impl ExactSizeIterator<Item = &'a str>,
+    ) -> Result<&mut Self, StoreError> {
+        let count = u16::try_from(items.len()).map_err(|_| StoreError::Integrity)?;
+        self.put(&count.to_be_bytes());
+        for item in items {
+            self.lp16(item.as_bytes())?;
+        }
+        Ok(self)
     }
 
     fn finish(self) -> Mac {
@@ -270,11 +319,110 @@ pub(crate) fn lifecycle_mac(key: &AccessKey, r: &LifecycleRow) -> Result<Mac, St
     Ok(e.finish())
 }
 
+pub(crate) fn issuer_mac(key: &AccessKey, r: &IssuerRow) -> Result<Mac, StoreError> {
+    let mut e = row_enc(key, Table::OidcIssuers)?;
+    e.put(&r.id.to_bytes());
+    e.lp16(r.name.as_str().as_bytes())?
+        .lp16(r.url.as_bytes())?
+        .lp16(r.preset.as_ref().map_or("", |p| p.as_str()).as_bytes())?;
+    e.u8(u8::from(r.enabled))
+        .lp16(r.audience.as_bytes())?
+        .u8(r.algorithms)
+        .i64(i64::from(r.skew))
+        .i64(i64::from(r.max_token_age))
+        .i64(i64::from(r.max_lifetime));
+    match &r.keys {
+        IssuerKeys::Fetched { allow_private } => {
+            e.u8(1).u8(u8::from(*allow_private));
+        }
+        IssuerKeys::Pinned(keys) => {
+            e.u8(2).lp32(keys.as_bytes())?;
+        }
+    }
+    let mapped: Vec<_> = r.claims.iter().collect();
+    e.u8(u8::try_from(mapped.len()).map_err(|_| StoreError::Integrity)?);
+    for (field, spec) in mapped {
+        e.u8(field_code(field)).u8(u8::from(spec.required));
+        e.lp16(spec.claim.as_bytes())?;
+    }
+    e.set(r.triggers.iter().map(seraf_core::OidcTrigger::as_str))?;
+    e.i64(r.created_at).i64(r.updated_at);
+    Ok(e.finish())
+}
+
+pub(crate) fn repository_mac(key: &AccessKey, r: &RepositoryRow) -> Result<Mac, StoreError> {
+    let mut e = row_enc(key, Table::OidcRepositories)?;
+    e.put(&r.issuer_id.to_bytes());
+    e.lp16(r.external_id.as_bytes())?
+        .lp16(r.owner_id.as_bytes())?
+        .lp16(r.repository.as_str().as_bytes())?
+        .i64(r.created_at);
+    Ok(e.finish())
+}
+
+pub(crate) fn trust_mac(key: &AccessKey, r: &TrustRow) -> Result<Mac, StoreError> {
+    let c = r.columns();
+    let mut e = row_enc(key, Table::OidcTrust)?;
+    e.put(&r.id.to_bytes()).put(&r.issuer_id.to_bytes());
+    e.lp16(r.external_id.as_bytes())?;
+    e.put(&r.identity_id.to_bytes()).u8(c.ref_kind);
+    e.lp16(c.ref_value.as_bytes())?.u8(c.environment_kind);
+    e.lp16(c.environment_claim.as_bytes())?
+        .lp16(c.environment.as_bytes())?
+        .u8(c.step_kind);
+    e.lp16(c.step_value.as_bytes())?;
+    e.set(r.triggers.iter().map(seraf_core::OidcTrigger::as_str))?;
+    e.i64(r.created_at);
+    Ok(e.finish())
+}
+
+/// A keyed hash of the raw columns of an OIDC row, for the safe id of a row to remove. Its own
+/// label keeps it apart from every MAC.
+pub(crate) struct RowIdHasher(Enc);
+
+impl RowIdHasher {
+    pub(crate) fn new(key: &AccessKey, table: Table) -> Result<Self, StoreError> {
+        let mut enc = Enc::new(key, ROW_ID_LABEL)?;
+        enc.u8(table.tag());
+        Ok(Self(enc))
+    }
+
+    /// One column: a type byte, then the value, length-prefixed where it has a length.
+    pub(crate) fn column(
+        &mut self,
+        value: rusqlite::types::ValueRef<'_>,
+    ) -> Result<(), StoreError> {
+        use rusqlite::types::ValueRef;
+        match value {
+            ValueRef::Null => {
+                self.0.u8(0);
+            }
+            ValueRef::Integer(v) => {
+                self.0.u8(1).i64(v);
+            }
+            ValueRef::Real(v) => {
+                self.0.u8(2).put(&v.to_bits().to_be_bytes());
+            }
+            ValueRef::Text(t) => {
+                self.0.u8(3).lp32(t)?;
+            }
+            ValueRef::Blob(b) => {
+                self.0.u8(4).lp32(b)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Mac {
+        self.0.finish()
+    }
+}
+
 /// The set MAC over the row MACs of every table (`macs[table.index()]`).
 pub(crate) fn set_mac(
     key: &AccessKey,
     generation: u64,
-    macs: &[Vec<Mac>; 7],
+    macs: &[Vec<Mac>; Table::COUNT],
 ) -> Result<Mac, StoreError> {
     let mut e = Enc::new(key, SET_LABEL)?;
     e.u64(generation);
@@ -488,7 +636,7 @@ mod tests {
 
     #[test]
     fn set_mac_skips_empty_tables_and_sorts_row_macs() {
-        let mut macs: [Vec<Mac>; 7] = Default::default();
+        let mut macs: [Vec<Mac>; Table::COUNT] = Default::default();
         macs[1] = vec![[0x90; 32], [0x10; 32]];
         macs[2] = vec![[0x50; 32]];
         let expected = "1c31892283730fab0b937cd767c2ec8d5676298ce779997b35e68ab7184d42e9";

@@ -371,10 +371,23 @@ fn mark_restored(path: &Path, version: usize, generation: Option<u64>) -> Result
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut cleared = false;
     if version >= 3 {
-        cleared = tx.execute(
-            "UPDATE access_integrity SET set_mac = zeroblob(32) WHERE id = 1",
+        // A schema with the column keeps the set MAC of the backup there, as evidence for the
+        // review: a restore that follows a restore keeps the evidence it already has. An older
+        // schema has no OIDC rows, so nothing needs the evidence.
+        let has_evidence_column: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('access_integrity') \
+             WHERE name = 'restored_set_mac')",
             [],
-        )? == 1;
+            |r| r.get(0),
+        )?;
+        let sql = if has_evidence_column {
+            "UPDATE access_integrity SET \
+             restored_set_mac = CASE WHEN set_mac = zeroblob(32) THEN restored_set_mac ELSE set_mac END, \
+             set_mac = zeroblob(32) WHERE id = 1"
+        } else {
+            "UPDATE access_integrity SET set_mac = zeroblob(32) WHERE id = 1"
+        };
+        cleared = tx.execute(sql, [])? == 1;
     }
     if version >= 2 {
         let detail = format!(

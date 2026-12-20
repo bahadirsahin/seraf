@@ -221,3 +221,69 @@ ADR 0023 rejected a stored CA digest, because an old copy carries its old digest
 - No file for a failure at unseal, a normal restore, or a healthy change.
 - Many parallel calls after a swap: one file, one audit row.
 - The file holds no key, token verifier or name. The format and MAC are pinned with a fixed vector, and the parser joins the `store_blob` fuzz target.
+
+## Amended 2026-12-20, with the job-token tables (ADR 0027)
+
+### Why
+
+With job-token rows (issuers, repository mappings, trust policies), the stored data proves them only if it is the data in the saved refusal (see "Job tokens"). `access accept` writes the new data and then deletes the file. If the server stops in between, the stored data is the accepted data, but the file still names the generation verified before. After the restart nothing proves the rows, and a second `accept` is refused. The same happens if the server stops after the file is written and before the commit while an older copy is stored.
+
+### Format version 2
+
+The file gets a second version, `seraf-access-refused 2`. It has the same lines as version 1 and, after the `verified-ca` lines and before `mac`, one or two entries. Each entry is two lines:
+
+```
+accepting-generation 16
+accepting-set-mac <64 hex>
+```
+
+- The entries are strictly ascending by generation. Version 1 with an entry, and version 2 without one, are damaged. A file has one text for its set of facts. The MAC covers all bytes before the `mac` line, as before.
+- A finding without entries is still written as version 1, byte for byte as before. An older build reads version 2 as unusable and keeps refusing.
+- The entries say only which stored data proves the job-token rows. Nothing else reads them: not the check "is this the verified data", not the comparison of the CAs, not the rule of `reset` that keeps lifecycle rows.
+
+### Order of the steps in `accept`
+
+With job-token rows in the data and a usable finding (saved, or unsaved with the verified copy in memory):
+
+1. All checks are done, and the new generation and set MAC are computed inside the transaction.
+2. The file is replaced, never truncated: the new bytes go to a new file beside it, `seraf.db-access-refused.new` (a leftover of that name is removed first, a symbolic link there is removed itself and not followed, and a directory there makes `accept` fail with an error that names the path). The new file is created exclusively, without following links, with mode 0600. It is written and synced, renamed over the refusal file, and then the directory is synced. If a step before the rename fails, the new file is removed, the old file is as it was, and `accept` fails with the store error. If the directory sync fails after the rename, `accept` fails too, and the note holds the bytes that are at the path. If there is no refusal file yet (an unsaved finding), the same steps create it. The `.new` file is never read and never counts as a refusal. It is removed wherever the refusal file is removed (`accept`, `reset`, `init`, `restore`). Detection still writes in place, because there the presence of the file must come first.
+3. The saved bytes become the note in memory, so that the write-back at `verify` or seal does not lose the entries if the commit fails or its result is not known.
+4. The transaction commits.
+5. The file is deleted, as before.
+
+Without job-token rows, or with a file that cannot be used, `accept` writes nothing new.
+
+### The two entries
+
+1. The data stored now, unless it is the data of the finding itself, and only if its stored set MAC matches its stored rows. An entry makes the rows of that data count as current. A generation and set MAC that do not match the stored rows prove nothing about them: the integrity row may have been written back alone from an older copy, and naming it would let those rows count after a restart. `accept` has just checked this from the database alone.
+2. The data about to be accepted.
+
+Older entries are dropped. At every crash point, also in a second or third `accept`, the stored data is therefore the finding or an entry, and the next `accept` can prove the rows. The exception is an `accept` that stops before its commit while the stored set does not match the stored rows, for example after a removal of job-token rows, or when a row of another table failed its check. Then entry 1 is not written, and after a restart the job-token rows are in doubt: they are removed, or `access reset` is run.
+
+### Proof
+
+The stored set proves the job-token rows if it verifies and its generation and set MAC are those of the finding or of one entry. A file without the entry that matches (for example an older file that was put back) proves nothing: the rows stay in doubt. Restore evidence still never counts while a file is present.
+
+Data that failed its check at unseal, with no file, proves no rows once the whole set verifies: it was changed after the check failed. If a row still fails its own check, the stored set proves the others, as before.
+
+### What the entries do not change
+
+An older genuine file put back together with the data it names makes the rows count as current. That is the known limit: nothing on the volume can prove freshness, and the entries do not change it.
+
+Two more cases leave rows in doubt, or limited as before. If the file could not be deleted after `accept`, and the data is changed afterwards and the server restarted, the stored data is no longer the one the file names, so the rows are in doubt. For data that failed its check at unseal where one job-token row still fails its own check, the stored set still proves the other rows: this is the same limit as a swap of the data while the server is stopped.
+
+### Scenario table
+
+| Scenario | Outcome |
+|---|---|
+| Crash after accept's commit, before the delete (with job-token rows) | Refused once more; the file names the accepted data, so a second `accept` works and keeps the rows. Without job-token rows: as before |
+| Crash after the file with the entries is written, before the commit | Refused; the stored data is named by the file; a second `accept` works. Not if the stored set does not match the stored rows, for example after a removal: the job-token rows are then in doubt (remove them or `reset`) |
+| `accept` cannot write the new file, or a crash or full disk interrupts it | The old file is whole and as it was, or the new one is; `accept` fails, nothing is accepted; a second `accept` works |
+
+### Advice
+
+With a refusal present and no row failing its check, `access verify` puts one sentence in front of the refusal's own text when job-token rows are not proven current: they must be removed before `accept` takes the data. If a row fails its check, `verify` says only that the rows must be removed and `verify` run again; the refusal's text follows then. After job-token rows were removed from refused data the set cannot match; `verify` then says so, names the generation verified last and gives the same two ways on (`reset`, or `accept` only if the operator knows why the data is older). The texts for a file that cannot be used also appear then.
+
+### Consequence
+
+With a file that cannot be used, nothing can prove the job-token rows, so `access accept` works only after they are removed. `access reset` always works. Without job-token rows, `accept` and `reset` stay possible as before.

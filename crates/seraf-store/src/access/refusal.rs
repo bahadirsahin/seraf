@@ -17,6 +17,19 @@
 //! mac <64 lower-case hex>
 //! ```
 //!
+//! **Version 2** (`seraf-access-refused 2`) has the same lines and, after the `verified-ca`
+//! lines and before `mac`, one or two entries of the data that `access accept` is about to
+//! accept or that an interrupted accept left stored (ADR 0029, amendment). Each entry is two
+//! lines, by strictly ascending generation:
+//!
+//! ```text
+//! accepting-generation 16
+//! accepting-set-mac <64 lower-case hex>
+//! ```
+//!
+//! Version 1 with entries, and version 2 without any, are damaged. The entries only say which
+//! stored data proves the job-token rows; nothing else reads them.
+//!
 //! Every line ends with `\n`. Numbers are plain decimal with no sign and no leading zero. The
 //! `mac` line is [`refusal_mac`] over all bytes before it, under the access key.
 
@@ -37,6 +50,9 @@ const SUFFIX: &str = "-access-refused";
 /// The most bytes a usable file has. A real one is under 500.
 pub(crate) const MAX_BYTES: usize = 4096;
 const HEADER: &str = "seraf-access-refused 1";
+const HEADER_V2: &str = "seraf-access-refused 2";
+/// The most entries of version 2: the data stored now, and the data about to be accepted.
+const MAX_ENTRIES: usize = 2;
 
 /// The file that belongs to the database file `db`.
 pub(crate) fn path_for(db: &Path) -> PathBuf {
@@ -60,6 +76,10 @@ pub(crate) struct Finding {
     pub set_mac: Mac,
     /// The row MAC of each CA of the data verified last.
     pub cas: BTreeMap<u32, Mac>,
+    /// Version 2 only: the generation and set MAC of data that `accept` is about to accept (or
+    /// that the interrupted accept before left stored), by ascending generation. Used only to
+    /// prove job-token rows, by [`Finding::proves_stored`].
+    pub accepting: Vec<(u64, Mac)>,
 }
 
 impl Finding {
@@ -80,19 +100,56 @@ impl Finding {
             generation: snap.generation,
             set_mac: snap.set_mac,
             cas,
+            accepting: Vec::new(),
         })
+    }
+
+    /// Whether the stored generation and set MAC are the ones of the data verified last, or of
+    /// an entry. The only use of the entries: the proof of job-token rows. Not "is this the
+    /// verified data", not the CA comparison.
+    pub(crate) fn proves_stored(&self, generation: u64, set_mac: &Mac) -> bool {
+        self.is_finding_data(generation, set_mac)
+            || self
+                .accepting
+                .iter()
+                .any(|(g, m)| *g == generation && macs_equal(set_mac, m))
+    }
+
+    /// Whether the generation and set MAC are the data of the finding itself.
+    pub(crate) fn is_finding_data(&self, generation: u64, set_mac: &Mac) -> bool {
+        generation == self.generation && macs_equal(set_mac, &self.set_mac)
+    }
+
+    /// The same finding with the entries `accepting` (at most two, ascending).
+    pub(crate) fn with_accepting(&self, accepting: Vec<(u64, Mac)>) -> Self {
+        Self {
+            accepting,
+            ..self.clone()
+        }
     }
 
     /// The bytes of the file.
     pub(crate) fn encode(&self, key: &AccessKey) -> Result<Vec<u8>, StoreError> {
         let mut text = String::new();
-        let _ = writeln!(text, "{HEADER}");
+        let _ = writeln!(
+            text,
+            "{}",
+            if self.accepting.is_empty() {
+                HEADER
+            } else {
+                HEADER_V2
+            }
+        );
         let _ = writeln!(text, "master-key {}", self.master_key);
         let _ = writeln!(text, "noticed-at {}", self.noticed_at);
         let _ = writeln!(text, "verified-generation {}", self.generation);
         let _ = writeln!(text, "verified-set-mac {}", hex(&self.set_mac));
         for (id, mac) in &self.cas {
             let _ = writeln!(text, "verified-ca {id} {}", hex(mac));
+        }
+        for (generation, mac) in &self.accepting {
+            let _ = writeln!(text, "accepting-generation {generation}");
+            let _ = writeln!(text, "accepting-set-mac {}", hex(mac));
         }
         let mac = refusal_mac(key, text.as_bytes())?;
         let _ = writeln!(text, "mac {}", hex(&mac));
@@ -176,19 +233,36 @@ fn parse(bytes: &[u8]) -> Option<Parsed> {
         offset.set(offset.get() + line.len());
         line.strip_suffix('\n')
     };
-    if next()? != HEADER {
-        return None;
-    }
+    let version_2 = match next()? {
+        HEADER => false,
+        HEADER_V2 => true,
+        _ => return None,
+    };
     let master_key = u32::try_from(number(next()?.strip_prefix("master-key ")?)?).ok()?;
     let noticed_at = i64::try_from(number(next()?.strip_prefix("noticed-at ")?)?).ok()?;
     let generation = number(next()?.strip_prefix("verified-generation ")?)?;
     let set_mac = mac_from_hex(next()?.strip_prefix("verified-set-mac ")?)?;
     let mut cas = BTreeMap::new();
+    let mut accepting: Vec<(u64, Mac)> = Vec::new();
     let mut previous = 0_u32;
     loop {
         let body_len = offset.get();
         let line = next()?;
-        if let Some(rest) = line.strip_prefix("verified-ca ") {
+        if let Some(rest) = line.strip_prefix("accepting-generation ") {
+            // Only version 2, one or two entries, by strictly ascending generation.
+            let generation = number(rest)?;
+            if !version_2
+                || accepting.len() == MAX_ENTRIES
+                || accepting.last().is_some_and(|(g, _)| generation <= *g)
+            {
+                return None;
+            }
+            let mac = mac_from_hex(next()?.strip_prefix("accepting-set-mac ")?)?;
+            accepting.push((generation, mac));
+        } else if let Some(rest) = line.strip_prefix("verified-ca ") {
+            if !accepting.is_empty() {
+                return None;
+            }
             let (id, mac) = rest.split_once(' ')?;
             let id = u32::try_from(number(id)?).ok()?;
             // Strictly ascending from 1: one reading per set.
@@ -199,7 +273,8 @@ fn parse(bytes: &[u8]) -> Option<Parsed> {
             cas.insert(id, mac_from_hex(mac)?);
         } else {
             let mac = mac_from_hex(line.strip_prefix("mac ")?)?;
-            if offset.get() != bytes.len() {
+            // Version 2 has entries and only version 2.
+            if offset.get() != bytes.len() || version_2 == accepting.is_empty() {
                 return None;
             }
             return Some(Parsed {
@@ -209,6 +284,7 @@ fn parse(bytes: &[u8]) -> Option<Parsed> {
                     generation,
                     set_mac,
                     cas,
+                    accepting,
                 },
                 mac,
                 body_len,
@@ -285,6 +361,11 @@ pub(crate) fn fuzz_file(bytes: &[u8], mk: &MasterKey) {
         return;
     };
     let finding = parsed.finding;
+    assert!(
+        finding.accepting.len() <= MAX_ENTRIES
+            && finding.accepting.windows(2).all(|w| w[0].0 < w[1].0),
+        "entries out of form"
+    );
     let mut file = finding.encode(&key).expect("a file that was read fits");
     assert_eq!(
         file.get(..parsed.body_len),
@@ -385,7 +466,11 @@ pub(crate) fn read_note(db: Option<&Path>, mk: &MasterKey) -> Note {
 pub(crate) enum SavePoint {
     BeforeCreate,
     AfterCreate,
+    /// [`replace`] only: after half of the bytes were written to the new file.
+    HalfWritten,
     AfterWrite,
+    /// [`replace`] only: after the rename, before the directory is synced.
+    AfterRename,
 }
 
 /// Writes `bytes` to `path`. The file is opened without truncating, so a planted symlink,
@@ -419,6 +504,65 @@ pub(crate) fn save(
     Ok(())
 }
 
+/// The file that [`replace`] writes first, beside the refusal file at `path`. It is never read
+/// and never counts as a refusal; it is removed wherever the refusal file is removed.
+pub(crate) fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".new");
+    PathBuf::from(name)
+}
+
+/// Writes `bytes` to `path` without ever truncating the file that is there: the bytes go to a
+/// new file beside it ([`temp_path`]), which is synced and then renamed over `path`, and the
+/// directory is synced. Before the rename an error removes the new file and leaves the old one
+/// as it was. A leftover of that name is removed first (a symlink is removed itself, never
+/// followed); a directory there makes the call fail with an error that names the path. If
+/// `path` holds no file yet, the same steps work. After an error from the rename on, the file
+/// at `path` may already be the new one.
+pub(crate) fn replace(
+    path: &Path,
+    bytes: &[u8],
+    hook: &dyn Fn(SavePoint) -> io::Result<()>,
+) -> io::Result<()> {
+    hook(SavePoint::BeforeCreate)?;
+    let temp = temp_path(path);
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", temp.display()));
+    match std::fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(named(e)),
+    }
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(flags())
+            .open(&temp)
+            .map_err(named)?;
+        check_regular(&file)?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        hook(SavePoint::AfterCreate)?;
+        let (first, second) = bytes.split_at(bytes.len() / 2);
+        file.write_all(first)?;
+        hook(SavePoint::HalfWritten)?;
+        file.write_all(second)?;
+        file.sync_all()?;
+        hook(SavePoint::AfterWrite)?;
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(e) = written {
+        // The old file is untouched. Nothing to do if the rename did happen.
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    hook(SavePoint::AfterRename)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Deletes a file left beside the database `db` by an earlier database, before a new one is
 /// made there (`init`, `restore`). A file that cannot be deleted stops the caller: the new
 /// database would be refused at its first unseal.
@@ -435,6 +579,8 @@ pub(crate) fn remove_leftover(db: &Path) -> Result<(), StoreError> {
 
 /// Removes the file. `Ok(false)` if there was none.
 pub(crate) fn remove(path: &Path) -> io::Result<bool> {
+    // A leftover of `replace` never counts, and goes where the refusal goes.
+    let _ = std::fs::remove_file(temp_path(path));
     match std::fs::remove_file(path) {
         Ok(()) => {
             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -598,6 +744,12 @@ pub enum RefusalFault {
     AfterCreate,
     /// After the file was written and synced.
     AfterWrite,
+    /// In `access accept`, after the file with the entry was saved and before the commit.
+    BeforeAcceptCommit,
+    /// In `access accept`, after half of the new file was written (it is beside the old one).
+    AfterHalfWrite,
+    /// In `access accept`, after the new file was renamed over the old one.
+    AfterRename,
     /// After `access accept` committed, before the file is deleted.
     AfterAcceptCommit,
     /// After `access reset` committed, before the file is deleted.
@@ -612,6 +764,8 @@ impl RefusalFault {
             (Self::BeforeCreate, SavePoint::BeforeCreate)
                 | (Self::AfterCreate, SavePoint::AfterCreate)
                 | (Self::AfterWrite, SavePoint::AfterWrite)
+                | (Self::AfterHalfWrite, SavePoint::HalfWritten)
+                | (Self::AfterRename, SavePoint::AfterRename)
         )
     }
 }
@@ -635,6 +789,7 @@ mod tests {
             generation: 15,
             set_mac: [0xb2; 32],
             cas,
+            accepting: Vec::new(),
         }
     }
 
@@ -668,6 +823,142 @@ mod tests {
         assert_eq!(parse(body).unwrap().finding, finding());
     }
 
+    /// Version 2, pinned byte for byte. The MACs were computed with Python's
+    /// `hashlib.blake2b(data, digest_size=32, key=bytes([0x11] * 32))` as for version 1.
+    const VECTOR_MAC_V2_TWO: &str =
+        "8f96f7a5145f7486b6d21fd79d79d94c006d320cb6f4ba0a409f01bdd793f143";
+    const VECTOR_MAC_V2_ONE: &str =
+        "2ba2654f2bfd4a1abe5004c5a76b02b229045a0d305967ba4edf079110a12a51";
+
+    fn finding_with(entries: &[(u64, u8)]) -> Finding {
+        finding().with_accepting(entries.iter().map(|(g, b)| (*g, [*b; 32])).collect())
+    }
+
+    fn v2_text(entries: &[(u64, u8)], mac: &str) -> String {
+        let mut text = format!(
+            "seraf-access-refused 2\nmaster-key 2\nnoticed-at 1766188800\nverified-generation 15\n\
+             verified-set-mac {}\nverified-ca 1 {}\nverified-ca 3 {}\n",
+            "b2".repeat(32),
+            "a1".repeat(32),
+            "a3".repeat(32),
+        );
+        for (g, b) in entries {
+            let _ = write!(
+                text,
+                "accepting-generation {g}\naccepting-set-mac {}\n",
+                format!("{b:02x}").repeat(32)
+            );
+        }
+        let _ = writeln!(text, "mac {mac}");
+        text
+    }
+
+    #[test]
+    fn version_2_has_this_form_and_this_mac() {
+        for (entries, mac) in [
+            (vec![(16, 0xc4), (17, 0xd5)], VECTOR_MAC_V2_TWO),
+            (vec![(16, 0xc4)], VECTOR_MAC_V2_ONE),
+        ] {
+            let bytes = finding_with(&entries).encode(&key()).unwrap();
+            assert_eq!(
+                String::from_utf8(bytes.clone()).unwrap(),
+                v2_text(&entries, mac)
+            );
+            assert_eq!(
+                interpret(&bytes, &key(), 2),
+                Ok(finding_with(&entries)),
+                "{entries:?}"
+            );
+        }
+        // A finding without entries stays version 1, byte for byte.
+        let plain = finding().encode(&key()).unwrap();
+        assert!(plain.starts_with(b"seraf-access-refused 1\n"));
+    }
+
+    #[test]
+    fn version_2_is_strict() {
+        let two = [(16, 0xc4), (17, 0xd5)];
+        let good = finding_with(&two).encode(&key()).unwrap();
+        // Every flipped bit and every cut-off prefix.
+        for i in 0..good.len() {
+            for bit in 0..8 {
+                let mut bad = good.clone();
+                bad[i] ^= 1 << bit;
+                assert!(interpret(&bad, &key(), 2).is_err(), "byte {i} bit {bit}");
+            }
+        }
+        for n in 0..good.len() {
+            assert!(interpret(&good[..n], &key(), 2).is_err(), "prefix {n}");
+        }
+        // Extra bytes and lines.
+        let mut more = good.clone();
+        more.push(b'\n');
+        assert!(parse(&more).is_none());
+        // Text forms that parse must not: three entries, wrong order, equal generations, an
+        // entry before the CA lines, a lone line, version 2 with none, version 1 with one.
+        let mac = "00".repeat(32);
+        let cases = [
+            v2_text(&[(16, 0xc4), (17, 0xd5), (18, 0xe6)], &mac),
+            v2_text(&[(17, 0xc4), (16, 0xd5)], &mac),
+            v2_text(&[(16, 0xc4), (16, 0xd5)], &mac),
+            v2_text(&[], &mac),
+            v2_text(&[(16, 0xc4)], &mac).replace("accepting-set-mac ", "accepting-set-mac  "),
+            v2_text(&[(16, 0xc4)], &mac)
+                .replace("accepting-generation 16", "accepting-generation 016"),
+            // The set MAC line without its generation line.
+            v2_text(&[(16, 0xc4)], &mac).replace("accepting-generation 16\n", ""),
+            // The generation line without its set MAC line.
+            v2_text(&[(16, 0xc4)], &mac)
+                .replace(&format!("accepting-set-mac {}\n", "c4".repeat(32)), ""),
+            // Version 1 with an entry.
+            v2_text(&[(16, 0xc4)], &mac)
+                .replace("seraf-access-refused 2", "seraf-access-refused 1"),
+        ];
+        for bad in &cases {
+            assert!(parse(bad.as_bytes()).is_none(), "{bad}");
+        }
+        let good_text = v2_text(&[(16, 0xc4)], &mac);
+        assert!(parse(good_text.as_bytes()).is_some());
+        // The CA line after the entry.
+        let late_ca = {
+            let entry = format!(
+                "accepting-generation 16\naccepting-set-mac {}\n",
+                "c4".repeat(32)
+            );
+            good_text.replace(&entry, "").replace(
+                &format!("verified-ca 3 {}\n", "a3".repeat(32)),
+                &format!("{entry}verified-ca 3 {}\n", "a3".repeat(32)),
+            )
+        };
+        assert!(parse(late_ca.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn only_the_finding_and_its_entries_prove_stored_data() {
+        let f = finding_with(&[(16, 0xc4), (17, 0xd5)]);
+        assert!(f.proves_stored(15, &[0xb2; 32]));
+        assert!(f.proves_stored(16, &[0xc4; 32]));
+        assert!(f.proves_stored(17, &[0xd5; 32]));
+        // The right MAC with another generation, and the other way round.
+        assert!(!f.proves_stored(16, &[0xd5; 32]));
+        assert!(!f.proves_stored(18, &[0xd5; 32]));
+        assert!(!f.proves_stored(14, &[0xb2; 32]));
+        assert!(f.is_finding_data(15, &[0xb2; 32]));
+        assert!(!f.is_finding_data(16, &[0xc4; 32]));
+    }
+
+    /// The seed of the fuzz target for version 2; `write_fuzz_seeds` in serafd writes it.
+    #[test]
+    fn the_version_2_fuzz_seed_still_has_this_form() {
+        let seed = include_bytes!("../../../../fuzz/seeds/store_blob/refusal-file-accepting");
+        let (kind, body) = seed.split_first().unwrap();
+        assert_eq!(*kind, 5);
+        assert_eq!(
+            parse(body).unwrap().finding,
+            finding_with(&[(16, 0xc4), (17, 0xd5)])
+        );
+    }
+
     #[test]
     fn the_file_holds_no_key_name_or_verifier() {
         let bytes = finding().encode(&key()).unwrap();
@@ -681,6 +972,8 @@ mod tests {
                 "verified-generation",
                 "verified-set-mac",
                 "verified-ca",
+                "accepting-generation",
+                "accepting-set-mac",
                 "mac",
             ]
             .iter()

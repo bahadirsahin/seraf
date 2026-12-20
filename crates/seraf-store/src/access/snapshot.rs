@@ -1,4 +1,4 @@
-//! The verified copy of the access data (ADR 0019): the rows of the seven protected
+//! The verified copy of the access data (ADR 0019): the rows of the ten protected
 //! tables with their generation, how they are loaded and checked against their
 //! MACs, and how a change is written back.
 
@@ -13,9 +13,11 @@ use seraf_core::{
 use zeroize::Zeroize;
 
 use super::integrity::{
-    AccessKey, Mac, Table, ca_mac, cert_mac, identity_mac, lifecycle_mac, macs_equal,
-    protected_mac, rule_mac, set_mac, token_mac,
+    AccessKey, Mac, Table, ca_mac, cert_mac, identity_mac, issuer_mac, lifecycle_mac, macs_equal,
+    protected_mac, repository_mac, rule_mac, set_mac, token_mac, trust_mac,
 };
+use super::oidc::proof::{OidcProof, OidcRowInfo, OidcRowState};
+use super::oidc::{self, IssuerRow, RepositoryRow, TrustRow};
 use super::policy::Rule;
 use super::refusal::{RefusalFacts, RefusalKind};
 use super::{CaState, CertificateState, IdentityStatus};
@@ -185,7 +187,7 @@ impl LifecycleKey {
 /// `text` with every control character written as an escape (`\\n`, `\\u{1b}`) and every
 /// backslash doubled, so two different texts never give the same output. Valid repository
 /// slugs, environment names and variable names have neither, so they come out unchanged.
-fn escape_control(text: &str) -> String {
+pub(crate) fn escape_control(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c == '\\' {
@@ -232,7 +234,7 @@ pub(crate) fn rule_key(identity: IdentityId, rule: &Rule) -> RuleKey {
     )
 }
 
-/// The rows of the seven protected tables, by primary key.
+/// The rows of the ten protected tables, by primary key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AccessData {
     pub cas: BTreeMap<u32, CaRow>,
@@ -242,11 +244,14 @@ pub(crate) struct AccessData {
     pub certs: BTreeMap<[u8; 16], CertRow>,
     pub tokens: BTreeMap<[u8; 10], TokenRow>,
     pub lifecycle: BTreeMap<LifecycleKey, LifecycleRow>,
+    pub issuers: BTreeMap<IdentityId, IssuerRow>,
+    pub repositories: BTreeMap<(IdentityId, String), RepositoryRow>,
+    pub trust: BTreeMap<IdentityId, TrustRow>,
 }
 
 impl AccessData {
     /// The row MACs of every table, as the set MAC needs them.
-    pub(crate) fn macs(&self, key: &AccessKey) -> Result<[Vec<Mac>; 7], StoreError> {
+    pub(crate) fn macs(&self, key: &AccessKey) -> Result<[Vec<Mac>; Table::COUNT], StoreError> {
         Ok([
             self.cas
                 .values()
@@ -276,7 +281,24 @@ impl AccessData {
                 .values()
                 .map(|r| lifecycle_mac(key, r))
                 .collect::<Result<_, _>>()?,
+            self.issuers
+                .values()
+                .map(|r| issuer_mac(key, r))
+                .collect::<Result<_, _>>()?,
+            self.repositories
+                .values()
+                .map(|r| repository_mac(key, r))
+                .collect::<Result<_, _>>()?,
+            self.trust
+                .values()
+                .map(|r| trust_mac(key, r))
+                .collect::<Result<_, _>>()?,
         ])
+    }
+
+    /// How many OIDC rows there are, in the three tables.
+    pub(crate) fn oidc_len(&self) -> usize {
+        self.issuers.len() + self.repositories.len() + self.trust.len()
     }
 
     /// Whether a rule's repository/environment pair is protected.
@@ -356,6 +378,28 @@ impl AccessData {
             (LifecycleKey::subject, LifecycleKey::subject),
             describe_lifecycle,
         );
+        diff_maps(
+            Table::OidcIssuers,
+            (&self.issuers, &other.issuers),
+            &mut out,
+            (ToString::to_string, ToString::to_string),
+            oidc::rows::describe_issuer,
+        );
+        let repository_key = |k: &(IdentityId, String)| oidc::repository_key(k.0, &k.1);
+        diff_maps(
+            Table::OidcRepositories,
+            (&self.repositories, &other.repositories),
+            &mut out,
+            (repository_key, repository_key),
+            oidc::rows::describe_repository,
+        );
+        diff_maps(
+            Table::OidcTrust,
+            (&self.trust, &other.trust),
+            &mut out,
+            (ToString::to_string, ToString::to_string),
+            oidc::rows::describe_trust,
+        );
         out
     }
 }
@@ -434,7 +478,7 @@ pub struct IntegrityReport {
     /// Whether the set MAC matches (with no integrity row: whether the tables are empty).
     pub set_mac_ok: bool,
     /// Row counts in the database, in table order.
-    pub counts: [u32; 7],
+    pub counts: [u32; Table::COUNT],
     /// How the database differs from the verified copy in memory, if there is one.
     pub differences_from_memory: Option<Vec<String>>,
     /// The decoded contents of each row in `failed_rows`, in the same order, so that
@@ -452,6 +496,12 @@ pub struct IntegrityReport {
     pub refusal: Option<Box<RefusalFacts>>,
     /// Why the database file itself is not what this server works with, if it is not.
     pub file_problem: Option<FileProblem>,
+    /// Every OIDC row in the database with its safe id, for review and removal. After a
+    /// plain load, the proof is the one the database alone gives; `verify` adds the verified
+    /// copy in memory.
+    pub oidc_rows: Vec<OidcRowInfo>,
+    /// Which proof holds that the OIDC rows are current.
+    pub oidc_proof: OidcProof,
     /// The set MAC over the rows as they are in the database, under the access key.
     pub(crate) fingerprint_mac: Mac,
 }
@@ -506,6 +556,10 @@ fn cas_differ_advice(verified_generation: u64) -> String {
 /// characters.
 pub(crate) const FINGERPRINT_BYTES: usize = 16;
 
+/// The advice when every row verifies but the set does not match (also the start of the text
+/// for an unusable refusal file in that case).
+const SET_MISMATCH: &str = "every row verifies but the set does not match: rows may have been deleted or rolled back, which accepting would make permanent; prefer `serafd access reset`, and use `serafd access accept` only if you know why the data changed";
+
 impl IntegrityReport {
     /// The fingerprint of the rows as they are in the database: 32 hex characters. An
     /// operator reviews the rows, then passes this to `accept`; it is refused if the
@@ -535,13 +589,46 @@ impl IntegrityReport {
         if let Some(problem) = &self.file_problem {
             return problem.to_string();
         }
-        if self.refused && self.failed_rows.is_empty() && self.set_mac_ok {
-            let (generation, fingerprint) = (self.generation.unwrap_or(0), self.fingerprint());
+        let unproven = self
+            .oidc_rows
+            .iter()
+            .any(|r| r.state != OidcRowState::Current);
+        // With a refusal present and no row failing, the refusal's own text applies, behind one
+        // sentence about the job-token rows. Its texts say that every row verifies.
+        let refusal_present = self.refusal.is_some();
+        let rows_apart = refusal_present && self.failed_rows.is_empty();
+        // `accept` refuses such a row in every state, so it is never the next step here.
+        if unproven && !rows_apart {
+            return if self.failed_rows.is_empty() && self.set_mac_ok {
+                "the data verifies on its own, but nothing proves that every job-token row is current, so `serafd access accept` refuses it: do not seal or restart the server, because it would then use these rows; first stop whoever can write to the volume, then remove the job-token rows above that are not marked as current, or run `serafd access reset` (every machine must enroll again)"
+            } else {
+                "nothing proves that every job-token row is current, so `serafd access accept` refuses the data: remove the job-token rows above that are not marked as current, then run `serafd access verify` again, or run `serafd access reset` (every machine must enroll again)"
+            }
+            .to_owned();
+        }
+        let in_front = if unproven {
+            "nothing proves that every job-token row is current, so `serafd access accept` refuses the data. Remove the job-token rows above that are not marked as current, then run `serafd access verify` again and follow what it says then: an `accept` command shown below no longer fits after the removal. About the refusal itself: "
+        } else {
+            ""
+        };
+        let failed_empty = self.failed_rows.is_empty();
+        let refused = self.refused || refusal_present;
+        let (generation, fingerprint) = (self.generation.unwrap_or(0), self.fingerprint());
+        let accept =
+            format!("`serafd access accept --generation {generation} --fingerprint {fingerprint}`");
+        let later_key_text = |path: &str, file: u32, database: u32| {
+            format!(
+                "{path} says that this server last ran with master key {file}, but the database uses master key {database}. If you ran `serafd rekey`, the database is from before it: do not accept it, and restore a backup made after the rekey into a new volume. If there is none, run `serafd access reset`, then `serafd rekey`, then `serafd ca init`. If you never ran `serafd rekey`, someone damaged or planted the file: stop whoever can write to the volume, compare the generation with the highest one in the server's log, and review the data with `serafd identity ls` and `serafd rule ls`. If it is right, run {accept}; if not, run `serafd access reset`, then `serafd ca init`"
+            )
+        };
+        let unusable_text = |path: &str, reason: &str| {
+            format!(
+                "this server refused its access data earlier, but {path} cannot be used ({reason}), so there is nothing to compare the data with. Compare the generation with the highest one in the server's log and review the data with `serafd identity ls` and `serafd rule ls`. If it is right, run {accept}. If it is not, or you are not sure, run `serafd access reset`, then `serafd ca init`; every machine must then enroll again"
+            )
+        };
+        let text = if refused && failed_empty && self.set_mac_ok {
             let again = format!(
                 "the data is again the data this server verified last, but it was changed in between: find out who can write to the volume, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}`"
-            );
-            let accept = format!(
-                "`serafd access accept --generation {generation} --fingerprint {fingerprint}`"
             );
             let not_saved = |error: &str| {
                 format!(
@@ -600,18 +687,48 @@ impl IntegrityReport {
                     RefusalKind::Unusable {
                         later_key: Some((file, database)),
                         ..
-                    } => format!(
-                        "{} says that this server last ran with master key {file}, but the database uses master key {database}. If you ran `serafd rekey`, the database is from before it: do not accept it, and restore a backup made after the rekey into a new volume. If there is none, run `serafd access reset`, then `serafd rekey`, then `serafd ca init`. If you never ran `serafd rekey`, someone damaged or planted the file: stop whoever can write to the volume, compare the generation with the highest one in the server's log, and review the data with `serafd identity ls` and `serafd rule ls`. If it is right, run {accept}; if not, run `serafd access reset`, then `serafd ca init`",
-                        facts.path
-                    ),
-                    RefusalKind::Unusable { reason, .. } => format!(
-                        "this server refused its access data earlier, but {} cannot be used ({reason}), so there is nothing to compare the data with. Compare the generation with the highest one in the server's log and review the data with `serafd identity ls` and `serafd rule ls`. If it is right, run {accept}. If it is not, or you are not sure, run `serafd access reset`, then `serafd ca init`; every machine must then enroll again",
-                        facts.path
-                    ),
+                    } => later_key_text(&facts.path, *file, *database),
+                    RefusalKind::Unusable { reason, .. } => unusable_text(&facts.path, reason),
                 },
                 (None, None) => format!(
                     "the data verifies now, but it did not when the server was unsealed, and there is no verified copy to compare it with: review it with `serafd identity ls` and `serafd rule ls`, compare the generation with the highest one in the server's log, then run `serafd access accept --generation {generation} --fingerprint {fingerprint}` if it is right, or `serafd access reset` if it is not"
                 ),
+            }
+        } else if refusal_present && failed_empty && !self.set_mac_ok {
+            // After job-token rows were removed from refused data the set cannot match; the
+            // refusal's own text follows from what the file says. With a file that cannot be
+            // used, the plain text for a set that does not match comes first.
+            let set_text = SET_MISMATCH;
+            match self.refusal.as_deref().map(|f| &f.kind) {
+                // The CAs differ: accepting is refused for that reason, and the removal of
+                // job-token rows is not what the set mismatch is about.
+                Some(RefusalKind::Finding {
+                    verified_generation,
+                    cas_differ: true,
+                    ..
+                }) => cas_differ_advice(*verified_generation),
+                Some(RefusalKind::Finding {
+                    verified_generation,
+                    ..
+                }) => format!(
+                    "every row verifies, but the set does not match. That is expected only if you removed job-token rows just now; if you did not, someone deleted or changed rows: run `serafd access reset` (every machine must enroll again). This server had already refused the data: it verified generation {verified_generation} last, so this may also be an older copy that someone put back. Review it with `serafd identity ls` and `serafd rule ls`. First stop whoever can write to the volume, then run `serafd access reset` (every machine must enroll again), or, only if you know why the data is older, first block the runners' access to the port, then run {accept} and then at once revoke again what was revoked since"
+                ),
+                Some(RefusalKind::Unusable {
+                    later_key: Some((file, database)),
+                    ..
+                }) => format!(
+                    "{set_text}. In addition, {}",
+                    later_key_text(
+                        self.refusal.as_deref().map_or("", |f| &f.path),
+                        *file,
+                        *database,
+                    )
+                ),
+                Some(RefusalKind::Unusable { reason, .. }) => format!(
+                    "{set_text}. In addition, {}",
+                    unusable_text(self.refusal.as_deref().map_or("", |f| &f.path), reason)
+                ),
+                None => String::new(),
             }
         } else if self.restored && self.refusal.is_none() && !self.failed_rows.is_empty() {
             "the access data looks restored from a backup, but some rows fail their check: a verified backup has no failing rows, so either the backup was taken as stored while sealed and already failed, or the database was changed afterwards; prefer `serafd access reset`, and do not accept these rows unless you know why they differ".to_owned()
@@ -622,14 +739,15 @@ impl IntegrityReport {
                 self.fingerprint()
             )
         } else if self.failed_rows.is_empty() && !self.set_mac_ok {
-            "every row verifies but the set does not match: rows may have been deleted or rolled back, which accepting would make permanent; prefer `serafd access reset`, and use `serafd access accept` only if you know why the data changed".to_owned()
+            SET_MISMATCH.to_owned()
         } else {
             format!(
                 "review the rows above, then run `serafd access accept --generation {} --fingerprint {}` if they are right, or `serafd access reset` to start the access data over",
                 self.generation.unwrap_or(0),
                 self.fingerprint()
             )
-        }
+        };
+        format!("{in_front}{text}")
     }
 
     /// Whether the rows with their MACs, the generation and the stored set MAC are the ones of
@@ -656,13 +774,15 @@ impl IntegrityReport {
             generation: None,
             failed_rows: Vec::new(),
             set_mac_ok: false,
-            counts: [0; 7],
+            counts: [0; Table::COUNT],
             differences_from_memory: None,
             failed_details: Vec::new(),
             restored: false,
             refused: false,
             refusal: None,
             file_problem: None,
+            oidc_rows: Vec::new(),
+            oidc_proof: OidcProof::NoRows,
             fingerprint_mac: [0; 32],
         }
     }
@@ -674,13 +794,30 @@ pub(crate) struct Loaded {
     pub report: IntegrityReport,
     /// Whether some row could not be read into a typed row at all.
     pub has_unreadable_rows: bool,
+    /// The state of everything besides the OIDC rows, for the proof of a removal; `None` if a row
+    /// of the seven other tables fails its check or cannot be read.
+    pub moment: Option<oidc::proof::Moment>,
+    /// The generation and set MAC as stored in the integrity row, if there is one.
+    pub stored_integrity: Option<(u64, Mac)>,
 }
 
-fn arr<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+/// What a load collects while it reads the tables.
+pub(crate) struct Scan {
+    pub data: AccessData,
+    pub failed: Vec<(Table, String)>,
+    pub details: Vec<String>,
+    pub unreadable: bool,
+    pub counts: [u32; Table::COUNT],
+    /// The MAC of every row as stored, by table.
+    pub stored: [Vec<Mac>; Table::COUNT],
+    pub oidc: Vec<OidcRowInfo>,
+}
+
+pub(crate) fn arr<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
     bytes.try_into().ok()
 }
 
-fn id_text(bytes: &[u8]) -> String {
+pub(crate) fn id_text(bytes: &[u8]) -> String {
     arr::<16>(bytes)
         .and_then(|b| IdentityId::from_bytes(b).ok())
         .map_or_else(|| hex(bytes), |id| id.to_string())
@@ -945,40 +1082,62 @@ pub(crate) fn read_integrity_changed_at(conn: &Connection) -> Result<Option<i64>
         .optional()?)
 }
 
-/// Reads all seven tables and the integrity row and checks
+/// The set MAC that a restore moved aside (evidence only), if there is one.
+pub(crate) fn read_restored_set_mac(conn: &Connection) -> Result<Option<Mac>, StoreError> {
+    let row: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT restored_set_mac FROM access_integrity WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    row.flatten()
+        .map(|mac| arr(&mac).ok_or(StoreError::Integrity))
+        .transpose()
+}
+
+/// Reads all ten tables and the integrity row and checks
 /// every row MAC and the set MAC. Rows that fail are still returned in `data`, so
 /// that an operator can accept them as they are; nothing uses them before that.
 /// The caller holds the connection lock, and the database is opened exclusively, so
 /// nothing changes between the reads.
 #[allow(clippy::too_many_lines)] // one block per table
 pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreError> {
-    let mut data = AccessData::default();
-    let mut failed: Vec<(Table, String)> = Vec::new();
-    let mut details: Vec<String> = Vec::new();
-    let mut unreadable = false;
-    let mut counts = [0_u32; 7];
+    let mut scan = Scan {
+        data: AccessData::default(),
+        failed: Vec::new(),
+        details: Vec::new(),
+        unreadable: false,
+        counts: [0; Table::COUNT],
+        stored: Default::default(),
+        oidc: Vec::new(),
+    };
 
     macro_rules! read_table {
         ($table:expr, $sql:expr, $parse:ident, $mac:ident, $describe:ident, |$row:ident| $insert:expr) => {{
             let mut stmt = conn.prepare($sql)?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
-                counts[$table.index()] = counts[$table.index()].saturating_add(1);
+                scan.counts[$table.index()] = scan.counts[$table.index()].saturating_add(1);
                 match $parse(r)? {
                     Ok(($row, stored_mac)) => {
                         let expected = $mac(key, &$row)?;
                         let bad = !macs_equal(&expected, &stored_mac);
+                        match arr::<32>(&stored_mac) {
+                            Some(m) => scan.stored[$table.index()].push(m),
+                            None => scan.unreadable = true,
+                        }
                         let text = if bad { $describe(&$row) } else { String::new() };
                         let k: String = $insert;
                         if bad {
-                            failed.push(($table, k));
-                            details.push(text);
+                            scan.failed.push(($table, k));
+                            scan.details.push(text);
                         }
                     }
                     Err(k) => {
-                        unreadable = true;
-                        failed.push(($table, k));
-                        details.push(
+                        scan.unreadable = true;
+                        scan.failed.push(($table, k));
+                        scan.details.push(
                             "this row cannot be read at all; only a reset removes it".to_owned(),
                         );
                     }
@@ -995,7 +1154,7 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
         describe_ca,
         |row| {
             let k = format!("ca {}", row.ca_id);
-            data.cas.insert(row.ca_id, row);
+            scan.data.cas.insert(row.ca_id, row);
             k
         }
     );
@@ -1007,7 +1166,7 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
         describe_identity,
         |row| {
             let k = row.id.to_string();
-            data.identities.insert(row.id, row);
+            scan.data.identities.insert(row.id, row);
             k
         }
     );
@@ -1020,7 +1179,7 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
         |row| {
             let key = rule_key(row.identity_id, &row.rule);
             let k = format!("{} {} {} {}", key.0, key.1, key.2, key.3);
-            data.rules.insert(key, row);
+            scan.data.rules.insert(key, row);
             k
         }
     );
@@ -1032,7 +1191,8 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
         describe_protected,
         |row| {
             let k = format!("{}/{}", row.repository, row.environment);
-            data.protected
+            scan.data
+                .protected
                 .insert((row.repository.clone(), row.environment.clone()), row);
             k
         }
@@ -1045,7 +1205,7 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
         describe_cert,
         |row| {
             let k = hex(&row.serial);
-            data.certs.insert(row.serial, row);
+            scan.data.certs.insert(row.serial, row);
             k
         }
     );
@@ -1057,7 +1217,7 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
         describe_token,
         |row| {
             let k = hex(&row.id);
-            data.tokens.insert(row.id, row);
+            scan.data.tokens.insert(row.id, row);
             k
         }
     );
@@ -1069,37 +1229,133 @@ pub(crate) fn load(conn: &Connection, key: &AccessKey) -> Result<Loaded, StoreEr
         describe_lifecycle,
         |row| {
             let k = row.key.subject();
-            data.lifecycle.insert(row.key.clone(), row);
+            scan.data.lifecycle.insert(row.key.clone(), row);
             k
         }
     );
+    oidc::rows::read_tables(conn, key, &mut scan)?;
+    // A row that breaks a link rule is a failed row, whatever its MAC says.
+    for violation in oidc::check_links(&scan.data) {
+        let already = scan
+            .failed
+            .iter()
+            .any(|(t, k)| *t == violation.table && *k == violation.key);
+        if !already {
+            scan.failed.push((violation.table, violation.key.clone()));
+            scan.details.push(format!(
+                "breaks a rule of the job-token data: {}",
+                violation.rule.text()
+            ));
+        }
+        if let Some(info) = scan
+            .oidc
+            .iter_mut()
+            .find(|i| i.table == violation.table && i.key == violation.key)
+        {
+            info.state = OidcRowState::Failed;
+        }
+    }
     let integrity = read_integrity(conn)?;
+    let restored_evidence = read_restored_set_mac(conn)?;
 
-    let macs = data.macs(key)?;
+    let macs = scan.data.macs(key)?;
     let fingerprint_mac = set_mac(key, integrity.map_or(0, |(g, _)| g), &macs)?;
+    // The set MAC over the MACs as stored: it holds when no row was added, removed or replaced,
+    // whatever the content of a row that fails its own MAC says (the stored set), and it is the
+    // whole state a restore started from when it equals the evidence the restore left.
+    let stored_set = match integrity {
+        Some((generation, _)) if !scan.unreadable => Some(set_mac(key, generation, &scan.stored)?),
+        _ => None,
+    };
+    // The stored set and the restore evidence cover the MACs as stored, not the content. Someone
+    // can copy old OIDC tables, the old generation, the old set MAC (or evidence) and the old
+    // MAC columns of tables 1 to 7 while the content of those tables stays current. The content
+    // then fails its MAC. So these two proofs hold only if every row of tables 1 to 7 passes its
+    // own MAC and passes the link rules (a failed row of the OIDC tables is named, not trusted).
+    let others_pass = scan.failed.iter().all(|(t, _)| {
+        matches!(
+            t,
+            Table::OidcIssuers | Table::OidcRepositories | Table::OidcTrust
+        )
+    });
+    // An unreadable row of the seven other tables is a failed row too; an unreadable OIDC row says
+    // nothing about them.
+    let moment = if others_pass {
+        let mut others = macs.clone();
+        for (table, macs) in Table::ALL.iter().zip(&mut others) {
+            if matches!(
+                table,
+                Table::OidcIssuers | Table::OidcRepositories | Table::OidcTrust
+            ) {
+                macs.clear();
+            }
+        }
+        // Kept in memory only, and compared only with a value made here.
+        Some(oidc::proof::Moment {
+            generation: integrity.map_or(0, |(g, _)| g),
+            others: set_mac(key, 0, &others)?,
+        })
+    } else {
+        None
+    };
+    let oidc_proof = if scan.oidc.is_empty() {
+        OidcProof::NoRows
+    } else if !others_pass {
+        OidcProof::Unproven
+    } else {
+        match (integrity, stored_set) {
+            (Some((_, stored)), Some(over_stored)) if macs_equal(&over_stored, &stored) => {
+                OidcProof::StoredSet
+            }
+            (Some((_, stored)), Some(over_stored))
+                if stored == [0_u8; 32]
+                    && restored_evidence.is_some_and(|e| macs_equal(&over_stored, &e)) =>
+            {
+                OidcProof::Restored
+            }
+            _ => OidcProof::Unproven,
+        }
+    };
     let (generation, set_mac_ok) = match integrity {
-        None => (None, !unreadable && counts.iter().all(|c| *c == 0)),
+        None => (
+            None,
+            !scan.unreadable && scan.counts.iter().all(|c| *c == 0),
+        ),
         Some((generation, stored_mac)) => (
             Some(generation),
-            !unreadable && macs_equal(&fingerprint_mac, &stored_mac),
+            !scan.unreadable && macs_equal(&fingerprint_mac, &stored_mac),
         ),
     };
+    let doubt = if matches!(oidc_proof, OidcProof::StoredSet | OidcProof::Restored) {
+        OidcRowState::Current
+    } else {
+        OidcRowState::InDoubt
+    };
+    for row in &mut scan.oidc {
+        if row.state == OidcRowState::Current {
+            row.state = doubt;
+        }
+    }
     Ok(Loaded {
-        data,
+        data: scan.data,
         report: IntegrityReport {
             generation,
-            failed_rows: failed,
+            failed_rows: scan.failed,
             set_mac_ok,
-            counts,
+            counts: scan.counts,
             differences_from_memory: None,
-            failed_details: details,
+            failed_details: scan.details,
             restored: integrity.is_some_and(|(_, stored)| stored == [0_u8; 32]),
             refused: false,
             refusal: None,
             file_problem: None,
+            oidc_rows: scan.oidc,
+            oidc_proof,
             fingerprint_mac,
         },
-        has_unreadable_rows: unreadable,
+        has_unreadable_rows: scan.unreadable,
+        moment,
+        stored_integrity: integrity,
     })
 }
 
@@ -1141,6 +1397,8 @@ pub(crate) fn write_diff(
             params![k.0, k.1],
         )?;
     }
+    // The policies, mappings and issuers go before the identities their policies name.
+    oidc::rows::delete_removed(tx, old, new)?;
     for k in old
         .identities
         .keys()
@@ -1230,6 +1488,8 @@ pub(crate) fn write_diff(
             }
         }
     }
+    // After the identities (policies name them), before nothing that refers to them.
+    oidc::rows::upsert_changed(tx, old, new, key)?;
     for row in new.protected.values() {
         let k = (row.repository.clone(), row.environment.clone());
         let mac = protected_mac(key, row)?;
@@ -1487,9 +1747,11 @@ pub(crate) fn write_integrity(
     now: i64,
 ) -> Result<(), StoreError> {
     let generation = i64::try_from(generation).map_err(|_| StoreError::Integrity)?;
+    // Every successful write clears the evidence of a restore.
     tx.execute(
         "INSERT INTO access_integrity (id, generation, set_mac, updated_at) VALUES (1, ?1, ?2, ?3) \
-         ON CONFLICT (id) DO UPDATE SET generation = ?1, set_mac = ?2, updated_at = ?3",
+         ON CONFLICT (id) DO UPDATE SET generation = ?1, set_mac = ?2, updated_at = ?3, \
+         restored_set_mac = NULL",
         params![generation, set_mac.as_slice(), now],
     )?;
     Ok(())
@@ -1548,6 +1810,7 @@ pub(crate) fn rewrite_all_macs(
             params![r.id.as_slice(), token_mac(key, r)?.as_slice()],
         )?;
     }
+    oidc::rows::rewrite_macs(tx, data, key)?;
     for r in data.lifecycle.values() {
         let k = &r.key;
         tx.execute(

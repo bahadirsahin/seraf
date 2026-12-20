@@ -1390,7 +1390,7 @@ fn backup_and_restore_keep_formats_file_names_and_values() {
     std::fs::create_dir(&backups).unwrap();
     std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (copy, summary) = store.backup_into(&backups, false).unwrap();
-    assert_eq!(summary.schema_version, 8);
+    assert_eq!(summary.schema_version, 9);
     let bytes = std::fs::read(copy).unwrap();
 
     let target = base.join("restored");
@@ -1399,7 +1399,7 @@ fn backup_and_restore_keep_formats_file_names_and_values() {
     let db = target.join("seraf.db");
     let mut input = bytes.as_slice();
     let restored = restore(&mut input, &db).unwrap();
-    assert_eq!(restored.schema_version, 8);
+    assert_eq!(restored.schema_version, 9);
     let store = reopen(&db);
     check_mixed(&store);
     // The restored store lists the same formats and sizes.

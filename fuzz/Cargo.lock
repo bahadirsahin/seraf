@@ -1633,6 +1633,7 @@ dependencies = [
  "secrecy",
  "seraf-auth",
  "seraf-core",
+ "seraf-oidc",
  "sha2",
  "subtle",
  "thiserror",

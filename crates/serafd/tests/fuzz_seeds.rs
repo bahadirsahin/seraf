@@ -614,6 +614,23 @@ fn store_seeds(out: &mut Vec<Seed>) {
         "refusal-file",
         with_prefix(5, refusal.as_bytes()),
     ));
+    // The same with the entries of version 2 (the data an `accept` is about to accept).
+    let refusal_accepting = format!(
+        "seraf-access-refused 2\nmaster-key 2\nnoticed-at 1766188800\nverified-generation 15\n\
+         verified-set-mac {}\nverified-ca 1 {}\nverified-ca 3 {}\naccepting-generation 16\n\
+         accepting-set-mac {}\naccepting-generation 17\naccepting-set-mac {}\nmac {}\n",
+        "b2".repeat(32),
+        "a1".repeat(32),
+        "a3".repeat(32),
+        "c4".repeat(32),
+        "d5".repeat(32),
+        "00".repeat(32),
+    );
+    out.push(seed(
+        "store_blob",
+        "refusal-file-accepting",
+        with_prefix(5, refusal_accepting.as_bytes()),
+    ));
 
     let plain = private_dir();
     let empty = Store::open(&plain.path().join("seraf.db")).unwrap();
@@ -887,7 +904,10 @@ fn decodes(target: &str, name: &str, bytes: &[u8]) -> bool {
             1 => rest.len() == 61 && rest[0] == 1,
             3 => RecoveryKey::parse(rest).is_ok(),
             4 => Passphrase::from_bytes(rest).is_ok(),
-            5 => rest.starts_with(b"seraf-access-refused 1\n"),
+            5 => {
+                rest.starts_with(b"seraf-access-refused 1\n")
+                    || rest.starts_with(b"seraf-access-refused 2\n")
+            }
             _ => false,
         },
         "restore_input" => {

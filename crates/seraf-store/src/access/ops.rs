@@ -13,6 +13,7 @@ use subtle::ConstantTimeEq;
 
 use super::ca::{CaInvariant, ca_certificate_fingerprint, check_ca_set};
 use super::integrity::{AccessKey, Table, ca_mac, set_mac};
+use super::oidc::{self, proof::OidcProof};
 use super::policy::{Decision, decide};
 use super::refusal::{self, Finding, Note, NoteKind, SavePoint, Unusable};
 use super::snapshot::{
@@ -46,6 +47,8 @@ mod ca_rollover;
 #[cfg(test)]
 mod job_refusals;
 pub(crate) mod lifecycle_ops;
+mod oidc_removal;
+pub use oidc_removal::{OidcPlannedRow, OidcRemoval, OidcRemovalOutcome, OidcRemovalPlan};
 
 /// A throttled audit entry is written at most this often per identity and reason.
 const THROTTLE_SECS: i64 = 60;
@@ -685,8 +688,8 @@ impl Store {
 
     /// Stops the process after a commit, where a test asked for it. Tests only.
     #[cfg(any(test, feature = "test-util"))]
-    fn refusal_commit_hook(&self, fault: refusal::RefusalFault) {
-        let _ = self.refusal_fault_hits(|f| f == fault);
+    fn refusal_commit_hook(&self, fault: refusal::RefusalFault) -> std::io::Result<()> {
+        self.refusal_fault_hits(|f| f == fault)
     }
 
     /// Writes the saved refusal again if it could not be written, or if its file was deleted
@@ -812,7 +815,34 @@ impl Store {
             .take()
     }
 
-    fn set_state(&self, state: AccessState) {
+    /// The OIDC rows of `loaded` with the proofs applied: the one call that decides what is
+    /// proven current, with what this process holds and what the saved refusal says, read
+    /// together (ADR 0029, ADR 0027).
+    pub(super) fn oidc_assess(&self, loaded: &Loaded) -> oidc::proof::Assessment {
+        use oidc::proof::Held;
+        let state = self
+            .access
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (held, note) = match &*state {
+            AccessState::Failed {
+                reference: Some(reference),
+                note,
+                ..
+            } => (Held::Removal(Arc::clone(reference)), Some(note)),
+            AccessState::Failed {
+                last: Some(last),
+                note,
+                ..
+            } => (Held::Verified(Arc::clone(last)), Some(note)),
+            AccessState::Failed { note, .. } => (Held::Nothing, Some(note)),
+            AccessState::Ready(s) => (Held::Verified(Arc::clone(s)), None),
+            AccessState::Sealed => (Held::Nothing, None),
+        };
+        oidc::proof::assess(loaded, &held, note)
+    }
+
+    pub(super) fn set_state(&self, state: AccessState) {
         *self
             .access
             .write()
@@ -883,6 +913,15 @@ impl Store {
         };
         prune(&mut data, now);
         let deleted_ca = prune_retired_ca(&mut data, &snap.data);
+        // No change may store what a load would refuse: a rule of the job-token data that the
+        // change breaks, and the verified copy did not, is refused before anything is written.
+        let broken_before = oidc::check_links(&snap.data);
+        if let Some(new) = oidc::check_links(&data)
+            .into_iter()
+            .find(|v| !broken_before.contains(v))
+        {
+            return Err(AccessError::OidcLink(new.rule));
+        }
         let generation = snap.generation + 1;
         let set = set_mac(&key, generation, &data.macs(&key)?)?;
         write_diff(&tx, &snap.data, &data, &key)?;
@@ -943,12 +982,21 @@ impl Store {
                 report: IntegrityReport::unreadable(),
                 last: Some(Arc::clone(snap)),
                 note: Note::none(),
+                reference: None,
             });
             return;
         };
         let report = match load(conn, &key) {
             Ok(mut loaded) => {
                 loaded.report.differences_from_memory = Some(loaded.data.differences(&snap.data));
+                // This process holds the copy it verified: that, not the database, proves rows.
+                let assessed = oidc::proof::assess(
+                    &loaded,
+                    &oidc::proof::Held::Verified(Arc::clone(snap)),
+                    None,
+                );
+                loaded.report.oidc_rows = assessed.rows;
+                loaded.report.oidc_proof = assessed.proof;
                 if loaded.report.is_ok() {
                     // The rows verify, but not the ones the copy in memory holds.
                     loaded.report.set_mac_ok = false;
@@ -988,6 +1036,8 @@ impl Store {
                 unusable_bytes: Vec::new(),
                 rewrite_error: None,
             },
+            // A reference exists only after a removal, and a removal needs the failed state.
+            reference: None,
         });
         let mut save_error = None;
         if let Some(path) = &path {
@@ -1210,6 +1260,8 @@ impl Store {
                         data: AccessData::default(),
                         report: IntegrityReport::unreadable(),
                         has_unreadable_rows: true,
+                        moment: None,
+                        stored_integrity: None,
                     },
                     Some(FileProblem::Unreadable(e.to_string())),
                 ),
@@ -1232,6 +1284,11 @@ impl Store {
                 verified.map(|v| loaded.data.differences(&v.data));
             loaded.report.refusal =
                 note.and_then(|n| n.facts(Some((&loaded.report, &loaded.data, &key))));
+            // The proofs of the OIDC rows: what this process holds and what the saved refusal
+            // says (ADR 0029).
+            let assessed = self.oidc_assess(&loaded);
+            loaded.report.oidc_rows = assessed.rows;
+            loaded.report.oidc_proof = assessed.proof;
             Ok(loaded.report)
         })
     }
@@ -1295,6 +1352,17 @@ impl Store {
             if !bool::from(actual.ct_eq(reviewed_fingerprint.as_slice())) {
                 return Err(AccessError::FingerprintMismatch);
             }
+            // OIDC rows are never accepted while one has failed, differs from the copy this
+            // process verified, or is in doubt: like a CA row, such a row would let an outsider
+            // in without any certificate. A row of another table that breaks a link rule (a
+            // certificate of a job identity) is refused with them.
+            if !oidc::check_links(&loaded.data).is_empty() {
+                return Err(AccessError::OidcRowsFailed);
+            }
+            // Assessed again here, inside the transaction: a row is taken only if it is current
+            // by the first proof that applies (the reference of a removal, the verified copy,
+            // the stored set, the restore evidence).
+            self.oidc_assess(&loaded).gate()?;
             if loaded.has_unreadable_rows {
                 return Err(AccessError::Store(StoreError::Integrity));
             }
@@ -1354,11 +1422,19 @@ impl Store {
                     loaded.report.fingerprint()
                 ),
             )?;
+            // With job-token rows and a usable finding, the file first names the data about to be
+            // accepted (ADR 0029, amendment). Saved before the commit: if saving fails, nothing
+            // is accepted.
+            self.save_accepting(&note, &loaded, generation, &set, &key)?;
+            #[cfg(any(test, feature = "test-util"))]
+            self.refusal_commit_hook(refusal::RefusalFault::BeforeAcceptCommit)
+                .map_err(StoreError::from)?;
             tx.commit()?;
             // The commit comes first and the delete second: a crash in between leaves the
             // file, so the server refuses once more and the operator accepts again.
             #[cfg(any(test, feature = "test-util"))]
-            self.refusal_commit_hook(refusal::RefusalFault::AfterAcceptCommit);
+            self.refusal_commit_hook(refusal::RefusalFault::AfterAcceptCommit)
+                .map_err(StoreError::from)?;
             self.delete_refusal(Some(&note));
             self.set_state(AccessState::Ready(Arc::new(AccessSnapshot {
                 data: loaded.data,
@@ -1368,6 +1444,73 @@ impl Store {
             tracing::info!("access data changed, generation {generation}");
             Ok(generation)
         })
+    }
+
+    /// The finding with its entries for an `accept` that is about to write generation
+    /// `generation` with `set_mac`: the data stored now, only if its stored set MAC matches the
+    /// stored rows (and unless it is the finding's own data, which proves itself), and the data
+    /// about to be accepted. `None` if there are no job-token rows or the note holds no usable
+    /// finding: then the file stays as it is.
+    ///
+    /// The condition on the data stored now is needed because an entry makes the rows of that
+    /// data count as current. A generation and set MAC in the integrity row that do not match
+    /// the stored rows prove nothing about them: someone may have written only that row back
+    /// from an older copy. Naming it would let those rows count after a restart. So the entry is
+    /// written only if the stored set MAC matches the stored rows, as `load` decides from the
+    /// database alone (`oidc_proof`; `assess` does not change it, it returns its own result).
+    fn finding_with_entries(
+        note: &Note,
+        loaded: &Loaded,
+        generation: u64,
+        set_mac: &super::integrity::Mac,
+    ) -> Option<Finding> {
+        let finding = note.finding()?;
+        if loaded.data.oidc_len() == 0 {
+            return None;
+        }
+        let mut entries = Vec::new();
+        if let Some((g, m)) = loaded.stored_integrity
+            && loaded.report.oidc_proof == OidcProof::StoredSet
+            && !finding.is_finding_data(g, &m)
+        {
+            entries.push((g, m));
+        }
+        entries.push((generation, *set_mac));
+        Some(finding.with_accepting(entries))
+    }
+
+    /// Saves the finding with its entries before `accept` commits, so that after a crash the
+    /// stored data is named by the file, so that a second `accept` works. Nothing to do without
+    /// job-token rows or a usable finding. The note takes over the new bytes, so that a
+    /// write-back at verify or seal does not lose the entry if the commit fails or its result is
+    /// not known.
+    fn save_accepting(
+        &self,
+        note: &Note,
+        loaded: &Loaded,
+        generation: u64,
+        set_mac: &super::integrity::Mac,
+        key: &AccessKey,
+    ) -> Result<(), StoreError> {
+        let (Some(next), Some(path)) = (
+            Self::finding_with_entries(note, loaded, generation, set_mac),
+            note.path.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        let bytes = next.encode(key)?;
+        // The file that is there is never truncated: a crash or a full disk here must not lose
+        // the finding and with it the proof of the rows.
+        let result = refusal::replace(path, &bytes, &|p| self.refusal_save_hook(p));
+        // An error after the rename leaves the new file at the path: the note then holds what
+        // is there, so that a write-back at verify or seal does not undo it.
+        if result.is_ok() || refusal::read_bytes(path).is_ok_and(|b| b.as_ref() == Some(&bytes)) {
+            self.set_note_kind(NoteKind::Saved {
+                finding: next,
+                bytes,
+            });
+        }
+        Ok(result?)
     }
 
     /// [`Store::accept_access_as`] as the container. Kept until the M6 API cleanup.
@@ -1383,8 +1526,9 @@ impl Store {
         self.accept_access_as(&Actor::Container, reviewed_generation, fingerprint)
     }
 
-    /// Deletes all identities, rules, protections, and certificate and token records.
-    /// The variables are kept, and so are the CAs whose row check passed (with new
+    /// Deletes all identities, rules, protections, certificate and token records, and the OIDC
+    /// issuers, repository mappings and trust policies (an older issuer row can carry a retired
+    /// pinned key or audience). The variables are kept, and so are the CAs whose row check passed (with new
     /// MACs); a CA that failed its check is deleted, and the outcome says to create a
     /// new one.
     ///
@@ -1446,6 +1590,9 @@ impl Store {
                 Table::Certificates,
                 Table::AccessRules,
                 Table::ProtectedEnvironments,
+                Table::OidcTrust,
+                Table::OidcRepositories,
+                Table::OidcIssuers,
                 Table::Identities,
             ] {
                 tx.execute(&format!("DELETE FROM {}", table.name()), [])?;
@@ -1535,7 +1682,7 @@ impl Store {
                 action::ACCESS_RESET,
                 AuditOutcome::Success,
                 &format!(
-                    "deleted all identities, rules, protections, certificates and tokens, and {} CA(s) that failed their check; kept {} lifecycle row(s), disabled {} and removed {}; generation {generation}{suffix}",
+                    "deleted all identities, rules, protections, certificates, tokens, and OIDC issuers, repository mappings and trust policies, and {} CA(s) that failed their check; kept {} lifecycle row(s), disabled {} and removed {}; generation {generation}{suffix}",
                     dropped_cas.len(),
                     lifecycle_kept.len(),
                     lifecycle_disabled.len(),
@@ -1545,7 +1692,7 @@ impl Store {
             tx.commit()?;
             // Commit first, delete second, as in `accept`.
             #[cfg(any(test, feature = "test-util"))]
-            self.refusal_commit_hook(refusal::RefusalFault::AfterResetCommit);
+            let _ = self.refusal_commit_hook(refusal::RefusalFault::AfterResetCommit);
             self.delete_refusal(note.as_ref());
             self.set_state(AccessState::Ready(Arc::new(AccessSnapshot {
                 data,
