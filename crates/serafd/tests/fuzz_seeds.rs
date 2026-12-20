@@ -51,7 +51,11 @@ use tonic_prost::prost::Message;
 use zeroize::Zeroizing;
 
 use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use aws_lc_rs::rsa::KeySize;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, RSA_PKCS1_SHA256, RSA_PSS_SHA256,
+    RsaEncoding, RsaKeyPair,
+};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use seraf_oidc::{
     Algorithm, ClaimMap, Field, IssuerRules, KeySet, Presence, UnverifiedToken, parse_discovery,
@@ -782,6 +786,19 @@ fn ec_jwk(kid: &str, pair: &EcdsaKeyPair) -> String {
     )
 }
 
+/// The public half of an RSA-2048 key as a JWK member. Its DER `RSAPublicKey` always has the same
+/// layout: 9 bytes before the 256 of the modulus, and `02 03` before the exponent 65537.
+fn rsa_jwk(kid: &str, pair: &RsaKeyPair) -> String {
+    let der = pair.public_key().as_ref();
+    assert_eq!(der.len(), 270, "unexpected public key size");
+    assert_eq!(der[265..], [2, 3, 1, 0, 1]);
+    format!(
+        r#"{{"kty":"RSA","kid":"{kid}","n":"{}","e":"{}"}}"#,
+        Base64UrlUnpadded::encode_string(&der[9..265]),
+        Base64UrlUnpadded::encode_string(&der[267..]),
+    )
+}
+
 fn oidc_claim_map() -> ClaimMap {
     ClaimMap::new("repository_id")
         .and_then(|m| m.with(Field::Owner, "owner_id", Presence::Optional))
@@ -793,8 +810,8 @@ fn oidc_claim_map() -> ClaimMap {
         .unwrap()
 }
 
-fn oidc_header() -> &'static str {
-    r#"{"alg":"ES256","kid":"key-1","typ":"JWT"}"#
+fn oidc_header(alg: &str, kid: &str) -> String {
+    format!(r#"{{"alg":"{alg}","kid":"{kid}","typ":"JWT"}}"#)
 }
 
 fn oidc_payload() -> String {
@@ -821,19 +838,26 @@ fn oidc_settings() -> Vec<u8> {
 fn oidc_seeds(out: &mut Vec<Seed>) {
     // Mode 1: header, payload and a signature of made-up bytes, all plain.
     let mut plain = vec![1];
-    plain.extend_from_slice(oidc_header().as_bytes());
+    plain.extend_from_slice(oidc_header("ES256", "key-1").as_bytes());
     plain.push(0xff);
     plain.extend_from_slice(oidc_payload().as_bytes());
     plain.push(0xff);
     plain.extend_from_slice(&[0x5a; 64]);
     out.push(seed("oidc_token", "plain-parts", plain));
-    // Mode 2: settings, header and payload; the harness signs them.
-    let mut signed = vec![2];
-    signed.extend_from_slice(&oidc_settings());
-    signed.extend_from_slice(oidc_header().as_bytes());
-    signed.push(0xff);
-    signed.extend_from_slice(oidc_payload().as_bytes());
-    out.push(seed("oidc_token", "signed-by-harness", signed));
+    // Mode 2: settings, header and payload; the harness signs them. First byte: 2 plus 3 times
+    // the signing key.
+    for (first, name, alg, kid) in [
+        (2, "signed-by-harness", "ES256", "key-1"),
+        (5, "signed-rs256", "RS256", "key-2"),
+        (8, "signed-ps256", "PS256", "key-2"),
+    ] {
+        let mut signed = vec![first];
+        signed.extend_from_slice(&oidc_settings());
+        signed.extend_from_slice(oidc_header(alg, kid).as_bytes());
+        signed.push(0xff);
+        signed.extend_from_slice(oidc_payload().as_bytes());
+        out.push(seed("oidc_token", name, signed));
+    }
 
     let (a, b) = (ec_pair(), ec_pair());
     let one = format!(r#"{{"keys":[{}]}}"#, ec_jwk("key-1", &a));
@@ -862,9 +886,28 @@ fn oidc_seeds(out: &mut Vec<Seed>) {
     ));
 }
 
+/// Signs with a fresh key, as the harness does: 0 ES256, 1 RS256, 2 PS256. Returns the public key
+/// as a JWK and the signature.
+fn oidc_sign(variant: u8, signed: &[u8]) -> (String, Vec<u8>) {
+    let rng = SystemRandom::new();
+    let padding: &'static dyn RsaEncoding = match variant % 3 {
+        0 => {
+            let pair = ec_pair();
+            let signature = pair.sign(&rng, signed).unwrap();
+            return (ec_jwk("key-1", &pair), signature.as_ref().to_vec());
+        }
+        1 => &RSA_PKCS1_SHA256,
+        _ => &RSA_PSS_SHA256,
+    };
+    let pair = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let mut signature = vec![0; pair.public_modulus_len()];
+    pair.sign(padding, &rng, signed, &mut signature).unwrap();
+    (rsa_jwk("key-2", &pair), signature)
+}
+
 /// Mode 2: the plain bytes must turn into a token that a fresh key signs and that passes every
 /// check (signature, issuer, audience, times, claim map).
-fn oidc_signed_passes(rest: &[u8]) -> bool {
+fn oidc_signed_passes(variant: u8, rest: &[u8]) -> bool {
     let Some((settings, body)) = rest.split_at_checked(OIDC_SETTINGS_LEN) else {
         return false;
     };
@@ -887,21 +930,16 @@ fn oidc_signed_passes(rest: &[u8]) -> bool {
     let (Some(header), Some(payload)) = (parts.next(), parts.next()) else {
         return false;
     };
-    let pair = ec_pair();
-    let Ok(keys) = KeySet::parse(format!(r#"{{"keys":[{}]}}"#, ec_jwk("key-1", &pair)).as_bytes())
-    else {
-        return false;
-    };
     let signed = format!(
         "{}.{}",
         Base64UrlUnpadded::encode_string(header),
         Base64UrlUnpadded::encode_string(payload)
     );
-    let signature = pair.sign(&SystemRandom::new(), signed.as_bytes()).unwrap();
-    let token = format!(
-        "{signed}.{}",
-        Base64UrlUnpadded::encode_string(signature.as_ref())
-    );
+    let (jwk, signature) = oidc_sign(variant, signed.as_bytes());
+    let Ok(keys) = KeySet::parse(format!(r#"{{"keys":[{jwk}]}}"#).as_bytes()) else {
+        return false;
+    };
+    let token = format!("{signed}.{}", Base64UrlUnpadded::encode_string(&signature));
     let Ok(parsed) = UnverifiedToken::parse(token.as_bytes()) else {
         return false;
     };
@@ -1012,7 +1050,7 @@ fn decodes(target: &str, name: &str, bytes: &[u8]) -> bool {
                 );
                 UnverifiedToken::parse(token.as_bytes()).is_ok()
             }
-            2 => oidc_signed_passes(rest),
+            2 => oidc_signed_passes(kind / 3, rest),
             _ => false,
         },
         "oidc_documents" => match kind % 2 {
