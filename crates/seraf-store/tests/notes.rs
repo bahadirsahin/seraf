@@ -409,13 +409,17 @@ fn the_audit_entry_says_what_was_done_and_never_the_text() {
             .count(),
         3
     );
+    let length = long.chars().count().to_string();
     for e in store.audit_events(1000).unwrap() {
         let line = format!("{} {} {}", e.actor, e.action, e.detail);
         assert!(
             !line.contains(MARKER) && !line.contains("second text"),
             "{line}"
         );
-        assert!(!line.contains("300") && !line.contains("311"), "{line}");
+        // Only the note's own entries: another entry can hold a random id with these digits.
+        if e.action == "variable.note" {
+            assert!(!line.contains("300") && !line.contains(&length), "{line}");
+        }
     }
     // Only the note entries were written by these changes; no value version, no `variable.set`
     // after the two creations.
