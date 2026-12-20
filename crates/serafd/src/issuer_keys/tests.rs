@@ -38,6 +38,8 @@ fn id(n: u8) -> [u8; 16] {
 #[derive(Default)]
 struct Events(Mutex<Vec<([u8; 16], FetchError)>>);
 
+/// A report comes shortly after the status has changed, so a test that has waited for the
+/// status must still wait for the report.
 impl KeyEvents for Events {
     fn refresh_failed(&self, id: [u8; 16], error: FetchError) {
         self.0.lock().unwrap().push((id, error));
@@ -670,7 +672,7 @@ async fn a_whole_refresh_ends_after_thirty_seconds() {
         rig.status_of(1).last_error,
         Some((rig.clock.wall(), FetchError::Timeout))
     );
-    assert_eq!(rig.events.count(1), 1);
+    wait_for("the report", || rig.events.count(1) == 1).await;
 }
 
 #[tokio::test]
@@ -1336,8 +1338,10 @@ async fn a_failed_refresh_is_reported_once_per_issuer_and_hour() {
         rig.status_of(1).last_error.is_some() && rig.status_of(2).last_error.is_some()
     })
     .await;
-    assert_eq!(rig.events.count(1), 1);
-    assert_eq!(rig.events.count(2), 1);
+    wait_for("both reports", || {
+        rig.events.count(1) == 1 && rig.events.count(2) == 1
+    })
+    .await;
     assert_eq!(rig.events.all()[0].1, FetchError::Status);
 
     // Three more failed attempts of each within the hour.
@@ -1376,6 +1380,7 @@ async fn the_hourly_refresh_failing_is_reported_with_the_issuers_id() {
     rig.load().await;
     rig.mock.set_fault(Some(Fault::Status(500)));
     rig.attempt(1, AFTER_SUCCESS).await;
+    wait_for("the report", || !rig.events.all().is_empty()).await;
     assert_eq!(rig.events.all(), vec![(id(1), FetchError::Status)]);
 }
 
@@ -1575,6 +1580,7 @@ async fn unknown_key_callers_that_go_away_take_their_waiting_tasks_with_them() {
         })
         .collect();
     wait_for("the waiting tasks", || rig.keys.alive_tasks() > 250).await;
+    wait_for("the refetch to start", || rig.mock.hung() == 1).await;
     for call in &calls {
         call.abort();
     }
