@@ -907,6 +907,59 @@ async fn a_chain_that_github_trusts_is_refused_by_both_serafd_verifiers() {
     assert!(m.heads().len() == 1, "only the GitHub client's request");
 }
 
+const GITHUB_NAME: &str = "pipelines.actions.githubusercontent.com";
+/// A fixed time for the chains below, 2026-12-20.
+const FIXED_AT: u64 = 1_797_786_000;
+
+/// Proof 1: a chain that the GitHub verifier accepts (its certificate comes from a root that
+/// is added to the public roots, and names a GitHub host) is refused by what a job uses for
+/// `serafd`, by the pin and by the `ca.pem` roots. No certificate of a real host is used.
+#[test]
+fn a_chain_that_the_github_verifier_accepts_is_refused_by_serafd_verifiers() {
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::client::danger::ServerCertVerifier as _;
+
+    let when = UnixTime::since_unix_epoch(Duration::from_secs(FIXED_AT));
+    let github_root = seraf_pki::Ca::generate(when).unwrap();
+    let name = ServerName::try_from(GITHUB_NAME).unwrap();
+    let creds = github_root
+        .issue_server(
+            seraf_pki::ServerRole::Grpc,
+            std::slice::from_ref(&name),
+            when,
+        )
+        .unwrap();
+
+    let github = WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots(Some(github_root.certificate().der().clone())).unwrap()),
+        std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .build()
+    .unwrap();
+    assert!(
+        github
+            .verify_server_cert(&creds.chain[0], &creds.chain[1..], &name, &[], when)
+            .is_ok(),
+        "the GitHub verifier does not accept the test chain"
+    );
+
+    let serafd = seraf_pki::Ca::generate(when).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(serafd.certificate().der().clone()).unwrap();
+    for trust in [
+        tls::Trust::Pin(serafd.certificate().pin()),
+        tls::Trust::Bundle(roots),
+    ] {
+        let (verifier, _) = crate::tls::job_verifier(trust).unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(&creds.chain[0], &creds.chain[1..], &name, &[], when)
+                .is_err(),
+            "a chain that GitHub trusts was accepted for serafd"
+        );
+    }
+}
+
 // ---- the whole sign-in: GitHub's token request, then serafd ----
 
 mod sign_in {

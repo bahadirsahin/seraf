@@ -29,10 +29,13 @@ static CLIENT_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     mapping: &[(SignatureScheme::ECDSA_NISTP384_SHA384, &[ECDSA_P384_SHA384])],
 };
 
-/// The crypto provider: aws-lc-rs with the restricted algorithms.
+/// The crypto provider: aws-lc-rs with the restricted algorithms, and the TLS 1.3 suites
+/// only (the ones that `default_provider` lists, in its order). The `tls12` feature of
+/// rustls is compiled in for the request to GitHub, and its suites must not be here.
 #[must_use]
 pub fn provider() -> CryptoProvider {
     let mut provider = default_provider();
+    provider.cipher_suites.retain(|s| s.tls13().is_some());
     provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519];
     provider.signature_verification_algorithms = CLIENT_ALGS;
     provider
@@ -259,18 +262,24 @@ mod tests {
             p.signature_verification_algorithms.supported_schemes()
                 == vec![SignatureScheme::ECDSA_NISTP384_SHA384]
         );
-        // No TLS 1.2 suite is offered.
-        assert!(
+        // Only TLS 1.3 suites are held, and they are the ones the default provider has: none
+        // is added or left out.
+        let suites = |p: &CryptoProvider| -> Vec<_> {
             p.cipher_suites
                 .iter()
-                .any(|s| s.version().version == rustls::ProtocolVersion::TLSv1_3)
-        );
+                .filter(|s| s.tls13().is_some())
+                .map(rustls::SupportedCipherSuite::suite)
+                .collect()
+        };
+        assert!(!p.cipher_suites.is_empty());
+        assert!(p.cipher_suites.iter().all(|s| s.tls13().is_some()));
+        assert!(suites(&p) == suites(&default_provider()));
         assert!(
             config
                 .crypto_provider()
                 .cipher_suites
                 .iter()
-                .any(|s| s.tls13().is_some())
+                .all(|s| s.tls13().is_some())
         );
     }
 }

@@ -516,6 +516,49 @@ fn a_job_on_an_enrolled_machine_uses_client_toml_and_every_ca_of_ca_pem() {
     );
 }
 
+/// What a job trusts when it reads `ca.pem` is those certificates and nothing else, so no
+/// public web root is in the store.
+#[test]
+fn the_root_store_of_a_job_holds_exactly_the_certificates_of_ca_pem() {
+    use clap::Parser as _;
+
+    let dir = quiet_dir();
+    let (first, second) = (new_ca(), new_ca());
+    let ders = [
+        first.certificate().der().clone(),
+        second.certificate().der().clone(),
+    ];
+    std::fs::write(
+        dir.path().join("ca.pem"),
+        seraf_pki::certificates_to_pem(&ders),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("client.toml"),
+        "server = \"vault.example.org:8443\"\n",
+    )
+    .unwrap();
+    let cli = crate::cli::Cli::try_parse_from([
+        "seraf",
+        "--config-dir",
+        &dir_arg(dir.path()),
+        "get",
+        "DB_PASSWORD",
+    ])
+    .unwrap();
+    let (_, trust) =
+        crate::session::server_and_trust(&cli, &crate::Env::from_pairs([]), true).unwrap();
+    let Trust::Bundle(store) = trust else {
+        panic!("the files give a bundle");
+    };
+    let mut expected = rustls::RootCertStore::empty();
+    for der in ders {
+        expected.add(der).unwrap();
+    }
+    assert!(store.roots.len() == 2);
+    assert!(store.roots == expected.roots, "the store holds other roots");
+}
+
 #[test]
 fn without_a_server_or_a_pin_the_missing_setting_is_named() {
     let mock = Mock::start();
@@ -665,83 +708,177 @@ fn the_right_ca_with_the_wrong_name_is_refused_by_both_verifiers() {
         assert!(check(&right).is_ok());
         assert!(check(&wrong).is_err(), "a wrong name was accepted");
     }
-    // The connection to a name that the certificate does not carry never gets as far as a
-    // request: a server on an address outside its names.
-    assert!(mock.requests() == 0);
+}
+
+/// The same, over a real connection. Loopback cannot be dialled by a wrong name through
+/// `SERAF_SERVER` (the certificate names every loopback address), so the job's own
+/// configuration connects to the mock under another name: the handshake is reached, refused,
+/// and the server gets no request.
+#[test]
+fn a_connection_under_a_name_the_certificate_does_not_carry_sends_no_request() {
+    let mock = Mock::start();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(mock.ca.certificate().der().clone()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (n, trust) in [Trust::Pin(mock.ca_pin()), Trust::Bundle(roots)]
+        .into_iter()
+        .enumerate()
+    {
+        let (config, _) = crate::tls::job_config(trust).unwrap();
+        let name = rustls_pki_types::ServerName::try_from("vault.example.org").unwrap();
+        let result = runtime.block_on(async {
+            let tcp = tokio::net::TcpStream::connect(mock.addr).await.unwrap();
+            tokio_rustls::TlsConnector::from(config)
+                .connect(name, tcp)
+                .await
+        });
+        assert!(result.is_err(), "a wrong name was accepted");
+        // Only the connection of this round was made, and the handshake did not finish.
+        let waited = std::time::Instant::now();
+        while mock.connections() < n + 1 && waited.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(mock.connections() == n + 1, "the client did not connect");
+    }
+    assert!(mock.handshakes() == 0 && mock.requests() == 0);
+}
+
+/// A server that speaks TLS 1.2 alone, with a certificate for loopback from `ca`. Returns the
+/// port and the number of connections it took.
+fn tls12_only_server(ca: &seraf_pki::Ca) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let creds = ca
+        .issue_server(
+            seraf_pki::ServerRole::Grpc,
+            &[],
+            rustls_pki_types::UnixTime::now(),
+        )
+        .unwrap();
+    let config = std::sync::Arc::new(
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(creds.chain.clone(), creds.private_key())
+        .unwrap(),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let taken = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&taken);
+    std::thread::spawn(move || {
+        while let Ok((mut tcp, _)) = listener.accept() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut conn = rustls::ServerConnection::new(std::sync::Arc::clone(&config)).unwrap();
+            let _ = conn.complete_io(&mut tcp);
+        }
+    });
+    (port, taken)
+}
+
+/// `serafd` is reached over TLS 1.3 alone, whatever is compiled in for GitHub's request: a
+/// server that speaks only TLS 1.2 is refused for a job with a pin and for a job with `ca.pem`.
+#[test]
+fn a_tls12_only_server_is_refused_for_a_job_with_a_pin_and_a_job_with_ca_pem() {
+    use std::sync::atomic::Ordering;
+
+    let ca = new_ca();
+    let (port, taken) = tls12_only_server(&ca);
+    let server = format!("127.0.0.1:{port}");
+    let dir = quiet_dir();
+    std::fs::write(
+        dir.path().join("ca.pem"),
+        seraf_pki::certificates_to_pem(&[ca.certificate().der().clone()]),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("client.toml"),
+        format!("server = \"{server}\"\n"),
+    )
+    .unwrap();
+    let with_pin = Case::empty()
+        .set("SERAF_SERVER", &server)
+        .set("SERAF_CA_PIN", &ca.certificate().pin().to_string())
+        .set("SERAF_ID_TOKEN", &fake_token("tls12"))
+        .run(&GET);
+    let with_ca_pem = Case::empty()
+        .set("SERAF_ID_TOKEN", &fake_token("tls12"))
+        .run(&[
+            "--config-dir",
+            &dir_arg(dir.path()),
+            "get",
+            "DB_PASSWORD",
+            "--auth",
+            "job-token",
+        ]);
+    for r in [with_pin, with_ca_pem] {
+        clean(&r);
+        assert!(r.code == 1 && r.out.is_empty(), "{} {}", r.code, r.err);
+        assert!(r.err.contains("the TLS handshake with"), "{}", r.err);
+    }
+    // Each job reached the server, and neither got further than the handshake.
+    assert!(taken.load(Ordering::SeqCst) == 2);
 }
 
 // ---- the public web roots do not reach serafd ----
 
-const GITHUB_NAME: &str = "pipelines.actions.githubusercontent.com";
-/// A fixed time for the chains below, 2026-12-20.
-const FIXED_AT: u64 = 1_797_786_000;
-
-/// Proof 1: a chain that the GitHub verifier accepts (its certificate comes from a root that
-/// is added to the public roots, and names a GitHub host) is refused by what a job uses for
-/// `serafd`, by the pin and by the `ca.pem` roots. No certificate of a real host is used.
-#[test]
-fn a_chain_that_the_github_verifier_accepts_is_refused_by_serafd_verifiers() {
-    use rustls::client::WebPkiServerVerifier;
-    use rustls::client::danger::ServerCertVerifier as _;
-    use rustls_pki_types::{ServerName, UnixTime};
-
-    let at = UnixTime::since_unix_epoch(Duration::from_secs(FIXED_AT));
-    let github_root = seraf_pki::Ca::generate(at).unwrap();
-    let name = ServerName::try_from(GITHUB_NAME).unwrap();
-    let creds = github_root
-        .issue_server(seraf_pki::ServerRole::Grpc, std::slice::from_ref(&name), at)
-        .unwrap();
-
-    let github = WebPkiServerVerifier::builder_with_provider(
-        std::sync::Arc::new(
-            crate::github::roots(Some(github_root.certificate().der().clone())).unwrap(),
-        ),
-        std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-    )
-    .build()
-    .unwrap();
-    assert!(
-        github
-            .verify_server_cert(&creds.chain[0], &creds.chain[1..], &name, &[], at)
-            .is_ok(),
-        "the GitHub verifier does not accept the test chain"
-    );
-
-    let serafd = seraf_pki::Ca::generate(at).unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(serafd.certificate().der().clone()).unwrap();
-    for trust in [Trust::Pin(serafd.certificate().pin()), Trust::Bundle(roots)] {
-        let (verifier, _) = crate::tls::job_verifier(trust).unwrap();
-        assert!(
-            verifier
-                .verify_server_cert(&creds.chain[0], &creds.chain[1..], &name, &[], at)
-                .is_err(),
-            "a chain that GitHub trusts was accepted for serafd"
-        );
-    }
-}
-
+/// Proof 1 is in `github/tests.rs`, next to the roots it needs.
+///
 /// Proof 1b. The public web roots cannot be tried against a real chain without contacting a
-/// real host, so this guard shows that they were left out: they are named in `github.rs` and nowhere else of the program.
+/// real host, so this guard shows that they were left out: they are named in `github.rs` and
+/// nowhere else of the program. Whole files are read; only the test modules are left out.
 #[test]
 fn the_public_web_roots_are_named_only_where_the_github_request_is_made() {
+    /// The text of a file without its test modules: `#[cfg(test)]` before `mod x;` (a file of
+    /// its own) or before `mod x {` up to the `}` that closes it in the first column.
+    fn without_test_modules(text: &str) -> String {
+        let mut kept = String::new();
+        let mut lines = text.lines().peekable();
+        while let Some(line) = lines.next() {
+            let is_test_mod = line.trim() == "#[cfg(test)]"
+                && lines.peek().is_some_and(|next| {
+                    let next = next.trim_start();
+                    let next = next.strip_prefix("pub(crate) ").unwrap_or(next);
+                    let next = next.strip_prefix("pub ").unwrap_or(next);
+                    next.starts_with("mod ")
+                });
+            if !is_test_mod {
+                kept.push_str(line);
+                kept.push('\n');
+                continue;
+            }
+            let declaration = lines.next().unwrap_or_default();
+            if !declaration.trim_end().ends_with(';') {
+                for inner in lines.by_ref() {
+                    if inner == "}" {
+                        break;
+                    }
+                }
+            }
+        }
+        kept
+    }
+
     fn walk(dir: &Path, found: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // Test code is not the program: the files of the test modules.
+            if name == "testing" || name == "tests" || name == "tests.rs" {
+                continue;
+            }
             if path.is_dir() {
-                // Test code is not the program.
-                if path
-                    .file_name()
-                    .is_some_and(|n| n == "testing" || n == "tests")
-                {
-                    continue;
-                }
                 walk(&path, found);
             } else if path.extension().is_some_and(|e| e == "rs") {
-                let text = std::fs::read_to_string(&path).unwrap();
-                let production = text.split("#[cfg(test)]").next().unwrap_or_default();
-                if production.contains("webpki_roots") || production.contains("webpki-roots") {
-                    found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                let text = without_test_modules(&std::fs::read_to_string(&path).unwrap());
+                if text.contains("webpki_roots") || text.contains("webpki-roots") {
+                    found.push(name);
                 }
             }
         }
@@ -770,8 +907,6 @@ fn a_server_whose_certificate_comes_from_a_root_github_would_trust_gets_nothing(
     clean(&r);
     assert!(r.code == 1, "{}", r.err);
     assert!(impostor.requests() == 0 && impostor.handshakes() == 0);
-    // The GitHub client does take that root.
-    assert!(crate::github::roots(Some(github_root.certificate().der().clone())).is_ok());
 }
 
 #[test]

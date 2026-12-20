@@ -141,14 +141,97 @@ fn is_unsafe_char(c: char) -> bool {
 /// What starts every enrollment token.
 pub(crate) const TOKEN_PREFIX: &str = "seraf_enr_";
 
-/// What starts every job token: the base64 of `{"`, the start of a JWT header.
-pub(crate) const JWT_PREFIX: &str = "eyJ";
+/// What starts a job token's header: the base64 of `{"`.
+const JWT_PREFIX: &str = "eyJ";
+
+/// What replaces a token.
+const REMOVED: &str = "[token removed]";
+
+/// The characters a token is made of, and the ones around it in a word.
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// Whether a word (a run of token characters) is a job token: it starts with the header
+/// `eyJ`, or has one after a dot, or it is three base64url parts of the sizes of a token's
+/// header, claims and signature even when the header starts otherwise. The third rule
+/// leaves out host names: a DNS label has 63 characters at most, the second part needs 64.
+fn is_job_token(word: &str) -> bool {
+    if word.starts_with(JWT_PREFIX) || word.contains(".eyJ") {
+        return true;
+    }
+    let mut parts = word.split('.');
+    let (Some(a), Some(b), Some(c), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let base64url = |p: &str| {
+        p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    a.len() >= 16 && b.len() >= 64 && c.len() >= 32 && [a, b, c].into_iter().all(base64url)
+}
+
+/// Cuts every token out of `text`: whole words that are job tokens and, if `enrollment` is
+/// set, enrollment tokens from their prefix to the end of the word. The one place that
+/// decides what a token looks like: a word that merely has `eyJ` inside (`monkeyJar`) is not
+/// one.
+pub(crate) fn cut_tokens(text: &str, enrollment: bool) -> String {
+    let mut text = text.to_owned();
+    if enrollment {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(TOKEN_PREFIX) {
+            out.push_str(&rest[..at]);
+            out.push_str(REMOVED);
+            let tail = &rest[at..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(tail.len());
+            rest = &tail[end..];
+        }
+        out.push_str(rest);
+        text = out;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(is_token_char) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find(|c: char| !is_token_char(c)).unwrap_or(tail.len());
+        let word = &tail[..end];
+        out.push_str(if is_job_token(word) { REMOVED } else { word });
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Like `cut_tokens` (with enrollment tokens), and also cuts a whole quoted value that holds
+/// a token: a usage error repeats a value in single quotes, and white space inside a token
+/// would leave the rest of it on the next line.
+pub(crate) fn cut_tokens_in_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, part) in text.split('\'').enumerate() {
+        if i > 0 {
+            out.push('\'');
+        }
+        // The odd parts are the ones between a pair of quotes.
+        if i % 2 == 1 && cut_tokens(part, true) != part {
+            out.push_str(REMOVED);
+        } else {
+            out.push_str(part);
+        }
+    }
+    cut_tokens(&out, true)
+}
 
 /// Text from outside, safe to print, and never a token: a token typed into the wrong
 /// option is not repeated.
 fn echo(text: &str) -> String {
-    if text.contains(TOKEN_PREFIX) || text.contains(JWT_PREFIX) {
-        return "[token removed]".to_owned();
+    if cut_tokens(text, true) != text {
+        return REMOVED.to_owned();
     }
     clean(text, MAX_ECHO_CHARS)
 }

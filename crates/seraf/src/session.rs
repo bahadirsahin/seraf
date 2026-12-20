@@ -269,7 +269,11 @@ pub enum Linked {
 /// source vouches for. Neither, and `job-token` asked for: `client.toml` and every CA
 /// certificate of `ca.pem`, so that a CA rollover keeps working. Anything else: the missing
 /// variable is named.
-fn server_and_trust(cli: &Cli, env: &Env, explicit: bool) -> Result<(Target, Trust), Failure> {
+pub(crate) fn server_and_trust(
+    cli: &Cli,
+    env: &Env,
+    explicit: bool,
+) -> Result<(Target, Trust), Failure> {
     match (env.non_empty("SERAF_SERVER"), env.non_empty("SERAF_CA_PIN")) {
         (Some(server), Some(pin)) => {
             let server = signin::parse_server(server)?;

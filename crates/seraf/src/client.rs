@@ -185,8 +185,9 @@ impl Link {
     }
 
     /// A job: it shows no certificate, and it sends `token` in the header of every request.
-    /// The server is trusted through `trust` and nothing else. The token is consumed: only
-    /// the header value is kept, marked sensitive. It is sent on no connection whose server
+    /// The server is trusted through `trust` and nothing else. The token is only borrowed:
+    /// what this keeps is a copy as a header value, marked sensitive, and the caller still
+    /// holds (and drops) the token itself. It is sent on no connection whose server
     /// the TLS handshake has not verified first, because requests go only over the finished
     /// handshake.
     ///

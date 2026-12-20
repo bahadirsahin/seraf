@@ -70,7 +70,6 @@ pub use output::{Memory, Output, Stdout};
 
 use cli::Cli;
 use commands::Ctx;
-use messages::{JWT_PREFIX, TOKEN_PREFIX};
 
 /// How a run is set up. The defaults are the real thing; tests change them.
 #[derive(Clone, Debug)]
@@ -123,40 +122,10 @@ impl Options {
     }
 }
 
-/// Hides every token in `text`: enrollment tokens and job tokens, up to the end of the word.
-fn redact_tokens(text: &str) -> String {
-    redact(text, &[(TOKEN_PREFIX, false), (JWT_PREFIX, true)])
-}
-
 /// Hides job tokens only. Failures keep their own words about enrollment tokens (they name
 /// the prefix `seraf_enr_`), but a job token must never reach a log.
 fn redact_job_tokens(text: &str) -> String {
-    redact(text, &[(JWT_PREFIX, true)])
-}
-
-/// Cuts every word that starts with one of the prefixes. The flag says that the word is a job
-/// token, which has dots and dashes in it as well.
-fn redact(text: &str, prefixes: &[(&str, bool)]) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    // The earliest of the prefixes.
-    while let Some((at, jwt)) = prefixes
-        .iter()
-        .filter_map(|(prefix, jwt)| rest.find(prefix).map(|at| (at, *jwt)))
-        .min_by_key(|(at, _)| *at)
-    {
-        out.push_str(&rest[..at]);
-        out.push_str("[token removed]");
-        let tail = &rest[at..];
-        let end = tail
-            .find(|c: char| {
-                !(c.is_ascii_alphanumeric() || c == '_' || (jwt && matches!(c, '.' | '-')))
-            })
-            .unwrap_or(tail.len());
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    out
+    messages::cut_tokens(text, false)
 }
 
 /// The text of a usage error. A usage error repeats the argument it did not understand,
@@ -172,7 +141,7 @@ fn usage_text(error: &clap::Error, enrolling: bool) -> String {
     {
         return "error: an argument of `seraf enroll` was not understood, and it is not shown in case it is a token: a token on the command line is visible to other users and stays in shell history, so type it when asked, or pipe it in with --token-stdin\n\nFor more information, try '--help'.\n".to_owned();
     }
-    redact_tokens(&error.render().to_string())
+    messages::cut_tokens_in_quotes(&error.render().to_string())
 }
 
 /// Runs `seraf` with `args` (the first is the program name) and returns the exit code.
@@ -225,7 +194,7 @@ where
         out,
         err,
     };
-    match runtime.block_on(commands::dispatch(&mut ctx)) {
+    let code = match runtime.block_on(commands::dispatch(&mut ctx)) {
         Ok(()) => exit::OK,
         Err(failure) => {
             // Nothing to do if standard error is gone. An empty message is an exit code that
@@ -236,12 +205,24 @@ where
             }
             failure.code
         }
-    }
+    };
+    leave(runtime);
+    code
+}
+
+/// Ends the runtime without waiting for its blocking threads. Dropping a runtime waits for
+/// them, and the name lookup runs on one, so a lookup that outlasts its time limit would hold
+/// the process for as long as the system's resolver takes. Called when the result is final
+/// and everything is written: what the command held (the connection, the temporary files) was
+/// released when its future ended, and tasks still on the runtime are dropped as before.
+fn leave(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_background();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn run_args(args: &[&str]) -> (u8, Vec<u8>, String) {
         let mut out = Memory::new(false);
@@ -257,15 +238,131 @@ mod tests {
     }
 
     #[test]
+    fn leaving_does_not_wait_for_a_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Stands for a name lookup that is slow to answer.
+        runtime.spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(5)));
+        // Let the thread start: a task that has not started is dropped either way.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let start = std::time::Instant::now();
+        leave(runtime);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    fn cut(text: &str) -> String {
+        messages::cut_tokens(text, true)
+    }
+
+    // Made of pieces, so that no whole token is in the source.
+    fn token() -> String {
+        format!("e{}.e{}.sig-9_x", "yJhead", "yJbody")
+    }
+
+    #[test]
     fn a_job_token_is_cut_out_up_to_the_end_of_its_word() {
-        let t = format!("e{}.e{}.sig-9_x", "yJhead", "yJbody");
-        assert!(redact_tokens(&format!("got {t} here")) == "got [token removed] here");
-        assert!(redact_tokens(&format!("{t},{t}")) == "[token removed],[token removed]");
-        assert!(redact_tokens("nothing to see") == "nothing to see");
+        let t = token();
+        assert!(cut(&format!("got {t} here")) == "got [token removed] here");
+        assert!(cut(&format!("{t},{t}")) == "[token removed],[token removed]");
+        assert!(cut("nothing to see") == "nothing to see");
         // An enrollment token and a job token in one text.
         let both = format!("{}abc and {t}!", crate::messages::TOKEN_PREFIX);
-        let cut = redact_tokens(&both);
-        assert!(cut == "[token removed] and [token removed]!", "{cut}");
+        let c = cut(&both);
+        assert!(c == "[token removed] and [token removed]!", "{c}");
+    }
+
+    #[test]
+    fn a_job_token_is_cut_whatever_comes_before_it() {
+        let t = token();
+        for (before, after) in [
+            ("--token=", ""),
+            ("Bearer ", ""),
+            ("'", "'"),
+            ("\"", "\""),
+            ("(", ")"),
+            ("[", "]"),
+            ("<", ">"),
+            ("/tmp/", "/x"),
+            ("", ""),
+            ("a.", ""),
+        ] {
+            let c = redact_job_tokens(&format!("x {before}{t}{after} y"));
+            assert!(!c.contains("yJ") && !c.contains("sig"), "{c}");
+            assert!(c.contains("[token removed]"), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_token_whose_header_is_not_eyj_is_cut_by_its_shape() {
+        let t = format!("{}.{}.{}", "a".repeat(16), "b-_".repeat(22), "C".repeat(32));
+        assert!(redact_job_tokens(&format!("see {t}!")) == "see [token removed]!");
+        // Too short in any part, or a part with other characters: not a token.
+        for t in [
+            format!("{}.{}.{}", "a".repeat(15), "b".repeat(64), "c".repeat(32)),
+            format!("{}.{}.{}", "a".repeat(16), "b".repeat(63), "c".repeat(32)),
+            format!("{}.{}.{}", "a".repeat(16), "b".repeat(64), "c".repeat(31)),
+            format!("{}.{}.{}.d", "a".repeat(16), "b".repeat(64), "c".repeat(32)),
+            format!("{}.{}.{}", "a".repeat(16), "b+".repeat(32), "c".repeat(32)),
+            // A host name: no label is as long as the second part.
+            format!("{}.{}.example", "a".repeat(63), "b".repeat(63)),
+        ] {
+            assert!(redact_job_tokens(&t) == t, "{t}");
+        }
+    }
+
+    #[test]
+    fn ordinary_words_with_eyj_inside_stay() {
+        for text in [
+            "apiKeyJson",
+            "keyJson",
+            "/home/monkeyJar/key",
+            "set apiKeyJson first",
+            "--x=monkeyJar",
+            "seraf-eyJ",
+            "very.long.host.name.example.com",
+        ] {
+            assert!(redact_job_tokens(text) == text, "{text}");
+            assert!(cut(text) == text, "{text}");
+            assert!(
+                crate::messages::cut_tokens_in_quotes(text) == text,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_cuts_a_token_in_a_path_but_not_a_word_in_it() {
+        let t = token();
+        let file = format!("/tmp/monkeyJar/{t}/.seraf-0123.tmp");
+        let left = messages::Leftover {
+            file: Path::new(&file),
+            why: &std::io::Error::from_raw_os_error(13),
+        };
+        let failure = messages::with_leftover(
+            messages::to_file_exists(Path::new("/tmp/monkeyJar/key")),
+            Some(&left),
+        );
+        let text = redact_job_tokens(&failure.message);
+        assert!(
+            text.contains("/tmp/monkeyJar/[token removed]/.seraf-0123.tmp"),
+            "{text}"
+        );
+        assert!(text.contains("/tmp/monkeyJar/key"), "{text}");
+    }
+
+    #[test]
+    fn a_usage_error_cuts_the_whole_quoted_value_with_a_token() {
+        let t = token();
+        let text = format!("error: unexpected argument '{t}\nmore-of-it' found\n\ntip: 'x'");
+        let c = crate::messages::cut_tokens_in_quotes(&text);
+        assert!(
+            c == "error: unexpected argument '[token removed]' found\n\ntip: 'x'",
+            "{c}"
+        );
+        let (_, _, err) = run_args(&["get", &format!("{t}\nmore-of-it")]);
+        assert!(!err.contains("yJ") && !err.contains("more-of-it"), "{err}");
     }
 
     #[test]

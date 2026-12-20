@@ -474,7 +474,7 @@ impl Client {
 
 /// What GitHub's certificate is checked against: the public web roots, and nothing else.
 /// `extra` (a test root) is added to them.
-pub(crate) fn roots(
+fn roots(
     extra: Option<rustls_pki_types::CertificateDer<'static>>,
 ) -> Result<RootCertStore, rustls::Error> {
     let mut roots = RootCertStore::empty();
