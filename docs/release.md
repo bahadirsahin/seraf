@@ -47,6 +47,8 @@ cosign verify-blob SHA256SUMS \
 
 It must print `Verified OK`. The identity names the exact version, so an older signed release cannot be swapped in. If it fails, stop and do not use any file of the release.
 
+`just release-watch --version X.Y.Z` (section 15) also checks that the signing certificate names the GitHub environment `release`.
+
 Now check the files you downloaded. This checks only the lines for those files:
 
 ```bash
@@ -303,6 +305,7 @@ A release is checked when it is built. After that, nobody looks at it again unle
 | Tags and releases | Every `v*` tag has a published release and every release has a tag. There is at least one release. Every version that has a section in `CHANGELOG.md` has a tag or a release (the version now in `Cargo.toml` may still be in preparation: that gives a note). Names are `vX.Y.Z` or `vX.Y.Z-rc.N`. The pre-release flag matches `-rc.`. The release is immutable. |
 | Tags | Each tag is annotated and carries an SSH signature from a key in `.github/allowed_signers` of `main` (not of the tag). OpenPGP and X.509 signatures are not accepted. Its commit is on `main`, and `Cargo.toml` at that commit has the same version. |
 | Files | `SHA256SUMS` verifies with the exact release identity (section 3). `run.sh` and every other asset match it and the digests GitHub reports. No file is on the release without being in `SHA256SUMS`, and the other way round. The image digest is read from the text of `run.sh`; the script is never run. |
+| Signing certificate | The certificate that signed `SHA256SUMS` names the GitHub environment `release`, exactly once (extension `1.3.6.1.4.1.57264.1.23`, read from the certificate itself). This is one more check that the signature came from the release job. It is made only after the signature verifies. The bundle must have exactly the form the release job writes; otherwise it is a problem. |
 | Signing run | The run named in the signing certificate is `release.yml`, started by a push, on the tag's commit. It succeeded and has an approval for the `release` environment. |
 | Registries | On Docker Hub and GHCR the tags are exactly: `X.Y.Z` and `X.Y.Z-rc.N` for each release, at that release's image digest, and `X.Y` for each minor that has a final release, at its newest final release (by number, so `0.10` is newer than `0.9`). Docker Hub has no other tag. GHCR also holds `sha256-<digest>` tags that GitHub attestations create. They are allowed only for the image digest of a known release, and only if the tag is an image index that lists nothing but Sigstore bundles. Their content is not verified. Any other tag, such as `latest` or `0`, is a problem. |
 | Image signatures | `cosign verify` passes for every release image in both registries, with the exact identity, issuer, repository, push trigger, tag commit and ref that `run.sh` uses. |
