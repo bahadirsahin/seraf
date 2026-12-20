@@ -53,7 +53,6 @@ fetch() {
     local version="$1" program="$2" want="$3"
     local name="$program-$version-$arch-linux"
     local archive="$cache/dl/$name.tar.gz" dest="$cache/versions/$version"
-    if [ -x "$dest/$program" ] && [ "$(cat "$dest/.$program.sha256" 2>/dev/null || true)" = "$want" ]; then return 0; fi
     if [ ! -f "$archive" ] || [ "$(sha256_of "$archive")" != "$want" ]; then
         echo "downloading $name.tar.gz"
         rm -f "$archive" "$archive.part"
@@ -69,7 +68,6 @@ fetch() {
     mkdir -p "$dest"
     install -m 0755 "$stage/$name/$program" "$dest/$program"
     rm -rf "$stage"
-    printf '%s' "$want" >"$dest/.$program.sha256"
 }
 
 t0="$(date +%s)"

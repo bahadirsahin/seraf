@@ -29,6 +29,7 @@
     clippy::similar_names
 )]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -993,7 +994,9 @@ macro_rules! pairs {
         fn $name() {
             scenario(Build::$cli, Build::$server);
         }
-    )*};
+    )*
+    const PAIRS: &[(Build, Build)] = &[$((Build::$cli, Build::$server)),*];
+    };
 }
 
 pairs! {
@@ -1029,10 +1032,29 @@ fn the_versions_file_is_well_formed() {
         assert!(!seen.contains(&(f[0], f[1], f[2])), "no entry twice");
         seen.push((f[0], f[1], f[2]));
     }
-    for version in [Build::V041, Build::V050] {
+    // Both directions are tested for every release in the file, and nothing else is.
+    let listed: BTreeSet<&str> = seen.iter().map(|s| s.0).collect();
+    let as_cli = PAIRS.iter().filter(|p| p.1 == Build::Current);
+    let as_server = PAIRS.iter().filter(|p| p.0 == Build::Current);
+    let released = |b: &Build| *b != Build::Current;
+    let clis: BTreeSet<&str> = as_cli
+        .map(|p| p.0)
+        .filter(released)
+        .map(Build::dir)
+        .collect();
+    let servers: BTreeSet<&str> = as_server
+        .map(|p| p.1)
+        .filter(released)
+        .map(Build::dir)
+        .collect();
+    assert!(
+        !listed.is_empty() && listed == clis && listed == servers,
+        "a pair of tests for each release"
+    );
+    for version in &listed {
         for program in ["seraf", "serafd"] {
             for arch in ["aarch64", "x86_64"] {
-                let listed = seen.contains(&(version.version(), program, arch));
+                let listed = seen.contains(&(*version, program, arch));
                 assert!(
                     listed,
                     "versions.txt lists every program and architecture the tests use"
