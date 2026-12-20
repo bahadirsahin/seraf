@@ -1,0 +1,46 @@
+# The .deb and .rpm packages of the runner CLI `seraf` (ADR 0032), made by scripts/release-linux-packages.sh.
+# nfpm fills in the ${...} values. The files are named as in the folder that the script prepares.
+# No scripts, no dependencies (the program is static), no service, no configuration.
+name: seraf
+version: "${SERAF_VERSION}"
+version_schema: semver   # 1.0.0-rc.1 becomes 1.0.0~rc.1, which sorts before 1.0.0
+arch: "${SERAF_ARCH}"
+platform: linux
+section: utils
+priority: optional
+maintainer: "seraf maintainers <https://github.com/bahadirsahin/seraf>"
+vendor: seraf
+homepage: https://github.com/bahadirsahin/seraf
+license: Apache-2.0
+description: |
+  Command-line client for seraf, a self-hosted secrets and config server for CI runners
+  It reads variables from a seraf server over mutual TLS and can hand them to a command.
+umask: 0o022
+contents:
+  - src: seraf
+    dst: /usr/bin/seraf
+    file_info: {mode: 0755, owner: root, group: root}
+  # rpm removes only the folders that the package names; dpkg does it by itself.
+  - dst: /usr/share/doc/seraf
+    type: dir
+    packager: rpm
+    file_info: {mode: 0755, owner: root, group: root}
+  - dst: /usr/share/licenses/seraf
+    type: dir
+    packager: rpm
+    file_info: {mode: 0755, owner: root, group: root}
+  - src: README.md
+    dst: /usr/share/doc/seraf/README.md
+    file_info: {mode: 0644, owner: root, group: root}
+  - src: LICENSE
+    dst: /usr/share/doc/seraf/copyright
+    packager: deb
+    file_info: {mode: 0644, owner: root, group: root}
+  - src: LICENSE
+    dst: /usr/share/licenses/seraf/LICENSE
+    type: license
+    packager: rpm
+    file_info: {mode: 0644, owner: root, group: root}
+rpm:
+  buildhost: seraf.invalid   # not the name of the machine, so that a rebuild gives the same bytes
+  summary: Command-line client for seraf, a self-hosted secrets and config server for CI runners

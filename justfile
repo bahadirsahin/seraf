@@ -70,7 +70,7 @@ deny-xtask:
 
 # Lint all bash scripts, as CI does (job "shellcheck")
 shellcheck:
-    shellcheck -s bash scripts/*.sh scripts/run.sh.in fuzz/run.sh crates/seraf-store/tests/fixtures/generators/run.sh
+    shellcheck -s bash scripts/*.sh scripts/run.sh.in packaging/*.sh fuzz/run.sh crates/seraf-store/tests/fixtures/generators/run.sh
 
 # Find unused dependencies
 machete:

@@ -1,0 +1,39 @@
+# The Homebrew formula of the runner CLI `seraf` (ADR 0032). Rendered by scripts/release-formula.sh: do
+# not edit it in the tap. It installs the ready-made program of the signed release; the four hashes are
+# those of the release's SHA256SUMS.
+class Seraf < Formula
+  desc "Client for seraf, a self-hosted secrets and config server for CI runners"
+  homepage "https://github.com/bahadirsahin/seraf"
+  version "@VERSION@"
+  license "Apache-2.0"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/bahadirsahin/seraf/releases/download/v@VERSION@/seraf-@VERSION@-aarch64-macos.tar.gz"
+      sha256 "@SHA256_AARCH64_MACOS@"
+    end
+    on_intel do
+      url "https://github.com/bahadirsahin/seraf/releases/download/v@VERSION@/seraf-@VERSION@-x86_64-macos.tar.gz"
+      sha256 "@SHA256_X86_64_MACOS@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/bahadirsahin/seraf/releases/download/v@VERSION@/seraf-@VERSION@-aarch64-linux.tar.gz"
+      sha256 "@SHA256_AARCH64_LINUX@"
+    end
+    on_intel do
+      url "https://github.com/bahadirsahin/seraf/releases/download/v@VERSION@/seraf-@VERSION@-x86_64-linux.tar.gz"
+      sha256 "@SHA256_X86_64_LINUX@"
+    end
+  end
+
+  def install
+    bin.install "seraf"
+  end
+
+  test do
+    assert_equal "seraf #{version}", shell_output("#{bin}/seraf --version").strip
+  end
+end

@@ -261,7 +261,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck -s bash scripts/*.sh scripts/run.sh.in fuzz/run.sh crates/seraf-store/tests/fixtures/generators/run.sh
+      - run: shellcheck -s bash scripts/*.sh scripts/run.sh.in packaging/*.sh fuzz/run.sh crates/seraf-store/tests/fixtures/generators/run.sh
 
   typos:
     name: Spelling

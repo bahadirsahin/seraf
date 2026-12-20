@@ -1,0 +1,93 @@
+name: Linux packages
+
+# Tests how the .deb and .rpm packages and the Homebrew formula of `seraf` are made (ADR 0032), around a
+# stand-in program. Publishes nothing and holds no secret. The real packages are made by release.yml.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/linux-packages.yml"
+      - "packaging/**"
+      - "scripts/release-formula.sh"
+      - "scripts/release-linux-packages*.sh"
+      - "LICENSE"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and check
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read   # check out the code
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nfpm
+        env:
+          NFPM_VERSION: 2.49.2
+          NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/nfpm.tar.gz" "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "${NFPM_SHA256}  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          install -d "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/bin" nfpm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build, check, and refuse broken packages
+        run: scripts/release-linux-packages-selftest.sh "$RUNNER_TEMP/packages"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-packages
+          path: ${{ runner.temp }}/packages
+          if-no-files-found: error
+          retention-days: 1
+
+  install:
+    name: Install on ${{ matrix.system.name }} (${{ matrix.arch }})
+    needs: build
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read   # check out the code
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        # Docker Hub's official images, pinned by the digest of the multi-platform index.
+        system:
+          - name: Debian stable
+            image: docker.io/library/debian@sha256:2be812e45eed8cac0ace25d0c0a4cafd03c2c9571393e605a5493272a5460bfd
+          - name: Ubuntu 24.04
+            image: docker.io/library/ubuntu@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+          - name: Ubuntu 26.04
+            image: docker.io/library/ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+          - name: Fedora 44
+            image: docker.io/library/fedora@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+          - name: AlmaLinux 10
+            image: docker.io/library/almalinux@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-packages
+          path: ${{ runner.temp }}/packages
+      - name: Install, upgrade and remove, without network
+        env:
+          IMAGE: ${{ matrix.system.image }}
+        run: |
+          docker pull --quiet "$IMAGE"
+          docker run --rm --pull=never --network none -v "$PWD/packaging:/packaging:ro" -v "$RUNNER_TEMP/packages:/packages:ro" "$IMAGE" sh /packaging/install-test.sh /packages
