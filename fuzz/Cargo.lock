@@ -1573,6 +1573,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "seraf-oidc"
+version = "0.5.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64ct",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "seraf-pki"
 version = "0.5.0"
 dependencies = [
@@ -1662,6 +1674,7 @@ dependencies = [
  "rustls-webpki",
  "seraf-auth",
  "seraf-core",
+ "seraf-oidc",
  "seraf-pki",
  "seraf-proto",
  "seraf-store",

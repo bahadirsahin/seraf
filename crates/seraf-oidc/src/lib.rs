@@ -19,6 +19,7 @@
 
 mod b64;
 mod claims;
+mod discovery;
 mod error;
 mod json;
 mod keys;
@@ -27,6 +28,9 @@ mod sanitize;
 mod token;
 
 pub use claims::{ClaimMap, Field, MAX_CLAIM_NAME_BYTES, MAX_CLAIM_VALUE_BYTES, Presence};
+pub use discovery::{
+    Discovery, DiscoveryError, MAX_DISCOVERY_BYTES, MAX_DISCOVERY_MEMBERS, parse_discovery,
+};
 pub use error::{ErrorClass, KeySetError, RulesError, TokenError};
 pub use keys::{KeySet, MAX_KEY_ID_BYTES, MAX_KEY_SET_BYTES, MAX_KEYS};
 pub use rules::{

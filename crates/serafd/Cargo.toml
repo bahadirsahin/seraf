@@ -19,6 +19,8 @@ seraf-core.workspace = true
 seraf-store.workspace = true
 seraf-pki.workspace = true
 seraf-proto.workspace = true
+# Not in the workspace table: the crate has no other user yet. A plain path dependency.
+seraf-oidc = { path = "../seraf-oidc" }
 seraf-auth.workspace = true
 seraf-web = { workspace = true, optional = true }
 base64ct.workspace = true

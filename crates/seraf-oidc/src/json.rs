@@ -108,13 +108,22 @@ impl Value {
     }
 }
 
-/// Parses one JSON document.
+/// Parses one JSON document, with the usual limit of [`MAX_MEMBERS`] members or items per object
+/// or array.
 pub(crate) fn parse(input: &[u8]) -> Result<Value, JsonError> {
+    parse_limited(input, MAX_MEMBERS)
+}
+
+/// Parses one JSON document with `max_members` as the most members of one object or items of
+/// one array. The caller chooses it: tokens and key sets use [`MAX_MEMBERS`]; a discovery
+/// document, which lists many scopes and claims, uses more. The depth limit does not change.
+pub(crate) fn parse_limited(input: &[u8], max_members: usize) -> Result<Value, JsonError> {
     // serde's errors carry text only, so the reason for a refusal of our own goes here.
     let refused = Cell::new(None);
     let mut reader = serde_json::Deserializer::from_slice(input);
     let strict = Strict {
         depth: 1,
+        max_members,
         refused: &refused,
     };
     strict
@@ -130,6 +139,8 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, JsonError> {
 struct Strict<'r> {
     /// The depth of the value about to be read.
     depth: usize,
+    /// The most members of one object or items of one array.
+    max_members: usize,
     refused: &'r Cell<Option<JsonError>>,
 }
 
@@ -194,7 +205,7 @@ impl<'de> Visitor<'de> for Strict<'_> {
         let inner = self.inner()?;
         let mut items = Vec::new();
         while let Some(item) = seq.next_element_seed(inner)? {
-            if items.len() >= MAX_MEMBERS {
+            if items.len() >= self.max_members {
                 return Err(self.refuse(JsonError::Limit));
             }
             items.push(item);
@@ -209,7 +220,7 @@ impl<'de> Visitor<'de> for Strict<'_> {
             if members.iter().any(|(known, _)| *known == name) {
                 return Err(self.refuse(JsonError::DuplicateKey));
             }
-            if members.len() >= MAX_MEMBERS {
+            if members.len() >= self.max_members {
                 return Err(self.refuse(JsonError::Limit));
             }
             members.push((name, map.next_value_seed(inner)?));
@@ -324,6 +335,78 @@ mod tests {
         assert_eq!(
             parse(members(MAX_MEMBERS + 1).as_bytes()).err(),
             Some(JsonError::Limit)
+        );
+    }
+
+    #[test]
+    fn the_caller_chooses_the_member_limit() {
+        let members = |n: usize| {
+            let m: Vec<String> = (0..n).map(|i| format!(r#""m{i}":1"#)).collect();
+            format!("{{{}}}", m.join(","))
+        };
+        let items = |n: usize| {
+            let m: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            format!("[{}]", m.join(","))
+        };
+        assert!(parse_limited(members(256).as_bytes(), 256).is_ok());
+        assert_eq!(
+            parse_limited(members(257).as_bytes(), 256).err(),
+            Some(JsonError::Limit)
+        );
+        assert!(parse_limited(items(256).as_bytes(), 256).is_ok());
+        assert_eq!(
+            parse_limited(items(257).as_bytes(), 256).err(),
+            Some(JsonError::Limit)
+        );
+        // The ordinary limit is unchanged.
+        assert_eq!(parse(members(65).as_bytes()).err(), Some(JsonError::Limit));
+        assert_eq!(parse(items(65).as_bytes()).err(), Some(JsonError::Limit));
+        // The depth limit does not move with it.
+        let deep = format!(
+            "{}1{}",
+            "[".repeat(MAX_DEPTH + 1),
+            "]".repeat(MAX_DEPTH + 1)
+        );
+        assert_eq!(
+            parse_limited(deep.as_bytes(), 256).err(),
+            Some(JsonError::Limit)
+        );
+    }
+
+    #[test]
+    fn tokens_and_key_sets_keep_the_limit_of_64() {
+        use crate::{KeySet, KeySetError, TokenError, UnverifiedToken};
+        let members: Vec<String> = (0..65).map(|i| format!(r#""m{i}":1"#)).collect();
+        let items: Vec<String> = (0..65).map(|i| i.to_string()).collect();
+        // A key set: a list of 65 items, and an object of 65 members.
+        let doc = format!(r#"{{"keys":[{}]}}"#, items.join(","));
+        assert_eq!(
+            KeySet::parse(doc.as_bytes()).err(),
+            Some(KeySetError::JsonLimit)
+        );
+        let doc = format!(r#"{{"keys":[],{}}}"#, members.join(","));
+        assert_eq!(
+            KeySet::parse(doc.as_bytes()).err(),
+            Some(KeySetError::JsonLimit)
+        );
+        // A token: the payload with 65 members, and one with a list of 65 items.
+        let token = |payload: &str| {
+            format!(
+                "{}.{}.{}",
+                crate::b64::encode(br#"{"alg":"RS256","kid":"k"}"#),
+                crate::b64::encode(payload.as_bytes()),
+                crate::b64::encode(b"sig")
+            )
+        };
+        let payload = format!("{{{}}}", members.join(","));
+        assert_eq!(
+            UnverifiedToken::parse(token(&payload).as_bytes()).err(),
+            Some(TokenError::JsonLimit)
+        );
+        let payload = format!(r#"{{"iss":"x","list":[{}]}}"#, items.join(","));
+        assert_eq!(
+            UnverifiedToken::parse(token(&payload).as_bytes()).err(),
+            Some(TokenError::JsonLimit)
         );
     }
 
