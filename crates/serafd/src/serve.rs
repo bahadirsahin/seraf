@@ -5,11 +5,12 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigSet, Signal};
 use rustls_pki_types::ServerName;
 use seraf_store::{ExitGuard, KdfParams, RecoveryStatus, SealState, Store};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::api::{self, ApiConfig};
 use crate::cli::ServeArgs;
@@ -212,10 +213,19 @@ fn remove_socket(socket: &Path) {
     }
 }
 
+/// How long a stop waits for the notification scheduler, counted from the start of the stop.
+/// A webhook delivery that is still running then is left behind: its notice stays pending and
+/// is sent again after the next unseal. With the UI's own wait of three seconds at most, the
+/// whole stop stays well under the ten seconds of `docker stop`.
+const NOTIFIER_WAIT: Duration = Duration::from_secs(3);
+
 /// The whole shutdown, in this order:
-/// 0. tell the store that the process is stopping, so that a running backup is cancelled and
-///    the seal does not wait for it;
-/// 1. stop the notification scheduler, so that no pass runs during the seal;
+/// 0. ask the notification scheduler to stop, without waiting, and tell the store that the
+///    process is stopping, so that a running backup is cancelled and the seal does not wait
+///    for it;
+/// 1. wait for the scheduler until one deadline ([`NOTIFIER_WAIT`] from the start), so that
+///    this wait and the cancelling of a backup overlap. A delivery that is still sending then
+///    holds no store lock; it is left to end alone and finds the store sealed;
 /// 2. seal the store (which writes the queued withheld-name audit entries);
 /// 3. end the UI's sessions (after the seal, never before);
 /// 4. remove the UI socket;
@@ -228,14 +238,18 @@ fn remove_socket(socket: &Path) {
 ///
 /// Nothing after step 7 may need the database. The control server never returns from
 /// `serve`, so the main thread does not end the process before the signal thread does.
-fn stop_all<'a>(
+pub(crate) fn stop_all<'a>(
     store: &'a Store,
     socket: &Path,
     ui: UiStop,
     notifier: &NotifyHandle,
 ) -> ExitGuard<'a> {
+    let deadline = Instant::now() + NOTIFIER_WAIT;
+    notifier.request_stop();
     store.begin_stop();
-    notifier.stop();
+    if !notifier.wait_until(deadline) {
+        debug!("the notification scheduler is still delivering: the seal does not wait for it");
+    }
     seal_around(store, socket, || ui_stop(ui))
 }
 
@@ -268,7 +282,7 @@ struct UiBound {
 
 /// What `stop_all` has to stop.
 #[cfg(feature = "ui")]
-struct UiRunning {
+pub(crate) struct UiRunning {
     socket: std::path::PathBuf,
     hook: crate::control::server::SealHook,
     handle: crate::ui::UiHandle,
@@ -278,10 +292,10 @@ struct UiRunning {
 #[cfg(not(feature = "ui"))]
 type UiParts = std::convert::Infallible;
 #[cfg(not(feature = "ui"))]
-type UiRunning = std::convert::Infallible;
+pub(crate) type UiRunning = std::convert::Infallible;
 
 type UiPrepared = Option<UiParts>;
-type UiStop = Option<UiRunning>;
+pub(crate) type UiStop = Option<UiRunning>;
 
 #[cfg(not(feature = "ui"))]
 fn ui_prepare(

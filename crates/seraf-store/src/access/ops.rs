@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 use super::ca::{CaInvariant, ca_certificate_fingerprint, check_ca_set};
 use super::integrity::{AccessKey, Table, ca_mac, set_mac};
 use super::policy::{Decision, decide};
-use super::refusal::{self, Finding, Note, NoteKind, RefusalKind, SavePoint, Unusable};
+use super::refusal::{self, Finding, Note, NoteKind, SavePoint, Unusable};
 use super::snapshot::{
     AccessData, AccessSnapshot, CaRow, CertRow, FINGERPRINT_BYTES, IdentityRow, IntegrityReport,
     LifecycleKey, LifecycleRow, ProtectedRow, RuleRow, TokenRow, TokenVerifier, hex,
@@ -1221,15 +1221,9 @@ impl Store {
             };
             loaded.report.refused = refused;
             loaded.report.differences_from_memory =
-                verified.as_ref().map(|v| loaded.data.differences(&v.data));
+                verified.map(|v| loaded.data.differences(&v.data));
             loaded.report.refusal =
                 note.and_then(|n| n.facts(Some((&loaded.report, &loaded.data, &key))));
-            // Against the copy in memory, as `accept` decides it, not against the saved file.
-            if let (Some(v), Some(facts)) = (&verified, loaded.report.refusal.as_mut())
-                && let RefusalKind::Finding { cas_differ, .. } = &mut facts.kind
-            {
-                *cas_differ = v.data.cas != loaded.data.cas;
-            }
             Ok(loaded.report)
         })
     }

@@ -86,8 +86,11 @@ impl StopState {
                 let Some(handle) = target.as_ref() else {
                     return;
                 };
-                handle.interrupt();
+                // `sent` is set before the interrupt, both under the `target` lock: the
+                // backup thread may see the interrupt the moment it is sent, and its error
+                // is turned into the cancellation only if `sent` is already set then.
                 self.sent.store(true, Ordering::SeqCst);
+                handle.interrupt();
             }
             if Instant::now() >= deadline {
                 tracing::warn!(
@@ -360,27 +363,35 @@ mod tests {
             while written.load(Ordering::SeqCst) < 10 {
                 thread::yield_now();
             }
-            let guard = store.seal_for_exit();
-            assert_eq!(
-                log_len(&path),
-                0,
-                "nothing was written after the checkpoint"
-            );
-            assert_eq!(store.state(), SealState::Sealed);
-            // The writers are held for as long as the guard is. (A wait that ends proves
-            // nothing; a log that grows in it would be the failure.)
-            for _ in 0..20 {
-                thread::sleep(Duration::from_millis(10));
-                assert_eq!(log_len(&path), 0, "a writer got through the guard");
+            // A late guard (a writer that gets through between the checkpoint and the
+            // guard) shows only sometimes, so the seal and the check are repeated.
+            for round in 0..20 {
+                let guard = store.seal_for_exit();
+                assert_eq!(
+                    log_len(&path),
+                    0,
+                    "round {round}: nothing was written after the checkpoint"
+                );
+                assert_eq!(store.state(), SealState::Sealed);
+                // The writers are held for as long as the guard is. (A wait that ends proves
+                // nothing; a log that grows in it would be the failure.)
+                for _ in 0..5 {
+                    thread::sleep(Duration::from_millis(2));
+                    assert_eq!(
+                        log_len(&path),
+                        0,
+                        "round {round}: a writer got through the guard"
+                    );
+                }
+                // The writers go on once the guard is gone: they were held by it, and they
+                // do write to the log.
+                let before = written.load(Ordering::SeqCst);
+                drop(guard);
+                while written.load(Ordering::SeqCst) < before + 10 {
+                    thread::yield_now();
+                }
+                assert!(log_len(&path) > 0, "round {round}: the writers write");
             }
-            // The writers go on once the guard is gone: they were held by it, and they do
-            // write to the log.
-            let before = written.load(Ordering::SeqCst);
-            drop(guard);
-            while written.load(Ordering::SeqCst) < before + 10 {
-                thread::yield_now();
-            }
-            assert!(log_len(&path) > 0, "the writers write to the log");
         });
     }
 

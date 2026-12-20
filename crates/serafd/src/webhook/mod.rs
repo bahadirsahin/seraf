@@ -22,7 +22,7 @@ use seraf_store::{
 };
 use tracing::{debug, info, warn};
 
-use crate::notify::Sink;
+use crate::notify::{Sink, Stop};
 
 pub mod address;
 pub mod client;
@@ -487,8 +487,8 @@ impl Sink for WebhookSink {
         self.queue = matches!(store.webhook_view(), Ok(Some(v)) if v.enabled);
     }
 
-    fn deliver(&mut self, store: &Store, _plan: &seraf_store::NoticePlan, now: i64) {
-        if store.state() != SealState::Unsealed {
+    fn deliver(&mut self, store: &Store, _plan: &seraf_store::NoticePlan, now: i64, stop: &Stop) {
+        if stop.is_set() || store.state() != SealState::Unsealed {
             return;
         }
         match store.webhook_view() {
@@ -505,6 +505,11 @@ impl Sink for WebhookSink {
             }
         };
         for p in &pending {
+            // After a stop was asked for, no new notice is begun: it stays pending and is
+            // sent after the next unseal, with the same event id.
+            if stop.is_set() {
+                break;
+            }
             // A receiver that does not answer would hold this thread for every notice in a
             // row; the rest wait for the next pass.
             if !self.deliver_one(store, p) {
@@ -553,6 +558,15 @@ impl WebhookSink {
             }
         }
         if let Err(e) = store.record_attempt(pending, &attempt, after) {
+            // Sealed meanwhile (the process is stopping): the notice stays pending and is
+            // sent again after the next unseal.
+            if matches!(
+                e,
+                AccessError::Sealed | AccessError::Store(StoreError::Sealed)
+            ) {
+                debug!("the store was sealed before the webhook attempt was recorded: {e}");
+                return false;
+            }
             warn!(
                 "cannot record a webhook attempt: {e}: check free space on the database volume; the notice is tried again"
             );

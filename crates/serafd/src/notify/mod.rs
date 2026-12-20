@@ -19,6 +19,7 @@
 //! Delivery is a seam. A [`Sink`] is told after each planning pass; [`RecordOnly`], the only
 //! one so far, delivers nothing, so notices are planned, recorded and audited and that is all.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -60,6 +61,31 @@ impl Default for Schedule {
             poll: POLL,
             jump_threshold: JUMP_THRESHOLD,
         }
+    }
+}
+
+/// Whether the scheduler has been asked to stop. Clones share the flag. A [`Sink`] looks at it
+/// between two slow steps (one delivery after the other), so that a stop does not wait for a
+/// whole pass.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    /// A signal that is not set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks for the stop.
+    pub fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a stop was asked for.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -122,8 +148,9 @@ pub trait Sink: Send + 'static {
 
     /// Delivers what the pass recorded, and anything an earlier pass left pending. It runs
     /// after the planning transaction has committed, never inside it, and must not block the
-    /// thread for long.
-    fn deliver(&mut self, store: &Store, plan: &NoticePlan, now: i64);
+    /// thread for long. A sink that works through several slow steps looks at `stop` between
+    /// them and leaves the rest for after the next unseal.
+    fn deliver(&mut self, store: &Store, plan: &NoticePlan, now: i64, stop: &Stop);
 }
 
 /// The sink that delivers nothing: notices are planned, recorded and audited, and the
@@ -136,7 +163,7 @@ impl Sink for RecordOnly {
         false
     }
 
-    fn deliver(&mut self, _store: &Store, _plan: &NoticePlan, _now: i64) {}
+    fn deliver(&mut self, _store: &Store, _plan: &NoticePlan, _now: i64, _stop: &Stop) {}
 }
 
 /// A wall clock that moved by more than the time that passed.
@@ -198,6 +225,7 @@ pub struct Notifier<C, S> {
     last_flush: Option<Duration>,
     was_unsealed: bool,
     blocked: bool,
+    stop: Stop,
 }
 
 impl<C: Clock, S: Sink> Notifier<C, S> {
@@ -212,7 +240,16 @@ impl<C: Clock, S: Sink> Notifier<C, S> {
             last_flush: None,
             was_unsealed: false,
             blocked: false,
+            stop: Stop::new(),
         }
+    }
+
+    /// Uses `stop` as the signal that a pass looks at: once it is set, no pass plans or
+    /// delivers anything, and a sink ends its delivery between two notices.
+    #[must_use]
+    pub fn with_stop(mut self, stop: Stop) -> Self {
+        self.stop = stop;
+        self
     }
 
     /// Does what is due now: writes the queued withheld-name entries, and on a tick (or just
@@ -226,7 +263,8 @@ impl<C: Clock, S: Sink> Notifier<C, S> {
         let unsealed = store.state() == SealState::Unsealed;
         let just_unsealed = unsealed && !self.was_unsealed;
         self.was_unsealed = unsealed;
-        if !(due(self.last_tick, mono, self.schedule.tick) || just_unsealed) {
+        // Once a stop was asked for, nothing new is planned or sent: the seal is coming.
+        if self.stop.is_set() || !(due(self.last_tick, mono, self.schedule.tick) || just_unsealed) {
             return;
         }
         self.last_tick = Some(mono);
@@ -263,7 +301,7 @@ impl<C: Clock, S: Sink> Notifier<C, S> {
                         "removed notices of expiries that no longer apply"
                     );
                 }
-                self.sink.deliver(store, &plan, now);
+                self.sink.deliver(store, &plan, now, &self.stop);
             }
             Err(AccessError::AccessIntegrity) => {
                 if !self.blocked {
@@ -332,21 +370,75 @@ pub struct NotifyHandle {
 struct Shared {
     stopped: Mutex<bool>,
     wake: Condvar,
+    /// The same request as `stopped`, for the sink.
+    stop: Stop,
+    /// Set when the thread has ended, however it ended.
+    ended: Mutex<bool>,
+    ended_wake: Condvar,
+}
+
+/// Marks the thread as ended when it is dropped, also when the thread panics.
+struct Ended(Arc<Shared>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        *self.0.ended.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.0.ended_wake.notify_all();
+    }
 }
 
 impl NotifyHandle {
-    /// Asks the thread to end and waits for it. It writes the withheld-name entries still
-    /// queued before it ends. Call it before the store is sealed, so that no pass runs
-    /// during the seal.
-    pub fn stop(&self) {
+    /// Asks the thread to end, without waiting. A pass that is delivering ends after the
+    /// notice it is sending; nothing new starts. Follow it with [`NotifyHandle::wait_until`]
+    /// or [`NotifyHandle::stop`].
+    pub fn request_stop(&self) {
+        self.shared.stop.set();
         *self
             .shared
             .stopped
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = true;
         self.shared.wake.notify_all();
+    }
+
+    /// Waits until `deadline` for the thread to end (after [`NotifyHandle::request_stop`]).
+    /// Returns whether it has ended. A thread that panicked is reported, as in
+    /// [`NotifyHandle::stop`].
+    #[must_use]
+    pub fn wait_until(&self, deadline: Instant) -> bool {
+        let mut ended = self
+            .shared
+            .ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while !*ended {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            ended = self
+                .shared
+                .ended_wake
+                .wait_timeout(ended, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(ended);
+        self.reap();
+        true
+    }
+
+    /// Asks the thread to end and waits for it, as long as it takes. It writes the
+    /// withheld-name entries still queued before it ends. Call it before the store is sealed,
+    /// so that no pass runs during the seal.
+    pub fn stop(&self) {
+        self.request_stop();
         // The lock is held across the join, so a second caller waits until the thread has
         // ended: after `stop` returns, no pass is running, whoever called it.
+        self.reap();
+    }
+
+    /// Joins the thread if nobody has yet, and reports a panic.
+    fn reap(&self) {
         let mut join = self.join.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(handle) = join.take()
             && handle.join().is_err()
@@ -387,12 +479,19 @@ pub fn start_with<C: Clock, S: Sink>(
     let shared = Arc::new(Shared {
         stopped: Mutex::new(false),
         wake: Condvar::new(),
+        stop: Stop::new(),
+        ended: Mutex::new(false),
+        ended_wake: Condvar::new(),
     });
     let thread_shared = Arc::clone(&shared);
-    let mut notifier = Notifier::new(clock, sink, schedule);
+    let notifier = Notifier::new(clock, sink, schedule).with_stop(shared.stop.clone());
     let join = thread::Builder::new()
         .name("notify".into())
         .spawn(move || {
+            let _ended = Ended(Arc::clone(&thread_shared));
+            // Declared after `_ended`, so it is dropped before: a sink that is slow to drop
+            // counts as not ended, and the bounded wait never joins a thread that still works.
+            let mut notifier = notifier;
             loop {
                 notifier.step(&store);
                 let stopped = thread_shared

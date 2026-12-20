@@ -185,6 +185,7 @@ Also:
 - After a restart the differences cannot be listed, only whether the whole set and each CA match.
 - A failure found at unseal is not saved. If an attacker then swaps in a complete older copy, the next restart accepts it.
 - With an unusable file, `accept` cannot check the CAs.
+- In a rare case (the refusal could not be built and the CAs differ as well) `access verify` can still name `access accept`, which then refuses; nothing is accepted.
 - The master key number in the file is read before its MAC can be checked, so a planted file can claim another key. The text therefore says what the file claims and what to do if it is wrong.
 - An older genuine file can be put back together with its older data. The text asks to compare the generation with the log.
 - The job-token removal can still be undone by a restart until its command writes this file.

@@ -11,7 +11,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ use tokio_rustls::TlsAcceptor;
 use super::address::Resolver;
 use super::client::{Limits, Reason};
 use super::{Service, TestOutcome, WebhookSink, payload, sign};
-use crate::notify::{Clock, Notifier, Schedule};
+use crate::notify::{Clock, Notifier, Schedule, Stop};
 
 const DAY: i64 = 86_400;
 const PASS: &[u8] = b"a long enough test passphrase";
@@ -52,6 +52,12 @@ enum Behavior {
     HugeHeaders,
     HugeBody,
     Garbage,
+    /// Answers 200 after this long.
+    Slow(Duration),
+    /// Answers 200 once the flag is set.
+    Gate(Arc<AtomicBool>),
+    /// Calls this for each request, then answers 200.
+    OnRequest(Arc<dyn Fn() + Send + Sync>),
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +212,20 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Behavior::Garbage => {
             let _ = stream.write_all(b"this is not http\r\n\r\n").await;
+        }
+        Behavior::Slow(wait) => {
+            tokio::time::sleep(wait).await;
+            let _ = stream.write_all(simple(200, "").as_bytes()).await;
+        }
+        Behavior::Gate(open) => {
+            while !open.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = stream.write_all(simple(200, "").as_bytes()).await;
+        }
+        Behavior::OnRequest(call) => {
+            call();
+            let _ = stream.write_all(simple(200, "").as_bytes()).await;
         }
     }
     let _ = stream.shutdown().await;
@@ -370,9 +390,15 @@ struct World {
 impl World {
     /// A store with a webhook set to the receiver over TLS (`https://hooks.test:PORT/...`).
     fn tls(behavior: Behavior, limits: Limits) -> Self {
+        Self::tls_on(Arc::new(store()), behavior, limits)
+    }
+
+    /// As [`World::tls`], on a store the test made.
+    fn tls_on(store: Arc<Store>, behavior: Behavior, limits: Limits) -> Self {
         let pki = pki("hooks.test");
         let receiver = spawn_receiver(behavior, Some(Arc::clone(&pki.server)));
-        Self::build(
+        Self::build_on(
+            store,
             receiver,
             Some(pki.ca),
             limits,
@@ -393,7 +419,17 @@ impl World {
         resolver: Arc<FakeResolver>,
         url: impl FnOnce(u16) -> (String, bool),
     ) -> Self {
-        let store = Arc::new(store());
+        Self::build_on(Arc::new(store()), receiver, root, limits, resolver, url)
+    }
+
+    fn build_on(
+        store: Arc<Store>,
+        receiver: Receiver,
+        root: Option<CertificateDer<'static>>,
+        limits: Limits,
+        resolver: Arc<FakeResolver>,
+        url: impl FnOnce(u16) -> (String, bool),
+    ) -> Self {
         let clock = ManualClock::default();
         clock.wall.store(1_900_000_000, Ordering::SeqCst);
         let service_clock = Arc::clone(&clock.wall);
@@ -1579,5 +1615,222 @@ fn the_test_answers_within_its_wait_even_if_the_worker_is_still_going() {
             "the worker never recorded"
         );
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ---- the end of the process ----
+
+mod stopping {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use seraf_store::{BackupHook, BackupStage, SealState, StoreError};
+
+    use super::*;
+    use crate::notify::{NotifyHandle, start_with};
+    use crate::serve::stop_all;
+
+    /// What the UI's own wait adds at most: the stop must end well before Docker's ten seconds.
+    const BOUND: Duration = Duration::from_secs(8);
+    /// Each answer of the slow receiver. Six of them in a row are far past [`BOUND`].
+    const SLOW: Duration = Duration::from_secs(2);
+
+    fn private_dir() -> tempfile::TempDir {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = tempfile::tempdir_in(base).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn file_store() -> (tempfile::TempDir, PathBuf, Arc<Store>) {
+        let dir = private_dir();
+        let path = dir.path().join("seraf.db");
+        let store = Store::open(&path).unwrap();
+        store
+            .initialize(
+                &Passphrase::from_bytes(PASS).unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                KdfParams::insecure_for_tests(),
+            )
+            .unwrap();
+        (dir, path, Arc::new(store))
+    }
+
+    fn log_len(db: &Path) -> u64 {
+        let mut name = db.as_os_str().to_owned();
+        name.push("-wal");
+        std::fs::metadata(PathBuf::from(name)).map_or(0, |m| m.len())
+    }
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ok() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `count` variables whose 7-day reminder is due at the clock's next setting.
+    fn due(w: &World, count: usize) {
+        let mut last = 0;
+        for i in 0..count {
+            last = last.max(w.variable(&format!("KEY_{i}"), 40));
+        }
+        w.clock.set(last - 7 * DAY);
+    }
+
+    /// The scheduler thread as the daemon runs it.
+    fn start(w: &World) -> Arc<NotifyHandle> {
+        Arc::new(
+            start_with(
+                Arc::clone(&w.store),
+                w.clock.clone(),
+                WebhookSink::new(Arc::clone(&w.service)),
+                Schedule {
+                    poll: Duration::from_millis(10),
+                    ..Schedule::default()
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    fn pending_count(store: &Store) -> u32 {
+        store.webhook_status().unwrap().pending
+    }
+
+    #[test]
+    fn a_clean_stop_does_not_wait_for_a_slow_receiver() {
+        let (dir, db, store) = file_store();
+        let w = World::tls_on(store, Behavior::Slow(SLOW), limits());
+        due(&w, 6);
+        let notifier = start(&w);
+        wait_for("the first request", || !w.receiver.seen().is_empty());
+
+        let began = Instant::now();
+        let guard = stop_all(&w.store, &dir.path().join("control.sock"), None, &notifier);
+        let took = began.elapsed();
+
+        assert!(took < BOUND, "the stop took {took:?}");
+        assert_eq!(w.store.state(), SealState::Sealed);
+        assert_eq!(log_len(&db), 0, "the log is empty");
+        assert!(w.receiver.seen().len() < 6, "the batch was cut short");
+        drop(guard);
+        notifier.stop();
+    }
+
+    #[test]
+    fn a_delivery_cut_off_by_a_stop_is_sent_again_with_the_same_id_after_the_unseal() {
+        let (dir, db, store) = file_store();
+        let open = Arc::new(AtomicBool::new(false));
+        let w = World::tls_on(store, Behavior::Gate(Arc::clone(&open)), limits());
+        due(&w, 1);
+        let notifier = start(&w);
+        wait_for("the first request", || !w.receiver.seen().is_empty());
+
+        // The receiver holds the answer back: the stop leaves the delivery behind.
+        let guard = stop_all(&w.store, &dir.path().join("control.sock"), None, &notifier);
+        assert_eq!(w.store.state(), SealState::Sealed);
+        // Now it answers; the delivery thread finds the store sealed and records nothing.
+        open.store(true, Ordering::SeqCst);
+        notifier.stop();
+        assert_eq!(log_len(&db), 0, "nothing was written after the last seal");
+        drop(guard);
+        drop(notifier);
+        // The process ends: the first store is closed before the database is opened again.
+        let World {
+            store,
+            service,
+            clock,
+            receiver,
+            ..
+        } = w;
+        drop(store);
+
+        // The next start: the notice is still pending, and is sent again with the same id.
+        let reopened = Store::open(&db).unwrap();
+        reopened
+            .unseal(&Passphrase::from_bytes(PASS).unwrap())
+            .unwrap();
+        assert_eq!(pending_count(&reopened), 1);
+        let mut notifier = Notifier::new(
+            clock.clone(),
+            WebhookSink::new(service),
+            Schedule::default(),
+        );
+        notifier.step(&reopened);
+        let seen = receiver.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].header("webhook-id"), seen[1].header("webhook-id"));
+        assert!(seen[0].header("webhook-id").is_some());
+        assert_eq!(pending_count(&reopened), 0);
+        // Only the second attempt is in the history: the cut-off one was never recorded.
+        assert_eq!(history(&reopened).len(), 1);
+    }
+
+    #[test]
+    fn the_stop_ends_a_batch_between_notices() {
+        let stop = Stop::new();
+        let on_request = stop.clone();
+        let w = World::tls(
+            Behavior::OnRequest(Arc::new(move || on_request.set())),
+            limits(),
+        );
+        due(&w, 3);
+        let mut notifier = w.notifier().with_stop(stop);
+        notifier.step(&w.store);
+        // The first notice was sent (its request set the stop); the other two were not begun.
+        assert_eq!(w.receiver.seen().len(), 1);
+        assert_eq!(pending_count(&w.store), 2);
+        // A pass after the stop plans and sends nothing.
+        w.clock.set(w.clock.wall.load(Ordering::SeqCst));
+        notifier.step(&w.store);
+        assert_eq!(w.receiver.seen().len(), 1);
+        assert_eq!(pending_count(&w.store), 2);
+    }
+
+    #[test]
+    fn a_hung_backup_and_a_slow_webhook_together_end_in_time() {
+        let (dir, _db, store) = file_store();
+        // Longer than the wait for the scheduler: that wait is what ends the stop.
+        let w = World::tls_on(store, Behavior::Slow(Duration::from_secs(4)), limits());
+        due(&w, 3);
+        let notifier = start(&w);
+        wait_for("the first request", || !w.receiver.seen().is_empty());
+        // The backup hangs while the first notice is on its way: the scheduler holds no
+        // database lock during the exchange.
+        let backups = private_dir();
+        let (hang_tx, hanging) = mpsc::channel();
+        let hang_tx = Mutex::new(hang_tx);
+        let hook: BackupHook = Arc::new(move |stage| {
+            if stage == BackupStage::Vacuum {
+                hang_tx.lock().unwrap().send(()).unwrap();
+                true
+            } else {
+                false
+            }
+        });
+        w.store.set_backup_hook(Some(hook));
+        let (result_tx, result) = mpsc::channel();
+        {
+            let (store, to) = (Arc::clone(&w.store), backups.path().to_path_buf());
+            std::thread::spawn(move || {
+                let _ = result_tx.send(store.backup_into(&to, false).map(|_| ()));
+            });
+        }
+        hanging.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        let began = Instant::now();
+        let guard = stop_all(&w.store, &dir.path().join("control.sock"), None, &notifier);
+        let took = began.elapsed();
+
+        assert!(took < BOUND, "the stop took {took:?}");
+        let err = result.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(matches!(err, Err(StoreError::BackupCancelled)), "{err:?}");
+        assert_eq!(w.store.state(), SealState::Sealed);
+        drop(guard);
+        notifier.stop();
     }
 }
