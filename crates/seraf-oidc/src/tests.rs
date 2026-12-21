@@ -278,6 +278,39 @@ fn parse_exposes_only_issuer_and_key_id() {
 }
 
 #[test]
+fn claim_for_display_shows_text_claims_safely_and_nothing_else() {
+    let token = rs_token(
+        &Claims::base()
+            .set("hostile", "\"a\\u001b[31m\\nb\\\\ \\u202e$(x)\"")
+            .set("long", &format!("\"{}\"", "x".repeat(5000)))
+            .set("number", "12345")
+            .set("list", "[\"a\"]")
+            .set("object", "{\"a\":\"b\"}")
+            .set("nothing", "null")
+            .set("flag", "true"),
+    );
+    let u = UnverifiedToken::parse(token.as_bytes()).unwrap();
+    assert_eq!(
+        u.claim_for_display("ref").as_deref(),
+        Some("refs/heads/main")
+    );
+    assert_eq!(u.claim_for_display("iss").as_deref(), Some(ISSUER));
+    let hostile = u.claim_for_display("hostile").unwrap();
+    assert!(hostile.is_ascii() && !hostile.chars().any(char::is_control));
+    assert!(hostile.contains("\\u{1b}") && hostile.contains("\\u{a}"));
+    assert!(hostile.contains("\\u{202e}") && hostile.contains("$(x)"));
+    let long = u.claim_for_display("long").unwrap();
+    assert!(long.ends_with(CUT_MARK) && long.chars().count() <= MAX_DISPLAY_CHARS + CUT_MARK.len());
+    for name in [
+        "number", "list", "object", "nothing", "flag", "missing", "exp", "",
+    ] {
+        assert_eq!(u.claim_for_display(name), None, "{name}");
+    }
+    // Only top-level names: a name inside an object is not reachable.
+    assert_eq!(u.claim_for_display("a"), None);
+}
+
+#[test]
 fn verify_can_be_repeated_on_one_parsed_token() {
     let token = rs_token(&Claims::base());
     let u = UnverifiedToken::parse(token.as_bytes()).unwrap();

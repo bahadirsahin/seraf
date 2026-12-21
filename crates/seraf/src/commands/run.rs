@@ -53,7 +53,7 @@
 //!    them (C78d). The exit code stays CMD's.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -211,9 +211,9 @@ fn disk_name(source: &str, stored: Option<&str>) -> String {
 /// an error with an empty message carries its exit code.
 pub async fn run(ctx: &mut Ctx<'_>, args: &RunArgs) -> Result<(), Failure> {
     let selection = Selection::parse(&args.only, args.prefix.as_deref())?;
-    let prepared = prepare(ctx)?;
+    let prepared = prepare(ctx, args.auth.auth)?;
     let context = prepared.context()?;
-    let session = prepared.connect(&ctx.options.retry).await?;
+    let (session, _) = prepared.connect(ctx.options).await?;
     // `run` hands values to a program, never to a terminal: secured ones are included.
     let fetched = fetch(&session, &context, &selection, true).await?;
     // The connection is closed before the exec.
@@ -306,8 +306,7 @@ pub async fn launch(
     }
 
     at(Stage::BeforeSpawn);
-    let mut command = Command::new(&program);
-    command.args(&args);
+    let mut command = child_command(&program, &args);
     for (name, value) in &vars {
         // std keeps its own copy of each value, which is not wiped: freed with `command`.
         command.env(name, value.as_str());
@@ -427,6 +426,23 @@ fn code_of(status: ExitStatus) -> u8 {
     }
 }
 
+/// The command to start, for both ways of starting it (`exec` and `launch`): the program and
+/// its arguments, and without `SERAF_ID_TOKEN`. A job's token is for `seraf` alone, and the
+/// command may print or log its environment. It is removed on every path, also when `seraf`
+/// signed in with a certificate: a step that has set it must not hand it on.
+///
+/// `env_remove` is called only if the variable is set. Changing a command's environment
+/// makes std copy the whole environment, and a failed `exec` then leaves that copy behind
+/// (freed memory the tests for 126 and 127 do not expect).
+fn child_command(program: &OsStr, args: &[OsString]) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    if std::env::var_os(crate::token::ID_TOKEN).is_some() {
+        command.env_remove(crate::token::ID_TOKEN);
+    }
+    command
+}
+
 /// Replaces this process with the command. Returns only if that failed.
 ///
 /// `umask`, if given, is set just before the exec: the command gets the umask `seraf` was
@@ -436,8 +452,7 @@ fn code_of(status: ExitStatus) -> u8 {
 pub fn exec(plan: &Plan, umask: Option<nix::sys::stat::Mode>) -> Failure {
     use std::os::unix::process::CommandExt;
 
-    let mut command = Command::new(&plan.program);
-    command.args(&plan.args);
+    let mut command = child_command(&plan.program, &plan.args);
     for (name, value) in &plan.vars {
         // std keeps its own copy of each value, which is not wiped. Accepted: a successful
         // exec replaces the whole memory image, and a failed one ends this process.

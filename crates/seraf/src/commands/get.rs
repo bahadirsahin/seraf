@@ -56,9 +56,9 @@ pub async fn run(ctx: &mut Ctx<'_>, args: &GetArgs) -> Result<(), Failure> {
     let name = VariableName::new(args.name.as_str())
         .map_err(|e| messages::invalid_variable_name(&args.name, &e))?;
     check_flags(args)?;
-    let prepared = prepare(ctx)?;
+    let prepared = prepare(ctx, args.auth.auth)?;
     let context = prepared.context()?;
-    let session = prepared.connect(&ctx.options.retry).await?;
+    let (session, _) = prepared.connect(ctx.options).await?;
     let variable = session
         .get_variable(&context, name.as_str(), args.version)
         .await?;
@@ -235,6 +235,7 @@ mod tests {
             base64: false,
             to_file: None,
             force: false,
+            auth: crate::cli::AuthOpt::default(),
         }
     }
 

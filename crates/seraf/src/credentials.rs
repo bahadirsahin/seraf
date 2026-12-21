@@ -385,9 +385,9 @@ mod tests {
         assert!(bundle.certificates.len() == 1);
         assert!(bundle.certificates[0].pin() == ca_b.certificate().pin());
         assert!(bundle.certificates[0].pin() != issued.ca.certificate().pin());
-        // And the client TLS config builds from them, as `Prepared::load` does.
+        // And the client TLS config builds from them, as `Machine::load` does.
         let (chain, key) = c.into_tls();
-        assert!(crate::tls::client_config(bundle.roots, Some((chain, key))).is_ok());
+        assert!(crate::tls::machine_config(bundle.roots, chain, key).is_ok());
     }
 
     // Test 61: C4 and C5.

@@ -1675,6 +1675,8 @@ version = "0.5.0"
 dependencies = [
  "base64ct",
  "clap",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "nix",
  "proptest",
@@ -1684,6 +1686,7 @@ dependencies = [
  "rustls-webpki",
  "seraf-auth",
  "seraf-core",
+ "seraf-oidc",
  "seraf-pki",
  "seraf-proto",
  "seraf-store",
@@ -1696,6 +1699,7 @@ dependencies = [
  "toml",
  "tonic",
  "tower",
+ "webpki-roots",
  "zeroize",
 ]
 

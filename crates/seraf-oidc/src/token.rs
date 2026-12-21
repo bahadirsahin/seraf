@@ -143,6 +143,21 @@ impl UnverifiedToken {
         &self.kid
     }
 
+    /// One top-level claim as written in the token, if it is a text, made safe to show
+    /// ([`sanitize_claim`](crate::sanitize_claim)). `None` if there is no such claim or it is
+    /// not a text (a number, a list, an object, `null`).
+    ///
+    /// **Not verified**: anyone can write any value, so this is for display only (for
+    /// example to show a person the claims of a token they hold). Never decide anything with
+    /// it. The signature check and the claim map use the parsed payload, not this.
+    #[must_use]
+    pub fn claim_for_display(&self, name: &str) -> Option<String> {
+        self.payload
+            .get(name)
+            .and_then(Value::as_str)
+            .map(crate::sanitize_claim)
+    }
+
     /// Checks the token against one issuer's rules and keys at `now_unix_secs`.
     ///
     /// Order: `iss` equals the rules' issuer exactly; `alg` is in the allow-list; the

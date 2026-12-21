@@ -30,9 +30,9 @@ use crate::value::ValueKind;
 ///
 /// No repository, every error of connecting and asking, and a failed write.
 pub async fn run(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<(), Failure> {
-    let prepared = prepare(ctx)?;
+    let prepared = prepare(ctx, args.auth.auth)?;
     let context = prepared.context()?;
-    let session = prepared.connect(&ctx.options.retry).await?;
+    let (session, _) = prepared.connect(ctx.options).await?;
     let list = session.list_names(&context).await?;
     let infos = if args.expiring {
         let now = i64::try_from(ctx.options.now().as_secs()).unwrap_or(i64::MAX);

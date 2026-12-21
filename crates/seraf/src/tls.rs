@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustls::client::Resumption;
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -28,37 +29,46 @@ static CLIENT_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     mapping: &[(SignatureScheme::ECDSA_NISTP384_SHA384, &[ECDSA_P384_SHA384])],
 };
 
-/// The crypto provider: aws-lc-rs with the restricted algorithms.
+/// The crypto provider: aws-lc-rs with the restricted algorithms, and the TLS 1.3 suites
+/// only (the ones that `default_provider` lists, in its order). The `tls12` feature of
+/// rustls is compiled in for the request to GitHub, and its suites must not be here.
 #[must_use]
 pub fn provider() -> CryptoProvider {
     let mut provider = default_provider();
+    provider.cipher_suites.retain(|s| s.tls13().is_some());
     provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519];
     provider.signature_verification_algorithms = CLIENT_ALGS;
     provider
 }
 
-/// The client configuration: trust `roots`, and show `identity` if there is one.
-///
-/// # Errors
-///
-/// rustls refuses the key.
-pub fn client_config(
-    roots: RootCertStore,
-    identity: Option<(Vec<CertificateDer<'static>>, Arc<dyn SigningKey>)>,
-) -> Result<Arc<ClientConfig>, rustls::Error> {
-    let builder = ClientConfig::builder_with_provider(Arc::new(provider()))
-        .with_protocol_versions(&[&TLS13])?
-        .with_root_certificates(roots);
-    let mut config = match identity {
-        Some((chain, signer)) => builder.with_client_cert_resolver(Arc::new(
-            SingleCertAndKey::from(CertifiedKey::new(chain, signer)),
-        )),
-        None => builder.with_no_client_auth(),
-    };
+/// What every client configuration of `seraf` shares: ALPN `h2`, no session resumption
+/// and no early data.
+fn finish(mut config: ClientConfig) -> Arc<ClientConfig> {
     config.alpn_protocols = vec![b"h2".to_vec()];
     config.resumption = Resumption::disabled();
     config.enable_early_data = false;
-    Ok(Arc::new(config))
+    Arc::new(config)
+}
+
+/// The client configuration of a machine: trust `roots`, and show the certificate `chain`
+/// with its `signer`. There is no way to build it without a key, so a machine connection
+/// can never go out without one.
+///
+/// # Errors
+///
+/// rustls refuses the protocol versions.
+pub fn machine_config(
+    roots: RootCertStore,
+    chain: Vec<CertificateDer<'static>>,
+    signer: Arc<dyn SigningKey>,
+) -> Result<Arc<ClientConfig>, rustls::Error> {
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&TLS13])?
+        .with_root_certificates(roots)
+        .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(CertifiedKey::new(
+            chain, signer,
+        ))));
+    Ok(finish(config))
 }
 
 /// What the pinned verifier learned, for the code that started the handshake.
@@ -148,6 +158,57 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
+/// What a job trusts the server through. Only ever the server's own CA, never the public web
+/// roots: those are for the request to GitHub alone ([`crate::github`]).
+#[derive(Clone, Debug)]
+pub enum Trust {
+    /// The pin of the server's CA (`SERAF_CA_PIN`): the chain must hold a CA with this key.
+    Pin(CaPin),
+    /// The CA certificates of `ca.pem`, on a machine that is enrolled.
+    Bundle(RootCertStore),
+}
+
+/// What checks the server's certificate on a job's connection. The same object is used by
+/// [`job_config`], and tests ask it directly what it accepts.
+///
+/// # Errors
+///
+/// rustls refuses the roots.
+pub fn job_verifier(
+    trust: Trust,
+) -> Result<(Arc<dyn ServerCertVerifier>, Option<PinHandle>), rustls::Error> {
+    match trust {
+        Trust::Pin(pin) => {
+            let (verifier, handle) = pinned_verifier(pin);
+            Ok((verifier, Some(handle)))
+        }
+        Trust::Bundle(roots) => {
+            let verifier =
+                WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(provider()))
+                    .build()
+                    .map_err(|e| rustls::Error::General(e.to_string()))?;
+            Ok((verifier, None))
+        }
+    }
+}
+
+/// The client configuration of a job: no client certificate, and the server is trusted
+/// through `trust`. There is no parameter for a key, so a job connection can never go out
+/// with one. With a pin, the handle tells what the pin check concluded.
+///
+/// # Errors
+///
+/// rustls refuses the protocol versions.
+pub fn job_config(trust: Trust) -> Result<(Arc<ClientConfig>, Option<PinHandle>), rustls::Error> {
+    let (verifier, handle) = job_verifier(trust)?;
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok((finish(config), handle))
+}
+
 /// The client configuration of `seraf enroll`: no client certificate, and the server is
 /// trusted only through `pin`. The handle tells what the pin check concluded.
 ///
@@ -155,28 +216,42 @@ impl ServerCertVerifier for PinnedVerifier {
 ///
 /// rustls refuses the protocol versions.
 pub fn pinned_config(pin: CaPin) -> Result<(Arc<ClientConfig>, PinHandle), rustls::Error> {
-    let outcome = Arc::new(Mutex::new(Outcome::default()));
-    let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
+    let (verifier, handle) = pinned_verifier(pin);
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(&[&TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
-            pin,
-            outcome: Arc::clone(&outcome),
-        }))
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    config.resumption = Resumption::disabled();
-    config.enable_early_data = false;
-    Ok((Arc::new(config), PinHandle(outcome)))
+    Ok((finish(config), handle))
+}
+
+/// The verifier of a pinned connection, with the handle that reads its verdict.
+fn pinned_verifier(pin: CaPin) -> (Arc<dyn ServerCertVerifier>, PinHandle) {
+    let outcome = Arc::new(Mutex::new(Outcome::default()));
+    let verifier = Arc::new(PinnedVerifier {
+        pin,
+        outcome: Arc::clone(&outcome),
+    });
+    (verifier, PinHandle(outcome))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::testing::{at, issue, new_ca, now_secs, write_dir};
 
     #[test]
     fn the_configuration_is_tls13_with_the_restricted_algorithms() {
-        let config = client_config(RootCertStore::empty(), None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        write_dir(
+            tmp.path(),
+            "localhost:8443",
+            &issue(new_ca(now_secs()), now_secs()),
+        );
+        let (chain, key) = crate::credentials::load(tmp.path(), at(now_secs()))
+            .unwrap()
+            .into_tls();
+        let config = machine_config(RootCertStore::empty(), chain, key).unwrap();
         assert!(config.alpn_protocols == [b"h2".to_vec()]);
         assert!(!config.enable_early_data);
         let p = provider();
@@ -187,18 +262,24 @@ mod tests {
             p.signature_verification_algorithms.supported_schemes()
                 == vec![SignatureScheme::ECDSA_NISTP384_SHA384]
         );
-        // No TLS 1.2 suite is offered.
-        assert!(
+        // Only TLS 1.3 suites are held, and they are the ones the default provider has: none
+        // is added or left out.
+        let suites = |p: &CryptoProvider| -> Vec<_> {
             p.cipher_suites
                 .iter()
-                .any(|s| s.version().version == rustls::ProtocolVersion::TLSv1_3)
-        );
+                .filter(|s| s.tls13().is_some())
+                .map(rustls::SupportedCipherSuite::suite)
+                .collect()
+        };
+        assert!(!p.cipher_suites.is_empty());
+        assert!(p.cipher_suites.iter().all(|s| s.tls13().is_some()));
+        assert!(suites(&p) == suites(&default_provider()));
         assert!(
             config
                 .crypto_provider()
                 .cipher_suites
                 .iter()
-                .any(|s| s.tls13().is_some())
+                .all(|s| s.tls13().is_some())
         );
     }
 }

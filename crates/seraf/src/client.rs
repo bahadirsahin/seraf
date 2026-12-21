@@ -16,24 +16,26 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
-use rustls::{AlertDescription, CertificateError, ClientConfig};
-use seraf_core::Context;
+use rustls::sign::SigningKey;
+use rustls::{AlertDescription, CertificateError, ClientConfig, RootCertStore};
+use rustls_pki_types::CertificateDer;
+use seraf_pki::{CaPin, PkiError};
 use seraf_proto::v1::enrollment_service_client::EnrollmentServiceClient;
 use seraf_proto::v1::identity_service_client::IdentityServiceClient;
 use seraf_proto::v1::variable_service_client::VariableServiceClient;
 use seraf_proto::v1::{
-    Context as WireContext, EnrollRequest, EnrollResponse, GetStatusRequest, GetStatusResponse,
-    GetVariableRequest, ListVariableNamesRequest, ListVariablesRequest, RenewRequest,
-    RenewResponse, UnenrollRequest, Variable, VariableInfo,
+    EnrollRequest, EnrollResponse, GetStatusRequest, GetStatusResponse, GetVariableRequest,
+    ListVariableNamesRequest, ListVariablesRequest, RenewRequest, RenewResponse, UnenrollRequest,
+    Variable, VariableInfo,
 };
 use seraf_proto::{
-    API_REVISION, HEADER_API_REVISION, HEADER_CLIENT_VERSION, HEADER_SERVER_VERSION,
-    MAX_RESPONSE_BYTES, MIN_SERVER_API_REVISION,
+    API_REVISION, HEADER_API_REVISION, HEADER_CLIENT_VERSION, HEADER_ID_TOKEN, HEADER_IDENTITY,
+    HEADER_SERVER_VERSION, MAX_RESPONSE_BYTES, MIN_SERVER_API_REVISION,
 };
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
-use tonic::metadata::MetadataMap;
+use tonic::metadata::{Ascii, MetadataMap, MetadataValue};
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
@@ -41,8 +43,11 @@ use tonic::{Code, Request, Status};
 use tower::service_fn;
 
 use crate::config::ServerAddr;
+use crate::context::RequestContext;
 use crate::exit::Failure;
-use crate::messages::{self, CallInfo, CallKind};
+use crate::messages::{self, CallInfo, CallKind, SignedIn};
+use crate::tls::{self, PinHandle, Trust};
+use crate::token::JobToken;
 
 /// How long the TCP connection and, separately, the TLS handshake may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -132,6 +137,166 @@ pub struct Target {
     pub ca_path: PathBuf,
 }
 
+/// How `seraf` shows itself to the server, and what it trusts: the TLS setup with its
+/// check of the server, ready to connect. Its fields are private and each constructor
+/// builds a complete one, so no caller assembles a combination by hand.
+pub struct Link {
+    target: Target,
+    tls: Arc<ClientConfig>,
+    /// Set for a pinned connection: what to tell when the pin check refused the server.
+    pinned: Option<Pinned>,
+    /// What every request carries besides the version headers: the job's token, for a job
+    /// and for nothing else.
+    headers: Headers,
+    /// Whether this is a job: it shows no certificate, so an alert about "this machine's
+    /// certificate" cannot be about us.
+    job: bool,
+}
+
+/// The pin check of a pinned connection (an enrollment or a job).
+struct Pinned {
+    handle: PinHandle,
+    /// The pin as the person wrote it, for the message.
+    shown: String,
+    /// Whether the pin came from `SERAF_CA_PIN` (a job) and not from `--ca-pin`.
+    job: bool,
+}
+
+impl Link {
+    /// A machine: the server is trusted through `roots` (`ca.pem`), and this machine shows
+    /// its certificate `chain` and proves it with `signer`.
+    ///
+    /// # Errors
+    ///
+    /// rustls refuses the configuration.
+    pub fn machine(
+        target: Target,
+        roots: RootCertStore,
+        chain: Vec<CertificateDer<'static>>,
+        signer: Arc<dyn SigningKey>,
+    ) -> Result<Self, rustls::Error> {
+        Ok(Self {
+            target,
+            tls: tls::machine_config(roots, chain, signer)?,
+            pinned: None,
+            headers: Headers::default(),
+            job: false,
+        })
+    }
+
+    /// A job: it shows no certificate, and it sends `token` in the header of every request.
+    /// The server is trusted through `trust` and nothing else. The token is only borrowed:
+    /// what this keeps is a copy as a header value, marked sensitive, and the caller still
+    /// holds (and drops) the token itself. It is sent on no connection whose server
+    /// the TLS handshake has not verified first, because requests go only over the finished
+    /// handshake.
+    ///
+    /// # Errors
+    ///
+    /// rustls refuses the configuration, or the token is not a header value.
+    pub fn job(target: Target, trust: Trust, token: &JobToken) -> Result<Self, rustls::Error> {
+        let shown = match &trust {
+            Trust::Pin(pin) => Some(pin.to_string()),
+            Trust::Bundle(_) => None,
+        };
+        let (tls, handle) = tls::job_config(trust)?;
+        let headers = Headers::job(token)
+            .ok_or_else(|| rustls::Error::General("the token is not a header value".to_owned()))?;
+        Ok(Self {
+            target,
+            tls,
+            pinned: handle.zip(shown).map(|(handle, shown)| Pinned {
+                handle,
+                shown,
+                job: true,
+            }),
+            headers,
+            job: true,
+        })
+    }
+
+    /// Enrollment: no certificate is shown, and the server is trusted only through `pin`
+    /// (`shown` is the pin as typed). The handle tells what the pin check concluded, for
+    /// the answer's check.
+    ///
+    /// # Errors
+    ///
+    /// rustls refuses the protocol versions.
+    pub fn enrollment(
+        target: Target,
+        pin: CaPin,
+        shown: &str,
+    ) -> Result<(Self, PinHandle), rustls::Error> {
+        let (tls, handle) = tls::pinned_config(pin)?;
+        let link = Self {
+            target,
+            tls,
+            pinned: Some(Pinned {
+                handle: handle.clone(),
+                shown: shown.to_owned(),
+                job: false,
+            }),
+            headers: Headers::default(),
+            job: false,
+        };
+        Ok((link, handle))
+    }
+
+    /// Connects, with retries for failures to connect. `call` holds the facts that messages
+    /// quote about this side.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the last attempt (C8 to C13, C27, C30, C31).
+    pub async fn connect(&self, policy: &RetryPolicy, call: CallInfo) -> Result<Session, Failure> {
+        let channel = match &self.pinned {
+            None => connect_with(&self.target, &self.tls, policy, self.job).await?,
+            Some(pinned) => {
+                let (result, _) = retry(policy, || async {
+                    connect_once_with(&self.target, Arc::clone(&self.tls), self.job)
+                        .await
+                        .map_err(|e| refine(e, pinned, &self.target))
+                })
+                .await;
+                result.map_err(|e| e.failure)?
+            }
+        };
+        Ok(Session::new(
+            channel,
+            call,
+            self.target.server.display(),
+            self.headers.clone(),
+        ))
+    }
+}
+
+/// Replaces a connection failure with the pin's verdict when the pin check refused the
+/// server. Such a failure is never retried.
+fn refine(error: ClientError, pinned: &Pinned, target: &Target) -> ClientError {
+    let Some(refusal) = pinned.handle.refusal() else {
+        return error;
+    };
+    let addr = target.server.display();
+    let failure = match refusal {
+        PkiError::PinMismatch if pinned.job => messages::job_pin_mismatch(&pinned.shown),
+        PkiError::PinMismatch => messages::pin_mismatch(&pinned.shown),
+        PkiError::WrongServerName => {
+            messages::wrong_server_name(&target.server.host, &[], &target.config_path)
+        }
+        PkiError::Expired | PkiError::NotYetValid | PkiError::CaExpired => {
+            messages::server_certificate_not_valid_now(&addr)
+        }
+        _ => messages::tls_failed(
+            &addr,
+            "its certificate does not verify against the pinned CA",
+        ),
+    };
+    ClientError {
+        failure,
+        retryable: false,
+    }
+}
+
 /// Connects, with retries for failures to connect.
 ///
 /// # Errors
@@ -142,7 +307,16 @@ pub async fn connect(
     tls: &Arc<ClientConfig>,
     policy: &RetryPolicy,
 ) -> Result<Channel, Failure> {
-    let (result, _) = retry(policy, || connect_once(target, Arc::clone(tls))).await;
+    connect_with(target, tls, policy, false).await
+}
+
+async fn connect_with(
+    target: &Target,
+    tls: &Arc<ClientConfig>,
+    policy: &RetryPolicy,
+    job: bool,
+) -> Result<Channel, Failure> {
+    let (result, _) = retry(policy, || connect_once_with(target, Arc::clone(tls), job)).await;
     result.map_err(|e| e.failure)
 }
 
@@ -152,6 +326,14 @@ pub async fn connect(
 ///
 /// A [`ClientError`] that says whether trying again could help.
 pub async fn connect_once(target: &Target, tls: Arc<ClientConfig>) -> Result<Channel, ClientError> {
+    connect_once_with(target, tls, false).await
+}
+
+async fn connect_once_with(
+    target: &Target,
+    tls: Arc<ClientConfig>,
+    job: bool,
+) -> Result<Channel, ClientError> {
     let addr = target.server.display();
     let tcp = tcp_connect(target).await?;
     let mut stream = match timeout(
@@ -161,7 +343,7 @@ pub async fn connect_once(target: &Target, tls: Arc<ClientConfig>) -> Result<Cha
     .await
     {
         Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return Err(classify_handshake(&e, target)),
+        Ok(Err(e)) => return Err(classify_handshake(&e, target, job)),
         Err(_) => {
             return Err(ClientError::retry(messages::timeout(
                 &addr,
@@ -172,7 +354,7 @@ pub async fn connect_once(target: &Target, tls: Arc<ClientConfig>) -> Result<Cha
 
     // In TLS 1.3 the client is done before the server has judged its certificate.
     if let Err(e) = early_alert(&mut stream).await {
-        return Err(classify_handshake(&e, target));
+        return Err(classify_handshake(&e, target, job));
     }
 
     // The stream is ready: hand it to tonic, once.
@@ -283,10 +465,10 @@ fn classify_tcp(error: &io::Error, addr: &str, config_path: &Path) -> ClientErro
 }
 
 /// Sorts a failed handshake into the messages of ADR 0019 (C8 to C13, C27, C30, C31).
-fn classify_handshake(error: &io::Error, target: &Target) -> ClientError {
+fn classify_handshake(error: &io::Error, target: &Target, job: bool) -> ClientError {
     let addr = target.server.display();
     if let Some(tls) = rustls_cause(error) {
-        return ClientError::fatal(classify_tls(tls, target));
+        return ClientError::fatal(classify_tls(tls, target, job));
     }
     match error.kind() {
         // Closed, reset or cut off during the handshake: the same as not connecting.
@@ -334,7 +516,7 @@ const fn alert_is_about_our_certificate(alert: AlertDescription) -> bool {
     )
 }
 
-fn classify_tls(error: &rustls::Error, target: &Target) -> Failure {
+fn classify_tls(error: &rustls::Error, target: &Target, job: bool) -> Failure {
     let addr = target.server.display();
     match error {
         rustls::Error::InvalidCertificate(CertificateError::NotValidForName) => {
@@ -356,7 +538,8 @@ fn classify_tls(error: &rustls::Error, target: &Target) -> Failure {
         rustls::Error::InvalidCertificate(_) => {
             messages::untrusted_server(&addr, &target.ca_path, &target.config_path)
         }
-        rustls::Error::AlertReceived(alert) if alert_is_about_our_certificate(*alert) => {
+        // A job shows no certificate: an alert is not about "this machine's certificate".
+        rustls::Error::AlertReceived(alert) if !job && alert_is_about_our_certificate(*alert) => {
             messages::certificate_refused(&format!("{alert:?}"))
         }
         other => messages::tls_failed(&addr, &describe(other)),
@@ -399,9 +582,38 @@ fn describe(error: &rustls::Error) -> String {
     }
 }
 
-/// Adds the version headers to every request.
-#[derive(Clone, Debug)]
-pub struct Headers;
+/// Adds the version headers to every request, and a job's token if there is one. Only
+/// [`Link::job`] makes headers with a token.
+#[derive(Clone, Default)]
+pub struct Headers {
+    /// The job's token as a header value, marked sensitive so that nothing shows or indexes
+    /// it (HTTP/2 keeps it out of its compression table).
+    token: Option<MetadataValue<Ascii>>,
+}
+
+impl std::fmt::Debug for Headers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Headers")
+            .field("token", &self.token.as_ref().map(|_| "Sensitive"))
+            .finish()
+    }
+}
+
+impl Headers {
+    /// The headers of a job. `None` if the token cannot be a header value, which the shape
+    /// check of [`JobToken`] rules out.
+    fn job(token: &JobToken) -> Option<Self> {
+        let mut value = MetadataValue::<Ascii>::try_from(token.expose()).ok()?;
+        value.set_sensitive(true);
+        Some(Self { token: Some(value) })
+    }
+
+    /// Whether these headers carry a token.
+    #[must_use]
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+}
 
 impl Interceptor for Headers {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
@@ -411,6 +623,9 @@ impl Interceptor for Headers {
             tonic::metadata::MetadataValue::from_static(env!("CARGO_PKG_VERSION")),
         );
         meta.insert(HEADER_API_REVISION, API_REVISION.into());
+        if let Some(token) = &self.token {
+            meta.insert(HEADER_ID_TOKEN, token.clone());
+        }
         Ok(request)
     }
 }
@@ -423,6 +638,7 @@ pub struct Session {
     channel: Channel,
     call: CallInfo,
     addr: String,
+    headers: Headers,
 }
 
 /// The server's API revision in a response, checked against what this client needs (C24).
@@ -457,28 +673,29 @@ pub struct NameList {
 }
 
 impl Session {
-    /// A session over `channel`. `call` holds the facts that messages quote.
-    #[must_use]
-    pub fn new(channel: Channel, call: CallInfo, addr: String) -> Self {
+    /// A session over `channel`. `call` holds the facts that messages quote. Only a
+    /// [`Link`] makes one, so every session went through a constructor's TLS setup.
+    fn new(channel: Channel, call: CallInfo, addr: String, headers: Headers) -> Self {
         Self {
             channel,
             call,
             addr,
+            headers,
         }
     }
 
     fn variables(&self) -> VariableServiceClient<Intercepted> {
-        VariableServiceClient::with_interceptor(self.channel.clone(), Headers)
+        VariableServiceClient::with_interceptor(self.channel.clone(), self.headers.clone())
             .max_decoding_message_size(MAX_RESPONSE_BYTES)
     }
 
     fn identities(&self) -> IdentityServiceClient<Intercepted> {
-        IdentityServiceClient::with_interceptor(self.channel.clone(), Headers)
+        IdentityServiceClient::with_interceptor(self.channel.clone(), self.headers.clone())
             .max_decoding_message_size(MAX_RESPONSE_BYTES)
     }
 
     fn enrollment(&self) -> EnrollmentServiceClient<Intercepted> {
-        EnrollmentServiceClient::with_interceptor(self.channel.clone(), Headers)
+        EnrollmentServiceClient::with_interceptor(self.channel.clone(), self.headers.clone())
             .max_decoding_message_size(MAX_RESPONSE_BYTES)
     }
 
@@ -546,8 +763,17 @@ impl Session {
             .get(HEADER_SERVER_VERSION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+        // The name of a job identity is the server's text: only a valid name is used.
+        if matches!(call.signed_in, SignedIn::Job(_)) {
+            call.job_identity = status
+                .metadata()
+                .get(HEADER_IDENTITY)
+                .and_then(|v| v.to_str().ok())
+                .filter(|name| seraf_core::IdentityName::new(name).is_ok())
+                .map(str::to_owned);
+        }
         if status.metadata().get(seraf_proto::HEADER_REASON).is_none()
-            && let Some(transport) = transport_failure(status, &self.addr)
+            && let Some(transport) = transport_failure(status, &self.addr, &call)
         {
             return transport;
         }
@@ -561,18 +787,18 @@ impl Session {
     /// The failure to show, with its exit code.
     pub async fn get_variable(
         &self,
-        context: &Context,
+        context: &RequestContext,
         name: &str,
         version: Option<u32>,
     ) -> Result<Variable, Failure> {
         let call = CallInfo {
-            context: Some(context.to_string()),
+            context: Some(context.words.clone()),
             name: Some(name.to_owned()),
             version,
             ..self.call.clone()
         };
         let request = GetVariableRequest {
-            context: Some(wire_context(context)),
+            context: Some(context.wire.clone()),
             name: name.to_owned(),
             version,
         };
@@ -597,18 +823,18 @@ impl Session {
     /// The failure to show, with its exit code.
     pub async fn list_variables(
         &self,
-        context: &Context,
+        context: &RequestContext,
         names: &[String],
         include_secured: bool,
     ) -> Result<Vec<Variable>, Failure> {
         let call = CallInfo {
-            context: Some(context.to_string()),
+            context: Some(context.words.clone()),
             ..self.call.clone()
         };
         let response = self
             .variables()
             .list_variables(ListVariablesRequest {
-                context: Some(wire_context(context)),
+                context: Some(context.wire.clone()),
                 include_secured,
                 names: names.to_vec(),
             })
@@ -623,15 +849,15 @@ impl Session {
     /// # Errors
     ///
     /// The failure to show, with its exit code.
-    pub async fn list_names(&self, context: &Context) -> Result<NameList, Failure> {
+    pub async fn list_names(&self, context: &RequestContext) -> Result<NameList, Failure> {
         let call = CallInfo {
-            context: Some(context.to_string()),
+            context: Some(context.words.clone()),
             ..self.call.clone()
         };
         let response = self
             .variables()
             .list_variable_names(ListVariableNamesRequest {
-                context: Some(wire_context(context)),
+                context: Some(context.wire.clone()),
             })
             .await
             .map_err(|s| self.fail(&s, &call))?;
@@ -664,25 +890,16 @@ impl Session {
     }
 }
 
-fn wire_context(context: &Context) -> WireContext {
-    WireContext {
-        repository: context.repository.to_string(),
-        environment: context
-            .environment
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        environment_from_token: false,
-    }
-}
-
 /// A gRPC error that came from the connection, not from the server's catalogue: an alert
 /// about this machine's certificate (TLS 1.3 sends it after the client's handshake is
 /// done), a broken connection or a timeout.
-fn transport_failure(status: &Status, addr: &str) -> Option<Failure> {
+fn transport_failure(status: &Status, addr: &str, call: &CallInfo) -> Option<Failure> {
+    let job = matches!(call.signed_in, SignedIn::Job(_));
     if let Some(tls) = rustls_cause(status) {
         return Some(match tls {
-            rustls::Error::AlertReceived(alert) if alert_is_about_our_certificate(*alert) => {
+            rustls::Error::AlertReceived(alert)
+                if !job && alert_is_about_our_certificate(*alert) =>
+            {
                 messages::certificate_refused(&format!("{alert:?}"))
             }
             _ => messages::connection_lost(addr),
@@ -709,6 +926,26 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     use super::*;
+
+    #[test]
+    fn the_token_header_is_sensitive_and_never_in_debug_output() {
+        let token = JobToken::parse("aaa.bbb.ccc").unwrap();
+        let mut headers = Headers::job(&token).unwrap();
+        assert!(headers.has_token());
+        let request = headers.call(Request::new(())).unwrap();
+        let value = request.metadata().get(HEADER_ID_TOKEN).unwrap();
+        assert!(value.is_sensitive());
+        assert!(value.to_str().unwrap() == "aaa.bbb.ccc");
+        let shown = format!("{headers:?}");
+        assert!(
+            !shown.contains("aaa.bbb.ccc") && shown.contains("Sensitive"),
+            "{shown}"
+        );
+        // Without a token the request has no such header: a certificate never has one.
+        let plain = Headers::default().call(Request::new(())).unwrap();
+        assert!(plain.metadata().get(HEADER_ID_TOKEN).is_none());
+        assert!(!Headers::default().has_token());
+    }
 
     fn name(host: &str) -> ServerName<'static> {
         ServerName::try_from(host.to_owned()).unwrap()
@@ -802,7 +1039,7 @@ mod tests {
     #[test]
     fn handshake_errors_are_sorted() {
         let t = target("ci.example.org:8443");
-        let io_kind = |k: io::ErrorKind| classify_handshake(&io::Error::from(k), &t);
+        let io_kind = |k: io::ErrorKind| classify_handshake(&io::Error::from(k), &t, false);
         for k in [
             io::ErrorKind::UnexpectedEof,
             io::ErrorKind::ConnectionReset,
@@ -820,7 +1057,7 @@ mod tests {
         let e = io_kind(io::ErrorKind::InvalidData);
         assert!(!e.retryable && e.failure.code == exit::ERROR);
 
-        let tls = |e: rustls::Error| classify_handshake(&io::Error::other(e), &t);
+        let tls = |e: rustls::Error| classify_handshake(&io::Error::other(e), &t, false);
         let cases = [
             (
                 CertificateError::UnknownIssuer,
@@ -936,20 +1173,23 @@ mod tests {
         let alert = Status::from_error(Box::new(io::Error::other(rustls::Error::AlertReceived(
             AlertDescription::UnknownCA,
         ))));
-        let f = transport_failure(&alert, "h:1").unwrap();
+        let f = transport_failure(&alert, "h:1", &CallInfo::default()).unwrap();
         assert!(f.code == exit::DENIED && f.message.contains("UnknownCA"));
 
         let broken = Status::from_error(Box::new(io::Error::from(io::ErrorKind::BrokenPipe)));
-        let f = transport_failure(&broken, "h:1").unwrap();
+        let f = transport_failure(&broken, "h:1", &CallInfo::default()).unwrap();
         assert!(f.code == exit::UNAVAILABLE && f.message.contains("connection to h:1 was lost"));
 
         let late = Status::deadline_exceeded("took too long");
-        let f = transport_failure(&late, "h:1").unwrap();
+        let f = transport_failure(&late, "h:1", &CallInfo::default()).unwrap();
         assert!(f.code == exit::UNAVAILABLE && f.message.contains("within 30 s"));
 
         // A plain answer from the server is not a transport problem.
-        assert!(transport_failure(&Status::not_found("x"), "h:1").is_none());
-        assert!(transport_failure(&Status::unavailable("sealed"), "h:1").is_none());
+        assert!(transport_failure(&Status::not_found("x"), "h:1", &CallInfo::default()).is_none());
+        assert!(
+            transport_failure(&Status::unavailable("sealed"), "h:1", &CallInfo::default())
+                .is_none()
+        );
     }
 
     #[test]
@@ -968,7 +1208,7 @@ mod tests {
 
     #[test]
     fn the_interceptor_adds_both_headers() {
-        let request = Headers.call(Request::new(())).unwrap();
+        let request = Headers::default().call(Request::new(())).unwrap();
         assert!(request.metadata().get(HEADER_API_REVISION).unwrap() == "1");
         assert!(
             request.metadata().get(HEADER_CLIENT_VERSION).unwrap() == env!("CARGO_PKG_VERSION")

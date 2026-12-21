@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::context::Flags;
+use crate::signin::Method;
 
 /// `seraf`: reads secrets and configs from `serafd`.
 #[derive(Debug, Parser)]
@@ -69,7 +70,7 @@ pub enum Command {
     /// Replace this machine's certificate when its renewal is due.
     Renew(RenewArgs),
     /// Revoke this machine's certificates on the server and delete the local files.
-    Unenroll,
+    Unenroll(UnenrollArgs),
     /// Write one value to standard output, exactly as stored, or to a file with --to-file.
     ///
     /// A file value is written decoded to a pipe or a file, and is refused on a terminal.
@@ -85,6 +86,8 @@ pub enum Command {
     /// `NAME_FILE` holds its path; `NAME` itself is not set. Then this process stays as CMD's
     /// parent, forwards signals to it, removes the files when CMD ends and exits with its code
     /// (128 plus the number if a signal ended it).
+    ///
+    /// `SERAF_ID_TOKEN` is removed from the environment of CMD.
     Run(RunArgs),
     /// Write variables to standard output as shell `export` lines or as JSON.
     ///
@@ -96,7 +99,9 @@ pub enum Command {
     /// List the names, formats, scopes and versions of the variables this machine can read.
     Ls(LsArgs),
     /// Show the server, this machine's identity and certificate, and the context.
-    Status,
+    Status(StatusArgs),
+    /// Show the claims of this job's token, to write a policy for it. The token itself is never shown.
+    Claims,
     /// Open the admin UI of a server in the browser, through an ssh tunnel.
     ///
     /// Needs no credentials and does not contact `serafd`: it runs the system `ssh` to the
@@ -104,6 +109,33 @@ pub enum Command {
     /// The local port is reachable by other users of this machine, like any `ssh -L`; the
     /// UI's own sign-in and session checks still apply (ADR 0020).
     Ui(UiArgs),
+}
+
+/// `--auth`, for every command that signs in to the server.
+///
+/// It is an option of each command and not a global one, so that `enroll` and `ui`, which
+/// never use a job token, do not take it.
+#[derive(Clone, Copy, Debug, Default, Args)]
+pub struct AuthOpt {
+    /// How to sign in: `auto` (the certificate if this machine is enrolled, otherwise the job token), `certificate` or `job-token` (overrides `SERAF_AUTH`)
+    #[arg(long, value_enum, hide_possible_values = true, value_name = "METHOD")]
+    pub auth: Option<Method>,
+}
+
+/// Arguments of `seraf status`.
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// How to sign in.
+    #[command(flatten)]
+    pub auth: AuthOpt,
+}
+
+/// Arguments of `seraf unenroll`.
+#[derive(Debug, Args)]
+pub struct UnenrollArgs {
+    /// How to sign in.
+    #[command(flatten)]
+    pub auth: AuthOpt,
 }
 
 /// The key types `seraf enroll` can generate.
@@ -154,6 +186,10 @@ pub struct RenewArgs {
     /// Renew even though renewal is not due yet.
     #[arg(long)]
     pub force: bool,
+
+    /// How to sign in.
+    #[command(flatten)]
+    pub auth: AuthOpt,
 }
 
 /// Arguments of `seraf get`.
@@ -200,6 +236,10 @@ pub struct GetArgs {
     /// With --to-file: replace PATH if it exists (a symlink is replaced, not followed).
     #[arg(long)]
     pub force: bool,
+
+    /// How to sign in.
+    #[command(flatten)]
+    pub auth: AuthOpt,
 }
 
 /// Arguments of `seraf run`.
@@ -221,6 +261,10 @@ pub struct RunArgs {
     /// (`seraf-run-shared-*`) must be deleted by hand.
     #[arg(long, value_name = "DIR")]
     pub files_dir: Option<PathBuf>,
+
+    /// How to sign in.
+    #[command(flatten)]
+    pub auth: AuthOpt,
 
     /// The command and its arguments, after `--`.
     #[arg(
@@ -260,6 +304,10 @@ pub struct ExportArgs {
     /// Put PREFIX before every name: letters, digits and `_`, not starting with a digit.
     #[arg(long, value_name = "PREFIX")]
     pub prefix: Option<String>,
+
+    /// How to sign in.
+    #[command(flatten)]
+    pub auth: AuthOpt,
 }
 
 /// Arguments of `seraf ls`.
@@ -279,6 +327,9 @@ pub struct LsArgs {
         value_parser = clap::value_parser!(u32).range(1..=365)
     )]
     pub within: Option<u32>,
+    /// How to sign in.
+    #[command(flatten)]
+    pub auth: AuthOpt,
 }
 
 /// Arguments of `seraf ui`.

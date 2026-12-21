@@ -24,7 +24,7 @@ use seraf_proto::v1::EnrollRequest;
 use super::Ctx;
 use crate::answer;
 use crate::cli::{EnrollArgs, KeyType};
-use crate::client::{self, ClientError, Session, Target};
+use crate::client::{Link, Target};
 use crate::config::{CA_PEM, CLIENT_TOML, CREDENTIALS_PEM, ServerAddr};
 use crate::context::Source;
 use crate::env::Env;
@@ -32,7 +32,6 @@ use crate::exit::Failure;
 use crate::files::{self, Dir, Entry, Lock, Owner};
 use crate::input::read_token;
 use crate::messages::{self, CallInfo, clean};
-use crate::tls::{PinHandle, pinned_config};
 
 /// Where `--server` is blamed in messages that name a place to fix.
 const SERVER_OPTION: &str = "the --server option";
@@ -71,20 +70,16 @@ pub async fn run(ctx: &mut Ctx<'_>, args: &EnrollArgs) -> Result<(), Failure> {
     })
     .map_err(key_failure)?;
     let csr = key.csr_der().map_err(key_failure)?;
-    let (tls, pins) = pinned_config(pin).map_err(|_| key_failure(PkiError::Generate))?;
     let target = Target {
         server,
         config_path: PathBuf::from(SERVER_OPTION),
         ca_path: PathBuf::from(CA_PEM),
     };
-    let (connected, _) = client::retry(&ctx.options.retry, || async {
-        client::connect_once(&target, tls.clone())
-            .await
-            .map_err(|e| refine(e, &pins, &target, &args.ca_pin))
-    })
-    .await;
-    let channel = connected.map_err(|e| e.failure)?;
-    let session = Session::new(channel, CallInfo::default(), target.server.display());
+    let (link, pins) =
+        Link::enrollment(target, pin, &args.ca_pin).map_err(|_| key_failure(PkiError::Generate))?;
+    let session = link
+        .connect(&ctx.options.retry, CallInfo::default())
+        .await?;
 
     // The token text is copied into the request, which wipes it when it is dropped.
     let request = EnrollRequest {
@@ -206,30 +201,4 @@ fn client_toml(server: &ServerAddr, args: &EnrollArgs) -> Result<String, Failure
         let _ = writeln!(text, "environment = \"{name}\"");
     }
     Ok(text)
-}
-
-/// Replaces a connection failure with the pin's verdict when the pin check refused the
-/// server. Such a failure is never retried.
-fn refine(error: ClientError, pins: &PinHandle, target: &Target, pin: &str) -> ClientError {
-    let Some(refusal) = pins.refusal() else {
-        return error;
-    };
-    let addr = target.server.display();
-    let failure = match refusal {
-        PkiError::PinMismatch => messages::pin_mismatch(pin),
-        PkiError::WrongServerName => {
-            messages::wrong_server_name(&target.server.host, &[], &target.config_path)
-        }
-        PkiError::Expired | PkiError::NotYetValid | PkiError::CaExpired => {
-            messages::server_certificate_not_valid_now(&addr)
-        }
-        _ => messages::tls_failed(
-            &addr,
-            "its certificate does not verify against the pinned CA",
-        ),
-    };
-    ClientError {
-        failure,
-        retryable: false,
-    }
 }

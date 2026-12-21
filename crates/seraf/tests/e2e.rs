@@ -197,7 +197,15 @@ impl Server {
         roots
             .add(CertificateDer::from(self.ca_der.clone()))
             .unwrap();
-        let tls = seraf::tls::client_config(roots, None).unwrap();
+        // Enrolling shows no certificate, and `seraf::tls` has no such configuration for
+        // machines any more: build the plain one here.
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(seraf::tls::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = Arc::new(tls);
         let target = Target {
             server: ServerAddr::parse(&self.addr()).unwrap(),
             config_path: PathBuf::from("client.toml"),
@@ -211,7 +219,7 @@ impl Server {
             let channel = seraf::client::connect(&target, &tls, &RetryPolicy::none())
                 .await
                 .unwrap();
-            EnrollmentServiceClient::with_interceptor(channel, Headers)
+            EnrollmentServiceClient::with_interceptor(channel, Headers::default())
                 .enroll(EnrollRequest { token: ticket, csr })
                 .await
                 .unwrap()

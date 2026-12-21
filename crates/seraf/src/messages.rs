@@ -18,6 +18,7 @@ use seraf_proto::{HEADER_REASON, HEADER_RETRY_AFTER, Reason};
 use tonic::Status;
 
 use crate::exit::{self, Failure};
+use crate::token::TokenFrom;
 
 /// Which call an answer belongs to, for the answers whose text depends on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,6 +30,17 @@ pub enum CallKind {
     /// Any other call.
     #[default]
     Other,
+}
+
+/// How this call signed in: with the machine's certificate, or with a job's token and where
+/// the token came from. The texts of some answers depend on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SignedIn {
+    /// The certificate of this machine.
+    #[default]
+    Certificate,
+    /// A job token.
+    Job(TokenFrom),
 }
 
 /// The longest wait, in seconds, that `seraf-retry-after` may name.
@@ -78,6 +90,10 @@ pub struct CallInfo {
     pub kind: CallKind,
     /// The wait the server named in `seraf-retry-after`, if it sent a valid one.
     pub retry_after: Option<u64>,
+    /// How this call signed in.
+    pub signed_in: SignedIn,
+    /// The name of the job identity, from `seraf-identity`, if the server sent a valid one.
+    pub job_identity: Option<String>,
 }
 
 const MAX_ECHO_CHARS: usize = 64;
@@ -125,11 +141,97 @@ fn is_unsafe_char(c: char) -> bool {
 /// What starts every enrollment token.
 pub(crate) const TOKEN_PREFIX: &str = "seraf_enr_";
 
+/// What starts a job token's header: the base64 of `{"`.
+const JWT_PREFIX: &str = "eyJ";
+
+/// What replaces a token.
+const REMOVED: &str = "[token removed]";
+
+/// The characters a token is made of, and the ones around it in a word.
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// Whether a word (a run of token characters) is a job token: it starts with the header
+/// `eyJ`, or has one after a dot, or it is three base64url parts of the sizes of a token's
+/// header, claims and signature even when the header starts otherwise. The third rule
+/// leaves out host names: a DNS label has 63 characters at most, the second part needs 64.
+fn is_job_token(word: &str) -> bool {
+    if word.starts_with(JWT_PREFIX) || word.contains(".eyJ") {
+        return true;
+    }
+    let mut parts = word.split('.');
+    let (Some(a), Some(b), Some(c), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let base64url = |p: &str| {
+        p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    a.len() >= 16 && b.len() >= 64 && c.len() >= 32 && [a, b, c].into_iter().all(base64url)
+}
+
+/// Cuts every token out of `text`: whole words that are job tokens and, if `enrollment` is
+/// set, enrollment tokens from their prefix to the end of the word. The one place that
+/// decides what a token looks like: a word that merely has `eyJ` inside (`monkeyJar`) is not
+/// one.
+pub(crate) fn cut_tokens(text: &str, enrollment: bool) -> String {
+    let mut text = text.to_owned();
+    if enrollment {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(TOKEN_PREFIX) {
+            out.push_str(&rest[..at]);
+            out.push_str(REMOVED);
+            let tail = &rest[at..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(tail.len());
+            rest = &tail[end..];
+        }
+        out.push_str(rest);
+        text = out;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(is_token_char) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find(|c: char| !is_token_char(c)).unwrap_or(tail.len());
+        let word = &tail[..end];
+        out.push_str(if is_job_token(word) { REMOVED } else { word });
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Like `cut_tokens` (with enrollment tokens), and also cuts a whole quoted value that holds
+/// a token: a usage error repeats a value in single quotes, and white space inside a token
+/// would leave the rest of it on the next line.
+pub(crate) fn cut_tokens_in_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, part) in text.split('\'').enumerate() {
+        if i > 0 {
+            out.push('\'');
+        }
+        // The odd parts are the ones between a pair of quotes.
+        if i % 2 == 1 && cut_tokens(part, true) != part {
+            out.push_str(REMOVED);
+        } else {
+            out.push_str(part);
+        }
+    }
+    cut_tokens(&out, true)
+}
+
 /// Text from outside, safe to print, and never a token: a token typed into the wrong
 /// option is not repeated.
 fn echo(text: &str) -> String {
-    if text.contains(TOKEN_PREFIX) {
-        return "[token removed]".to_owned();
+    if cut_tokens(text, true) != text {
+        return REMOVED.to_owned();
     }
     clean(text, MAX_ECHO_CHARS)
 }
@@ -1285,10 +1387,14 @@ pub fn wait_failed(error: &std::io::Error) -> Failure {
 /// C14: the server's CA is not the one that was pinned.
 #[must_use]
 pub fn pin_mismatch(pin: &str) -> Failure {
+    pin_mismatch_with("--ca-pin", pin)
+}
+
+fn pin_mismatch_with(option: &str, pin: &str) -> Failure {
     Failure::new(
         exit::ERROR,
         format!(
-            "the server's CA does not match --ca-pin {}: stop and compare the pin with the one `serafd token create` printed; if they differ, the CA may have been rotated after this pin was given: ask the operator for the current pin (`serafd ca show`); if they match, something between this machine and the server is intercepting the connection",
+            "the server's CA does not match {option} {}: stop and compare the pin with the one `serafd token create` printed; if they differ, the CA may have been rotated after this pin was given: ask the operator for the current pin (`serafd ca show`); if they match, something between this machine and the server is intercepting the connection",
             echo(pin)
         ),
     )
@@ -1530,12 +1636,205 @@ pub fn unenrolled(dir: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Signing in with a job token (M6 step 8): approved word for word
+// ---------------------------------------------------------------------------
+
+/// In GitHub Actions, neither enrolled nor set up for a token.
+#[must_use]
+pub fn not_enrolled_for_jobs(dir: &Path) -> Failure {
+    Failure::new(
+        exit::DENIED,
+        format!(
+            "not enrolled: no credentials in {}: run `seraf enroll`; or, to use the job's token, set SERAF_SERVER, SERAF_CA_PIN and SERAF_AUDIENCE",
+            show(dir)
+        ),
+    )
+}
+
+/// `SERAF_SERVER` or `SERAF_CA_PIN` is missing.
+#[must_use]
+pub fn job_setting_missing(name: &str) -> Failure {
+    Failure::new(
+        exit::USAGE,
+        format!(
+            "{name} is not set: a job token needs SERAF_SERVER and SERAF_CA_PIN; `serafd ca show` prints the pin"
+        ),
+    )
+}
+
+/// `SERAF_CA_PIN` is not a pin.
+#[must_use]
+pub fn job_pin_invalid() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "SERAF_CA_PIN is not valid: it must be `sha256:` and 64 hex digits, as `serafd ca show` prints it",
+    )
+}
+
+/// N2: `SERAF_SERVER` is not an address.
+#[must_use]
+pub fn job_server_invalid() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "SERAF_SERVER is not valid: it must be HOST or HOST:PORT",
+    )
+}
+
+/// `seraf` could not build its own settings for the connection. Nothing was sent, and the
+/// server is not the cause: a real handshake error is [`tls_failed`].
+#[must_use]
+pub fn job_link_not_built(addr: &str) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "internal error: the secure connection to {} could not be set up in seraf: update seraf, and report a bug if it happens again",
+            echo(addr)
+        ),
+    )
+}
+
+/// N1: `SERAF_AUTH` is not a method. The value is not repeated.
+#[must_use]
+pub fn auth_invalid() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "SERAF_AUTH is not valid: it must be `auto`, `certificate` or `job-token`",
+    )
+}
+
+/// `SERAF_AUDIENCE` is missing in GitHub Actions.
+#[must_use]
+pub fn audience_missing() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "SERAF_AUDIENCE is not set: set it to the audience that `serafd oidc issuer ls` shows",
+    )
+}
+
+/// The job has no permission to request a token.
+#[must_use]
+pub fn no_id_token_permission() -> Failure {
+    Failure::new(
+        exit::DENIED,
+        "this job may not request a token: add `permissions: id-token: write` to the job in the workflow file. Jobs for pull requests from forks never get it",
+    )
+}
+
+/// `--auth job-token`, and no source for a token.
+#[must_use]
+pub fn no_job_token_found() -> Failure {
+    Failure::new(
+        exit::DENIED,
+        "no job token found: run this in GitHub Actions, or set SERAF_ID_TOKEN or SERAF_ID_TOKEN_FILE",
+    )
+}
+
+/// Both token variables are set.
+#[must_use]
+pub fn both_token_variables() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "SERAF_ID_TOKEN and SERAF_ID_TOKEN_FILE are both set: remove one of them",
+    )
+}
+
+/// `SERAF_ID_TOKEN` holds no token.
+#[must_use]
+pub fn token_variable_unusable() -> Failure {
+    Failure::new(
+        exit::ERROR,
+        "SERAF_ID_TOKEN does not hold a token: check that the step sets it",
+    )
+}
+
+/// The token file cannot be used. `reason` is one of the approved words or the system's
+/// error.
+#[must_use]
+pub fn token_file_unusable(path: &Path, reason: &str) -> Failure {
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "cannot read the token file {}: {}: check that it exists and belongs to you",
+            show(path),
+            clean(reason, 120)
+        ),
+    )
+}
+
+/// N3: the token is over 8 KiB.
+#[must_use]
+pub fn token_too_large(from: TokenFrom) -> Failure {
+    let name = if from == TokenFrom::File {
+        "SERAF_ID_TOKEN_FILE"
+    } else {
+        "SERAF_ID_TOKEN"
+    };
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "the token in {name} is larger than 8 KiB, the most that Seraf accepts: set up the issuer so that it puts less into the token"
+        ),
+    )
+}
+
+/// The address of the token request is not GitHub's. With a valid host name, text 7 names
+/// it; without one, the host is not shown.
+#[must_use]
+pub fn token_address_not_github(host: Option<&str>) -> Failure {
+    let host = host.map_or_else(String::new, |h| {
+        format!(" (its host is `{}`)", clean(h, 80))
+    });
+    Failure::new(
+        exit::ERROR,
+        format!(
+            "the token address this job was given is not on actions.githubusercontent.com{host}: GitHub Enterprise Server is not supported; set SERAF_ID_TOKEN instead"
+        ),
+    )
+}
+
+/// GitHub gave no token. `reason` is from [`crate::github::FetchError::reason`].
+#[must_use]
+pub fn github_failed(reason: &str) -> Failure {
+    Failure::new(
+        exit::UNAVAILABLE,
+        format!(
+            "cannot get a token from GitHub ({reason}): try again; if this runner reaches the internet only through a proxy, set SERAF_ID_TOKEN instead"
+        ),
+    )
+}
+
+/// `seraf renew` with `--auth job-token`.
+#[must_use]
+pub fn renew_with_token() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "`seraf renew` is for enrolled machines: a job token needs no renewal",
+    )
+}
+
+/// `seraf unenroll` with `--auth job-token`.
+#[must_use]
+pub fn unenroll_with_token() -> Failure {
+    Failure::new(
+        exit::USAGE,
+        "`seraf unenroll` is for enrolled machines: a job token leaves nothing to remove",
+    )
+}
+
+/// The pin check refused the server of a job: the text of `seraf enroll`, for `SERAF_CA_PIN`.
+#[must_use]
+pub fn job_pin_mismatch(pin: &str) -> Failure {
+    pin_mismatch_with("SERAF_CA_PIN", pin)
+}
+
+// ---------------------------------------------------------------------------
 // Answers of the server: G1 to G20, in the client's words
 // ---------------------------------------------------------------------------
 
 /// The failure for a reason the server gave. `server_message` is used only where the
 /// message carries a parameter `seraf` cannot know (a rule, an error id).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn for_reason(reason: Reason, call: &CallInfo, server_message: &str) -> Failure {
     let identity = call.identity.as_deref().map_or_else(
         || "of this machine".to_owned(),
@@ -1546,6 +1845,10 @@ pub fn for_reason(reason: Reason, call: &CallInfo, server_message: &str) -> Fail
         .map_or_else(|| "an earlier date".to_owned(), date);
     let context = call.context.as_deref().unwrap_or("the requested context");
     let name = call.name.as_deref().map_or_else(String::new, echo);
+    let job = match call.signed_in {
+        SignedIn::Job(from) => Some(from),
+        SignedIn::Certificate => None,
+    };
     let text = match reason {
         // G1, G2
         Reason::NotFound => match call.version {
@@ -1556,7 +1859,8 @@ pub fn for_reason(reason: Reason, call: &CallInfo, server_message: &str) -> Fail
                 "variable `{name}` not found for {context}: check the name with `seraf ls`"
             ),
         },
-        // G3
+        // G3, and N5 for a job: the text does not say "identity of this machine".
+        Reason::ContextDenied if job.is_some() => "no access to this job's repository and environment: ask an operator to check the access rules of its job identity".to_owned(),
         Reason::ContextDenied => format!(
             "no access to {context} for identity {identity}: ask an operator to check the identity's access rules"
         ),
@@ -1564,6 +1868,8 @@ pub fn for_reason(reason: Reason, call: &CallInfo, server_message: &str) -> Fail
         Reason::ReenrollmentRequired => format!(
             "identity {identity} expires on {expiry} and cannot renew: ask an operator for a new enrollment token, then run `seraf enroll`"
         ),
+        // The server is older than 0.6.0: it ignored the token and wanted a certificate.
+        Reason::NoCertificate if job.is_some() => "this server does not accept job tokens: ask an operator to upgrade serafd to 0.6.0 or later".to_owned(),
         // G5
         Reason::NoCertificate => {
             "a client certificate is required: enroll this machine with `seraf enroll`".to_owned()
@@ -1626,6 +1932,11 @@ pub fn for_reason(reason: Reason, call: &CallInfo, server_message: &str) -> Fail
                 with_next_step(server_message, &next)
             }
         },
+        // The job identity's name comes from the server and passed `IdentityName::new`.
+        Reason::TooManyRequests if job.is_some() && call.job_identity.is_some() => format!(
+            "too many requests at once for job identity `{}`: run fewer jobs at the same time, or split them over several job identities",
+            call.job_identity.as_deref().map_or_else(String::new, echo)
+        ),
         // T1: the identity is this machine's own id.
         Reason::TooManyRequests => format!(
             "too many requests at once for {}: run fewer jobs at the same time with this identity, or give each runner its own identity",
@@ -1646,7 +1957,11 @@ pub fn for_reason(reason: Reason, call: &CallInfo, server_message: &str) -> Fail
         Reason::Sealed => "server sealed: ask an operator to run `serafd unseal`".to_owned(),
         // Job tokens (ADR 0027): the texts say no more than the job may know.
         Reason::BadToken => "the server did not accept this job's token: check SERAF_AUDIENCE; if it is right, an operator finds the reason in the serafd log".to_owned(),
-        Reason::TokenExpired => "this job's token is too old: start the step again to get a new one".to_owned(),
+        Reason::TokenExpired => match job {
+            Some(TokenFrom::Variable) => "the token in SERAF_ID_TOKEN is too old: request it right before this step".to_owned(),
+            Some(TokenFrom::File) => "the token in SERAF_ID_TOKEN_FILE is too old: request it right before this step".to_owned(),
+            _ => "this job's token is too old: start the step again to get a new one".to_owned(),
+        },
         Reason::NoTrust => "no policy lets this job in: run `seraf claims` in the job and give its output to an operator, who can add one with `serafd oidc trust add`".to_owned(),
         Reason::ContextMismatch => "this job's token is for another repository or environment: remove --repo, --env, SERAF_REPO and SERAF_ENV, or correct them".to_owned(),
         Reason::IssuerUnavailable => "the server cannot check tokens right now because it has no current keys of the issuer: try again in a few minutes, or ask an operator to look at `serafd status`".to_owned(),
@@ -1659,7 +1974,13 @@ pub fn for_reason(reason: Reason, call: &CallInfo, server_message: &str) -> Fail
             "ask an operator to look in the serafd log",
         ),
     };
-    Failure::new(exit::for_reason(reason), text)
+    // Exit 5 for an old server, as for any other incompatible version: only with a token.
+    let code = if reason == Reason::NoCertificate && job.is_some() {
+        exit::INCOMPATIBLE
+    } else {
+        exit::for_reason(reason)
+    };
+    Failure::new(code, text)
 }
 
 /// The server's message, cleaned, with `next` added if it has no next step.
@@ -1707,12 +2028,12 @@ mod tests {
     use super::*;
 
     // ADR 0019: seraf's full command set.
-    const SERAF_COMMANDS: [&str; 8] = [
-        "enroll", "get", "run", "export", "ls", "status", "renew", "unenroll",
+    const SERAF_COMMANDS: [&str; 9] = [
+        "enroll", "get", "run", "export", "ls", "status", "renew", "unenroll", "claims",
     ];
     // Commands that messages name before the commands exist (ADR 0027); remove
     // each when its command lands.
-    const PENDING_COMMANDS: [&str; 2] = ["seraf claims", "serafd oidc trust add"];
+    const PENDING_COMMANDS: [&str; 1] = ["serafd oidc trust add"];
     // Options named in messages that belong to commands outside this build.
     const OTHER_FLAGS: [&str; 1] = ["--server-name"];
 
@@ -1733,6 +2054,8 @@ mod tests {
             server_version: Some("0.1.0".into()),
             kind: CallKind::Other,
             retry_after: None,
+            signed_in: SignedIn::Certificate,
+            job_identity: None,
         }
     }
 
@@ -2233,6 +2556,81 @@ mod tests {
         all
     }
 
+    /// The texts of the job token. Some are approved without a verb in the last clause, so
+    /// they are not in `catalogue()` (which checks for one); the rest of the rules apply.
+    #[test]
+    fn the_job_token_texts_are_one_clean_line_with_the_agreed_exit_codes() {
+        let pin = format!("sha256:{}", "0".repeat(64));
+        let mut all: Vec<(&str, Failure, u8)> = vec![
+            (
+                "not_enrolled_for_jobs",
+                not_enrolled_for_jobs(&path("/c")),
+                3,
+            ),
+            ("setting missing", job_setting_missing("SERAF_SERVER"), 64),
+            ("pin invalid", job_pin_invalid(), 64),
+            ("server invalid", job_server_invalid(), 64),
+            ("link not built", job_link_not_built("h:1"), 1),
+            ("auth invalid", auth_invalid(), 64),
+            ("audience", audience_missing(), 64),
+            ("permission", no_id_token_permission(), 3),
+            ("no token", no_job_token_found(), 3),
+            ("both", both_token_variables(), 64),
+            ("variable", token_variable_unusable(), 1),
+            (
+                "file",
+                token_file_unusable(&path("/run/t"), "it is not a regular file"),
+                1,
+            ),
+            ("large var", token_too_large(TokenFrom::Variable), 1),
+            ("large file", token_too_large(TokenFrom::File), 1),
+            (
+                "not github",
+                token_address_not_github(Some("evil.example")),
+                1,
+            ),
+            ("not github, no host", token_address_not_github(None), 1),
+            ("github failed", github_failed("the request timed out"), 4),
+            ("renew", renew_with_token(), 64),
+            ("unenroll", unenroll_with_token(), 64),
+            ("pin mismatch", job_pin_mismatch(&pin), 1),
+        ];
+        for reason in Reason::ALL {
+            for from in [TokenFrom::GitHub, TokenFrom::Variable, TokenFrom::File] {
+                let call = CallInfo {
+                    signed_in: SignedIn::Job(from),
+                    job_identity: Some("web-deploy".into()),
+                    ..call()
+                };
+                all.push((
+                    "reason",
+                    for_reason(reason, &call, "detail"),
+                    if reason == Reason::NoCertificate {
+                        5
+                    } else {
+                        exit::for_reason(reason)
+                    },
+                ));
+            }
+        }
+        for (id, failure, code) in all {
+            assert!(
+                failure.code == code,
+                "{id}: exit {} not {code}",
+                failure.code
+            );
+            assert!(
+                !failure.message.contains('\n') && !failure.message.contains('<'),
+                "{id}"
+            );
+            assert!(!failure.message.chars().any(char::is_control), "{id}");
+            assert!(
+                !failure.message.contains("eyJ") && !failure.message.contains(SENTINEL),
+                "{id}"
+            );
+        }
+    }
+
     // ADR 0023: after a rotation, an old pin no longer matches. The text says so and
     // names the command that shows the current pin.
     #[test]
@@ -2486,6 +2884,14 @@ mod tests {
     }
 
     // The approved texts for the job token reasons (ADR 0027).
+    #[test]
+    fn a_link_that_cannot_be_built_is_our_own_error() {
+        assert!(
+            job_link_not_built("seraf.example.com:8443").message
+                == "internal error: the secure connection to seraf.example.com:8443 could not be set up in seraf: update seraf, and report a bug if it happens again"
+        );
+    }
+
     #[test]
     fn job_token_reasons_have_their_approved_texts() {
         let text = |r| for_reason(r, &call(), "").message;
