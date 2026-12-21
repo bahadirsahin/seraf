@@ -525,6 +525,36 @@ impl Principal {
             Credential::Certificate { .. } => None,
         }
     }
+
+    /// What `GetStatus` says about a job token; `None` for a certificate.
+    #[must_use]
+    pub fn token_status(&self) -> Option<TokenStatus> {
+        let Credential::Token(t) = &self.credential else {
+            return None;
+        };
+        let age_end = t
+            .token
+            .issued_at()
+            .saturating_add(u64::from(t.issuer.max_token_age));
+        let end = t.token.expires_at().min(age_end);
+        Some(TokenStatus {
+            issuer: t.issuer.name.clone(),
+            valid_until: i64::try_from(end).unwrap_or(i64::MAX),
+            context: t.context.clone(),
+        })
+    }
+}
+
+/// What `GetStatus` says about a caller with a job token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenStatus {
+    /// The issuer's configured name.
+    pub issuer: seraf_core::OidcIssuerName,
+    /// The moment the server stops accepting the token, Unix seconds: the earlier of its `exp`
+    /// and its `iat` plus the issuer's longest age, without the clock skew.
+    pub valid_until: i64,
+    /// The repository and environment the token is for.
+    pub context: Context,
 }
 
 /// What `GetStatus` says about the caller's certificate. A job token has none.

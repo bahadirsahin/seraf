@@ -2084,7 +2084,10 @@ async fn a_failed_access_check_during_a_request_wakes_the_supervisor() {
     let (tx, mut rx) = tokio::sync::watch::channel(super::Signal::default());
     let shared = A::new(super::Shared::new(
         Arc::clone(&store),
-        Some(super::Notifier(A::new(tx))),
+        Some(super::Notifier {
+            signal: A::new(tx),
+            issuers: None,
+        }),
     ));
     rx.borrow_and_update();
     let _ = through_shared(&shared, "/seraf.v1.IdentityService/GetStatus", None).await;
@@ -2096,7 +2099,10 @@ async fn a_failed_access_check_during_a_request_wakes_the_supervisor() {
     let (tx, mut rx) = tokio::sync::watch::channel(super::Signal::default());
     let shared = A::new(super::Shared::new(
         Arc::new(healthy),
-        Some(super::Notifier(A::new(tx))),
+        Some(super::Notifier {
+            signal: A::new(tx),
+            issuers: None,
+        }),
     ));
     rx.borrow_and_update();
     let _ = through_shared(&shared, "/seraf.v1.IdentityService/GetStatus", None).await;
@@ -2696,3 +2702,6 @@ mod limits;
 
 // The note of a variable never reaches a runner (ADR 0028).
 mod notes;
+
+// ADR 0027: the runner API accepts job tokens.
+mod job_token;

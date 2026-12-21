@@ -31,7 +31,7 @@ use super::{
     AccessError, AccessSnapshot, Credential, IdentityRow, LAST_SEEN_SECS, Principal, Store,
     StoreError, action, audit, identity_actor,
 };
-use crate::access::oidc::decide::{decide_token, short};
+use crate::access::oidc::decide::{decide_token, preset_usable, short};
 use crate::access::oidc::token_auth::{self, TokenCredential, cut_on_boundary, token_detail};
 use crate::access::oidc::{IssuerRow, JobTokenRefusal, RepositoryRow, TokenIssuer};
 use crate::audit::AuditOutcome;
@@ -342,6 +342,136 @@ impl Store {
             peer,
         );
         Some(AccessError::TokenRefused(refusal))
+    }
+
+    /// Notes a token that was refused before the store decided anything (its form, its
+    /// signature, its audience, its time claims, or no keys to check it with) for a **known**
+    /// issuer: the log line and the `oidc.denied` entry, at most once a minute per issuer and
+    /// `key`, with what was left out counted, exactly as [`Store::note_token_refusal`] does.
+    ///
+    /// `key` is a fixed word (`TokenError::code` or one of the caller's own): nothing from the
+    /// token is ever a key. Of an unverified token only `fingerprint` is written, the short hash
+    /// that [`seraf_oidc::UnverifiedToken::fingerprint`] gives; no claim, no `kid` and no text of
+    /// the token. Best effort: a sealed store writes nothing.
+    pub fn note_unverified_token_refusal(
+        &self,
+        issuer: &TokenIssuer,
+        key: &'static str,
+        fingerprint: Option<&str>,
+        now: i64,
+        peer: SocketAddr,
+    ) {
+        let row = issuer.row();
+        let _ = self.with_unsealed_as::<(), StoreError>(|_, conn| {
+            let left_out = match self.oidc_gate(row.id, key, MarkKind::Denied, now) {
+                Gate::Write { left_out } => left_out,
+                Gate::Skip { first } => {
+                    if first {
+                        tracing::warn!(
+                            "job token refusals of issuer {} for the same reason are coming faster than one a minute: some are left out of the audit log and this log",
+                            row.name
+                        );
+                    }
+                    return Ok(());
+                }
+            };
+            let token = fingerprint.map_or_else(String::new, |f| format!("; token {f}"));
+            let more = left_out_text(left_out, "refusal", "refusals");
+            let detail = format!("{key}; issuer {}; peer {peer}{token}{more}", row.name);
+            tracing::warn!(
+                "job token refused before the policy check: {detail}: if this job should have access, check the issuer's audience and keys with `serafd oidc issuer ls`"
+            );
+            self.record_counted(
+                conn,
+                (row.id, key, MarkKind::Denied),
+                &row.name,
+                left_out,
+                (
+                    "anonymous",
+                    action::OIDC_DENIED,
+                    AuditOutcome::Denied,
+                    &detail,
+                ),
+            );
+            Ok(())
+        });
+    }
+
+    /// The refusal of a call that a token may not make, made by the caller's layer before any
+    /// handler runs: noted as the store notes it (throttled, once a minute per issuer) and
+    /// returned as [`AccessError::TokenRefused`] with [`JobTokenRefusal::ReadOnly`]. Only for a
+    /// token principal; for a certificate it only returns the same error.
+    pub fn refuse_token_call(
+        &self,
+        principal: &Principal,
+        now: i64,
+        peer: SocketAddr,
+    ) -> AccessError {
+        let _ = self.with_unsealed_as::<(), StoreError>(|_, conn| {
+            let _ = self.refuse_write(conn, principal, now, Some(peer));
+            Ok(())
+        });
+        AccessError::TokenRefused(JobTokenRefusal::ReadOnly)
+    }
+
+    /// Writes the entry `oidc.keys.refresh` for a refresh of an issuer's signing keys that
+    /// failed. `code` is the fixed word of the failure. Nothing is written for an issuer that is
+    /// gone, and the store being sealed or its access data failed is the error: the caller
+    /// drops the entry.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessError::Sealed`] or [`AccessError::AccessIntegrity`] before anything is written.
+    pub fn note_oidc_keys_refresh_failed(
+        &self,
+        issuer_id: [u8; 16],
+        code: &str,
+    ) -> Result<(), AccessError> {
+        self.with_unsealed_as(|_, conn| {
+            let snap = self.ready()?;
+            let Some(row) = snap
+                .data
+                .issuers
+                .values()
+                .find(|i| i.id.to_bytes() == issuer_id)
+            else {
+                return Ok(());
+            };
+            audit::record_as(
+                conn,
+                "serafd",
+                action::OIDC_KEYS_REFRESH,
+                AuditOutcome::Error,
+                &format!(
+                    "issuer {}; refresh of the signing keys failed: {code}",
+                    row.name
+                ),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The issuers whose tokens may be checked now, from the verified copy only: enabled, with a
+    /// preset this version knows or none. Their ids, urls and key sources are what the key
+    /// cache is configured with.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessError::Sealed`] or [`AccessError::AccessIntegrity`]: then no issuer is usable, and
+    /// the caller must forget its keys.
+    pub fn oidc_issuers_in_use(&self) -> Result<Vec<IssuerRow>, AccessError> {
+        // The verified copy only, and no connection: this runs on every control request and
+        // from the layer, which must not wait for a long database operation.
+        let snap = self.ready()?;
+        let mut rows: Vec<IssuerRow> = snap
+            .data
+            .issuers
+            .values()
+            .filter(|i| i.enabled && preset_usable(i.preset.as_ref()))
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(rows)
     }
 
     /// Writes what the throttle left out and no later entry has said yet, as entries of their own:

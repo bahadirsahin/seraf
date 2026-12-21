@@ -158,6 +158,15 @@ impl UnverifiedToken {
             .map(crate::sanitize_claim)
     }
 
+    /// The short fingerprint of the signed part (the first 8 bytes of its SHA-256, as 16 hex
+    /// characters), the same as [`VerifiedToken::fingerprint`] gives once the token is
+    /// verified. It names a token in a log without showing any of it. **Untrusted**: it is
+    /// the hash of what anyone can write.
+    #[must_use]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
     /// Checks the token against one issuer's rules and keys at `now_unix_secs`.
     ///
     /// Order: `iss` equals the rules' issuer exactly; `alg` is in the allow-list; the

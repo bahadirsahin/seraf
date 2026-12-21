@@ -1710,7 +1710,13 @@ mod stopping {
         wait_for("the first request", || !w.receiver.seen().is_empty());
 
         let began = Instant::now();
-        let guard = stop_all(&w.store, &dir.path().join("control.sock"), None, &notifier);
+        let guard = stop_all(
+            &w.store,
+            &dir.path().join("control.sock"),
+            None,
+            &notifier,
+            None,
+        );
         let took = began.elapsed();
 
         assert!(took < BOUND, "the stop took {took:?}");
@@ -1736,7 +1742,13 @@ mod stopping {
         wait_for("the first request", || !w.receiver.seen().is_empty());
 
         // The receiver holds the answer back: the stop leaves the delivery behind.
-        let guard = stop_all(&w.store, &dir.path().join("control.sock"), None, &notifier);
+        let guard = stop_all(
+            &w.store,
+            &dir.path().join("control.sock"),
+            None,
+            &notifier,
+            None,
+        );
         assert_eq!(w.store.state(), SealState::Sealed);
         // Now it answers; the delivery thread finds the store sealed and records nothing.
         open.store(true, Ordering::SeqCst);
@@ -1828,7 +1840,13 @@ mod stopping {
         hanging.recv_timeout(Duration::from_secs(30)).unwrap();
 
         let began = Instant::now();
-        let guard = stop_all(&w.store, &dir.path().join("control.sock"), None, &notifier);
+        let guard = stop_all(
+            &w.store,
+            &dir.path().join("control.sock"),
+            None,
+            &notifier,
+            None,
+        );
         let took = began.elapsed();
 
         assert!(took < BOUND, "the stop took {took:?}");

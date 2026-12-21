@@ -8,15 +8,20 @@
 //! * [`tls`] and [`verifier`]: the TLS 1.3 configuration and the logging client verifier.
 //! * [`listener`]: accepting connections with a cap and a handshake timeout.
 //! * [`layer`]: the revision check, the authentication and the response headers.
+//! * [`job_token`]: a request with a job token (ADR 0027) instead of a certificate.
+//! * [`issuers`]: the signing keys of the token issuers, kept in step with the store.
 //! * [`variables`], [`identity`] and [`enrollment`]: the services.
 //! * [`errors`]: the catalogue of everything a caller can be told.
 
 pub mod enrollment;
 pub mod errors;
 pub mod identity;
+pub mod issuers;
+pub mod job_token;
 pub mod layer;
 pub mod listener;
 pub mod pki;
+pub mod places;
 pub mod ratelimit;
 pub mod tls;
 pub mod variables;
@@ -37,6 +42,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::control::records::{Listener, ListenerReason};
 use errors::ApiError;
+use issuers::IssuerHub;
 
 /// The default address of the runner API.
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8443";
@@ -75,6 +81,9 @@ pub struct ApiConfig {
     /// Most `Enroll` calls a minute from one source, an IPv4 address or an IPv6 /56
     /// (`--enroll-limit-per-source`). Tests raise it.
     pub enroll_per_source: u32,
+    /// The signing keys of the job-token issuers. Without them no job token is accepted: its
+    /// issuer is unknown.
+    pub issuers: Option<Arc<IssuerHub>>,
 }
 
 impl ApiConfig {
@@ -95,6 +104,7 @@ impl ApiConfig {
             clock: Arc::new(crate::ca::now),
             enroll_per_minute: ratelimit::ENROLLS_PER_MINUTE,
             enroll_per_source: ratelimit::ENROLLS_PER_SOURCE_PER_MINUTE,
+            issuers: None,
         }
     }
 }
@@ -106,6 +116,20 @@ pub const MAX_IN_FLIGHT: usize = 64;
 pub const MAX_IN_FLIGHT_PER_IDENTITY: usize = MAX_IN_FLIGHT / 4;
 /// How long a request waits for a permit of its identity before it is refused.
 pub const IDENTITY_WAIT: Duration = Duration::from_secs(10);
+/// Signature checks (and the sign-in that follows) of job tokens at once. The others wait; none
+/// is refused for it. A caller that waits for an issuer's keys holds none of these.
+pub const MAX_TOKEN_CHECKS: usize = 4;
+/// Requests with a job token that wait for an issuer's first keys at once; above it they are
+/// answered `issuer-unavailable`.
+pub const MAX_KEY_WAITERS: usize = 32;
+/// How many of those one issuer may use, so that one issuer cannot use them all.
+pub const MAX_KEY_WAITERS_PER_ISSUER: usize = MAX_KEY_WAITERS / 2;
+/// Requests with a job token that wait for a refetch of keys after an unknown key id at once.
+/// They have places of their own, so that they never use up the places of the requests that
+/// wait for an issuer's first keys.
+pub const MAX_UNKNOWN_KEY_WAITERS: usize = 16;
+/// How many of those one issuer may use.
+pub const MAX_UNKNOWN_KEY_WAITERS_PER_ISSUER: usize = MAX_UNKNOWN_KEY_WAITERS / 2;
 /// `Enroll` calls in progress at once. They come from callers without a certificate and
 /// have their own limit, so they never take permits that authenticated calls need.
 pub const MAX_ENROLLS_IN_FLIGHT: usize = 4;
@@ -143,6 +167,20 @@ pub struct Shared {
     /// The CAs of this cycle, which sign client certificates. None only in tests of the
     /// layer; a call that needs it then answers `internal`.
     ca: Option<Arc<pki::CaSet>>,
+    /// The signing keys of the token issuers. None: no issuer is known, and no token is
+    /// accepted.
+    issuers: Option<Arc<IssuerHub>>,
+    /// Permits for the checks of job tokens.
+    token_checks: Arc<Semaphore>,
+    /// Places for requests that wait for an issuer's first keys.
+    key_waiters: Arc<places::Places>,
+    /// Places for requests that wait for a refetch after an unknown key id.
+    unknown_key_waiters: Arc<places::Places>,
+    /// The limit on the log lines about tokens that no known issuer can check: one bucket
+    /// for all of them, so that an unknown issuer cannot cost memory or fill the log.
+    unknown_issuer_log: ratelimit::LogLimiter,
+    /// The same for tokens that cannot be read: one bucket for all of them.
+    unreadable_token_log: ratelimit::LogLimiter,
 }
 
 impl Shared {
@@ -166,7 +204,23 @@ impl Shared {
             identity_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
             rate_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
             ca: None,
+            issuers: None,
+            token_checks: Arc::new(Semaphore::new(MAX_TOKEN_CHECKS)),
+            key_waiters: places::Places::new(MAX_KEY_WAITERS, MAX_KEY_WAITERS_PER_ISSUER),
+            unknown_key_waiters: places::Places::new(
+                MAX_UNKNOWN_KEY_WAITERS,
+                MAX_UNKNOWN_KEY_WAITERS_PER_ISSUER,
+            ),
+            unknown_issuer_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
+            unreadable_token_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
         }
+    }
+
+    /// The same, with the signing keys of the job-token issuers.
+    #[must_use]
+    pub fn with_issuers(mut self, issuers: Option<Arc<IssuerHub>>) -> Self {
+        self.issuers = issuers;
+        self
     }
 
     /// The same, with at most `per_minute` `Enroll` calls a minute from one source.
@@ -245,14 +299,25 @@ pub(crate) struct Signal {
     tick: u64,
 }
 
-/// Tells the supervisor that something may have changed.
+/// Tells the supervisor that something may have changed, and the key cache of the job-token
+/// issuers, which then reads the issuer rows again.
 #[derive(Clone)]
-pub struct Notifier(Arc<watch::Sender<Signal>>);
+pub struct Notifier {
+    signal: Arc<watch::Sender<Signal>>,
+    issuers: Option<Arc<IssuerHub>>,
+}
 
 impl Notifier {
     /// Call after every control request; `key_changed` for init, unseal, seal and recover.
+    ///
+    /// The key cache is refreshed first, in this thread and without waiting for the network:
+    /// after a request that unsealed, sealed or changed the issuers, the cache is already right
+    /// when the answer is written.
     pub fn poke(&self, key_changed: bool) {
-        self.0.send_modify(|s| {
+        if let Some(issuers) = &self.issuers {
+            issuers.refresh_issuers();
+        }
+        self.signal.send_modify(|s| {
             s.tick = s.tick.wrapping_add(1);
             if key_changed {
                 s.session = s.session.wrapping_add(1);
@@ -304,6 +369,7 @@ pub struct ApiControl {
 /// until the process exits).
 pub struct RunnerApi {
     control: ApiControl,
+    issuers: Option<Arc<IssuerHub>>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -318,6 +384,11 @@ impl RunnerApi {
 
 impl Drop for RunnerApi {
     fn drop(&mut self) {
+        // The keys first and without waiting, so that a request that waits for them ends at
+        // once and the join below does not wait for it.
+        if let Some(issuers) = &self.issuers {
+            issuers.stop();
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -343,8 +414,12 @@ pub fn start(store: Arc<Store>, config: ApiConfig) -> io::Result<RunnerApi> {
         .enable_all()
         .build()?;
     let (tx, rx) = watch::channel(Signal::default());
+    let issuers = config.issuers.clone();
     let control = ApiControl {
-        notifier: Notifier(Arc::new(tx)),
+        notifier: Notifier {
+            signal: Arc::new(tx),
+            issuers: issuers.clone(),
+        },
         status: Arc::new(ListenerStatus::new()),
     };
     let (stop, stopped) = oneshot::channel();
@@ -356,6 +431,7 @@ pub fn start(store: Arc<Store>, config: ApiConfig) -> io::Result<RunnerApi> {
     };
     Ok(RunnerApi {
         control,
+        issuers,
         stop: Some(stop),
         thread: Some(thread),
     })

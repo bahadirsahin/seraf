@@ -41,6 +41,8 @@ The core names no platform; a platform is a preset (ADR 0017). Version 0.6.0 shi
 - It uses the outbound client and the address checks of the webhook (ADR 0024), shared as one module.
 - Keys are refreshed every hour. An unknown `kid` causes at most one refetch per issuer per minute. After failed refreshes the old keys are used for at most 24 hours.
 - An issuer can instead have a pinned key set, for servers that must not connect out.
+- The time an answer takes, and `issuer-unavailable`, can show that an issuer is set up: a token of an issuer that is not set up is refused at once, and one of an issuer that is set up may wait for its keys. This is accepted, because jobs need the refetch of keys after a rotation.
+- One issuer can take at most half of the places for requests that wait for keys. Tokens that name two issuers can still take all of them while both issuers' keys are being fetched; jobs then get `issuer-unavailable` and try again. Jobs whose issuer's keys are loaded never need a place. This is accepted.
 
 Issuers, mappings and policies are access data in the store, covered by the MACs of ADR 0019.
 
