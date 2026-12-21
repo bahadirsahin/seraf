@@ -16,6 +16,7 @@ use seraf_proto::{HEADER_ID_TOKEN, Reason};
 use super::mock_serafd::{Answer, Fail, Mock, new_ca, now_secs};
 use super::{Case, Ran, fake_token};
 use crate::RetryPolicy;
+use crate::client::IssuerRetry;
 use crate::tls::Trust;
 
 const VALUE: &str = "fixture-db-value";
@@ -1110,13 +1111,14 @@ fn answered(fail: Fail) -> (Ran, usize) {
     case.options.retry = RetryPolicy {
         delays: vec![Duration::ZERO, Duration::ZERO],
     };
+    case.options.issuer_retry = Some(quick(Duration::from_secs(5)));
     let r = case.run(&GET);
     let n = mock.requests();
     (r, n)
 }
 
 #[test]
-fn every_reason_has_its_text_and_exit_code_and_is_asked_once() {
+fn every_reason_has_its_text_and_exit_code_and_only_issuer_unavailable_is_asked_twice() {
     let rows: Vec<(Reason, u8, &str)> = vec![
         (
             Reason::BadToken,
@@ -1172,7 +1174,15 @@ fn every_reason_has_its_text_and_exit_code_and_is_asked_once() {
     for (reason, code, text) in rows {
         let (r, requests) = answered(Fail::reason(reason));
         failed(&r, code, text);
-        assert!(requests == 1, "{reason:?} was asked {requests} times");
+        let expected = if reason == Reason::IssuerUnavailable {
+            2
+        } else {
+            1
+        };
+        assert!(
+            requests == expected,
+            "{reason:?} was asked {requests} times"
+        );
     }
 }
 
@@ -1549,4 +1559,143 @@ fn an_answer_that_none_of_the_texts_covers_is_still_cleaned() {
         "{}",
         r.err
     );
+}
+
+// ---- one retry after issuer-unavailable ----
+
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// A pause of 20 to 40 ms and the given limit for the whole call.
+fn quick(limit: Duration) -> IssuerRetry {
+    IssuerRetry {
+        pause_min: ms(20),
+        pause_max: ms(40),
+        limit,
+    }
+}
+
+fn job_with(mock: &Mock, timings: IssuerRetry) -> Case {
+    let mut case = Case::job(mock);
+    case.options.issuer_retry = Some(timings);
+    case
+}
+
+fn issuer_unavailable() -> Answer {
+    Answer::Fail(Fail::reason(Reason::IssuerUnavailable))
+}
+
+const ISSUER_TEXT: &str = "the server cannot check tokens right now because it has no current keys of the issuer: try again in a few minutes, or ask an operator to look at `serafd status`";
+
+#[test]
+fn every_reading_command_of_a_job_asks_once_more_after_issuer_unavailable() {
+    for (args, method) in [
+        (GET.as_slice(), "GetVariable"),
+        (["ls"].as_slice(), "ListVariableNames"),
+        (["export"].as_slice(), "ListVariables"),
+        (["status"].as_slice(), "GetStatus"),
+    ] {
+        let mock = Mock::start();
+        mock.answer_next(&[issuer_unavailable()]);
+        let r = job_with(&mock, quick(Duration::from_secs(5))).run(args);
+        clean(&r);
+        assert!(r.code == 0, "{args:?} got {}: {}", r.code, r.err);
+        let seen = mock.seen();
+        assert!(seen.len() == 2, "{args:?}: {} requests", seen.len());
+        assert!(seen.iter().all(|s| s.method == method
+            && s.token.as_deref() == Some(fake_token("one").as_str())
+            && !s.client_cert));
+        // The retry goes over the same connection.
+        assert!(mock.connections() == 1, "{args:?}");
+    }
+}
+
+#[test]
+fn a_second_issuer_unavailable_ends_as_before_and_there_is_no_third_try() {
+    let mock = Mock::start();
+    mock.fail(Fail::reason(Reason::IssuerUnavailable));
+    let r = job_with(&mock, quick(Duration::from_secs(5))).run(&GET);
+    failed(&r, 4, ISSUER_TEXT);
+    assert!(mock.requests() == 2);
+}
+
+#[test]
+fn an_issuer_unavailable_then_another_reason_ends_with_that_reason() {
+    let mock = Mock::start();
+    mock.answer_next(&[issuer_unavailable()]);
+    mock.fail(Fail::reason(Reason::TokenExpired));
+    let r = job_with(&mock, quick(Duration::from_secs(5))).run(&GET);
+    failed(
+        &r,
+        3,
+        "the token in SERAF_ID_TOKEN is too old: request it right before this step",
+    );
+    assert!(mock.requests() == 2);
+}
+
+#[test]
+fn the_retry_waits_for_the_pause_first() {
+    let mock = Mock::start();
+    mock.answer_next(&[issuer_unavailable()]);
+    let timings = IssuerRetry {
+        pause_min: ms(300),
+        pause_max: ms(400),
+        limit: Duration::from_secs(5),
+    };
+    let started = std::time::Instant::now();
+    let r = job_with(&mock, timings).run(&GET);
+    assert!(r.code == 0, "{}", r.err);
+    assert!(started.elapsed() >= ms(300), "{:?}", started.elapsed());
+    assert!(mock.requests() == 2);
+}
+
+#[test]
+fn a_machine_with_a_certificate_is_never_asked_twice() {
+    let mock = Mock::start();
+    let dir = enrolled(&mock);
+    mock.fail(Fail::reason(Reason::IssuerUnavailable));
+    let mut case = Case::empty();
+    case.options.issuer_retry = Some(quick(Duration::from_secs(5)));
+    let r = case.run(&[
+        "--config-dir",
+        dir.path().to_str().unwrap(),
+        "--repo",
+        "web",
+        "get",
+        "DB_PASSWORD",
+    ]);
+    assert!(r.code == 4, "{}", r.err);
+    assert!(mock.requests() == 1);
+}
+
+#[test]
+fn no_retry_when_less_time_is_left_than_the_pause() {
+    let mock = Mock::start();
+    mock.delay(ms(450));
+    mock.answer_next(&[issuer_unavailable()]);
+    let timings = IssuerRetry {
+        pause_min: ms(200),
+        pause_max: ms(250),
+        limit: ms(600),
+    };
+    let r = job_with(&mock, timings).run(&GET);
+    failed(&r, 4, ISSUER_TEXT);
+    assert!(mock.requests() == 1);
+}
+
+#[test]
+fn a_slow_retry_ends_at_the_limit_of_the_whole_call() {
+    let mock = Mock::start();
+    mock.delay(ms(400));
+    mock.answer_next(&[issuer_unavailable()]);
+    let limit = ms(700);
+    let started = std::time::Instant::now();
+    let r = job_with(&mock, quick(limit)).run(&GET);
+    let took = started.elapsed();
+    assert!(r.code == 4, "{}", r.err);
+    assert!(r.err.contains("no answer from"), "{}", r.err);
+    assert!(mock.requests() == 2);
+    // Connecting is not part of the limit; half a second is room for it on a slow machine.
+    assert!(took < limit + ms(500), "took {took:?}");
 }

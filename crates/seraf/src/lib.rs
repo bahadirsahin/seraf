@@ -89,6 +89,9 @@ pub struct Options {
     /// program has no such switch.
     #[cfg(test)]
     pub(crate) github: Option<GithubTest>,
+    /// Tests only: other timings for the retry after `issuer-unavailable`.
+    #[cfg(test)]
+    pub(crate) issuer_retry: Option<client::IssuerRetry>,
 }
 
 /// The mock GitHub of a test: where TCP goes, the one root added, and the time limits.
@@ -110,6 +113,8 @@ impl Default for Options {
             fail_write_at: None,
             #[cfg(test)]
             github: None,
+            #[cfg(test)]
+            issuer_retry: None,
         }
     }
 }

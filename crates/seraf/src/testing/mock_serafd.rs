@@ -22,6 +22,7 @@
     clippy::too_many_lines
 )]
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -141,6 +142,10 @@ pub struct Seen {
 struct State {
     seen: Mutex<Vec<Seen>>,
     answer: Mutex<Option<Answer>>,
+    /// Answers for the next requests, one each, before `answer` applies again.
+    next: Mutex<VecDeque<Answer>>,
+    /// How long each request waits before it is answered.
+    delay: Mutex<Duration>,
     status: Mutex<Option<GetStatusResponse>>,
     variables: Mutex<Vec<(String, String)>>,
     /// File variables: the name and the stored base64 text.
@@ -289,6 +294,24 @@ impl Mock {
             .answer
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(answer);
+    }
+
+    /// The next requests get these answers, one each, in this order; then `answer` again.
+    pub fn answer_next(&self, answers: &[Answer]) {
+        self.state
+            .next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(answers.iter().cloned());
+    }
+
+    /// Every request waits this long before it is answered.
+    pub fn delay(&self, delay: Duration) {
+        *self
+            .state
+            .delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = delay;
     }
 
     /// Every request fails with `fail`.
@@ -529,11 +552,18 @@ fn begin<T>(
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned),
         });
-    let answer = state
-        .answer
+    let next = state
+        .next
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+        .pop_front();
+    let answer = next.or_else(|| {
+        state
+            .answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    });
     match answer {
         Some(Answer::Fail(fail)) => {
             let mut status = Status::new(fail.code, fail.message);
@@ -551,6 +581,14 @@ fn begin<T>(
             Err(status)
         }
         _ => Ok(()),
+    }
+}
+
+/// Waits as long as [`Mock::delay`] says.
+async fn stall(state: &State) {
+    let delay = *state.delay.lock().unwrap_or_else(PoisonError::into_inner);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -587,7 +625,9 @@ impl VariableService for Variables {
         request: Request<GetVariableRequest>,
     ) -> Result<Response<GetVariableResponse>, Status> {
         let context = request.get_ref().context.clone();
-        begin(&self.0, "GetVariable", &request, context.as_ref())?;
+        let decided = begin(&self.0, "GetVariable", &request, context.as_ref());
+        stall(&self.0).await;
+        decided?;
         let name = request.into_inner().name;
         let found = self
             .0
@@ -614,7 +654,9 @@ impl VariableService for Variables {
         request: Request<ListVariablesRequest>,
     ) -> Result<Response<ListVariablesResponse>, Status> {
         let context = request.get_ref().context.clone();
-        begin(&self.0, "ListVariables", &request, context.as_ref())?;
+        let decided = begin(&self.0, "ListVariables", &request, context.as_ref());
+        stall(&self.0).await;
+        decided?;
         let wanted = request.into_inner().names;
         let mut variables: Vec<Variable> = self
             .0
@@ -647,7 +689,9 @@ impl VariableService for Variables {
         request: Request<ListVariableNamesRequest>,
     ) -> Result<Response<ListVariableNamesResponse>, Status> {
         let context = request.get_ref().context.clone();
-        begin(&self.0, "ListVariableNames", &request, context.as_ref())?;
+        let decided = begin(&self.0, "ListVariableNames", &request, context.as_ref());
+        stall(&self.0).await;
+        decided?;
         let variables = self
             .0
             .variables
@@ -678,7 +722,9 @@ impl IdentityService for Identities {
         &self,
         request: Request<RenewRequest>,
     ) -> Result<Response<RenewResponse>, Status> {
-        begin(&self.0, "Renew", &request, None)?;
+        let decided = begin(&self.0, "Renew", &request, None);
+        stall(&self.0).await;
+        decided?;
         Err(Status::unimplemented("the mock does not renew"))
     }
 
@@ -686,7 +732,9 @@ impl IdentityService for Identities {
         &self,
         request: Request<GetStatusRequest>,
     ) -> Result<Response<GetStatusResponse>, Status> {
-        begin(&self.0, "GetStatus", &request, None)?;
+        let decided = begin(&self.0, "GetStatus", &request, None);
+        stall(&self.0).await;
+        decided?;
         let status = self
             .0
             .status
@@ -713,7 +761,9 @@ impl IdentityService for Identities {
         &self,
         request: Request<UnenrollRequest>,
     ) -> Result<Response<UnenrollResponse>, Status> {
-        begin(&self.0, "Unenroll", &request, None)?;
+        let decided = begin(&self.0, "Unenroll", &request, None);
+        stall(&self.0).await;
+        decided?;
         Ok(respond(UnenrollResponse {}))
     }
 }

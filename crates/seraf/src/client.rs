@@ -4,8 +4,10 @@
 //! that every way a connection can fail is classified here and gets its own message
 //! (C8 to C13) and exit code. gRPC then runs over the finished stream.
 //!
-//! Only failures to connect are retried: twice, after one second and after two. An answer
-//! from the server, even an error, is never retried.
+//! Failures to connect are retried: twice, after one second and after two. With a job token,
+//! a read call answered `issuer-unavailable` is asked once more after 1.5 to 2.5 seconds,
+//! within the same 30 seconds as the first try ([`IssuerRetry`]). Any other answer from the
+//! server, even an error, is never retried.
 
 use std::error::Error as StdError;
 use std::future::Future;
@@ -33,7 +35,7 @@ use seraf_proto::{
     HEADER_SERVER_VERSION, MAX_RESPONSE_BYTES, MIN_SERVER_API_REVISION,
 };
 use tokio::net::{TcpStream, lookup_host};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tonic::metadata::{Ascii, MetadataMap, MetadataValue};
 use tonic::service::Interceptor;
@@ -76,6 +78,60 @@ impl RetryPolicy {
     pub fn none() -> Self {
         Self { delays: Vec::new() }
     }
+}
+
+/// The one retry of a job's read call that was answered `issuer-unavailable`: the server had
+/// no current keys of the token's issuer, which is often over in a moment (ADR 0019).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssuerRetry {
+    /// The shortest pause before the retry.
+    pub pause_min: Duration,
+    /// The longest pause before the retry.
+    pub pause_max: Duration,
+    /// How long the first try, the pause and the retry may take together.
+    pub limit: Duration,
+}
+
+impl Default for IssuerRetry {
+    /// A pause of 1.5 to 2.5 seconds, all within [`REQUEST_TIMEOUT`].
+    fn default() -> Self {
+        Self {
+            pause_min: Duration::from_millis(1500),
+            pause_max: Duration::from_millis(2500),
+            limit: REQUEST_TIMEOUT,
+        }
+    }
+}
+
+impl IssuerRetry {
+    /// The pause for `random`: from `pause_min` to `pause_max`, in whole milliseconds. Without
+    /// a random number, the middle.
+    #[must_use]
+    pub fn pause(&self, random: Option<u32>) -> Duration {
+        let span = self.pause_max.saturating_sub(self.pause_min);
+        let span_ms = u64::try_from(span.as_millis()).unwrap_or(u64::MAX);
+        let extra = match random {
+            Some(r) => u64::from(r) % span_ms.saturating_add(1),
+            None => span_ms / 2,
+        };
+        self.pause_min + Duration::from_millis(extra)
+    }
+}
+
+/// A random number from the crypto provider that TLS uses; `None` if it has none to give.
+fn random_u32() -> Option<u32> {
+    let mut bytes = [0u8; 4];
+    tls::provider().secure_random.fill(&mut bytes).ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Whether the server answered `issuer-unavailable`.
+fn is_issuer_unavailable(status: &Status) -> bool {
+    status
+        .metadata()
+        .get(seraf_proto::HEADER_REASON)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|reason| reason == seraf_proto::Reason::IssuerUnavailable.as_str())
 }
 
 /// A failure, and whether it was a failure to connect (and so may be tried again).
@@ -639,6 +695,7 @@ pub struct Session {
     call: CallInfo,
     addr: String,
     headers: Headers,
+    issuer_retry: IssuerRetry,
 }
 
 /// The server's API revision in a response, checked against what this client needs (C24).
@@ -681,6 +738,42 @@ impl Session {
             call,
             addr,
             headers,
+            issuer_retry: IssuerRetry::default(),
+        }
+    }
+
+    /// The same session with other timings for the retry after `issuer-unavailable`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_issuer_retry(mut self, issuer_retry: IssuerRetry) -> Self {
+        self.issuer_retry = issuer_retry;
+        self
+    }
+
+    /// One read call. With a job token, an answer `issuer-unavailable` is asked once more
+    /// after a random pause, if the time left is longer than the pause; the first try, the
+    /// pause and the retry together end within [`IssuerRetry::limit`]. The answer of the
+    /// retry, whatever it is, is the answer. Without a token, `call` runs once, as always.
+    async fn read<T, F, Fut>(&self, mut call: F) -> Result<tonic::Response<T>, Status>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+    {
+        if !self.headers.has_token() {
+            return call().await;
+        }
+        let deadline = Instant::now() + self.issuer_retry.limit;
+        let timed_out = |_| Err(Status::deadline_exceeded("timeout"));
+        match timeout_at(deadline, call()).await.unwrap_or_else(timed_out) {
+            Err(status) if is_issuer_unavailable(&status) => {
+                let pause = self.issuer_retry.pause(random_u32());
+                if deadline.saturating_duration_since(Instant::now()) <= pause {
+                    return Err(status);
+                }
+                sleep(pause).await;
+                timeout_at(deadline, call()).await.unwrap_or_else(timed_out)
+            }
+            answer => answer,
         }
     }
 
@@ -803,8 +896,11 @@ impl Session {
             version,
         };
         let response = self
-            .variables()
-            .get_variable(request)
+            .read(|| {
+                let mut client = self.variables();
+                let request = request.clone();
+                async move { client.get_variable(request).await }
+            })
             .await
             .map_err(|s| self.fail(&s, &call))?;
         check_server_revision(response.metadata())?;
@@ -831,12 +927,16 @@ impl Session {
             context: Some(context.words.clone()),
             ..self.call.clone()
         };
+        let request = ListVariablesRequest {
+            context: Some(context.wire.clone()),
+            include_secured,
+            names: names.to_vec(),
+        };
         let response = self
-            .variables()
-            .list_variables(ListVariablesRequest {
-                context: Some(context.wire.clone()),
-                include_secured,
-                names: names.to_vec(),
+            .read(|| {
+                let mut client = self.variables();
+                let request = request.clone();
+                async move { client.list_variables(request).await }
             })
             .await
             .map_err(|s| self.fail(&s, &call))?;
@@ -854,10 +954,14 @@ impl Session {
             context: Some(context.words.clone()),
             ..self.call.clone()
         };
+        let request = ListVariableNamesRequest {
+            context: Some(context.wire.clone()),
+        };
         let response = self
-            .variables()
-            .list_variable_names(ListVariableNamesRequest {
-                context: Some(context.wire.clone()),
+            .read(|| {
+                let mut client = self.variables();
+                let request = request.clone();
+                async move { client.list_variable_names(request).await }
             })
             .await
             .map_err(|s| self.fail(&s, &call))?;
@@ -876,8 +980,10 @@ impl Session {
     /// The failure to show, with its exit code.
     pub async fn status(&self) -> Result<(GetStatusResponse, Option<String>), Failure> {
         let response = self
-            .identities()
-            .get_status(GetStatusRequest {})
+            .read(|| {
+                let mut client = self.identities();
+                async move { client.get_status(GetStatusRequest {}).await }
+            })
             .await
             .map_err(|s| self.fail(&s, &self.call))?;
         check_server_revision(response.metadata())?;
@@ -1213,5 +1319,39 @@ mod tests {
         assert!(
             request.metadata().get(HEADER_CLIENT_VERSION).unwrap() == env!("CARGO_PKG_VERSION")
         );
+    }
+
+    #[test]
+    fn the_pause_after_issuer_unavailable_is_between_one_and_a_half_and_two_and_a_half_seconds() {
+        let timings = IssuerRetry::default();
+        assert!(timings.limit == REQUEST_TIMEOUT);
+        assert!(timings.pause(None) == Duration::from_secs(2));
+        assert!(timings.pause(Some(0)) == Duration::from_millis(1500));
+        assert!(timings.pause(Some(1000)) == Duration::from_millis(2500));
+        assert!(timings.pause(Some(1001)) == Duration::from_millis(1500));
+        proptest::proptest!(|(random: u32)| {
+            let pause = timings.pause(Some(random));
+            proptest::prop_assert!(pause >= Duration::from_millis(1500));
+            proptest::prop_assert!(pause <= Duration::from_millis(2500));
+        });
+        // The random number comes from the TLS provider.
+        assert!(random_u32().is_some());
+    }
+
+    #[test]
+    fn only_the_reason_issuer_unavailable_counts() {
+        let with = |reason: &str| {
+            let mut status = Status::unavailable("x");
+            status
+                .metadata_mut()
+                .insert(seraf_proto::HEADER_REASON, reason.parse().unwrap());
+            status
+        };
+        assert!(is_issuer_unavailable(&with("issuer-unavailable")));
+        assert!(!is_issuer_unavailable(&with("sealed")));
+        assert!(!is_issuer_unavailable(&with("Issuer-Unavailable")));
+        assert!(!is_issuer_unavailable(&Status::unavailable(
+            "issuer-unavailable"
+        )));
     }
 }
