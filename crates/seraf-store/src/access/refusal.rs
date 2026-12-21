@@ -178,7 +178,7 @@ impl Finding {
     /// Whether the report is of exactly the data verified last: the generation and the set
     /// MAC of the file, and every row passing its check.
     pub(crate) fn is_verified_data(&self, report: &IntegrityReport) -> bool {
-        report.failed_rows.is_empty()
+        !report.has_failed_rows()
             && report.set_mac_ok
             && report.generation.unwrap_or(0) == self.generation
             && macs_equal(&report.fingerprint_mac, &self.set_mac)

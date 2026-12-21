@@ -115,6 +115,9 @@ fn access_err(e: AccessError) -> VarStoreError {
         AccessError::AccessIntegrity => VarStoreError::AccessCheck,
         // The message says what to choose instead and has no value in it.
         AccessError::Lifecycle(l) => VarStoreError::Refused(l.to_string()),
+        AccessError::Store(full @ StoreError::AccessFull { .. }) => {
+            VarStoreError::Refused(full.to_string())
+        }
         AccessError::Store(e) => map_err(&e),
         other => {
             error!("the UI's lifecycle call failed: {other}");

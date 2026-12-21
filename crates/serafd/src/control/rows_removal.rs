@@ -753,7 +753,7 @@ pub(crate) mod fixtures {
 
     /// What `access verify` printed, and its status.
     pub(crate) fn verify(store: &Store) -> (Status, String) {
-        let resp = send(store, Request::AccessVerify);
+        let resp = send(store, Request::AccessVerify { start: None });
         (resp.status, String::from_utf8(resp.body.to_vec()).unwrap())
     }
 

@@ -180,6 +180,8 @@ const OP_VAR_NOTE_CLEAR: u8 = 50;
 pub const MAX_NOTE_WIRE: usize = 3072;
 pub(super) const OP_ACCESS_REMOVE_PLAN: u8 = 64;
 pub(super) const OP_ACCESS_REMOVE: u8 = 65;
+/// A page of the names the last `access reset` listed.
+const OP_ACCESS_RESET_NAMES: u8 = 66;
 /// The longest webhook URL (the same limit as the store's).
 pub const MAX_WEBHOOK_URL: usize = 2048;
 
@@ -254,6 +256,11 @@ const MIN_ENV_PROTECT: usize = 1 + MIN_NAME_FIELD + MIN_NAME_FIELD;
 const MAX_ENV_PROTECT: usize = 1 + (1 + MAX_SLUG_LEN) + (1 + MAX_ENVIRONMENT_LEN);
 const MIN_ACCESS_ACCEPT: usize = 8 + 2;
 const MAX_ACCESS_ACCEPT: usize = 8 + 1 + MAX_FINGERPRINT;
+/// `access verify` takes no payload, or the start of a page.
+const MIN_ACCESS_VERIFY: usize = 0;
+const MAX_ACCESS_VERIFY: usize = 4;
+const MIN_ACCESS_RESET_NAMES: usize = 4;
+const MAX_ACCESS_RESET_NAMES: usize = 4;
 const MIN_ACCESS_RESET: usize = 8;
 const MAX_ACCESS_RESET: usize = 8;
 
@@ -542,8 +549,19 @@ pub enum Request {
     },
     /// List the protected environments.
     EnvList,
-    /// Check the access data now and report.
-    AccessVerify,
+    /// Check the access data now and report. With a start position (payload: `u32`), the page of
+    /// the lists that begins there, which is how a long list is read in parts; without one, the
+    /// first rows of every list.
+    AccessVerify {
+        /// The first entry of the page, or `None` for the plain report.
+        start: Option<u32>,
+    },
+    /// A page of the names the last `access reset` listed, from the line `start` (payload:
+    /// `u32`).
+    AccessResetNames {
+        /// The first line of the page.
+        start: u32,
+    },
     /// Accept reviewed access data (payload: generation as u64, `lp8(fingerprint)`).
     AccessAccept {
         /// The generation that was reviewed.
@@ -645,9 +663,10 @@ impl fmt::Debug for Request {
             Self::TokenCreate { .. } => "Request::TokenCreate",
             Self::EnvProtect { .. } => "Request::EnvProtect",
             Self::EnvList => "Request::EnvList",
-            Self::AccessVerify => "Request::AccessVerify",
+            Self::AccessVerify { .. } => "Request::AccessVerify",
             Self::AccessAccept { .. } => "Request::AccessAccept",
             Self::AccessReset { .. } => "Request::AccessReset",
+            Self::AccessResetNames { .. } => "Request::AccessResetNames",
             Self::AccessRemovePlan(_) => "Request::AccessRemovePlan",
             Self::AccessRemove { .. } => "Request::AccessRemove",
             // Names only: a temporary password is never part of a request.
@@ -671,9 +690,9 @@ impl PartialEq for Request {
             | (Self::CaShow, Self::CaShow)
             | (Self::IdentityList, Self::IdentityList)
             | (Self::EnvList, Self::EnvList)
-            | (Self::AccessVerify, Self::AccessVerify)
             | (Self::RekeyPlan, Self::RekeyPlan)
             | (Self::UserList, Self::UserList) => true,
+            (Self::AccessVerify { start: a }, Self::AccessVerify { start: b }) => a == b,
             (
                 Self::UserAdd {
                     name: n1,
@@ -712,6 +731,7 @@ impl PartialEq for Request {
             ) => n1 == n2 && d1 == d2,
             (Self::UserRemove(a), Self::UserRemove(b)) => a == b,
             (Self::AccessReset { generation: a }, Self::AccessReset { generation: b }) => a == b,
+            (Self::AccessResetNames { start: a }, Self::AccessResetNames { start: b }) => a == b,
             (Self::AccessRemovePlan(a), Self::AccessRemovePlan(b)) => a == b,
             (
                 Self::AccessRemove {
@@ -1299,6 +1319,7 @@ impl ProtocolError {
 ///
 /// Fails if a field is empty or over the limit, a variable request names no
 /// valid target, or the write fails.
+#[allow(clippy::too_many_lines)] // one arm for each request
 pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolError> {
     let (op, fields): (u8, Vec<&[u8]>) = match req {
         Request::Status => (OP_STATUS, vec![]),
@@ -1370,9 +1391,10 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtocolEr
         | Request::TokenCreate { .. }
         | Request::EnvProtect { .. }
         | Request::EnvList
-        | Request::AccessVerify
+        | Request::AccessVerify { .. }
         | Request::AccessAccept { .. }
-        | Request::AccessReset { .. } => return write_access_request(w, req),
+        | Request::AccessReset { .. }
+        | Request::AccessResetNames { .. } => return write_access_request(w, req),
         Request::UserAdd { .. }
         | Request::UserList
         | Request::UserReset { .. }
@@ -1914,7 +1936,12 @@ fn write_access_request(w: &mut impl Write, req: &Request) -> Result<(), Protoco
             OP_ENV_PROTECT
         }
         Request::EnvList => OP_ENV_LIST,
-        Request::AccessVerify => OP_ACCESS_VERIFY,
+        Request::AccessVerify { start } => {
+            if let Some(start) = start {
+                payload.extend_from_slice(&start.to_be_bytes());
+            }
+            OP_ACCESS_VERIFY
+        }
         Request::AccessAccept {
             generation,
             fingerprint,
@@ -1929,6 +1956,10 @@ fn write_access_request(w: &mut impl Write, req: &Request) -> Result<(), Protoco
         Request::AccessReset { generation } => {
             payload.extend_from_slice(&generation.to_be_bytes());
             OP_ACCESS_RESET
+        }
+        Request::AccessResetNames { start } => {
+            payload.extend_from_slice(&start.to_be_bytes());
+            OP_ACCESS_RESET_NAMES
         }
         _ => return Err(ProtocolError::BadFields),
     };
@@ -2352,6 +2383,8 @@ fn read_access(r: &mut impl Read, op: u8, len: usize) -> Result<Request, Protoco
         OP_ENV_PROTECT => MIN_ENV_PROTECT..=MAX_ENV_PROTECT,
         OP_ACCESS_ACCEPT => MIN_ACCESS_ACCEPT..=MAX_ACCESS_ACCEPT,
         OP_ACCESS_RESET => MIN_ACCESS_RESET..=MAX_ACCESS_RESET,
+        OP_ACCESS_VERIFY => MIN_ACCESS_VERIFY..=MAX_ACCESS_VERIFY,
+        OP_ACCESS_RESET_NAMES => MIN_ACCESS_RESET_NAMES..=MAX_ACCESS_RESET_NAMES,
         other => return Err(ProtocolError::BadOpcode(other)),
     };
     let payload = read_payload(r, len, limits)?;
@@ -2390,6 +2423,19 @@ fn read_access(r: &mut impl Read, op: u8, len: usize) -> Result<Request, Protoco
         },
         OP_ACCESS_RESET => Request::AccessReset {
             generation: u64::from_be_bytes(cursor.array().map_err(|_| ProtocolError::BadFields)?),
+        },
+        OP_ACCESS_RESET_NAMES => Request::AccessResetNames {
+            start: u32::from_be_bytes(cursor.array().map_err(|_| ProtocolError::BadFields)?),
+        },
+        // Four bytes are the start of a page; none, the plain report. Two or three are neither.
+        OP_ACCESS_VERIFY => Request::AccessVerify {
+            start: match payload.len() {
+                0 => None,
+                4 => Some(u32::from_be_bytes(
+                    cursor.array().map_err(|_| ProtocolError::BadFields)?,
+                )),
+                _ => return Err(ProtocolError::BadFields),
+            },
         },
         _ => {
             let generation =
@@ -2432,7 +2478,7 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
     .map_err(|_| ProtocolError::BadLength(usize::MAX))?;
     match op {
         OP_STATUS | OP_SEAL | OP_CA_INIT | OP_CA_SHOW | OP_IDENTITY_LIST | OP_ENV_LIST
-        | OP_ACCESS_VERIFY | OP_USER_LIST | OP_REKEY_PLAN => {
+        | OP_USER_LIST | OP_REKEY_PLAN => {
             if len != 0 {
                 return Err(ProtocolError::BadLength(len));
             }
@@ -2445,12 +2491,21 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
                 OP_ENV_LIST => Request::EnvList,
                 OP_USER_LIST => Request::UserList,
                 OP_REKEY_PLAN => Request::RekeyPlan,
-                _ => Request::AccessVerify,
+                other => return Err(ProtocolError::BadOpcode(other)),
             })
         }
-        OP_IDENTITY_ADD | OP_IDENTITY_REVOKE | OP_IDENTITY_DELETE | OP_RULE_ADD | OP_RULE_LIST
-        | OP_RULE_DELETE | OP_TOKEN_CREATE | OP_ENV_PROTECT | OP_ACCESS_ACCEPT
-        | OP_ACCESS_RESET => read_access(r, op, len),
+        OP_IDENTITY_ADD
+        | OP_IDENTITY_REVOKE
+        | OP_IDENTITY_DELETE
+        | OP_RULE_ADD
+        | OP_RULE_LIST
+        | OP_RULE_DELETE
+        | OP_TOKEN_CREATE
+        | OP_ENV_PROTECT
+        | OP_ACCESS_ACCEPT
+        | OP_ACCESS_RESET
+        | OP_ACCESS_VERIFY
+        | OP_ACCESS_RESET_NAMES => read_access(r, op, len),
         OP_USER_ADD | OP_USER_RESET | OP_USER_SET_ROLE | OP_USER_DISABLE | OP_USER_REMOVE => {
             read_user(r, op, len)
         }
@@ -3130,7 +3185,7 @@ mod tests {
                 Err(ProtocolError::BadVersion(v)) if v == old
             ));
         }
-        for op in [0, 32, 51, 63, 66, 255] {
+        for op in [0, 32, 51, 63, 67, 255] {
             assert!(matches!(
                 read(&frame(VERSION, op, 0, b"")),
                 Err(ProtocolError::BadOpcode(o)) if o == op
@@ -5177,12 +5232,18 @@ mod tests {
                 environment: env("production"),
             },
             Request::EnvList,
-            Request::AccessVerify,
+            Request::AccessVerify { start: None },
+            Request::AccessVerify { start: Some(0) },
+            Request::AccessVerify {
+                start: Some(u32::MAX),
+            },
             Request::AccessAccept {
                 generation: 7,
                 fingerprint: "00112233445566778899aabbccddeeff".into(),
             },
             Request::AccessReset { generation: 7 },
+            Request::AccessResetNames { start: 0 },
+            Request::AccessResetNames { start: u32::MAX },
         ]
     }
 
@@ -5275,7 +5336,22 @@ mod tests {
             (OP_ENV_PROTECT, MIN_ENV_PROTECT, MAX_ENV_PROTECT),
             (OP_ACCESS_ACCEPT, MIN_ACCESS_ACCEPT, MAX_ACCESS_ACCEPT),
             (OP_ACCESS_RESET, MIN_ACCESS_RESET, MAX_ACCESS_RESET),
+            (
+                OP_ACCESS_RESET_NAMES,
+                MIN_ACCESS_RESET_NAMES,
+                MAX_ACCESS_RESET_NAMES,
+            ),
         ];
+        // `access verify` takes no payload or four bytes: nothing between, nothing above.
+        for len in [1_usize, 2, 3, 5, MAX_PAYLOAD] {
+            let result = read(&frame(
+                VERSION,
+                OP_ACCESS_VERIFY,
+                u32::try_from(len).unwrap(),
+                &vec![0; len.min(8)],
+            ));
+            assert!(result.is_err(), "len {len}");
+        }
         for (op, min, max) in limits {
             for len in [min - 1, max + 1, MAX_PAYLOAD, MAX_PAYLOAD * 4] {
                 // Nothing follows the header: a length in range would say Truncated.
@@ -5305,7 +5381,6 @@ mod tests {
             OP_SEAL,
             OP_IDENTITY_LIST,
             OP_ENV_LIST,
-            OP_ACCESS_VERIFY,
             OP_CA_INIT,
             OP_CA_SHOW,
         ] {

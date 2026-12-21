@@ -132,6 +132,9 @@ pub struct Store {
     refusal_fault: Mutex<Option<(crate::access::RefusalFault, bool)>>,
     /// The warning that `accept` or `reset` could not delete the saved refusal, until taken.
     pub(crate) refusal_file_warning: Mutex<Option<String>>,
+    /// The lines that the last `reset` listed (the variables it disabled and the rows it
+    /// removed), for the pages of the answer. Replaced by the next reset.
+    pub(crate) reset_lines: Mutex<Vec<String>>,
     /// The saved refusal that `accept` or `reset` could not delete, for another try.
     pub(crate) refusal_pending_delete: Mutex<Option<std::path::PathBuf>>,
     /// The files this process opened, to notice one that was replaced (ADR 0029).
@@ -201,6 +204,7 @@ impl Store {
             #[cfg(any(test, feature = "test-util"))]
             refusal_fault: Mutex::new(None),
             refusal_file_warning: Mutex::new(None),
+            reset_lines: Mutex::new(Vec::new()),
             refusal_pending_delete: Mutex::new(None),
             stop: crate::stop::StopState::default(),
         })

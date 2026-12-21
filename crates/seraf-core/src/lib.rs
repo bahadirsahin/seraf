@@ -8,9 +8,11 @@ use std::str::FromStr;
 
 use zeroize::Zeroizing;
 
+mod marks;
 mod note;
 mod value_format;
 
+pub use marks::is_hidden_mark;
 pub use note::{MAX_NOTE_CHARS, Note, NoteError, StoredNote, escape_for_terminal};
 
 pub use value_format::{

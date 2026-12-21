@@ -23,6 +23,8 @@
 #[cfg(test)]
 mod accepting_tests;
 pub(crate) mod api;
+#[cfg(test)]
+pub(in crate::access) mod bounded_rows_tests;
 pub(crate) mod decide;
 pub(crate) mod links;
 #[cfg(test)]

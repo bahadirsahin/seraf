@@ -759,11 +759,8 @@ pub(crate) const IDENTITY: &str = "scope = ?1 AND ifnull(repository_id, 0) = ?2 
 
 fn find_repository_id(conn: &Connection, slug: &RepositorySlug) -> Result<Option<i64>, StoreError> {
     Ok(conn
-        .query_row(
-            "SELECT id FROM repositories WHERE slug = ?1",
-            [slug.as_str()],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT id FROM repositories WHERE slug = ?1")?
+        .query_row([slug.as_str()], |r| r.get(0))
         .optional()?)
 }
 
@@ -773,11 +770,8 @@ fn find_environment_id(
     name: &EnvironmentName,
 ) -> Result<Option<i64>, StoreError> {
     Ok(conn
-        .query_row(
-            "SELECT id FROM environments WHERE repository_id = ?1 AND name = ?2",
-            params![repo, name.as_str()],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT id FROM environments WHERE repository_id = ?1 AND name = ?2")?
+        .query_row(params![repo, name.as_str()], |r| r.get(0))
         .optional()?)
 }
 
@@ -2217,8 +2211,8 @@ pub(crate) fn stored_variable_exists(
     name: &VariableName,
 ) -> Result<bool, StoreError> {
     Ok(conn
+        .prepare_cached(&format!("SELECT 1 FROM variables WHERE {IDENTITY}"))?
         .query_row(
-            &format!("SELECT 1 FROM variables WHERE {IDENTITY}"),
             params![
                 scope_tag(target.scope()),
                 target.repository_id().unwrap_or(0),

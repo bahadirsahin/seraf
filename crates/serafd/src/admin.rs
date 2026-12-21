@@ -20,15 +20,15 @@ use zeroize::Zeroizing;
 
 use crate::backup::EXIT_USAGE;
 use crate::cli::{
-    AccessAcceptArgs, AccessRemoveRowsArgs, AccessResetArgs, EnvArgs, IdentityAddArgs,
-    IdentityNameArgs, RuleArgs, RuleLsArgs, SocketArgs, TokenCreateArgs,
+    AccessAcceptArgs, AccessRemoveRowsArgs, AccessResetArgs, AccessVerifyArgs, EnvArgs,
+    IdentityAddArgs, IdentityNameArgs, RuleArgs, RuleLsArgs, SocketArgs, TokenCreateArgs,
 };
 use crate::commands::{
     EXIT_DOWN, EXIT_ERROR, EXIT_OK, Kind, exit_code_for_error, exit_code_for_response,
 };
 use crate::control::records::{
-    AccessWire, EnvEntry, IdentityEntry, RuleEntry, RuleReply, StatusInfo, TokenReply, decode_envs,
-    decode_identities, decode_rules,
+    AccessWire, EnvEntry, IdentityEntry, PAGE_NEXT, PAGE_TOKEN, RuleEntry, RuleReply, StatusInfo,
+    TokenReply, decode_envs, decode_identities, decode_reset_body, decode_rules,
 };
 use crate::control::rows_removal::{
     MAX_REMOVE_IDS, PlanLine, RemovalPlanRecord, more_line_with_current, row_line, too_many_ids,
@@ -76,6 +76,49 @@ pub(crate) fn run(socket: &Path, req: &Request, done: impl FnOnce(&Response) -> 
 fn print_message(resp: &Response) -> u8 {
     say(&resp.message);
     EXIT_OK
+}
+
+/// Prints the message of `access reset`, then every name it lists: the first page comes with the
+/// answer, the others are asked for.
+fn print_reset_answer(socket: &Path, resp: &Response) -> u8 {
+    say(&resp.message);
+    let Ok((_, mut next, names)) = decode_reset_body(&resp.body) else {
+        return EXIT_OK;
+    };
+    print_names(names);
+    let mut last = 0;
+    while let Some(start) = next {
+        // A page that does not move on would never end.
+        if start <= last && last != 0 {
+            break;
+        }
+        last = start;
+        let Ok(page) = send(socket, &Request::AccessResetNames { start }) else {
+            eprintln!(
+                "serafd: the other names could not be read: run `serafd var ls` to see which variables are disabled"
+            );
+            return EXIT_OK;
+        };
+        let Ok((_, more, names)) = decode_reset_body(&page.body) else {
+            break;
+        };
+        print_names(names);
+        next = more;
+    }
+    EXIT_OK
+}
+
+/// The lines of a page of names, each on one line of the terminal whatever they hold.
+fn print_names(names: &str) {
+    let _ = write_names(&mut io::stdout(), names);
+}
+
+/// [`print_names`] to any writer.
+pub(crate) fn write_names(out: &mut impl Write, names: &str) -> io::Result<()> {
+    for line in names.lines() {
+        writeln!(out, "{}", crate::logtext::one_line(line))?;
+    }
+    Ok(())
 }
 
 /// A bad answer from the daemon.
@@ -407,10 +450,15 @@ pub fn token_create(args: &TokenCreateArgs) -> u8 {
 // access
 // ---------------------------------------------------------------------------
 
-/// `serafd access verify`: the report on standard output; exits 1 if the check failed.
+/// `serafd access verify`: the report on standard output; exits 1 if the check failed. With
+/// `--all` every row is listed, page by page; if the data changes between two pages, the
+/// listing stops.
 #[must_use]
-pub fn access_verify(args: &SocketArgs) -> u8 {
-    match send(&args.socket, &Request::AccessVerify) {
+pub fn access_verify(args: &AccessVerifyArgs) -> u8 {
+    if args.all {
+        return access_verify_all(&args.socket);
+    }
+    match send(&args.socket, &Request::AccessVerify { start: None }) {
         Ok(resp) if matches!(resp.status, Status::Ok | Status::AccessFailed) => {
             let _ = io::stdout().write_all(&resp.body);
             if resp.status == Status::Ok {
@@ -422,6 +470,86 @@ pub fn access_verify(args: &SocketArgs) -> u8 {
         }
         Ok(resp) => refused(&resp),
         Err(code) => code,
+    }
+}
+
+/// What `access verify --all` says when the data changed while it was listed.
+const CHANGED_WHILE_LISTED: &str =
+    "the access data changed while it was listed: run `serafd access verify --all` again";
+
+/// The page of an `access verify --all` answer without its last line, and the token on that line.
+fn split_page(body: &[u8]) -> (&[u8], Option<&str>) {
+    let text = body.strip_suffix(b"\n").unwrap_or(body);
+    let start = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    match std::str::from_utf8(&text[start..])
+        .ok()
+        .and_then(|line| line.strip_prefix(PAGE_TOKEN))
+    {
+        Some(token) => (&body[..start], Some(token)),
+        None => (body, None),
+    }
+}
+
+/// Why the listing of `access verify --all` stopped.
+#[derive(Debug)]
+pub(crate) enum Stop {
+    /// The request failed; the exit code is known and the text printed.
+    Code(u8),
+    /// The daemon refused the request.
+    Refused(Response),
+    /// The answer cannot be used, or the data changed between two pages.
+    Fail(&'static str),
+}
+
+/// `access verify --all`, with the pages fetched by `fetch` (the start of a page in, the answer
+/// out) and written to `out`: page after page until the last one, which is returned.
+pub(crate) fn verify_all_with(
+    mut fetch: impl FnMut(u32) -> Result<Response, u8>,
+    out: &mut impl Write,
+) -> Result<Response, Stop> {
+    const BAD_ANSWER: &str =
+        "bad answer from serafd: use the `serafd` command of the same version as the daemon";
+    let mut start: u32 = 0;
+    let mut first_token: Option<String> = None;
+    loop {
+        let resp = match fetch(start) {
+            Ok(resp) if matches!(resp.status, Status::Ok | Status::AccessFailed) => resp,
+            Ok(resp) => return Err(Stop::Refused(resp)),
+            Err(code) => return Err(Stop::Code(code)),
+        };
+        let (page, token) = split_page(&resp.body);
+        let Some(token) = token else {
+            return Err(Stop::Fail(BAD_ANSWER));
+        };
+        match &first_token {
+            None => first_token = Some(token.to_owned()),
+            Some(first) if first != token => return Err(Stop::Fail(CHANGED_WHILE_LISTED)),
+            Some(_) => {}
+        }
+        let _ = out.write_all(page);
+        if let Some(next) = resp.message.strip_prefix(PAGE_NEXT) {
+            // A page that does not move on would never end.
+            match next.parse::<u32>() {
+                Ok(next) if next > start => start = next,
+                _ => return Err(Stop::Fail(BAD_ANSWER)),
+            }
+            continue;
+        }
+        return Ok(resp);
+    }
+}
+
+/// `access verify --all`: asks for page after page until the last one.
+fn access_verify_all(socket: &Path) -> u8 {
+    let fetch = |start| send(socket, &Request::AccessVerify { start: Some(start) });
+    match verify_all_with(fetch, &mut io::stdout()) {
+        Ok(resp) if resp.status == Status::Ok => {
+            say(&resp.message);
+            EXIT_OK
+        }
+        Ok(resp) | Err(Stop::Refused(resp)) => refused(&resp),
+        Err(Stop::Code(code)) => code,
+        Err(Stop::Fail(text)) => fail(text),
     }
 }
 
@@ -513,11 +641,9 @@ fn reset_with(args: &AccessResetArgs, ask: impl FnOnce(&str) -> Result<String, T
         }
         Err(e) => return tty_exit(&e),
     }
-    run(
-        &args.socket,
-        &Request::AccessReset { generation },
-        print_message,
-    )
+    run(&args.socket, &Request::AccessReset { generation }, |resp| {
+        print_reset_answer(&args.socket, resp)
+    })
 }
 
 /// `serafd access remove-rows`: shows what would be removed, asks unless `--yes`, removes.
@@ -657,6 +783,29 @@ fn remove_rows_with(
 #[cfg(test)]
 mod tests {
     use seraf_core::{EnvironmentName, IdentityName, RepositorySlug};
+
+    #[test]
+    fn names_of_a_reset_answer_are_written_without_raw_marks_or_control_characters() {
+        let mut out = Vec::new();
+        write_names(
+            &mut out,
+            "  A\u{202e}B\u{1b}[2J\u{7}C\u{ad}D\u{e0041}\n  plain\n",
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains('\u{202e}')
+                && !text.contains('\u{1b}')
+                && !text.contains('\u{7}')
+                && !text.contains('\u{ad}')
+                && !text.contains('\u{e0041}')
+        );
+        assert_eq!(
+            text,
+            "  A\\u{202e}B\\u{1b}[2J\\u{7}C\\u{ad}D\\u{e0041}\n  plain\n"
+        );
+    }
+
     use seraf_store::{Pattern, Rule};
 
     use super::*;

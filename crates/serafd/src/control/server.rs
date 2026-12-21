@@ -869,9 +869,10 @@ fn apply(store: &Store, kdf: KdfParams, req: Request) -> Result<String, Failure>
         | Request::TokenCreate { .. }
         | Request::EnvProtect { .. }
         | Request::EnvList
-        | Request::AccessVerify
+        | Request::AccessVerify { .. }
         | Request::AccessAccept { .. }
         | Request::AccessReset { .. }
+        | Request::AccessResetNames { .. }
         | Request::AccessRemovePlan(_)
         | Request::AccessRemove { .. }
         | Request::UserAdd { .. }

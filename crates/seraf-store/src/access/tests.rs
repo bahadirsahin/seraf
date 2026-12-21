@@ -29,8 +29,10 @@ use crate::passphrase::Passphrase;
 use crate::recovery::RecoveryKey;
 use crate::variables::{Target, Variable};
 
+mod bounded_cases;
 mod lifecycle_cases;
 mod refusal_cases;
+mod reset_keeps_cases;
 
 const T0: i64 = 1_800_000_000;
 const DAY: i64 = 86_400;

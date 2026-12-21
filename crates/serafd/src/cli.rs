@@ -512,7 +512,7 @@ pub struct EnvArgs {
 #[derive(Debug, Subcommand)]
 pub enum AccessCommand {
     /// Check the access data now and show what failed; exits 1 if the check failed.
-    Verify(SocketArgs),
+    Verify(AccessVerifyArgs),
     /// Accept the access data you reviewed, after a failed check.
     Accept(AccessAcceptArgs),
     /// Delete all identities, rules, protections, certificates and tokens; variables are kept.
@@ -521,6 +521,17 @@ pub enum AccessCommand {
     /// check: shows the rows, then asks `[y/N]`. Name the ids that `access verify` prints, or
     /// pass --all-in-doubt.
     RemoveRows(AccessRemoveRowsArgs),
+}
+
+/// Options of `access verify`.
+#[derive(Debug, Args)]
+pub struct AccessVerifyArgs {
+    /// Show every row, also when there are more than 200.
+    #[arg(long)]
+    pub all: bool,
+    /// The control socket of the running daemon.
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET_PATH)]
+    pub socket: PathBuf,
 }
 
 /// Options of `access remove-rows`.

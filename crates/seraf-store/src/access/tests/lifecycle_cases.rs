@@ -1353,7 +1353,13 @@ fn control_characters_of_a_planted_row_are_escaped_in_every_report() {
     let outcome = store.reset_access().unwrap();
     let notice = outcome.notice().unwrap();
     assert!(!notice.chars().any(char::is_control), "{notice:?}");
-    assert!(notice.contains("\\u{1b}"), "{notice}");
+    // The names are listed after the message, one on each line, escaped.
+    let names = outcome.name_lines().concat();
+    assert!(
+        names.lines().all(|l| !l.chars().any(char::is_control)),
+        "{names:?}"
+    );
+    assert!(names.contains("\\u{1b}"), "{names}");
     // A literal backslash and `n` is not a newline: the two subjects differ.
     let key = |name: &str| crate::access::LifecycleKey {
         scope: 2,
@@ -1450,7 +1456,10 @@ fn rows_that_name_no_possible_variable_fail_the_check_and_are_removed_by_reset()
     let outcome = store.reset_access().unwrap();
     assert_eq!(outcome.lifecycle_removed.len(), 3);
     let notice = outcome.notice().unwrap();
-    assert!(notice.contains("unreadable lifecycle row"), "{notice}");
+    assert!(
+        notice.contains("lifecycle row(s) that could not be trusted were removed"),
+        "{notice}"
+    );
     assert_eq!(count(&store, "SELECT count(*) FROM variable_lifecycle"), 2);
     assert!(store.verify_access().unwrap().is_ok());
     assert_eq!(store.list_variable_lifecycles().unwrap().len(), 2);

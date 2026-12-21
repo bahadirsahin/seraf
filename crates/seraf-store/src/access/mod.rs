@@ -48,7 +48,10 @@ pub use policy::{DenyReason, Pattern, Rule};
 #[cfg(any(test, feature = "test-util"))]
 pub use refusal::RefusalFault;
 pub use refusal::{RefusalFacts, RefusalKind};
-pub use snapshot::{FileProblem, IntegrityReport, TokenVerifier};
+pub use snapshot::{
+    FileProblem, IntegrityReport, MAX_ACCESS_ROWS, MAX_LISTED_ROWS, OverLimit, TokenVerifier,
+    WARN_ACCESS_ROWS,
+};
 
 use crate::crypto::MasterKey;
 use crate::error::StoreError;
@@ -293,6 +296,13 @@ pub enum OidcRemovalError {
         "no job-token row is in doubt: remove single rows by the ids that `serafd access verify` lists"
     )]
     NoRowInDoubt,
+    /// The access data has more rows than it may, so it was not loaded.
+    #[error(
+        "the access data has {} rows, but at most {} are allowed, so it was not loaded and no job-token row can be removed this way: run `serafd access reset`, or restore a backup into a new volume",
+        .0.rows,
+        .0.max
+    )]
+    OverLimit(OverLimit),
 }
 
 /// What an identity looks like to an operator.
@@ -349,8 +359,11 @@ pub struct ProtectedEnvironmentInfo {
 pub struct ResetOutcome {
     /// The new generation.
     pub generation: u64,
-    /// CAs that failed their row check and were deleted, by number.
+    /// CAs that failed their row check and were deleted, by number: the first
+    /// [`MAX_LISTED_ROWS`] that have one.
     pub dropped_cas: Vec<u32>,
+    /// How many CA rows were deleted, also those without a number.
+    pub dropped_cas_total: usize,
     /// Variables whose lifecycle row passed its check and was kept, as audit subjects
     /// (`variable:<scope>:<repository>:<environment>:<name>`).
     pub lifecycle_kept: Vec<String>,
@@ -358,33 +371,53 @@ pub struct ResetOutcome {
     /// check or could not be read, or it passed but may be an older copy (it differs from the
     /// last verified data, or the set check failed). A passing row keeps its expiry.
     pub lifecycle_disabled: Vec<String>,
-    /// Lifecycle rows that named no possible variable and were deleted (unreadable), as
-    /// audit subjects.
+    /// The ones of those whose variable is not stored at the row's own scope, as audit
+    /// subjects: they only keep a broader variable with the same name from being served there.
+    /// Counted in `lifecycle_disabled`, and listed under their own heading.
+    pub lifecycle_unstored: Vec<String>,
+    /// Lifecycle rows that could not be trusted and were deleted, as audit subjects: no stored
+    /// variable was found for them (or their key names none), or they were extra copies of a
+    /// key. The first [`MAX_LISTED_ROWS`].
     pub lifecycle_removed: Vec<String>,
+    /// How many lifecycle rows were deleted, also those not listed.
+    pub lifecycle_removed_total: usize,
     /// Whether there was no verified data to compare the lifecycle rows with, so that a
     /// deleted row went unseen.
     pub lifecycle_unproven: bool,
     /// Whether there was no verified data to compare the kept CAs with: one whose row passes
     /// its check can still be from an older copy.
     pub cas_unproven: bool,
+    /// How many rows of each table could not be read; the tables with none are left out. They
+    /// were deleted, except the settings of variables listed as disabled.
+    pub unreadable: Vec<(Table, u32)>,
+    /// How many protected environments were deleted.
+    pub protected_deleted: u64,
+    /// Whether the old generation could not be read and nothing else says what it was, so that
+    /// counting starts again at 1.
+    pub generation_unknown: bool,
 }
 
 impl ResetOutcome {
-    /// What the operator must do next, if the reset removed a CA or disabled a variable.
+    /// What the operator must do next, one text for each thing the reset did that needs it.
     #[must_use]
-    pub fn notice(&self) -> Option<String> {
+    pub fn parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
-        if !self.dropped_cas.is_empty() {
+        if self.dropped_cas_total > 0 {
             parts.push(format!(
                 "{} CA(s) failed their integrity check, or may be older copies, and were deleted: run `serafd ca init` to create a new CA, then enroll the machines again",
-                self.dropped_cas.len()
+                self.dropped_cas_total
             ));
         }
         if !self.lifecycle_disabled.is_empty() {
             parts.push(format!(
-                "{} variable(s) were disabled by the reset (the row failed its integrity check, or may be an older copy) and are not served: {}. Check the expiry of each, then re-enable the ones that should be served in the admin UI or with `serafd var enable`, once available. A deleted row cannot always be detected, so also check which variables should have an expiry",
-                self.lifecycle_disabled.len(),
-                self.lifecycle_disabled.join(", ")
+                "{} variable(s) were disabled by the reset (the row failed its integrity check, or may be an older copy) and are not served; they are listed below. Check the expiry of each, then re-enable the ones that should be served in the admin UI or with `serafd var enable`, once available. A deleted row cannot always be detected, so also check which variables should have an expiry",
+                self.lifecycle_disabled.len()
+            ));
+        }
+        if !self.lifecycle_unstored.is_empty() {
+            parts.push(format!(
+                "{} of them have no variable stored at that place and only keep a broader variable with the same name from being served there: to remove such a setting, create the variable there and delete it again",
+                self.lifecycle_unstored.len()
             ));
         }
         if self.lifecycle_unproven {
@@ -393,14 +426,75 @@ impl ResetOutcome {
         if self.cas_unproven {
             parts.push("the CAs could not be compared either: check with `serafd ca show` that the pin is the one you expect before you enroll a machine, and run `serafd ca replace` if it is not".to_owned());
         }
-        if !self.lifecycle_removed.is_empty() {
+        if self.lifecycle_removed_total > 0 {
             parts.push(format!(
-                "{} unreadable lifecycle row(s) were removed ({}): they named no valid variable. If one of your variables should be switched off or have an expiry, set it again in the admin UI",
-                self.lifecycle_removed.len(),
-                self.lifecycle_removed.join(", ")
+                "{} lifecycle row(s) that could not be trusted were removed (they are listed below): no stored variable was found for them, or they were extra copies. If one of your variables should be switched off or have an expiry, set it again in the admin UI",
+                self.lifecycle_removed_total
             ));
         }
+        let unreadable: u32 = self.unreadable.iter().map(|(_, n)| n).sum();
+        if unreadable > 0 {
+            let by_table: Vec<String> = self
+                .unreadable
+                .iter()
+                .map(|(table, n)| format!("{}: {n}", table.name()))
+                .collect();
+            parts.push(format!(
+                "{unreadable} row(s) could not be read ({}); they were deleted, except the settings of variables listed as disabled",
+                by_table.join(", ")
+            ));
+        }
+        if self.protected_deleted > 0 {
+            parts.push(format!(
+                "{} protected environment(s) were deleted: protect them again with `serafd env protect` before you add rules",
+                self.protected_deleted
+            ));
+        }
+        if self.generation_unknown {
+            parts.push("the old generation could not be read, so counting starts again at 1; older backups can show a higher number".to_owned());
+        }
+        parts
+    }
+
+    /// What the operator must do next, if the reset removed a CA or disabled a variable.
+    #[must_use]
+    pub fn notice(&self) -> Option<String> {
+        let parts = self.parts();
         (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// The names of the variables the reset disabled, and of the lifecycle rows it removed, as
+    /// lines: a heading, then one name on each line. The message says how many there are and
+    /// that they are listed.
+    #[must_use]
+    pub fn name_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let unstored: std::collections::HashSet<&str> =
+            self.lifecycle_unstored.iter().map(String::as_str).collect();
+        let own: Vec<&String> = self
+            .lifecycle_disabled
+            .iter()
+            .filter(|n| !unstored.contains(n.as_str()))
+            .collect();
+        if !own.is_empty() {
+            out.push("variables that were disabled:\n".to_owned());
+            out.extend(own.iter().map(|n| format!("  {n}\n")));
+        }
+        if !self.lifecycle_unstored.is_empty() {
+            out.push("disabled settings without a variable of their own:\n".to_owned());
+            out.extend(self.lifecycle_unstored.iter().map(|n| format!("  {n}\n")));
+        }
+        if !self.lifecycle_removed.is_empty() {
+            out.push("lifecycle rows that were removed:\n".to_owned());
+            out.extend(self.lifecycle_removed.iter().map(|n| format!("  {n}\n")));
+            if self.lifecycle_removed_total > self.lifecycle_removed.len() {
+                out.push(format!(
+                    "  and {} more line(s)\n",
+                    self.lifecycle_removed_total - self.lifecycle_removed.len()
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -717,6 +811,23 @@ pub enum AccessError {
         "job identities are not supported by this version: use a runner or personal identity, see `serafd identity ls`"
     )]
     JobIdentity,
+    /// `access accept` is refused because the access data has more rows than it may.
+    #[error("{}", .0.accept_text())]
+    AccessOverLimit(OverLimit),
+    /// `access reset` would have to leave out settings of variables, which could switch a
+    /// disabled variable on again; nothing was changed.
+    #[error(
+        "access reset changed nothing: there are more disabled or unreadable variable settings to keep than the limit allows, and leaving some out could switch a disabled variable on again: restore a backup into a new volume"
+    )]
+    ResetWouldDropSettings,
+    /// `access accept` never accepts rows that cannot be read.
+    #[error(
+        "{rows} row(s) cannot be read, and `access accept` never accepts those: run `serafd access reset`, which deletes them (the settings of stored variables are kept as disabled), or restore a backup into a new volume"
+    )]
+    RowsUnreadable {
+        /// How many rows cannot be read.
+        rows: u32,
+    },
     /// `access accept` never accepts OIDC rows that failed their check.
     #[error(
         "a job-token row (issuer, repository mapping or trust policy) failed its check, and `access accept` never accepts that: run `serafd access verify`, then remove the rows it lists as failed with `serafd access remove-rows ID...`, or run `serafd access reset`"
@@ -862,6 +973,12 @@ impl fmt::Debug for AccessError {
             Self::IdentityInUse => f.write_str("IdentityInUse"),
             Self::TokenRefused(_) => f.write_str("TokenRefused"),
             Self::JobIdentity => f.write_str("JobIdentity"),
+            Self::AccessOverLimit(limit) => f.debug_tuple("AccessOverLimit").field(limit).finish(),
+            Self::ResetWouldDropSettings => f.write_str("ResetWouldDropSettings"),
+            Self::RowsUnreadable { rows } => f
+                .debug_struct("RowsUnreadable")
+                .field("rows", rows)
+                .finish(),
             Self::OidcRowsFailed => f.write_str("OidcRowsFailed"),
             Self::OidcRowsChanged => f.write_str("OidcRowsChanged"),
             Self::OidcLink(rule) => f.debug_tuple("OidcLink").field(rule).finish(),
@@ -896,6 +1013,9 @@ impl fmt::Debug for AccessError {
             Self::InvalidFingerprint => f.write_str("InvalidFingerprint"),
             Self::NothingToAccept => f.write_str("NothingToAccept"),
             Self::Lifecycle(e) => f.debug_tuple("Lifecycle").field(e).finish(),
+            // The text of this refusal names no secret and says what happened: it is what a
+            // log line with the id of an internal error needs.
+            Self::Store(e @ StoreError::AccessFull { .. }) => write!(f, "Store({e})"),
             Self::Store(e) => f.debug_tuple("Store").field(e).finish(),
         }
     }
@@ -956,6 +1076,13 @@ impl From<rusqlite::Error> for AccessError {
     }
 }
 
+/// What the log says when the access data holds `rows` rows, which is half of what it may.
+pub(crate) fn fullness_text(rows: u64) -> String {
+    format!(
+        "the access data has {rows} of at most {MAX_ACCESS_ROWS} rows. Delete identities that are not used any more with `serafd identity rm NAME`"
+    )
+}
+
 /// The enrollment-token key: bytes 0 to 31 of `BLAKE2b-512(key = master key,
 /// lp8("seraf/enrollment-token-key") | 0x01)` (ADR 0018).
 pub(crate) fn derive_token_key(mk: &MasterKey) -> Result<TokenKey, StoreError> {
@@ -1014,6 +1141,10 @@ impl Store {
                             tracing::info!(
                                 "access data verified, generation {generation}{changed}"
                             );
+                            let rows = snapshot::total_rows(&loaded.data);
+                            if rows >= WARN_ACCESS_ROWS {
+                                tracing::warn!("{}", fullness_text(rows));
+                            }
                             AccessState::Ready(Arc::new(AccessSnapshot {
                                 data: loaded.data,
                                 generation,
@@ -1118,12 +1249,22 @@ fn log_refusal(note: &refusal::Note) {
 }
 
 fn log_failure(report: &IntegrityReport) {
-    for (table, row_id) in &report.failed_rows {
+    if let Some(limit) = &report.over_limit {
+        tracing::error!("{}", limit.text());
+        return;
+    }
+    for (table, row_id) in report.failed_rows.iter().take(MAX_LISTED_ROWS) {
         tracing::error!("access data row failed its check: {table} {row_id}");
+    }
+    if report.failed_total > MAX_LISTED_ROWS {
+        tracing::error!(
+            "and {} more rows failed their check",
+            report.failed_total - MAX_LISTED_ROWS
+        );
     }
     tracing::error!(
         "access data failed its integrity check ({} rows, set MAC {}): the runner API refuses every call; run `serafd access verify` and review the rows: {}",
-        report.failed_rows.len(),
+        report.failed_total,
         if report.set_mac_ok {
             "matches"
         } else {
@@ -1153,7 +1294,11 @@ pub(crate) fn summary_facts(
     conn: &rusqlite::Connection,
     mk: Option<&MasterKey>,
 ) -> Result<SummaryFacts, StoreError> {
-    let stored = snapshot::read_integrity(conn)?.map(|(g, _)| g);
+    // An integrity row that cannot be read has no generation to tell.
+    let stored = match snapshot::read_integrity_state(conn)? {
+        snapshot::IntegrityRead::Row(g, _) => Some(g),
+        _ => None,
+    };
     let verified = match mk {
         Some(mk) => {
             let key = integrity::AccessKey::derive(mk)?;

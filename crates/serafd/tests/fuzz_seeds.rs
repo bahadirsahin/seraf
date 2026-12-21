@@ -43,7 +43,8 @@ use serafd::control::protocol::{
 };
 use serafd::control::records::{
     EnvEntry, IdentityEntry, RuleEntry, decode_envs, decode_generation, decode_identities,
-    decode_rules, encode_envs, encode_generation, encode_identities, encode_rules,
+    decode_reset_body, decode_rules, encode_envs, encode_generation, encode_identities,
+    encode_reset_body, encode_rules,
 };
 use serafd::control::rows_removal::{PlanLine, RemovalPlanRecord};
 use serafd::control::{UserEntry, VarLifecycle, decode_users, encode_users};
@@ -409,6 +410,12 @@ fn requests() -> Vec<(&'static str, Request)> {
             },
         ),
         ("access-reset", Request::AccessReset { generation: 3 }),
+        ("access-reset-names", Request::AccessResetNames { start: 4 }),
+        ("access-verify", Request::AccessVerify { start: None }),
+        (
+            "access-verify-page",
+            Request::AccessVerify { start: Some(200) },
+        ),
         (
             "access-remove-plan",
             Request::AccessRemovePlan(OidcRemoval::Rows(row_ids())),
@@ -518,6 +525,11 @@ fn control_seeds(out: &mut Vec<Seed>) {
         "control_reply",
         "generation",
         with_prefix(8, &encode_generation(7)),
+    ));
+    out.push(seed(
+        "control_reply",
+        "reset-body",
+        with_prefix(9, &encode_reset_body(7, "  V_1\n  V_2\n", Some(3))),
     ));
     let identity = IdentityEntry {
         name: runner("runner-01"),
@@ -1009,6 +1021,7 @@ fn decodes(target: &str, name: &str, bytes: &[u8]) -> bool {
             4 => decode_users(rest).is_ok_and(|v| !v.is_empty()),
             5 => decode_list(rest).is_ok_and(|l| !l.entries.is_empty()),
             8 => decode_generation(rest).is_ok(),
+            9 => decode_reset_body(rest).is_ok_and(|(_, _, names)| !names.is_empty()),
             20 => RemovalPlanRecord::decode(rest).is_ok_and(|p| !p.rows.is_empty()),
             _ => false,
         },

@@ -103,7 +103,7 @@ The lifecycle lives in a new table, `variable_lifecycle` (the SQL is in migratio
 **Recovery (`serafd access verify`, `accept`, `reset`)**
 - **`verify`** lists failing lifecycle rows by variable.
 - **`accept`** takes them as reviewed, as for other tables.
-- **`reset`** keeps lifecycle rows that pass their row MAC. A row that fails becomes a disabled row for the variable it names (fail closed). The answer lists every kept and every disabled row, and says that a deleted row cannot be detected, so the Disabled and Expiring lists need a review.
+- **`reset`** keeps lifecycle rows that pass their row MAC. A row that fails becomes a disabled row (fail closed) if a variable with its name is stored at its scope or at a broader one that would be served in its place; with no such variable the row is deleted, after the tables a variable is looked up in pass `integrity_check`. The answer lists every kept and every disabled row, and says that a deleted row cannot be detected, so the Disabled and Expiring lists need a review.
 
 **Writes that touch lifecycle**
 - Creating a variable sets its lifecycle (and removes any stale row) in the same transaction as the value.
@@ -484,3 +484,6 @@ Where the shipped code differs from the text above. The code is the reference.
 ## Amendments to other ADRs
 
 ADRs 0015, 0016, 0019, 0020, 0022 and 0025 each get a short dated amendment line pointing here.
+### 2026-12-20
+
+- **`access reset` and the lifecycle rows.** The rows are read one at a time, so a table above its limit is read in the memory of the rows that are kept. A row whose key cannot be read, or names no possible variable, is not kept; a readable key whose row cannot be trusted becomes a disabled row. The answer says how many variables were disabled and lists every one of them, in pages if the list is long; only the list of unreadable rows that were removed is cut, with the number left out. A row that cannot be trusted is kept as a disabled row if a variable with its name is stored at its scope or at a broader one that would be served in its place (whether or not its value can be opened), and deleted if there is none; before a row is deleted for that reason, the tables a variable is looked up in must pass SQLite's `integrity_check`, or the reset is refused and changes nothing. At most 10,000 such rows are kept, and at most 20,000 lifecycle rows and kept CAs together are written back (the limit of ADR 0019). Above either limit `access reset` refuses and changes nothing, instead of dropping a row, because a variable without a row is enabled.

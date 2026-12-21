@@ -50,6 +50,7 @@ const ACCESS_KEY_LABEL: &[u8] = b"seraf/access-mac-key";
 pub(crate) const TOKEN_KEY_LABEL: &[u8] = b"seraf/enrollment-token-key";
 const ROW_LABEL: &[u8] = b"seraf/access-row";
 const SET_LABEL: &[u8] = b"seraf/access-set";
+const LISTING_LABEL: &[u8] = b"seraf/access-listing";
 const REFUSAL_LABEL: &[u8] = b"seraf/access-refusal";
 const ROW_ID_LABEL: &[u8] = b"seraf/oidc-row-id";
 const VERSION: u8 = 0x01;
@@ -416,6 +417,41 @@ impl RowIdHasher {
     pub(crate) fn finish(self) -> Mac {
         self.0.finish()
     }
+}
+
+/// Everything a listing of the failed rows depends on, as stored: the MACs as read, the stored
+/// generation and set MAC (or that they cannot be read), the restore evidence, how many rows of
+/// each table cannot be read, and the failed rows in the order they are listed. Two listings of
+/// the same file give the same value; a change to any stored MAC gives another.
+pub(crate) fn listing_mac(
+    key: &AccessKey,
+    stored: &[Vec<Mac>; Table::COUNT],
+    integrity: Option<(u64, Mac)>,
+    integrity_unreadable: bool,
+    restored_evidence: Option<Mac>,
+    unreadable_by: &[u32; Table::COUNT],
+    failed: &[(Table, String)],
+) -> Result<Mac, StoreError> {
+    let mut e = Enc::new(key, LISTING_LABEL)?;
+    e.put(&set_mac(key, 0, stored)?);
+    match integrity {
+        None => e.u8(0),
+        Some((generation, mac)) => e.u8(1).u64(generation).put(&mac),
+    };
+    e.u8(u8::from(integrity_unreadable));
+    match restored_evidence {
+        None => e.u8(0),
+        Some(mac) => e.u8(1).put(&mac),
+    };
+    for n in unreadable_by {
+        e.u32(*n);
+    }
+    e.u64(u64::try_from(failed.len()).unwrap_or(u64::MAX));
+    for (table, row) in failed {
+        let len = u32::try_from(row.len()).unwrap_or(u32::MAX);
+        e.u8(table.tag()).u32(len).put(row.as_bytes());
+    }
+    Ok(e.finish())
 }
 
 /// The set MAC over the row MACs of every table (`macs[table.index()]`).

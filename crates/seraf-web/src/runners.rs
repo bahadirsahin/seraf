@@ -152,6 +152,14 @@ pub enum RunnerStoreError {
     /// the identity, and the identity could not be removed safely: it was left in place.
     #[error("the token could not be made; the new identity was left in place")]
     NewIdentityLeft,
+    /// The access data holds as many rows as it may.
+    #[error("the access data is full")]
+    Full {
+        /// The rows the change would have left.
+        rows: u64,
+        /// The most rows the access data may hold.
+        max: u64,
+    },
     /// Any other failure.
     #[error("the store is unavailable")]
     Unavailable,
