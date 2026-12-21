@@ -16,7 +16,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,9 @@ use nix::unistd::Pid;
 use seraf_store::{KdfParams, Passphrase, RecoveryKey, Store};
 use serafd::control::{Request, Status, call};
 use zeroize::Zeroizing;
+
+mod common;
+use common::{Served, Watched};
 
 const BIN: &str = env!("CARGO_BIN_EXE_serafd");
 const LISTEN: &str = "127.0.0.1:0";
@@ -50,7 +53,7 @@ fn wait_for(path: &Path) {
 }
 
 struct Daemon {
-    child: Child,
+    child: Served,
     socket: String,
     db: std::path::PathBuf,
     _dir: tempfile::TempDir,
@@ -83,8 +86,7 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .spawn_watched();
         wait_for(&socket);
         Self {
             child,

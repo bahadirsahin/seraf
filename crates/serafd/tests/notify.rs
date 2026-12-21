@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +21,9 @@ use seraf_store::{
 };
 use serafd::control::{Request, Status, call};
 use zeroize::Zeroizing;
+
+mod common;
+use common::{Served, Watched};
 
 const BIN: &str = env!("CARGO_BIN_EXE_serafd");
 const LISTEN: &str = "127.0.0.1:0";
@@ -87,7 +90,7 @@ fn variables_that_expire_soon(db: &Path, names: &[&str]) {
 }
 
 /// `serve`, with its log lines on a channel.
-fn serve(db: &Path, socket: &Path) -> (Child, Receiver<String>) {
+fn serve(db: &Path, socket: &Path) -> (Served, Receiver<String>) {
     let mut child = Command::new(BIN)
         .args(["serve", "--db"])
         .arg(db)
@@ -97,8 +100,7 @@ fn serve(db: &Path, socket: &Path) -> (Child, Receiver<String>) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -137,7 +139,7 @@ fn read_until(rx: &Receiver<String>, needle: &str) -> Vec<String> {
     }
 }
 
-fn stop(mut child: Child) {
+fn stop(mut child: Served) {
     kill(
         Pid::from_raw(i32::try_from(child.id()).unwrap()),
         Signal::SIGTERM,

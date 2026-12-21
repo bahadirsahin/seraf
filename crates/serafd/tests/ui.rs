@@ -27,6 +27,9 @@ use serafd::ui::{self, UiConfig, socket};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
+mod common;
+use common::{Served, Watched};
+
 const BIN: &str = env!("CARGO_BIN_EXE_serafd");
 const LISTEN: &str = "127.0.0.1:0";
 const PW: &[u8] = b"a long enough test passphrase";
@@ -149,7 +152,7 @@ fn request(mut s: UnixStream, path: &str) -> String {
 }
 
 struct Daemon {
-    child: Child,
+    child: Served,
     control: PathBuf,
     ui: PathBuf,
     _dir: TempDir,
@@ -175,8 +178,7 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .spawn_watched();
         let d = Self {
             child,
             control,

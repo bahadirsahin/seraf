@@ -239,18 +239,25 @@ fn a_forged_or_flipped_entry_makes_the_file_unusable() {
         .find(|l| l.starts_with("accepting-set-mac "))
         .unwrap()
         .to_owned();
-    let flipped = format!("{}00", &line[..line.len() - 2]);
+    // The MAC is random: its last byte must change whatever it is.
+    let (rest, last) = line.split_at(line.len() - 2);
+    let flipped = format!("{rest}{}", if last == "00" { "01" } else { "00" });
+    assert_ne!(flipped, line);
     let cases = [
         good.replace(&line, &format!("accepting-set-mac {stored}")),
         good.replace(&line, &flipped),
         good.replace("accepting-generation ", "accepting-generation 1"),
     ];
     let mut w = w;
-    for bad in cases {
+    for (i, bad) in cases.into_iter().enumerate() {
+        assert!(bad != good, "case {i} changed nothing");
         std::fs::write(&path, bad).unwrap();
         w = restart(w);
         let r = report(&w.store);
-        assert!(r.refusal.as_ref().is_some_and(|f| !f.is_finding()));
+        assert!(
+            r.refusal.as_ref().is_some_and(|f| !f.is_finding()),
+            "case {i}: the file was used"
+        );
         assert_eq!(proof_of(&r).0, OidcProof::Unproven);
         assert!(matches!(
             accept(&w.store),

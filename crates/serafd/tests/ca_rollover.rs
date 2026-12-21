@@ -24,6 +24,9 @@ use serafd::control::{ControlServer, Request, Response, Status, call};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
+mod common;
+use common::Watched;
+
 const PW: &[u8] = b"a long enough test passphrase";
 const BIN: &str = env!("CARGO_BIN_EXE_serafd");
 
@@ -289,8 +292,7 @@ fn the_real_binary_rotates_shows_and_activates() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .spawn_watched();
     wait_for(&socket);
     let cmd = |args: &[&str]| -> (Option<i32>, String, String) {
         let mut full = args.to_vec();

@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,9 @@ use seraf_store::{KdfParams, Passphrase, RecoveryKey, Store, Target};
 use serafd::control::{Request, Status, call};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
+
+mod common;
+use common::{Served, Watched};
 
 const BIN: &str = env!("CARGO_BIN_EXE_serafd");
 const LISTEN: &str = "127.0.0.1:0";
@@ -75,7 +78,7 @@ fn initialized_db(path: &Path) -> RecoveryKey {
 }
 
 struct Daemon {
-    child: Child,
+    child: Served,
     socket: PathBuf,
 }
 
@@ -95,8 +98,7 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .spawn_watched();
         wait_for(&socket);
         Self { child, socket }
     }

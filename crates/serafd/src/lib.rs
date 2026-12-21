@@ -32,6 +32,7 @@ pub mod var;
 pub mod webhook;
 
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 pub use cli::{
@@ -160,27 +161,41 @@ where
     })
 }
 
+/// One line on stderr. A failed write is ignored: `eprintln!` panics when stderr is closed, and
+/// the messages that start or end `serve` must not turn into a panic.
+fn stderr_line(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
+/// `serve`, and the exit code for how it ended.
+fn run_serve(args: &cli::ServeArgs) -> u8 {
+    if args.ui && !serve::UI_COMPILED_IN {
+        stderr_line(format_args!("serafd: {}", serve::UI_NOT_COMPILED_IN));
+        return var::EXIT_USAGE;
+    }
+    match serve::serve(args) {
+        Ok(()) => commands::EXIT_OK,
+        Err(e) => {
+            stderr_line(format_args!(
+                "serafd: {}",
+                logtext::one_line(&e.to_string())
+            ));
+            tracing::error!("{e}");
+            commands::EXIT_ERROR
+        }
+    }
+}
+
 /// Runs the command line and returns the process exit code.
 pub fn run(cli: &Cli) -> ExitCode {
     if let Err(e) = harden_process() {
-        eprintln!(
+        stderr_line(format_args!(
             "serafd: cannot harden the process: {e}: run serafd with the container settings in docs/operations.md, then try again"
-        );
+        ));
         return ExitCode::from(commands::EXIT_ERROR);
     }
     let code = match &cli.command {
-        Command::Serve(args) if args.ui && !serve::UI_COMPILED_IN => {
-            eprintln!("serafd: {}", serve::UI_NOT_COMPILED_IN);
-            var::EXIT_USAGE
-        }
-        Command::Serve(args) => match serve::serve(args) {
-            Ok(()) => commands::EXIT_OK,
-            Err(e) => {
-                eprintln!("serafd: {}", logtext::one_line(&e.to_string()));
-                tracing::error!("{e}");
-                commands::EXIT_ERROR
-            }
-        },
+        Command::Serve(args) => run_serve(args),
         Command::Init(a) => commands::run_client(commands::Kind::Init, &a.socket),
         Command::Unseal(a) => {
             let kind = if a.recovery {
