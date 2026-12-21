@@ -83,7 +83,7 @@ impl RetryPolicy {
 /// The one retry of a job's read call that was answered `issuer-unavailable`: the server had
 /// no current keys of the token's issuer, which is often over in a moment (ADR 0019).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IssuerRetry {
+pub(crate) struct IssuerRetry {
     /// The shortest pause before the retry.
     pub pause_min: Duration,
     /// The longest pause before the retry.
@@ -763,6 +763,8 @@ impl Session {
             return call().await;
         }
         let deadline = Instant::now() + self.issuer_retry.limit;
+        // The same code as the channel's own request timeout, so that `fail` gives the same
+        // text ("no answer ... within 30 s"); it maps a timeout by the code alone.
         let timed_out = |_| Err(Status::deadline_exceeded("timeout"));
         match timeout_at(deadline, call()).await.unwrap_or_else(timed_out) {
             Err(status) if is_issuer_unavailable(&status) => {

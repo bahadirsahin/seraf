@@ -1687,15 +1687,17 @@ fn no_retry_when_less_time_is_left_than_the_pause() {
 #[test]
 fn a_slow_retry_ends_at_the_limit_of_the_whole_call() {
     let mock = Mock::start();
-    mock.delay(ms(400));
+    mock.delay(ms(2000));
     mock.answer_next(&[issuer_unavailable()]);
-    let limit = ms(700);
+    // Without the limit, the two tries alone would take 4 s.
+    let limit = ms(2500);
     let started = std::time::Instant::now();
     let r = job_with(&mock, quick(limit)).run(&GET);
     let took = started.elapsed();
     assert!(r.code == 4, "{}", r.err);
     assert!(r.err.contains("no answer from"), "{}", r.err);
     assert!(mock.requests() == 2);
-    // Connecting is not part of the limit; half a second is room for it on a slow machine.
-    assert!(took < limit + ms(500), "took {took:?}");
+    // Connecting is not part of the limit; 1.2 s is room for it on a busy machine, and still
+    // well below the 4 s that two whole tries take.
+    assert!(took < limit + ms(1200), "took {took:?}");
 }
