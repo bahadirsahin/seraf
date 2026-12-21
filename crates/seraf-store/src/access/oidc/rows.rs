@@ -22,7 +22,9 @@ use super::{
 use crate::access::integrity::{
     AccessKey, Mac, RowIdHasher, Table, issuer_mac, macs_equal, repository_mac, trust_mac,
 };
-use crate::access::snapshot::{AccessData, Scan, arr, id_text};
+use crate::access::snapshot::{
+    AccessData, Col, ID, NUM, Scan, arr, guarded_select, id_text, oversized,
+};
 use crate::error::StoreError;
 
 type Parsed<T> = Result<(T, Vec<u8>), String>;
@@ -68,10 +70,39 @@ fn id_key(r: &Row<'_>, i: usize) -> String {
 
 // ---- issuers ----
 
-const ISSUER_COLUMNS: &str = "id, name, url, preset, enabled, audience, algorithms, skew, \
-    max_token_age, max_lifetime, allow_private, pinned_keys, claim_repository, claim_owner, \
-    claim_ref, claim_environment, claim_pipeline, claim_step, claim_trigger, claim_display_name, \
-    claims_required, triggers, created_at, updated_at, mac";
+/// The longest text cell of the job-token tables that has no longer limit of its own.
+const TEXT: usize = 255;
+
+/// The longest name of a token claim (`seraf_oidc::MAX_CLAIM_NAME_BYTES`).
+const CLAIM_NAME: usize = 256;
+
+const ISSUER_COLS: &[Col] = &[
+    Col("id", ID),
+    Col("name", TEXT),
+    Col("url", 2048),
+    Col("preset", TEXT),
+    Col("enabled", NUM),
+    Col("audience", 2048),
+    Col("algorithms", NUM),
+    Col("skew", NUM),
+    Col("max_token_age", NUM),
+    Col("max_lifetime", NUM),
+    Col("allow_private", NUM),
+    Col("pinned_keys", MAX_KEY_SET_BYTES),
+    Col("claim_repository", CLAIM_NAME),
+    Col("claim_owner", CLAIM_NAME),
+    Col("claim_ref", CLAIM_NAME),
+    Col("claim_environment", CLAIM_NAME),
+    Col("claim_pipeline", CLAIM_NAME),
+    Col("claim_step", CLAIM_NAME),
+    Col("claim_trigger", CLAIM_NAME),
+    Col("claim_display_name", CLAIM_NAME),
+    Col("claims_required", NUM),
+    Col("triggers", 2080),
+    Col("created_at", NUM),
+    Col("updated_at", NUM),
+    Col("mac", ID),
+];
 
 fn issuer_columns(r: &Row<'_>) -> Option<IssuerRow> {
     let preset = text_of(r, 3)?;
@@ -164,7 +195,14 @@ fn parse_issuer(r: &Row<'_>) -> rusqlite::Result<Parsed<IssuerRow>> {
 
 // ---- repository mappings ----
 
-const REPOSITORY_COLUMNS: &str = "issuer_id, external_id, owner_id, repository, created_at, mac";
+const REPOSITORY_COLS: &[Col] = &[
+    Col("issuer_id", ID),
+    Col("external_id", TEXT),
+    Col("owner_id", TEXT),
+    Col("repository", TEXT),
+    Col("created_at", NUM),
+    Col("mac", ID),
+];
 
 #[allow(
     clippy::unnecessary_wraps,
@@ -190,9 +228,22 @@ fn parse_repository(r: &Row<'_>) -> rusqlite::Result<Parsed<RepositoryRow>> {
 
 // ---- trust policies ----
 
-const TRUST_COLUMNS: &str = "id, issuer_id, external_id, identity_id, ref_kind, ref_value, \
-    environment_kind, environment_claim, environment, step_kind, step_value, triggers, \
-    created_at, mac";
+const TRUST_COLS: &[Col] = &[
+    Col("id", ID),
+    Col("issuer_id", ID),
+    Col("external_id", TEXT),
+    Col("identity_id", ID),
+    Col("ref_kind", NUM),
+    Col("ref_value", 512),
+    Col("environment_kind", NUM),
+    Col("environment_claim", TEXT),
+    Col("environment", TEXT),
+    Col("step_kind", NUM),
+    Col("step_value", 512),
+    Col("triggers", 2080),
+    Col("created_at", NUM),
+    Col("mac", ID),
+];
 
 fn trust_conditions(
     r: &Row<'_>,
@@ -409,6 +460,15 @@ pub(crate) fn describe_trust(r: &TrustRow) -> String {
 
 // ---- reading ----
 
+/// The primary key of a job-token table, so that the rows are read in an order that does not
+/// depend on where they were stored.
+fn primary_key(table: Table) -> &'static str {
+    match table {
+        Table::OidcRepositories => "issuer_id, external_id",
+        _ => "id",
+    }
+}
+
 /// Reads one OIDC table into `scan`: typed rows, failed rows, stored MACs and safe ids.
 #[allow(clippy::too_many_arguments)] // one reader for three tables
 fn read_table<T>(
@@ -416,35 +476,51 @@ fn read_table<T>(
     key: &AccessKey,
     scan: &mut Scan,
     table: Table,
-    sql: &str,
-    id_columns: usize,
+    cols: &[Col],
     parse: fn(&Row<'_>) -> rusqlite::Result<Parsed<T>>,
     mac_of: fn(&AccessKey, &T) -> Result<Mac, StoreError>,
     describe: fn(&T) -> String,
     key_of: fn(&T) -> String,
     insert: fn(&mut AccessData, T),
 ) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&format!(
+        "{} ORDER BY {}",
+        guarded_select(table.name(), cols),
+        primary_key(table)
+    ))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         scan.counts[table.index()] = scan.counts[table.index()].saturating_add(1);
+        // A cell over its limit is not read: the row cannot be read, whatever its other cells say.
+        let parsed = match (parse(r)?, oversized(r)) {
+            (Err(k), _) => Err(k),
+            (Ok((row, _)), true) => Err(key_of(&row)),
+            (Ok(parsed), false) => Ok(parsed),
+        };
+        if scan.stream_only {
+            if parsed.is_err() {
+                scan.unreadable = true;
+                let n = &mut scan.unreadable_by[table.index()];
+                *n = n.saturating_add(1);
+            }
+            continue;
+        }
         let mut hasher = RowIdHasher::new(key, table)?;
-        for i in 0..id_columns {
+        for i in 0..cols.len() {
             hasher.column(r.get_ref(i)?)?;
         }
         let safe_id = OidcRowId::from_hash(table, &hasher.finish()).to_string();
-        let (row_key, state, detail) = match parse(r)? {
+        let (row_key, state, detail) = match parsed {
             Ok((row, stored)) => {
                 let row_key = key_of(&row);
                 let detail = describe(&row);
                 let bad = !macs_equal(&mac_of(key, &row)?, &stored);
                 match arr::<32>(&stored) {
                     Some(m) => scan.stored[table.index()].push(m),
-                    None => scan.unreadable = true,
+                    None => scan.count_unreadable(table),
                 }
                 if bad {
-                    scan.failed.push((table, row_key.clone()));
-                    scan.details.push(detail.clone());
+                    scan.fail(table, row_key.clone(), || detail.clone());
                 }
                 insert(&mut scan.data, row);
                 (
@@ -459,9 +535,11 @@ fn read_table<T>(
             }
             Err(row_key) => {
                 scan.unreadable = true;
-                scan.failed.push((table, row_key.clone()));
-                scan.details
-                    .push("this row cannot be read at all; remove it by its id".to_owned());
+                let n = &mut scan.unreadable_by[table.index()];
+                *n = n.saturating_add(1);
+                scan.fail(table, row_key.clone(), || {
+                    "this row cannot be read at all; remove it by its id".to_owned()
+                });
                 (
                     row_key,
                     OidcRowState::Failed,
@@ -491,8 +569,7 @@ pub(crate) fn read_tables(
         key,
         scan,
         Table::OidcIssuers,
-        &format!("SELECT {ISSUER_COLUMNS} FROM oidc_issuers"),
-        25,
+        ISSUER_COLS,
         parse_issuer,
         issuer_mac,
         describe_issuer,
@@ -506,8 +583,7 @@ pub(crate) fn read_tables(
         key,
         scan,
         Table::OidcRepositories,
-        &format!("SELECT {REPOSITORY_COLUMNS} FROM oidc_repositories"),
-        6,
+        REPOSITORY_COLS,
         parse_repository,
         repository_mac,
         describe_repository,
@@ -522,8 +598,7 @@ pub(crate) fn read_tables(
         key,
         scan,
         Table::OidcTrust,
-        &format!("SELECT {TRUST_COLUMNS} FROM oidc_trust"),
-        14,
+        TRUST_COLS,
         parse_trust,
         trust_mac,
         describe_trust,
@@ -805,15 +880,18 @@ fn raw_table(
     conn: &Connection,
     key: &AccessKey,
     table: Table,
-    sql: &str,
-    columns: usize,
+    cols: &[Col],
     out: &mut Vec<RawRow>,
 ) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&format!(
+        "{} ORDER BY {}",
+        guarded_select(table.name(), cols),
+        primary_key(table)
+    ))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let mut hasher = RowIdHasher::new(key, table)?;
-        for i in 0..columns {
+        for i in 0..cols.len() {
             hasher.column(r.get_ref(i)?)?;
         }
         let id = OidcRowId::from_hash(table, &hasher.finish());
@@ -838,30 +916,15 @@ fn raw_table(
 /// Every OIDC row as stored, in table order: issuers, mappings, policies.
 pub(crate) fn read_raw(conn: &Connection, key: &AccessKey) -> Result<Vec<RawRow>, StoreError> {
     let mut out = Vec::new();
-    raw_table(
-        conn,
-        key,
-        Table::OidcIssuers,
-        &format!("SELECT {ISSUER_COLUMNS} FROM oidc_issuers"),
-        25,
-        &mut out,
-    )?;
+    raw_table(conn, key, Table::OidcIssuers, ISSUER_COLS, &mut out)?;
     raw_table(
         conn,
         key,
         Table::OidcRepositories,
-        &format!("SELECT {REPOSITORY_COLUMNS} FROM oidc_repositories"),
-        6,
+        REPOSITORY_COLS,
         &mut out,
     )?;
-    raw_table(
-        conn,
-        key,
-        Table::OidcTrust,
-        &format!("SELECT {TRUST_COLUMNS} FROM oidc_trust"),
-        14,
-        &mut out,
-    )?;
+    raw_table(conn, key, Table::OidcTrust, TRUST_COLS, &mut out)?;
     Ok(out)
 }
 

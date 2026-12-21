@@ -4250,6 +4250,21 @@ async fn token_create_post(
                 }),
             ));
         }
+        Err(RunnerStoreError::Full { rows, max }) => {
+            return Ok(error_response(
+                StatusCode::CONFLICT,
+                &cx,
+                "The access data is full",
+                // The same text as the command line and the log.
+                Notice::text(format!(
+                    "The access data is full ({rows} of at most {max} rows), so nothing was changed. Delete identities that are not used any more with `serafd identity rm NAME`; this also deletes their certificates and tokens. Old certificates and tokens are deleted 7 days after they expire."
+                )),
+                Some(Link {
+                    href: "/runners".to_owned(),
+                    label: "Back to Runners",
+                }),
+            ));
+        }
         Err(RunnerStoreError::BadTtl) => {
             return Ok(again("t", "Choose how long the token is valid."));
         }

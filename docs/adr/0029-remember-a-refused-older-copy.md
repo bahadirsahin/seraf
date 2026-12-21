@@ -286,4 +286,7 @@ With a refusal present and no row failing its check, `access verify` puts one se
 
 ### Consequence
 
-With a file that cannot be used, nothing can prove the job-token rows, so `access accept` works only after they are removed. `access reset` always works. Without job-token rows, `accept` and `reset` stay possible as before.
+With a file that cannot be used, nothing can prove the job-token rows, so `access accept` works only after they are removed. `access reset` does not need the file; it refuses, and changes nothing, only for the reasons that hold for every reset: a damaged database file, or more lifecycle rows to keep than its limit (ADR 0024). Without job-token rows, `accept` and `reset` stay possible as before.
+### 2026-12-20: reset and accept with rows that cannot be read
+
+`access reset` deletes every row of every access table, whatever it holds, and writes back only the CA rows and lifecycle rows that the rules above keep, with new row checks and a generation above every generation known (the database's when it can be read and is below 2^53, the one in memory, the one verified last and the one in the file). If the old generation cannot be read and nothing else gives one, counting starts again at 1 and the answer says so. Foreign-key checks are off for the delete and on again afterwards, also when it fails. A CA row is kept only if its check passes and: it equals the verified copy, or it is in the saved refusal; with a saved refusal that cannot be used none is kept. A CA row that cannot be read counts as failed. `access accept` refuses data above the row limit and data with rows that cannot be read (also the row with the generation), and says to reset or restore.

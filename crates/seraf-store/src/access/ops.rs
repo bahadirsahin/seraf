@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -17,9 +18,11 @@ use super::oidc::{self, JobTokenRefusal, proof::OidcProof};
 use super::policy::{Decision, decide};
 use super::refusal::{self, Finding, Note, NoteKind, SavePoint, Unusable};
 use super::snapshot::{
-    AccessData, AccessSnapshot, CaRow, CertRow, FINGERPRINT_BYTES, IdentityRow, IntegrityReport,
-    LifecycleKey, LifecycleRow, RuleRow, TokenRow, TokenVerifier, hex, insert_lifecycle, load,
-    read_integrity, rewrite_all_macs, rule_key, write_diff, write_integrity,
+    AccessData, AccessSnapshot, CaRow, CertRow, FINGERPRINT_BYTES, IdentityRow, IntegrityRead,
+    IntegrityReport, LifecycleKey, LifecycleRow, MAX_ACCESS_ROWS, MAX_LISTED_ROWS,
+    MAX_REPLACED_CERTIFICATES, RuleRow, TokenRow, TokenVerifier, WARN_ACCESS_ROWS,
+    count_unreadable, each_lifecycle, hex, load, load_window, read_cas_for_reset,
+    read_integrity_state, rewrite_all_macs, rule_key, total_rows, write_diff, write_integrity,
 };
 use super::snapshot::{FileProblem, Loaded};
 use super::{
@@ -38,7 +41,8 @@ use crate::file_check;
 use crate::keystore::now as wall_clock;
 use crate::store::Store;
 use crate::variables::{
-    Gate, Variable, VariableInfo, resolve_all_in, resolve_in, resolve_info_in, subject_in_context,
+    Gate, TargetName, Variable, VariableInfo, named_variable_exists, resolve_all_in, resolve_in,
+    resolve_info_in, subject_in_context,
 };
 
 mod ca_replace;
@@ -54,6 +58,14 @@ pub(crate) use oidc_token::OidcMark;
 
 /// A throttled audit entry is written at most this often per identity and reason.
 const THROTTLE_SECS: i64 = 60;
+
+/// A stored generation above this is not used as a floor for the next one: 2^53, the largest
+/// whole number every client of the control protocol reads exactly.
+const MAX_COUNTABLE_GENERATION: u64 = 1 << 53;
+
+/// The most lifecycle rows of variables that are stored, whose own row cannot be trusted, that
+/// a reset writes back disabled. Above it the reset is refused.
+pub(crate) const MAX_RESET_UNREADABLE: u64 = 10_000;
 
 /// What a change builder decided.
 enum Step<T> {
@@ -191,43 +203,17 @@ struct LifecycleReset {
     kept: Vec<String>,
     /// Variables whose row is now disabled, as audit subjects.
     disabled: Vec<String>,
-    /// Rows that could never match a variable and were deleted.
+    /// Rows that were deleted because they could not be trusted and no stored variable was found
+    /// for them, or because they were extra copies of a key: the first [`MAX_LISTED_ROWS`], as
+    /// audit subjects.
     removed: Vec<String>,
+    /// How many rows were deleted, also those not listed.
+    removed_total: usize,
     /// Whether nothing proves which rows there were, so that a deleted one went unseen.
     unproven: bool,
-}
-
-/// Every stored lifecycle row's key, also for a row that could not be read into a typed row:
-/// its key columns still say which variable it withholds. A key that names no possible
-/// variable is `None`, with its subject text.
-fn stored_lifecycle_keys(
-    tx: &Transaction<'_>,
-) -> Result<Vec<(Option<LifecycleKey>, String)>, StoreError> {
-    let mut stmt = tx.prepare(
-        "SELECT scope, repository, environment, name FROM variable_lifecycle \
-             ORDER BY scope, repository, environment, name",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
-    let mut keys = Vec::new();
-    for row in rows {
-        let (scope, repository, environment, name) = row?;
-        let key = LifecycleKey {
-            scope: u8::try_from(scope).unwrap_or(0),
-            repository,
-            environment,
-            name,
-        };
-        let subject = key.subject();
-        keys.push((key.is_valid().then_some(key), subject));
-    }
-    Ok(keys)
+    /// The disabled rows (a subset of `disabled`) of a variable that is not stored at the row's
+    /// own scope: they only keep a broader variable with the name from being served there.
+    unstored: Vec<String>,
 }
 
 /// What `reset` does with the lifecycle rows (ADR 0024). The row MAC has no generation, so
@@ -245,36 +231,54 @@ fn stored_lifecycle_keys(
 ///   database lacks comes back disabled.
 /// - Otherwise (no verified copy and a failed set MAC), every row that passes is disabled with
 ///   its expiry kept.
-/// - A row that failed its MAC, or cannot be read into a typed row, becomes a disabled row with
-///   no expiry; a row whose key is not a possible variable name is deleted.
+/// - A row that failed its MAC, or cannot be read into a typed row, and whose key is a possible
+///   variable name: if the verified copy has the key, it becomes a disabled row (its expiry from
+///   the copy). Otherwise, if a variable with that name is stored at the row's scope or at a
+///   broader one that would be served in its place (whether or not its value can be opened), it
+///   becomes a disabled row with no expiry, and counts against [`MAX_RESET_UNREADABLE`]. If
+///   there is none, the row is deleted, and before that the tables a variable is looked up in
+///   must pass `integrity_check`, or the reset is refused with nothing changed. A row whose key is not a possible variable
+///   name is deleted. A row of a variable that is stored is never dropped, because a variable
+///   without a row is enabled.
 ///
-/// An admin enables the disabled rows after looking at them. A row that was deleted cannot be
+/// An admin enables the disabled rows after looking at them. A row that was deleted cannot always be
 /// told from one that never existed when there is no verified copy: the notice says so.
+///
+/// The rows are read one at a time, so that a table far over its limit is read in the memory of
+/// the rows that are kept. Collecting stops when more than [`MAX_RESET_UNREADABLE`] rows of the
+/// second kind, or more rows than [`MAX_ACCESS_ROWS`], would be written back: the reset is then
+/// refused with [`AccessError::ResetWouldDropSettings`] and nothing is changed. The order the
+/// rows are read in can only decide between a refusal and the same result.
+#[allow(clippy::too_many_lines)] // one pass over the rows, with one arm for each kind of row
 fn reset_lifecycle(
     tx: &Transaction<'_>,
-    loaded: &AccessData,
-    report: &IntegrityReport,
+    set_mac_ok: bool,
     key: &AccessKey,
     verified: Option<&AccessSnapshot>,
     set_may_vouch: bool,
     now: i64,
-) -> Result<LifecycleReset, StoreError> {
-    let failed: HashSet<&str> = report
-        .failed_rows
-        .iter()
-        .filter(|(t, _)| *t == Table::VariableLifecycle)
-        .map(|(_, k)| k.as_str())
-        .collect();
+) -> Result<LifecycleReset, AccessError> {
+    let mut failed = 0_usize;
+    // Only whether there is one that failed matters here, so the scan stops at the first.
+    each_lifecycle(tx, key, |row| {
+        failed += usize::from(row.row.is_none());
+        if failed > 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
     // With a verified copy at hand, always compare against it: a consistent older copy of
     // every table and the integrity row has a valid set MAC too.
-    let set_ok = verified.is_none() && report.set_mac_ok && failed.is_empty() && set_may_vouch;
-    let stored = stored_lifecycle_keys(tx)?;
+    let set_ok = verified.is_none() && set_mac_ok && failed == 0 && set_may_vouch;
     let mut out = LifecycleReset {
         rows: BTreeMap::new(),
         kept: Vec::new(),
         disabled: Vec::new(),
         removed: Vec::new(),
+        removed_total: 0,
         unproven: !set_ok && verified.is_none(),
+        unstored: Vec::new(),
     };
     // The expiry of a disabled row comes from the verified copy when it has the key (the row
     // in the database may be the attacker's), else from the row that passed its check.
@@ -288,31 +292,102 @@ fn reset_lifecycle(
             key: k,
         }
     };
-    for (k, subject) in stored {
-        let Some(k) = k else {
-            out.removed.push(subject);
-            continue;
+    let cap = usize::try_from(MAX_ACCESS_ROWS).unwrap_or(usize::MAX);
+    let mut stored_unreadable = 0_u64;
+    let mut refused = false;
+    let mut lookup_error: Option<StoreError> = None;
+    let mut unstored = 0_u64;
+    each_lifecycle(tx, key, |stored| {
+        if refused || lookup_error.is_some() {
+            return ControlFlow::Break(());
+        }
+        let Some(k) = stored.key else {
+            out.removed_total += 1;
+            if out.removed.len() < MAX_LISTED_ROWS {
+                out.removed.push(stored.subject);
+            }
+            return ControlFlow::Continue(());
         };
-        let row = loaded
-            .lifecycle
-            .get(&k)
-            .filter(|_| !failed.contains(subject.as_str()));
-        match row {
-            Some(row)
-                if set_ok || verified.is_some_and(|v| v.data.lifecycle.get(&k) == Some(row)) =>
+        // The same key twice (possible with a damaged index): one row is written, and it is
+        // disabled, whichever of the two came first. If the row that passes its check is the
+        // second, its expiry and reminders are taken over as well, so that the result is the
+        // same in either order.
+        if let Some(existing) = out.rows.get_mut(&k) {
+            if let Some(row) = &stored.row
+                && verified.is_none_or(|v| !v.data.lifecycle.contains_key(&k))
             {
-                out.rows.insert(k, row.clone());
-                out.kept.push(subject);
+                existing.expires_at = match (existing.expires_at, row.expires_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                existing.remind_mask |= row.remind_mask;
+            }
+            if existing.enabled {
+                existing.enabled = false;
+                let subject = k.subject();
+                out.kept.retain(|s| *s != subject);
+                out.disabled.push(subject);
+            }
+            out.removed_total += 1;
+            if out.removed.len() < MAX_LISTED_ROWS {
+                out.removed.push(stored.subject);
+            }
+            return ControlFlow::Continue(());
+        }
+        match stored.row {
+            Some(row)
+                if set_ok || verified.is_some_and(|v| v.data.lifecycle.get(&k) == Some(&row)) =>
+            {
+                out.rows.insert(k, row);
+                out.kept.push(stored.subject);
             }
             Some(row) => {
-                out.rows.insert(k.clone(), disabled_row(k, Some(row)));
-                out.disabled.push(subject);
+                out.rows.insert(k.clone(), disabled_row(k, Some(&row)));
+                out.disabled.push(stored.subject);
             }
-            None => {
+            // A row that cannot be trusted. The verified copy has the variable's row: disabled.
+            None if verified.is_some_and(|v| v.data.lifecycle.contains_key(&k)) => {
                 out.rows.insert(k.clone(), disabled_row(k, None));
-                out.disabled.push(subject);
+                out.disabled.push(stored.subject);
             }
+            None => match variable_may_exist(tx, &k) {
+                // A variable that is stored keeps a disabled row: without one it is enabled.
+                Ok(true) => {
+                    stored_unreadable += 1;
+                    if stored_unreadable > MAX_RESET_UNREADABLE {
+                        refused = true;
+                        return ControlFlow::Break(());
+                    }
+                    out.rows.insert(k.clone(), disabled_row(k, None));
+                    out.disabled.push(stored.subject);
+                }
+                Ok(false) => {
+                    unstored += 1;
+                    out.removed_total += 1;
+                    if out.removed.len() < MAX_LISTED_ROWS {
+                        out.removed.push(stored.subject);
+                    }
+                }
+                Err(e) => lookup_error = Some(e),
+            },
         }
+        if out.rows.len() > cap {
+            refused = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })?;
+    if let Some(e) = lookup_error {
+        return Err(e.into());
+    }
+    if refused {
+        return Err(AccessError::ResetWouldDropSettings);
+    }
+    // A row was deleted because no variable was found for it. A damaged index can hide a
+    // variable from that lookup while it is still served, so the tables and their indexes
+    // must agree before anything is deleted.
+    if unstored > 0 {
+        check_variable_tables(tx)?;
     }
     // A row the last verified copy had and the database lacks was deleted: it comes back
     // disabled, with its expiry.
@@ -324,12 +399,108 @@ fn reset_lifecycle(
                     .insert(k.clone(), disabled_row(k.clone(), Some(old)));
             }
         }
+        if out.rows.len() > cap {
+            return Err(AccessError::ResetWouldDropSettings);
+        }
     }
-    tx.execute("DELETE FROM variable_lifecycle", [])?;
-    for row in out.rows.values() {
-        insert_lifecycle(tx, row, key)?;
-    }
+    // For the note only: a disabled row whose variable is not stored at the row's own scope.
+    // A lookup that fails counts as "stored".
+    let disabled: HashSet<&str> = out.disabled.iter().map(String::as_str).collect();
+    let unstored: Vec<String> = out
+        .rows
+        .iter()
+        .filter(|(_, row)| !row.enabled)
+        .map(|(k, _)| k)
+        .filter(|k| disabled.contains(k.subject().as_str()) && !stored_at_own_scope(tx, k))
+        .map(LifecycleKey::subject)
+        .collect();
+    out.unstored = unstored;
     Ok(out)
+}
+
+/// Whether the variable a lifecycle key names is stored at the key's own scope. Anything that
+/// cannot be looked up counts as stored.
+fn stored_at_own_scope(conn: &Connection, k: &LifecycleKey) -> bool {
+    let Ok(name) = VariableName::new(&k.name) else {
+        return true;
+    };
+    let Ok(targets) = targets_of(k) else {
+        return true;
+    };
+    targets
+        .first()
+        .is_none_or(|t| named_variable_exists(conn, t, &name).unwrap_or(true))
+}
+
+/// Whether the name a lifecycle key holds back may be served from somewhere: stored at the
+/// row's own scope, or at a broader scope that would be served in its place (ADR 0024: a row
+/// withholds its name whether or not its own variable still exists, so that a broader variable
+/// with the same name is not served instead). An environment row looks at the environment,
+/// its repository and the global scope; a repository row at the repository and the global
+/// scope; a global row at the global scope. `false` only when every lookup says that there is
+/// no such repository, environment or variable. Anything a lookup cannot read counts as
+/// "may exist"; a failure of the database itself is returned.
+fn variable_may_exist(conn: &Connection, k: &LifecycleKey) -> Result<bool, StoreError> {
+    let Ok(name) = VariableName::new(&k.name) else {
+        return Ok(true);
+    };
+    let Ok(targets) = targets_of(k) else {
+        return Ok(true);
+    };
+    for target in targets {
+        match named_variable_exists(conn, &target, &name) {
+            Ok(false) => {}
+            Err(StoreError::Database(rusqlite::Error::SqliteFailure(e, _)))
+                if !matches!(
+                    e.code,
+                    rusqlite::ErrorCode::ConstraintViolation | rusqlite::ErrorCode::TypeMismatch
+                ) =>
+            {
+                return Err(StoreError::Database(rusqlite::Error::SqliteFailure(
+                    e, None,
+                )));
+            }
+            Ok(true) | Err(_) => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// The scopes a name held back by `k` could be served from instead, the most specific first.
+fn targets_of(k: &LifecycleKey) -> Result<Vec<TargetName>, ()> {
+    let slug = || RepositorySlug::new(&k.repository).map_err(|_| ());
+    let env = || EnvironmentName::new(&k.environment).map_err(|_| ());
+    match k.scope {
+        1 => Ok(vec![TargetName::Global]),
+        2 => Ok(vec![TargetName::Repository(slug()?), TargetName::Global]),
+        3 => Ok(vec![
+            TargetName::Environment(slug()?, env()?),
+            TargetName::Repository(slug()?),
+            TargetName::Global,
+        ]),
+        _ => Err(()),
+    }
+}
+
+/// The tables a variable is looked up in, with their indexes and constraints, must agree before
+/// a reset deletes a row because no variable was found for it. A table that does not answer
+/// `ok` refuses the reset with nothing changed, in the words of a damaged database file.
+fn check_variable_tables(conn: &Connection) -> Result<(), AccessError> {
+    for table in ["repositories", "environments", "variables"] {
+        let mut stmt = conn.prepare(&format!("PRAGMA integrity_check('{table}')"))?;
+        let answers = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .take(2)
+            .collect::<Result<Vec<_>, _>>()?;
+        if answers != ["ok"] {
+            return Err(StoreError::Database(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some("its tables or indexes do not agree".to_owned()),
+            ))
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// The operator form of a fingerprint: 32 hex characters, either case.
@@ -402,7 +573,16 @@ fn to_info(
     last_seen_at: Option<i64>,
     verified: bool,
 ) -> IdentityInfo {
-    let current = current_cert(data, row.id);
+    to_info_with(row, current_cert(data, row.id), last_seen_at, verified)
+}
+
+/// [`to_info`] with the current certificate looked up already.
+fn to_info_with(
+    row: &IdentityRow,
+    current: Option<&CertRow>,
+    last_seen_at: Option<i64>,
+    verified: bool,
+) -> IdentityInfo {
     IdentityInfo {
         id: row.id,
         name: row.name.clone(),
@@ -418,12 +598,14 @@ fn to_info(
     }
 }
 
+/// When the identity was last seen. A cell that cannot be read as a time is unknown.
 fn last_seen(conn: &Connection, id: IdentityId) -> Result<Option<i64>, StoreError> {
     Ok(conn
         .query_row(
-            "SELECT last_seen_at FROM identities WHERE id = ?1",
+            "SELECT CASE WHEN octet_length(last_seen_at) <= 32 THEN last_seen_at END \
+             FROM identities WHERE id = ?1",
             [id.to_bytes().as_slice()],
-            |r| r.get(0),
+            |r| Ok(r.get_ref(0)?.as_i64().ok()),
         )
         .optional()?
         .flatten())
@@ -437,6 +619,28 @@ fn find_identity<'a>(
         .values()
         .find(|i| &i.name == name)
         .ok_or(AccessError::NoSuchIdentity)
+}
+
+/// Keeps at most [`MAX_REPLACED_CERTIFICATES`] replaced certificate rows of an identity: the
+/// ones that expire last. The others are deleted in the same change. A current, previous or
+/// revoked row is never deleted here. A certificate of the identity that has no row any more is
+/// told from an unknown one in `authenticate`.
+fn trim_replaced(data: &mut AccessData, identity: IdentityId) {
+    let mut replaced: Vec<(i64, [u8; 16])> = data
+        .certs
+        .values()
+        .filter(|c| c.identity_id == identity && c.state == CertificateState::Replaced)
+        .map(|c| (c.not_after, c.serial))
+        .collect();
+    let keep = MAX_REPLACED_CERTIFICATES;
+    if replaced.len() <= keep {
+        return;
+    }
+    replaced.sort_unstable();
+    let drop = replaced.len() - keep;
+    for (_, serial) in replaced.into_iter().take(drop) {
+        data.certs.remove(&serial);
+    }
 }
 
 fn revoke_all_certs(data: &mut AccessData, identity: IdentityId, now: i64) {
@@ -561,7 +765,7 @@ impl Store {
             }
             Err(e) if file_check::is_transient(&e) => Err(e),
             Err(e) => {
-                tracing::error!("{}", FileProblem::Unreadable(e.to_string()));
+                tracing::error!("{}", FileProblem::Unreadable(e.detail()));
                 self.fail_from_database(mk, conn, &snap);
                 Ok(false)
             }
@@ -631,8 +835,13 @@ impl Store {
     pub(crate) fn refuse_if_changed(&self, mk: &MasterKey, conn: &Connection) {
         if let Ok(snap) = self.ready()
             && snap.generation != 0
-            && read_integrity(conn)
-                .is_ok_and(|stored| stored != Some((snap.generation, snap.set_mac)))
+            && match read_integrity_state(conn) {
+                Ok(IntegrityRead::Row(generation, mac)) => {
+                    (generation, mac) != (snap.generation, snap.set_mac)
+                }
+                Ok(IntegrityRead::Missing | IntegrityRead::Unreadable) => true,
+                Err(_) => false,
+            }
         {
             self.fail_from_database(mk, conn, &snap);
         }
@@ -640,7 +849,7 @@ impl Store {
 
     /// The copy that was verified last, while the access data is in the failed state and
     /// this process held one.
-    fn last_verified(&self) -> Option<Arc<AccessSnapshot>> {
+    pub(super) fn last_verified(&self) -> Option<Arc<AccessSnapshot>> {
         match &*self
             .access
             .read()
@@ -912,7 +1121,13 @@ impl Store {
         let key = AccessKey::derive(mk)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expected = (snap.generation != 0).then_some((snap.generation, snap.set_mac));
-        if read_integrity(&tx)? != expected {
+        // An integrity row that cannot be read is not the row of the verified copy.
+        let stored = match read_integrity_state(&tx)? {
+            IntegrityRead::Missing => Some(None),
+            IntegrityRead::Row(generation, mac) => Some(Some((generation, mac))),
+            IntegrityRead::Unreadable => None,
+        };
+        if stored != Some(expected) {
             drop(tx);
             self.fail_from_database(mk, conn, &snap);
             return Err(AccessError::AccessIntegrity);
@@ -932,6 +1147,15 @@ impl Store {
             .find(|v| broken_before.binary_search(v).is_err())
         {
             return Err(AccessError::OidcLink(new.rule));
+        }
+        // A change that adds rows when the access data is full is refused; one that does not add
+        // any (a deletion, a tidying up, a renewal in place) always works.
+        let (rows_before, rows_after) = (total_rows(&snap.data), total_rows(&data));
+        if rows_after > rows_before && rows_after > MAX_ACCESS_ROWS {
+            return Err(AccessError::Store(StoreError::AccessFull {
+                rows: rows_after,
+                max: MAX_ACCESS_ROWS,
+            }));
         }
         let generation = snap.generation + 1;
         let set = set_mac(&key, generation, &data.macs(&key)?)?;
@@ -968,6 +1192,9 @@ impl Store {
             set_mac: set,
         })));
         tracing::info!("access data changed, generation {generation}");
+        if rows_before < WARN_ACCESS_ROWS && rows_after >= WARN_ACCESS_ROWS {
+            tracing::warn!("{}", super::fullness_text(rows_after));
+        }
         Ok(done.value)
     }
 
@@ -999,7 +1226,9 @@ impl Store {
         };
         let report = match load(conn, &key) {
             Ok(mut loaded) => {
-                loaded.report.differences_from_memory = Some(loaded.data.differences(&snap.data));
+                let (total, lines) = loaded.data.differences(&snap.data, 0, MAX_LISTED_ROWS);
+                loaded.report.differences_total = Some(total);
+                loaded.report.differences_from_memory = Some(lines);
                 // This process holds the copy it verified: that, not the database, proves rows.
                 let assessed = oidc::proof::assess(
                     &loaded,
@@ -1257,24 +1486,37 @@ impl Store {
     ///
     /// [`StoreError::Sealed`] unless unsealed, or a database error.
     pub fn verify_access(&self) -> Result<IntegrityReport, StoreError> {
+        self.verify_access_from(0)
+    }
+
+    /// [`Store::verify_access`] for a page of the lists: the failed rows, then the job-token
+    /// rows, then the differences from the verified copy, as one list of which the first
+    /// `start` entries are skipped. The report lists up to [`MAX_LISTED_ROWS`] of the failed
+    /// rows and of the differences from there; the counts are always complete.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::verify_access`].
+    pub fn verify_access_from(&self, start: usize) -> Result<IntegrityReport, StoreError> {
         self.with_unsealed(|mk, conn| {
             let key = AccessKey::derive(mk)?;
             if !self.compare_with_file(mk, conn)? {
                 file_check::read_from_disk(conn)?;
             }
             let problem = self.open_files.problem()?;
-            let (mut loaded, unreadable) = match load(conn, &key) {
+            let (mut loaded, unreadable) = match load_window(conn, &key, start, MAX_LISTED_ROWS) {
                 Ok(loaded) => (loaded, None),
                 Err(e) if file_check::is_transient(&e) => return Err(e),
                 Err(e) => (
                     Loaded {
                         data: AccessData::default(),
                         report: IntegrityReport::unreadable(),
+                        failed: Vec::new(),
                         has_unreadable_rows: true,
                         moment: None,
                         stored_integrity: None,
                     },
-                    Some(FileProblem::Unreadable(e.to_string())),
+                    Some(FileProblem::Unreadable(e.detail())),
                 ),
             };
             loaded.report.file_problem = problem.or(unreadable);
@@ -1291,8 +1533,16 @@ impl Store {
                 AccessState::Sealed => (true, None, None),
             };
             loaded.report.refused = refused;
-            loaded.report.differences_from_memory =
-                verified.map(|v| loaded.data.differences(&v.data));
+            // The differences come after the failed rows and the job-token rows in the list.
+            let before = loaded.report.failed_total + loaded.report.oidc_rows.len();
+            if let Some(v) = verified {
+                let (total, lines) =
+                    loaded
+                        .data
+                        .differences(&v.data, start.saturating_sub(before), MAX_LISTED_ROWS);
+                loaded.report.differences_total = Some(total);
+                loaded.report.differences_from_memory = Some(lines);
+            }
             loaded.report.refusal =
                 note.and_then(|n| n.facts(Some((&loaded.report, &loaded.data, &key))));
             // The proofs of the OIDC rows: what this process holds and what the saved refusal
@@ -1304,7 +1554,7 @@ impl Store {
         })
     }
 
-    fn memory_generation(&self) -> u64 {
+    pub(super) fn memory_generation(&self) -> u64 {
         match &*self
             .access
             .read()
@@ -1329,6 +1579,7 @@ impl Store {
     /// [`AccessError::GenerationMismatch`] if the database is at another generation,
     /// [`AccessError::InvalidFingerprint`] / [`AccessError::FingerprintMismatch`], and
     /// [`StoreError::Integrity`] if some row cannot be read at all (use `reset_access`).
+    #[allow(clippy::too_many_lines)] // one transaction: the checks, the lookup of the rows and the write
     pub fn accept_access_as<'a>(
         &self,
         actor: impl Into<Acting<'a>>,
@@ -1355,6 +1606,10 @@ impl Store {
                 _ => return Err(AccessError::NothingToAccept),
             };
             let loaded = load(&tx, &key)?;
+            // Nothing is accepted that was not read.
+            if let Some(limit) = loaded.report.over_limit {
+                return Err(AccessError::AccessOverLimit(limit));
+            }
             let current = loaded.report.generation.unwrap_or(0);
             if current != reviewed_generation {
                 return Err(AccessError::GenerationMismatch { current });
@@ -1375,16 +1630,23 @@ impl Store {
             // the stored set, the restore evidence).
             self.oidc_assess(&loaded).gate()?;
             if loaded.has_unreadable_rows {
-                return Err(AccessError::Store(StoreError::Integrity));
+                let rows = Table::ALL
+                    .iter()
+                    .zip(loaded.report.unreadable)
+                    .filter(|(t, _)| {
+                        !matches!(
+                            t,
+                            Table::OidcIssuers | Table::OidcRepositories | Table::OidcTrust
+                        )
+                    })
+                    .map(|(_, n)| n)
+                    .sum::<u32>()
+                    + u32::from(loaded.report.integrity_unreadable);
+                return Err(AccessError::RowsUnreadable { rows: rows.max(1) });
             }
             // CA rows are never accepted: a failed row, or one that differs from the last
             // verified set, goes through `access reset` or `ca replace` (ADR 0023).
-            let ca_row_failed = loaded
-                .report
-                .failed_rows
-                .iter()
-                .any(|(t, _)| *t == Table::CertificateAuthorities);
-            if ca_row_failed {
+            if loaded.report.ca_failed {
                 return Err(AccessError::CaRowsFailed);
             }
             // Any CA row that was added, removed or changed since the data was verified last
@@ -1559,174 +1821,242 @@ impl Store {
             self.open_files.check()?;
             file_check::read_from_disk(conn)?;
             let key = AccessKey::derive(mk)?;
-            let now = wall_clock();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let loaded = load(&tx, &key)?;
-            // The copy to compare with: the one held while the check has failed, or else the
-            // copy in memory (a consistent older set written back while the process was
-            // running verifies on its own, but is not the copy this process verified).
-            let verified = self.last_verified().or_else(|| self.ready().ok());
-            // What the saved refusal says, if the state is failed (ADR 0029).
-            let note = self.failed_note();
-            let finding = note.as_ref().and_then(|n| n.finding());
-            let file_unusable = note
-                .as_ref()
-                .is_some_and(|n| matches!(n.kind, NoteKind::Unusable(_)));
-            // With a saved refusal and no verified copy in memory, the stored set may vouch
-            // for the rows only if the data is exactly the data the file records.
-            // Data that failed at unseal and has a matching set now was changed since, so it
-            // does not vouch for itself either.
-            let set_may_vouch = match (&note, finding) {
-                (Some(_), Some(finding)) => finding.is_verified_data(&loaded.report),
-                (Some(_), None) => false,
-                (None, _) => true,
-            };
-            // A generation read from a database whose set MAC failed is not trusted when a
-            // verified copy exists.
-            let current = if verified.is_some() && !loaded.report.set_mac_ok {
-                0
-            } else {
-                loaded.report.generation.unwrap_or(0)
-            };
-            // Above the database's, the memory's and the verified generation, so a
-            // rolled-back database cannot make a generation repeat.
-            let generation = current
-                .max(self.memory_generation())
-                .max(verified.as_ref().map_or(0, |v| v.generation))
-                .max(finding.map_or(0, |f| f.generation))
-                .checked_add(1)
-                .ok_or(AccessError::AccessIntegrity)?;
-            for table in [
-                Table::EnrollmentTokens,
-                Table::Certificates,
-                Table::AccessRules,
-                Table::ProtectedEnvironments,
-                Table::OidcTrust,
-                Table::OidcRepositories,
-                Table::OidcIssuers,
-                Table::Identities,
-            ] {
-                tx.execute(&format!("DELETE FROM {}", table.name()), [])?;
-            }
-            let LifecycleReset {
-                rows: lifecycle,
-                kept: lifecycle_kept,
-                disabled: lifecycle_disabled,
-                removed: lifecycle_removed,
-                unproven: lifecycle_unproven,
-            } = reset_lifecycle(
-                &tx,
-                &loaded.data,
-                &loaded.report,
-                &key,
-                verified.as_deref(),
-                set_may_vouch,
-                now,
-            )?;
-            let mut failed_cas: HashSet<String> = loaded
-                .report
-                .failed_rows
-                .iter()
-                .filter(|(t, _)| *t == Table::CertificateAuthorities)
-                .map(|(_, k)| k.clone())
-                .collect();
-            // CA rows that differ from the last verified copy are dropped like failed ones.
-            if let Some(last) = verified.as_deref() {
-                for (id, row) in &loaded.data.cas {
-                    if last.data.cas.get(id) != Some(row) {
-                        failed_cas.insert(format!("ca {id}"));
-                    }
+            // The deletes must not depend on a link between rows, and the setting does nothing
+            // inside a transaction: it is off before the transaction starts and on again after
+            // it, whatever the outcome.
+            let was_on: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let result = self.reset_in_transaction(conn, &key, &actor, &suffix);
+            if was_on {
+                let restored = conn.pragma_update(None, "foreign_keys", "ON");
+                if result.is_ok() {
+                    restored?;
                 }
+            }
+            result
+        })
+    }
+
+    /// The transaction of [`Store::reset_access_as`].
+    #[allow(clippy::too_many_lines)] // one transaction: the tables, the lifecycle rows, the CAs, the MACs and the audit entry
+    fn reset_in_transaction(
+        &self,
+        conn: &mut Connection,
+        key: &AccessKey,
+        actor: &str,
+        suffix: &str,
+    ) -> Result<ResetOutcome, AccessError> {
+        let now = wall_clock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read without keeping what cannot be trusted, and so also over the limit on rows.
+        let loaded = load(&tx, key)?;
+        let integrity = read_integrity_state(&tx)?;
+        let unreadable = count_unreadable(&tx, key)?;
+        let protected_deleted = u64::try_from(tx.query_row(
+            "SELECT count(*) FROM protected_environments NOT INDEXED",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?)
+        .unwrap_or(0);
+        // The copy to compare with: the one held while the check has failed, or else the
+        // copy in memory (a consistent older set written back while the process was
+        // running verifies on its own, but is not the copy this process verified).
+        let verified = self.last_verified().or_else(|| self.ready().ok());
+        // What the saved refusal says, if the state is failed (ADR 0029).
+        let note = self.failed_note();
+        let finding = note.as_ref().and_then(|n| n.finding());
+        let file_unusable = note
+            .as_ref()
+            .is_some_and(|n| matches!(n.kind, NoteKind::Unusable(_)));
+        // With a saved refusal and no verified copy in memory, the stored set may vouch
+        // for the rows only if the data is exactly the data the file records.
+        // Data that failed at unseal and has a matching set now was changed since, so it
+        // does not vouch for itself either.
+        let set_may_vouch = match (&note, finding) {
+            (Some(_), Some(finding)) => finding.is_verified_data(&loaded.report),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        // The generation of the database, if it can be read and is a number that a count
+        // could reach. A generation read from a database whose set MAC failed is not trusted
+        // when a verified copy exists.
+        let stored_generation = match integrity {
+            IntegrityRead::Row(g, _) if g <= MAX_COUNTABLE_GENERATION => Some(g),
+            _ => None,
+        };
+        let current = if verified.is_some() && !loaded.report.set_mac_ok {
+            0
+        } else {
+            stored_generation.unwrap_or(0)
+        };
+        // Above the database's, the memory's and the verified generation, so a
+        // rolled-back database cannot make a generation repeat.
+        let floor = current
+            .max(self.memory_generation())
+            .max(verified.as_ref().map_or(0, |v| v.generation))
+            .max(finding.map_or(0, |f| f.generation));
+        let generation_unknown = floor == 0 && !matches!(integrity, IntegrityRead::Missing);
+        let generation = floor.checked_add(1).ok_or(AccessError::AccessIntegrity)?;
+        let lifecycle_result = reset_lifecycle(
+            &tx,
+            loaded.report.set_mac_ok,
+            key,
+            verified.as_deref(),
+            set_may_vouch,
+            now,
+        )?;
+        // The CAs: only a row that passes its check and that the copy to compare with agrees
+        // with is kept. A table with more rows than it may have keeps none.
+        let cas = read_cas_for_reset(&tx, key)?;
+        let mut dropped_ids: Vec<u32> = cas.failed_ids.clone();
+        let mut dropped_total = cas.failed;
+        let mut kept: BTreeMap<u32, CaRow> = BTreeMap::new();
+        for (id, row) in cas.passing {
+            let agrees = if let Some(last) = verified.as_deref() {
+                last.data.cas.get(&id) == Some(&row)
             } else if let Some(finding) = finding {
                 // After a restart: a CA whose row MAC is not in the saved refusal may be an
                 // older copy or a replaced one.
-                for (id, row) in &loaded.data.cas {
-                    if !ca_mac(&key, row).is_ok_and(|mac| finding.has_ca(*id, &mac)) {
-                        failed_cas.insert(format!("ca {id}"));
-                    }
-                }
-            } else if file_unusable {
+                ca_mac(key, &row).is_ok_and(|mac| finding.has_ca(id, &mac))
+            } else {
                 // Nothing to compare with: no CA can be told from an older copy.
-                failed_cas.extend(loaded.data.cas.keys().map(|id| format!("ca {id}")));
-            }
-            let (mut kept, mut dropped): (BTreeMap<u32, CaRow>, BTreeMap<u32, CaRow>) = loaded
-                .data
-                .cas
-                .into_iter()
-                .partition(|(id, _)| !failed_cas.contains(&format!("ca {id}")));
-            // What is left must still be a valid CA set (for example, not a next CA without
-            // an active one); otherwise drop every CA, and `serafd ca init` starts over.
-            if check_ca_set(&kept).is_err() {
-                dropped.append(&mut kept);
-            }
-            let cas_unproven =
-                note.is_some() && verified.is_none() && finding.is_none() && !kept.is_empty();
-            // Rows that could not be read into a typed row are not in `loaded.data`.
-            let stored: Vec<i64> = {
-                let mut stmt = tx.prepare("SELECT ca_id FROM certificate_authorities")?;
-                let ids = stmt.query_map([], |r| r.get(0))?;
-                ids.collect::<Result<_, _>>()?
+                !file_unusable
             };
-            let mut dropped_cas: Vec<u32> = dropped.keys().copied().collect();
-            for id in stored {
-                if !u32::try_from(id).is_ok_and(|id| kept.contains_key(&id)) {
-                    tx.execute("DELETE FROM certificate_authorities WHERE ca_id = ?1", [id])?;
-                    if let Ok(id) = u32::try_from(id)
-                        && !dropped_cas.contains(&id)
-                    {
-                        dropped_cas.push(id);
-                    }
-                }
+            if agrees {
+                kept.insert(id, row);
+            } else {
+                dropped_total += 1;
+                dropped_ids.push(id);
             }
-            dropped_cas.sort_unstable();
-            let data = AccessData {
-                cas: kept,
-                lifecycle,
-                ..AccessData::default()
-            };
-            rewrite_all_macs(&tx, &data, &key)?;
-            let set = set_mac(&key, generation, &data.macs(&key)?)?;
-            write_integrity(&tx, generation, &set, now)?;
-            audit::record_as(
-                &tx,
-                &actor,
-                action::ACCESS_RESET,
-                AuditOutcome::Success,
-                &format!(
-                    "deleted all identities, rules, protections, certificates, tokens, and OIDC issuers, repository mappings and trust policies, and {} CA(s) that failed their check; kept {} lifecycle row(s), disabled {} and removed {}; generation {generation}{suffix}",
-                    dropped_cas.len(),
-                    lifecycle_kept.len(),
-                    lifecycle_disabled.len(),
-                    lifecycle_removed.len()
-                ),
-            )?;
-            tx.commit()?;
-            // Commit first, delete second, as in `accept`.
-            #[cfg(any(test, feature = "test-util"))]
-            let _ = self.refusal_commit_hook(refusal::RefusalFault::AfterResetCommit);
-            self.delete_refusal(note.as_ref());
-            self.set_state(AccessState::Ready(Arc::new(AccessSnapshot {
-                data,
-                generation,
-                set_mac: set,
-            })));
-            // A file that an earlier accept could not delete.
-            self.retry_refusal_delete();
-            tracing::info!("access data changed, generation {generation}");
-            let outcome = ResetOutcome {
-                generation,
-                dropped_cas,
-                lifecycle_kept,
-                lifecycle_disabled,
-                lifecycle_removed,
-                lifecycle_unproven,
-                cas_unproven,
-            };
-            if let Some(notice) = outcome.notice() {
-                tracing::warn!("{notice}");
+        }
+        // What is left must still be a valid CA set (for example, not a next CA without
+        // an active one); otherwise drop every CA, and `serafd ca init` starts over.
+        if cas.excess > 0 || check_ca_set(&kept).is_err() {
+            dropped_total += kept.len() + cas.excess;
+            dropped_ids.extend(kept.keys().copied());
+            kept.clear();
+        }
+        // What is written back is the lifecycle rows and the CAs kept: more than the access data
+        // may hold is refused, and nothing is changed.
+        if u64::try_from(lifecycle_result.rows.len() + kept.len()).unwrap_or(u64::MAX)
+            > MAX_ACCESS_ROWS
+        {
+            return Err(AccessError::ResetWouldDropSettings);
+        }
+        dropped_ids.sort_unstable();
+        dropped_ids.dedup();
+        dropped_ids.truncate(MAX_LISTED_ROWS);
+        let cas_unproven =
+            note.is_some() && verified.is_none() && finding.is_none() && !kept.is_empty();
+        let LifecycleReset {
+            rows: lifecycle,
+            kept: lifecycle_kept,
+            disabled: lifecycle_disabled,
+            removed: lifecycle_removed,
+            removed_total: lifecycle_removed_total,
+            unproven: lifecycle_unproven,
+            unstored: lifecycle_unstored,
+        } = lifecycle_result;
+        // Everything is deleted, whatever it holds: with the links off, a delete needs neither
+        // the rows nor an index to be right.
+        for table in Table::ALL {
+            tx.execute(&format!("DELETE FROM {}", table.name()), [])?;
+        }
+        tx.execute("DELETE FROM access_integrity", [])?;
+        let data = AccessData {
+            cas: kept,
+            lifecycle,
+            ..AccessData::default()
+        };
+        write_diff(&tx, &AccessData::default(), &data, key)?;
+        let set = set_mac(key, generation, &data.macs(key)?)?;
+        write_integrity(&tx, generation, &set, now)?;
+        let unreadable_by_table: Vec<(Table, u32)> = Table::ALL
+            .iter()
+            .zip(unreadable)
+            .filter(|(_, n)| *n > 0)
+            .map(|(t, n)| (*t, n))
+            .collect();
+        let unreadable_total: u32 = unreadable_by_table.iter().map(|(_, n)| n).sum();
+        let by_table = unreadable_by_table
+            .iter()
+            .map(|(t, n)| format!("{}: {n}", t.name()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let unreadable_text = if unreadable_total > 0 {
+            format!("; {unreadable_total} row(s) could not be read ({by_table})")
+        } else {
+            String::new()
+        };
+        audit::record_as(
+            &tx,
+            actor,
+            action::ACCESS_RESET,
+            AuditOutcome::Success,
+            &format!(
+                "deleted all identities, rules, protections, certificates, tokens, and OIDC issuers, repository mappings and trust policies, and {dropped_total} CA(s) that failed their check{unreadable_text}; kept {} lifecycle row(s), disabled {} and removed {}; generation {generation}{suffix}",
+                lifecycle_kept.len(),
+                lifecycle_disabled.len(),
+                lifecycle_removed_total
+            ),
+        )?;
+        tx.commit()?;
+        // Commit first, delete second, as in `accept`.
+        #[cfg(any(test, feature = "test-util"))]
+        let _ = self.refusal_commit_hook(refusal::RefusalFault::AfterResetCommit);
+        self.delete_refusal(note.as_ref());
+        self.set_state(AccessState::Ready(Arc::new(AccessSnapshot {
+            data,
+            generation,
+            set_mac: set,
+        })));
+        // A file that an earlier accept could not delete.
+        self.retry_refusal_delete();
+        tracing::info!("access data changed, generation {generation}");
+        let outcome = ResetOutcome {
+            generation,
+            dropped_cas: dropped_ids,
+            dropped_cas_total: dropped_total,
+            lifecycle_kept,
+            lifecycle_disabled,
+            lifecycle_unstored,
+            lifecycle_removed,
+            lifecycle_removed_total,
+            lifecycle_unproven,
+            cas_unproven,
+            unreadable: unreadable_by_table,
+            protected_deleted,
+            generation_unknown,
+        };
+        if let Some(notice) = outcome.notice() {
+            tracing::warn!("{notice}");
+        }
+        *self
+            .reset_lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome.name_lines();
+        Ok(outcome)
+    }
+
+    /// A page of the lines the last reset listed: from line `start`, as many whole lines as fit
+    /// in `budget` bytes (the first always), and where the next page starts, `None` on the
+    /// last. Every name is on some page, so no name is ever left out.
+    #[must_use]
+    pub fn reset_names_page(&self, start: usize, budget: usize) -> (String, Option<usize>) {
+        let lines = self
+            .reset_lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = String::new();
+        let mut at = start;
+        while let Some(line) = lines.get(at) {
+            if at > start && out.len() + line.len() > budget {
+                return (out, Some(at));
             }
-            Ok(outcome)
-        })
+            out.push_str(line);
+            at += 1;
+        }
+        (out, None)
     }
 
     /// [`Store::reset_access_as`] as the container. Kept until the M6 API cleanup.
@@ -1795,7 +2125,7 @@ impl Store {
     /// The keys of the rows of `loaded` that failed or differ from the copy verified last; with no
     /// such copy, or a set MAC that does not match, every row.
     pub(super) fn review_marks(&self, loaded: &Loaded) -> HashSet<(Table, String)> {
-        let mut bad: HashSet<(Table, String)> = loaded.report.failed_rows.iter().cloned().collect();
+        let mut bad: HashSet<(Table, String)> = loaded.failed.iter().cloned().collect();
         match self.last_verified() {
             Some(last) if loaded.report.set_mac_ok => {
                 bad.extend(loaded.data.differing_rows(&last.data));
@@ -1832,30 +2162,44 @@ impl Store {
     /// [`AccessError::Sealed`] unless unsealed.
     pub fn list_identities(&self) -> Result<Vec<IdentityInfo>, AccessError> {
         self.with_unsealed_as(|mk, conn| {
+            // A cell that cannot be read as a time, or an id that is not 16 bytes, is skipped.
             let seen: HashMap<[u8; 16], Option<i64>> = {
-                let mut stmt = conn.prepare("SELECT id, last_seen_at FROM identities")?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<i64>>(1)?))
-                })?;
+                let mut stmt = conn.prepare(
+                    "SELECT CASE WHEN octet_length(id) <= 16 THEN id END, \
+                            CASE WHEN octet_length(last_seen_at) <= 32 THEN last_seen_at END \
+                     FROM identities",
+                )?;
+                let mut rows = stmt.query([])?;
                 let mut map = HashMap::new();
-                for row in rows {
-                    let (id, at) = row?;
-                    if let Ok(id) = <[u8; 16]>::try_from(id.as_slice()) {
-                        map.insert(id, at);
+                while let Some(r) = rows.next()? {
+                    let id = r
+                        .get_ref(0)?
+                        .as_blob()
+                        .ok()
+                        .and_then(|b| <[u8; 16]>::try_from(b).ok());
+                    if let Some(id) = id {
+                        map.insert(id, r.get_ref(1)?.as_i64().ok());
                     }
                 }
                 map
             };
             let (data, bad) = self.data_for_review(mk, conn)?;
+            // One pass over the certificates, not one for every identity.
+            let mut current: HashMap<[u8; 16], &CertRow> = HashMap::new();
+            for cert in data.certs.values() {
+                if cert.state == CertificateState::Current {
+                    current.entry(cert.identity_id.to_bytes()).or_insert(cert);
+                }
+            }
             let mut out: Vec<IdentityInfo> = data
                 .identities
                 .values()
                 .map(|row| {
-                    let at = seen.get(&row.id.to_bytes()).copied().flatten();
-                    to_info(
-                        &data,
+                    let key = row.id.to_bytes();
+                    to_info_with(
                         row,
-                        at,
+                        current.get(&key).copied(),
+                        seen.get(&key).copied().flatten(),
                         !bad.contains(&(Table::Identities, row.id.to_string())),
                     )
                 })
@@ -2347,7 +2691,11 @@ impl Store {
             let unknown = |recorded_mismatch| {
                 AccessError::Unauthenticated(AuthFailure::UnknownCertificate { recorded_mismatch })
             };
-            let record = snap.data.certs.get(&cert.serial).ok_or_else(|| unknown(false))?;
+            let Some(record) = snap.data.certs.get(&cert.serial) else {
+                // No row for it: one of ours that was deleted to keep the number of replaced
+                // certificates down is a replaced one, not an unknown one.
+                return Err(self.no_row_for(&snap, cert, now, peer, conn).unwrap_or_else(|| unknown(false)));
+            };
             let identity = snap.data.identities.get(&record.identity_id);
             let consistent = record.identity_id == cert.identity
                 && record.not_after == cert.not_after
@@ -2409,6 +2757,60 @@ impl Store {
                 },
             })
         })
+    }
+
+    /// The refusal for a certificate without a row that one of our CAs signed for an identity
+    /// of the same kind, which has at least [`MAX_REPLACED_CERTIFICATES`] replaced or revoked
+    /// rows that expire no earlier: the oldest replaced rows are deleted to keep their number
+    /// down, so such a certificate was one of them. It is refused as a replaced one is, and
+    /// the same entry is written. A certificate that expires after all those rows stays an
+    /// unknown one.
+    fn no_row_for(
+        &self,
+        snap: &AccessSnapshot,
+        cert: &PresentedCertificate,
+        now: i64,
+        peer: SocketAddr,
+        conn: &Connection,
+    ) -> Option<AccessError> {
+        let ours = snap.data.cas.values().any(|ca| {
+            bool::from(ca_certificate_fingerprint(&ca.cert_der).ct_eq(&cert.issuer_fingerprint))
+        });
+        let identity = snap
+            .data
+            .identities
+            .get(&cert.identity)
+            .filter(|i| i.kind == cert.kind)?;
+        let older = snap
+            .data
+            .certs
+            .values()
+            .filter(|c| {
+                c.identity_id == identity.id
+                    && matches!(
+                        c.state,
+                        CertificateState::Replaced | CertificateState::Revoked
+                    )
+                    && c.not_after >= cert.not_after
+            })
+            .take(MAX_REPLACED_CERTIFICATES)
+            .count();
+        if !ours || older < MAX_REPLACED_CERTIFICATES {
+            return None;
+        }
+        let pseudo = CertRow {
+            serial: cert.serial,
+            identity_id: identity.id,
+            ca_id: 0,
+            state: CertificateState::Replaced,
+            issued_at: 0,
+            not_after: cert.not_after,
+            first_used_at: None,
+            revoked_at: None,
+        };
+        let failure = evaluate(&snap.data, &pseudo, identity, now).err()?;
+        self.note_refusal(conn, identity, &cert.serial, failure, now, peer);
+        Some(AccessError::Unauthenticated(failure))
     }
 
     /// Logs a refusal and, for a replaced certificate, writes the throttled audit entry.
@@ -2728,6 +3130,7 @@ impl Store {
                 }
                 data.certs
                     .insert(new.serial, new_cert_row(identity_id, new));
+                trim_replaced(data, identity_id);
                 Ok(Done {
                     suffix: String::new(),
                     value: (),
@@ -3131,4 +3534,117 @@ fn revoke_identity_in(data: &mut AccessData, id: IdentityId, now: i64) {
     revoke_all_certs(data, id, now);
     data.tokens
         .retain(|_, t| t.identity_id != id || t.used_at.is_some());
+}
+
+#[cfg(test)]
+mod reset_lifecycle_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use rusqlite::Connection;
+
+    use super::*;
+    use crate::access::integrity::lifecycle_mac;
+
+    /// The same key in many rows (a table whose index lets that through): the first is kept,
+    /// the rest are removed and counted, and nothing grows with the number of copies.
+    #[test]
+    fn the_same_key_in_many_rows_is_kept_once_and_the_rest_removed() {
+        let key = AccessKey::from_bytes_for_tests([0x11; 32]);
+        let mut conn = Connection::open_in_memory().unwrap();
+        // No primary key: the table takes the same key twice.
+        conn.execute_batch(
+            "CREATE TABLE variable_lifecycle (scope INTEGER, repository TEXT, environment TEXT, \
+             name TEXT, enabled INTEGER, expires_at INTEGER, remind_mask INTEGER, \
+             updated_at INTEGER, mac BLOB)",
+        )
+        .unwrap();
+        let row = LifecycleRow {
+            key: LifecycleKey {
+                scope: 2,
+                repository: "web".to_owned(),
+                environment: String::new(),
+                name: "DB".to_owned(),
+            },
+            enabled: true,
+            expires_at: Some(100),
+            remind_mask: 0,
+            updated_at: 1,
+        };
+        let mac = lifecycle_mac(&key, &row).unwrap();
+        for _ in 0..50 {
+            conn.execute(
+                "INSERT INTO variable_lifecycle VALUES (2, 'web', '', 'DB', 1, 100, 0, 1, ?1)",
+                [mac.as_slice()],
+            )
+            .unwrap();
+        }
+        let tx = conn.transaction().unwrap();
+        let out = reset_lifecycle(&tx, true, &key, None, true, 5).unwrap();
+        assert_eq!(out.rows.len(), 1);
+        assert_eq!(out.kept.len() + out.disabled.len(), 1);
+        assert_eq!(out.removed_total, 49);
+    }
+
+    /// The same key twice with one row that passes and one that does not (a table whose index
+    /// lets that through): the expiry and the reminders of the row that passes are kept,
+    /// whichever of the two is read first.
+    #[test]
+    fn the_row_that_passes_gives_its_expiry_in_either_order() {
+        let key = AccessKey::from_bytes_for_tests([0x11; 32]);
+        let row = LifecycleRow {
+            key: LifecycleKey {
+                scope: 2,
+                repository: "web".to_owned(),
+                environment: String::new(),
+                name: "DB".to_owned(),
+            },
+            enabled: false,
+            expires_at: Some(100),
+            remind_mask: 1,
+            updated_at: 1,
+        };
+        let good = lifecycle_mac(&key, &row).unwrap();
+        for good_first in [true, false] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE variable_lifecycle (scope INTEGER, repository TEXT, environment TEXT, \
+                 name TEXT, enabled INTEGER, expires_at INTEGER, remind_mask INTEGER, \
+                 updated_at INTEGER, mac BLOB);
+                 CREATE TABLE repositories (id INTEGER PRIMARY KEY, slug TEXT);
+                 CREATE TABLE environments (id INTEGER PRIMARY KEY, repository_id INTEGER, name TEXT);
+                 CREATE TABLE variables (id INTEGER PRIMARY KEY, scope INTEGER, repository_id INTEGER, \
+                 environment_id INTEGER, name TEXT);
+                 INSERT INTO repositories VALUES (1, 'web');
+                 INSERT INTO variables VALUES (1, 2, 1, NULL, 'DB');",
+            )
+            .unwrap();
+            let insert = |conn: &Connection, mask: &[u8], expires: i64| {
+                conn.execute(
+                    "INSERT INTO variable_lifecycle VALUES (2, 'web', '', 'DB', 0, ?2, 1, 1, ?1)",
+                    rusqlite::params![mask, expires],
+                )
+                .unwrap();
+            };
+            if good_first {
+                insert(&conn, good.as_slice(), 100);
+                insert(&conn, &[0; 32], 100);
+            } else {
+                // The row that does not pass has other cells, so that nothing but the order
+                // differs between the two runs.
+                conn.execute(
+                    "INSERT INTO variable_lifecycle VALUES (2, 'web', '', 'DB', 0, NULL, 0, 1, zeroblob(32))",
+                    [],
+                )
+                .unwrap();
+                insert(&conn, good.as_slice(), 100);
+            }
+            let tx = conn.transaction().unwrap();
+            let out = reset_lifecycle(&tx, true, &key, None, true, 5).unwrap();
+            assert_eq!(out.rows.len(), 1, "good_first {good_first}");
+            let only = out.rows.values().next().unwrap();
+            assert!(!only.enabled, "good_first {good_first}");
+            assert_eq!(only.expires_at, Some(100), "good_first {good_first}");
+            assert_eq!(only.remind_mask, 1, "good_first {good_first}");
+        }
+    }
 }

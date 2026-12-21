@@ -50,6 +50,10 @@ fn map_err(e: &AccessError) -> RunnerStoreError {
         AccessError::Sealed | AccessError::Store(StoreError::Sealed) => RunnerStoreError::Sealed,
         AccessError::NoSuchIdentity => RunnerStoreError::NotFound,
         AccessError::IdentityExists => RunnerStoreError::Exists,
+        AccessError::Store(StoreError::AccessFull { rows, max }) => RunnerStoreError::Full {
+            rows: *rows,
+            max: *max,
+        },
         other => {
             // The text has no secret in it (see AccessError).
             error!("the UI's access call failed: {other}");

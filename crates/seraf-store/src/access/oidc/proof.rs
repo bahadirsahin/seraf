@@ -283,7 +283,8 @@ fn stored_proof(loaded: &Loaded, note: Option<&Note>) -> OidcProof {
     // Failed at unseal and no refusal: data that verifies as a whole now was changed since.
     if note.is_some_and(|n| !n.is_refusal())
         && by_database == OidcProof::StoredSet
-        && loaded.report.failed_rows.is_empty()
+        // `failed_rows` holds one page of them: only the total says whether any failed.
+        && !loaded.report.has_failed_rows()
         && loaded.report.set_mac_ok
     {
         return OidcProof::Unproven;

@@ -48,11 +48,11 @@ pub use access::{
     MissReason, NewCertificate, OidcError, OidcIssuerChange, OidcIssuerInfo, OidcIssuerSpec,
     OidcPlannedRow, OidcProof, OidcRemoval, OidcRemovalError, OidcRemovalOutcome, OidcRemovalPlan,
     OidcRepositoryInfo, OidcRepositorySpec, OidcRowId, OidcRowInfo, OidcRowState, OidcTrustId,
-    OidcTrustInfo, OidcTrustSpec, PERSONAL_LIFETIME_SECS, Pattern, PinnedKeys, PolicyMiss,
-    PresentedCertificate, Principal, PrincipalStatus, ProtectedEnvironmentInfo, ProtectedWhy,
-    RefCondition, RefusalFacts, RefusalKind, ReinstatedPolicy, RepositoryRow, ResetOutcome, Rule,
-    RuleChange, RuleInfo, StepCondition, StoredTokenRecord, Table, TokenIssuer, TokenKey,
-    TokenMatch, TokenRefusal, TokenStatus, TokenVerifier, TrustConditions, TrustRow,
+    OidcTrustInfo, OidcTrustSpec, OverLimit, PERSONAL_LIFETIME_SECS, Pattern, PinnedKeys,
+    PolicyMiss, PresentedCertificate, Principal, PrincipalStatus, ProtectedEnvironmentInfo,
+    ProtectedWhy, RefCondition, RefusalFacts, RefusalKind, ReinstatedPolicy, RepositoryRow,
+    ResetOutcome, Rule, RuleChange, RuleInfo, StepCondition, StoredTokenRecord, Table, TokenIssuer,
+    TokenKey, TokenMatch, TokenRefusal, TokenStatus, TokenVerifier, TrustConditions, TrustRow,
     ca_certificate_fingerprint, next_ca_ready_by,
 };
 pub use audit::{Acting, AuditDetail, AuditDetailError, AuditEvent, AuditOutcome};

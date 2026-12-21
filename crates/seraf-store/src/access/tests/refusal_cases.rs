@@ -1950,3 +1950,30 @@ fn a_folder_link_that_is_pointed_at_an_older_copy_is_noticed() {
     drop(store);
     assert!(refused(&reopen(&path)));
 }
+
+// ---- a reset that is refused leaves the saved refusal as it is -------------------------------
+
+#[test]
+fn a_refused_reset_leaves_the_saved_refusal_and_a_later_reset_removes_it() {
+    use super::reset_keeps_cases::{damaged_rows_sql, stored_variables_sql};
+    let (w, _old, _verified) = older_copy_swapped_in();
+    notice_by_change(&w);
+    let w = w.restart();
+    assert!(w.refusal_file().exists());
+    let before = std::fs::read(w.refusal_file()).unwrap();
+    // More settings to keep than the limit allows.
+    w.store.ensure_repository(&repo("web")).unwrap();
+    let count = u32::try_from(crate::access::ops::MAX_RESET_UNREADABLE).unwrap() + 1;
+    exec(&w.store, &stored_variables_sql(count));
+    exec(&w.store, &damaged_rows_sql(count));
+    let err = w.store.reset_access().unwrap_err();
+    assert!(
+        matches!(err, AccessError::ResetWouldDropSettings),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(w.refusal_file()).unwrap(), before);
+    // With the extra rows gone, the reset goes through and the saved refusal is removed.
+    exec(&w.store, "DELETE FROM variable_lifecycle");
+    w.store.reset_access().unwrap();
+    assert!(!w.refusal_file().exists());
+}

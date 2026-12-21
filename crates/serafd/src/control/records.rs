@@ -898,6 +898,43 @@ pub fn decode_generation(body: &[u8]) -> Result<u64, ProtocolError> {
         .map_err(|_| ProtocolError::BadBody)
 }
 
+/// What every page of `access verify --all` ends with, so that the listing can see whether the
+/// data changed while it was read. The command takes it off again.
+pub const PAGE_TOKEN: &str = "page-token: ";
+
+/// The start of the message of a page that is not the last: the position of the next one
+/// follows.
+pub const PAGE_NEXT: &str = "page:";
+
+/// The most bytes of names one page of an `access reset` answer carries.
+pub const MAX_RESET_NAMES: usize = super::protocol::MAX_BODY / 2;
+
+/// Encodes the answer body of `access reset` and of a page of its names: the generation (8
+/// bytes), where the next page starts (4 bytes, all ones when this is the last), then the
+/// lines of the page.
+#[must_use]
+pub fn encode_reset_body(generation: u64, names: &str, next: Option<u32>) -> Vec<u8> {
+    let mut body = encode_generation(generation);
+    body.extend_from_slice(&next.unwrap_or(u32::MAX).to_be_bytes());
+    body.extend_from_slice(names.as_bytes());
+    body
+}
+
+/// Decodes the answer body of `access reset`: the generation, the start of the next page, if
+/// there is one, and the lines.
+///
+/// # Errors
+///
+/// [`ProtocolError::BadBody`] if the body is shorter than 12 bytes, or the text is not UTF-8.
+pub fn decode_reset_body(body: &[u8]) -> Result<(u64, Option<u32>, &str), ProtocolError> {
+    let (head, names) = body.split_at_checked(12).ok_or(ProtocolError::BadBody)?;
+    let (generation, next) = head.split_at(8);
+    let generation = decode_generation(generation)?;
+    let next = u32::from_be_bytes(next.try_into().map_err(|_| ProtocolError::BadBody)?);
+    let names = std::str::from_utf8(names).map_err(|_| ProtocolError::BadBody)?;
+    Ok((generation, (next != u32::MAX).then_some(next), names))
+}
+
 // ---------------------------------------------------------------------------
 // Rekey (ADR 0022)
 // ---------------------------------------------------------------------------
@@ -1384,6 +1421,31 @@ mod tests {
     use seraf_store::Pattern;
 
     use super::*;
+
+    #[test]
+    fn the_reset_body_carries_the_generation_the_next_page_and_the_lines() {
+        let body = encode_reset_body(7, "  a\n  b\n", Some(2));
+        assert_eq!(
+            decode_reset_body(&body).unwrap(),
+            (7, Some(2), "  a\n  b\n")
+        );
+        let last = encode_reset_body(u64::MAX, "", None);
+        assert_eq!(decode_reset_body(&last).unwrap(), (u64::MAX, None, ""));
+        // A next page that starts at u32::MAX is the end.
+        assert_eq!(
+            decode_reset_body(&encode_reset_body(1, "x", Some(u32::MAX)))
+                .unwrap()
+                .1,
+            None
+        );
+        // Too short, or text that is not UTF-8.
+        for len in 0..12 {
+            assert!(decode_reset_body(&body[..len]).is_err());
+        }
+        let mut bad = encode_reset_body(1, "", None);
+        bad.push(0xff);
+        assert!(decode_reset_body(&bad).is_err());
+    }
 
     fn identity(s: &str) -> IdentityName {
         IdentityName::new(s).unwrap()

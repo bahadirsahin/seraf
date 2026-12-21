@@ -116,6 +116,9 @@ impl Store {
             }
             file_check::read_from_disk(conn)?;
             let loaded = load(conn, &key)?;
+            if let Some(limit) = loaded.report.over_limit {
+                return Err(OidcRemovalError::OverLimit(limit).into());
+            }
             let assessed = self.oidc_assess(&loaded);
             let raw = rows::read_raw(conn, &key)?;
             Ok(plan(what, &loaded, &raw, assessed)?.plan)
@@ -175,6 +178,9 @@ impl Store {
             );
             // Assessed again inside the transaction: what is current is what the proofs say now.
             let loaded = load(&tx, &key)?;
+            if let Some(limit) = loaded.report.over_limit {
+                return Err(OidcRemovalError::OverLimit(limit).into());
+            }
             let assessed = self.oidc_assess(&loaded);
             let raw = rows::read_raw(&tx, &key)?;
             let planned = plan(what, &loaded, &raw, assessed)?;

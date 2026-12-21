@@ -25,9 +25,9 @@ use zeroize::Zeroizing;
 
 use super::protocol::{MAX_BODY, MAX_MESSAGE, Request, Response, Status, WireState};
 use super::records::{
-    AccessWire, CaInfo, CaWire, EnvEntry, IdentityEntry, Listener, ListenerReason, RuleEntry,
-    RuleReply, StatusInfo, TokenReply, encode_envs, encode_generation, encode_identities,
-    encode_rules,
+    AccessWire, CaInfo, CaWire, EnvEntry, IdentityEntry, Listener, ListenerReason, MAX_RESET_NAMES,
+    PAGE_NEXT, PAGE_TOKEN, RuleEntry, RuleReply, StatusInfo, TokenReply, encode_envs,
+    encode_generation, encode_identities, encode_reset_body, encode_rules,
 };
 use super::rows_removal;
 use crate::api::ListenerStatus;
@@ -66,9 +66,10 @@ pub(crate) const fn handles(req: &Request) -> bool {
             | Request::TokenCreate { .. }
             | Request::EnvProtect { .. }
             | Request::EnvList
-            | Request::AccessVerify
+            | Request::AccessVerify { .. }
             | Request::AccessAccept { .. }
             | Request::AccessReset { .. }
+            | Request::AccessResetNames { .. }
             | Request::AccessRemovePlan(_)
             | Request::AccessRemove { .. }
     )
@@ -107,12 +108,13 @@ pub(crate) fn handle_with(
             environment,
         } => env_protect(store, protect, &repository, &environment),
         Request::EnvList => env_list(store),
-        Request::AccessVerify => access_verify(store),
+        Request::AccessVerify { start } => access_verify(store, start),
         Request::AccessAccept {
             generation,
             fingerprint,
         } => access_accept(store, generation, &fingerprint),
         Request::AccessReset { generation } => access_reset(store, generation),
+        Request::AccessResetNames { start } => Ok(reset_names(store, start)),
         Request::AccessRemovePlan(what) => rows_removal::plan(store, &what),
         Request::AccessRemove { what, digest } => rows_removal::remove(store, &what, &digest),
         _ => Err(Response::new(
@@ -173,12 +175,20 @@ pub(super) fn refuse(
         }
         AccessError::FingerprintMismatch
         | AccessError::NothingToAccept
-        | AccessError::Store(StoreError::File(_))
         | AccessError::GenerationMismatch { .. }
         | AccessError::OidcRowsFailed
         | AccessError::OidcRowsChanged
         | AccessError::OidcLink(_)
-        | AccessError::OidcRemoval(_) => Response::new(Status::Conflict, state, err.to_string()),
+        | AccessError::OidcRemoval(_)
+        | AccessError::CaRowsFailed
+        | AccessError::CaRowsChanged
+        | AccessError::CaSetDamaged(_)
+        | AccessError::AccessOverLimit(_)
+        | AccessError::RowsUnreadable { .. }
+        | AccessError::ResetWouldDropSettings
+        | AccessError::Store(StoreError::File(_) | StoreError::AccessFull { .. }) => {
+            Response::new(Status::Conflict, state, err.to_string())
+        }
         other => {
             error!("access request failed: {other}");
             Response::new(
@@ -531,16 +541,23 @@ pub(crate) fn token_create<'a>(
 /// to review and the next step.
 #[cfg(test)]
 fn report_text(report: &IntegrityReport) -> String {
-    report_text_with(report, &[])
+    report_text_with(report, &[]).0
 }
 
-/// [`report_text`] with the mappings and issuers of the rows shown listed after them.
-fn report_text_with(report: &IntegrityReport, parents: &[OidcRowId]) -> String {
+/// The first lines of the report: the generation, the rows of every table, the set MAC and what
+/// the saved refusal says.
+fn report_head(report: &IntegrityReport) -> String {
     let mut out = String::new();
     let _ = match report.generation {
         Some(g) => writeln!(out, "generation in the database: {g}"),
         None => writeln!(out, "generation in the database: none"),
     };
+    if report.integrity_unreadable {
+        let _ = writeln!(
+            out,
+            "the row with the generation and the set check cannot be read"
+        );
+    }
     let counts: Vec<String> = Table::ALL
         .iter()
         .zip(report.counts)
@@ -581,42 +598,205 @@ fn report_text_with(report: &IntegrityReport, parents: &[OidcRowId]) -> String {
             RefusalKind::Finding { .. } => {}
         }
     }
-    if !report.failed_rows.is_empty() {
-        let _ = writeln!(out, "rows that failed their check:");
-        let lines: Vec<String> = report
-            .failed_rows
-            .iter()
-            .enumerate()
-            .map(|(i, (table, row_id))| {
-                let mut line = format!("  {} {}\n", table.name(), one_line(row_id));
-                if let Some(detail) = report.failed_details.get(i) {
-                    let _ = writeln!(line, "    {}", one_line(detail));
-                }
-                line
-            })
-            .collect();
-        push_lines(&mut out, &lines);
-    }
-    out.push_str(&oidc_rows_text(report, parents));
-    if let Some(differences) = report
+    out
+}
+
+/// The lines of the failed rows the report holds, each with what is wrong with it.
+fn failed_lines(report: &IntegrityReport) -> Vec<String> {
+    report
+        .failed_rows
+        .iter()
+        .enumerate()
+        .map(|(i, (table, row_id))| {
+            let mut line = format!("  {} {}\n", table.name(), one_line(row_id));
+            if let Some(detail) = report.failed_details.get(i) {
+                let _ = writeln!(line, "    {}", one_line(detail));
+            }
+            line
+        })
+        .collect()
+}
+
+/// The lines of the differences from the verified data the report holds.
+fn difference_lines(report: &IntegrityReport) -> Vec<String> {
+    report
         .differences_from_memory
-        .as_ref()
-        .filter(|d| !d.is_empty())
-    {
-        let _ = writeln!(out, "differences from the data the server verified:");
-        let lines: Vec<String> = differences
-            .iter()
-            .map(|line| format!("  {}\n", one_line(line)))
-            .collect();
-        push_lines(&mut out, &lines);
-    }
+        .iter()
+        .flatten()
+        .map(|line| format!("  {}\n", one_line(line)))
+        .collect()
+}
+
+/// What the check says when it has no verified copy to compare with.
+const NO_VERIFIED_COPY: &str = "The server has no verified copy to compare with. Rows that pass can be older copies, and deleted rows are not listed. Also check `serafd identity ls`, `serafd rule ls` and `serafd env ls`.";
+
+/// What the check says about the rows it does not show, and why the fingerprint is missing.
+fn hidden_text(hidden: usize) -> String {
+    format!(
+        "{hidden} more rows are not shown. Run `serafd access verify --all` to see every row. The fingerprint for `access accept` is printed only then.\n"
+    )
+}
+
+/// The end of the report: whether it verifies, or the next step and the fingerprint. The
+/// fingerprint is missing while rows are `hidden`, and where `access accept` cannot work.
+fn report_tail(report: &IntegrityReport, hidden: bool) -> String {
+    let mut out = String::new();
     if report.is_ok() {
         let _ = writeln!(out, "everything verifies");
-    } else {
-        let _ = writeln!(out, "next step: {}", report.advice());
+        return out;
+    }
+    if report.differences_from_memory.is_none() && report.over_limit.is_none() {
+        let _ = writeln!(out, "{NO_VERIFIED_COPY}");
+    }
+    let _ = writeln!(out, "next step: {}", report.advice_with(hidden));
+    if !hidden && !report.accept_impossible_text() {
         let _ = writeln!(out, "fingerprint: {}", report.fingerprint());
     }
     out
+}
+
+/// [`report_text`] with the mappings and issuers of the rows shown listed after them. At most
+/// [`MAX_REPORT_ROWS`] of each list are shown: if rows are left out, there is no fingerprint.
+fn report_text_with(report: &IntegrityReport, parents: &[OidcRowId]) -> (String, bool) {
+    let mut out = report_head(report);
+    let mut hidden = 0_usize;
+    let failed = failed_lines(report);
+    if !failed.is_empty() {
+        let _ = writeln!(out, "rows that failed their check:");
+        let shown = fitting(&failed, MAX_LIST_BYTES);
+        out.extend(failed[..shown].iter().map(String::as_str));
+        hidden += report.failed_total.max(failed.len()).saturating_sub(shown);
+    }
+    let (oidc_text, oidc_hidden) = oidc_rows_text_counted(report, parents);
+    out.push_str(&oidc_text);
+    hidden += oidc_hidden;
+    let differences = difference_lines(report);
+    if !differences.is_empty() {
+        let _ = writeln!(out, "differences from the data the server verified:");
+        let shown = fitting(&differences, MAX_LIST_BYTES);
+        out.extend(differences[..shown].iter().map(String::as_str));
+        hidden += report
+            .differences_total
+            .unwrap_or(0)
+            .max(differences.len())
+            .saturating_sub(shown);
+    }
+    if hidden > 0 {
+        out.push_str(&hidden_text(hidden));
+    }
+    // Hidden by the shown lists, or by the limits of one list the report could not fill.
+    let left_out = hidden > 0 || report.hidden_by_default();
+    out.push_str(&report_tail(report, left_out));
+    (out, left_out)
+}
+
+/// One page of the report for `access verify --all`: the entries from `start` on, as many as
+/// fit, with the head on the first page and the tail on the last. The entries are the failed
+/// rows, then the job-token rows, then the differences from the verified data. The second
+/// value is where the next page starts, `None` on the last page.
+fn report_page(report: &IntegrityReport, start: usize) -> (String, Option<usize>) {
+    let failed_total = report.failed_total;
+    let rows = oidc_sorted(report);
+    let differences_total = report.differences_total.unwrap_or(0);
+    let total = failed_total + rows.len() + differences_total;
+    let mut out = if start == 0 {
+        report_head(report)
+    } else {
+        String::new()
+    };
+    let (mut count, mut bytes, mut pos) = (0_usize, 0_usize, start);
+    // A page holds at most MAX_REPORT_ROWS entries and MAX_LIST_BYTES bytes; the first entry
+    // always goes in, so that every page moves on.
+    let mut fits = |len: usize| {
+        if count >= MAX_REPORT_ROWS || (count > 0 && bytes + len > MAX_LIST_BYTES) {
+            return false;
+        }
+        count += 1;
+        bytes += len;
+        true
+    };
+    if pos < failed_total {
+        let mut section = String::new();
+        for line in failed_lines(report) {
+            if !fits(line.len()) {
+                break;
+            }
+            section.push_str(&line);
+            pos += 1;
+        }
+        if !section.is_empty() {
+            let _ = writeln!(out, "rows that failed their check:");
+            out.push_str(&section);
+        }
+    }
+    let oidc_end = failed_total + rows.len();
+    if pos >= failed_total && pos < oidc_end {
+        let mut section = String::new();
+        for row in &rows[pos - failed_total..] {
+            let line = oidc_line(row);
+            if !fits(line.len()) {
+                break;
+            }
+            section.push_str(&line);
+            pos += 1;
+        }
+        if !section.is_empty() {
+            let _ = writeln!(out, "job-token rows:");
+            out.push_str(&section);
+        }
+    }
+    if pos >= oidc_end && pos < total {
+        let mut section = String::new();
+        for line in difference_lines(report) {
+            if !fits(line.len()) {
+                break;
+            }
+            section.push_str(&line);
+            pos += 1;
+        }
+        if !section.is_empty() {
+            let _ = writeln!(out, "differences from the data the server verified:");
+            out.push_str(&section);
+        }
+    }
+    if pos < total {
+        return (out, Some(pos));
+    }
+    if !report.is_ok() && !rows.is_empty() {
+        let _ = writeln!(out, "job-token rows: {}", report.oidc_proof.text());
+    }
+    out.push_str(&report_tail(report, false));
+    (out, None)
+}
+
+/// A text that is the same for the same data on every page: the fingerprint and the sizes of
+/// the three lists.
+fn page_token(report: &IntegrityReport) -> String {
+    use sha2::{Digest as _, Sha256};
+    // The job-token rows in the order they are listed, with their states: a row that moved or
+    // changed its state between two pages changes what the next page shows.
+    let mut rows = Sha256::new();
+    for row in oidc_sorted(report) {
+        rows.update(format!(
+            "{}|{}|{:?}\n",
+            row.table.name(),
+            row.safe_id,
+            row.state
+        ));
+    }
+    let rows = rows.finalize();
+    let rows = rows.iter().take(16).fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    format!(
+        "{}-{}-{}-{}-{}-{rows}",
+        report.fingerprint(),
+        report.listing_token(),
+        report.failed_total,
+        report.oidc_rows.len(),
+        report.differences_total.unwrap_or(0)
+    )
 }
 
 /// How many of the first `lines` fit into `bytes`, at most [`MAX_REPORT_ROWS`].
@@ -630,15 +810,6 @@ fn fitting(lines: &[String], bytes: usize) -> usize {
             used <= bytes
         })
         .count()
-}
-
-/// Appends the first lines of a list and how many more there are.
-fn push_lines(out: &mut String, lines: &[String]) {
-    let shown = fitting(lines, MAX_LIST_BYTES);
-    out.extend(lines[..shown].iter().map(String::as_str));
-    if lines.len() > shown {
-        out.push_str(&rows_removal::more_line(lines.len() - shown));
-    }
 }
 
 /// The job-token rows in the order they are shown: the rows that are not current first, so that
@@ -702,10 +873,17 @@ fn oidc_parents(store: &Store, report: &IntegrityReport) -> Vec<OidcRowId> {
 /// each, and how far each can be trusted. Empty if there are none. After the rows shown, the
 /// mappings and issuers `parents` that are not shown themselves, at most [`MAX_PARENT_ROWS`],
 /// with the same lines.
+#[cfg(test)]
 fn oidc_rows_text(report: &IntegrityReport, parents: &[OidcRowId]) -> String {
+    oidc_rows_text_counted(report, parents).0
+}
+
+/// [`oidc_rows_text`] and how many rows it left out.
+fn oidc_rows_text_counted(report: &IntegrityReport, parents: &[OidcRowId]) -> (String, usize) {
     let mut out = String::new();
+    let mut left_out = 0_usize;
     if report.oidc_rows.is_empty() {
-        return out;
+        return (out, left_out);
     }
     let _ = writeln!(out, "job-token rows:");
     let rows = oidc_sorted(report);
@@ -743,6 +921,7 @@ fn oidc_rows_text(report: &IntegrityReport, parents: &[OidcRowId]) -> String {
         let hidden = rows[shown..].iter().filter(|r| r.table == table).count()
             - listed.iter().filter(|t| **t == table).count();
         if hidden > 0 {
+            left_out += hidden;
             let _ = writeln!(
                 out,
                 "  and {hidden} more row(s) of {} not shown",
@@ -753,7 +932,7 @@ fn oidc_rows_text(report: &IntegrityReport, parents: &[OidcRowId]) -> String {
     if !report.is_ok() {
         let _ = writeln!(out, "job-token rows: {}", report.oidc_proof.text());
     }
-    out
+    (out, left_out)
 }
 
 /// The CA rows with their pins, so that a restored backup from before a replace can be
@@ -793,11 +972,43 @@ fn ca_state_word(state: seraf_store::CaState) -> &'static str {
     }
 }
 
-fn access_verify(store: &Store) -> Reply {
-    let report = store.verify_access().map_err(|e| refuse_store(store, e))?;
-    let mut text = report_text_with(&report, &oidc_parents(store, &report));
-    text.push_str(&ca_rows_text(store, report.is_ok()));
+fn access_verify(store: &Store, start: Option<u32>) -> Reply {
+    let from = start.map_or(0, |s| usize::try_from(s).unwrap_or(usize::MAX));
+    let report = store
+        .verify_access_from(from)
+        .map_err(|e| refuse_store(store, e))?;
+    // A start after the last row is a request that does not fit the data (it was listed
+    // before, and rows were deleted since): refused as a bad request, never an out-of-range read.
+    let entries = report
+        .failed_total
+        .saturating_add(report.oidc_rows.len())
+        .saturating_add(report.differences_total.unwrap_or(0));
+    if start.is_some() && from > entries {
+        return Err(Response::new(
+            Status::BadRequest,
+            WireState::from(store.state()),
+            "the page starts after the last row: run `serafd access verify --all` again",
+        ));
+    }
+    // The pages are made from the same data or the listing stops: see `PAGE_TOKEN`.
+    let mut left_out = false;
+    let (mut text, next) = if start.is_some() {
+        report_page(&report, from)
+    } else {
+        let (text, hidden) = report_text_with(&report, &oidc_parents(store, &report));
+        left_out = hidden;
+        (text, None)
+    };
+    if next.is_none() {
+        text.push_str(&ca_rows_text(store, report.is_ok()));
+    }
+    if start.is_some() {
+        let _ = writeln!(text, "{PAGE_TOKEN}{}", page_token(&report));
+    }
     let body = text.into_bytes();
+    if let Some(next) = next {
+        return Ok(ok(store, format!("{PAGE_NEXT}{next}")).with_body(body));
+    }
     if report.is_ok() {
         let message = match report.generation {
             Some(g) => format!("access data verified: generation {g}"),
@@ -805,18 +1016,23 @@ fn access_verify(store: &Store) -> Reply {
         };
         return Ok(ok(store, message).with_body(body));
     }
-    let failed = report.failed_rows.len();
+    let failed = report.failed_total;
+    let advice = if start.is_some() {
+        report.advice_with(false)
+    } else {
+        // The same as the text above: rows left out by size count as left out.
+        report.advice_with(left_out)
+    };
     Ok(Response::new(
         Status::AccessFailed,
         WireState::from(store.state()),
         format!(
-            "access data failed its integrity check ({failed} rows, set MAC {}): {}",
+            "access data failed its integrity check ({failed} rows, set MAC {}): {advice}",
             if report.set_mac_ok {
                 "matches"
             } else {
                 "does not match"
-            },
-            report.advice()
+            }
         ),
     )
     .with_body(body))
@@ -886,7 +1102,27 @@ fn access_reset(store: &Store, generation: u64) -> Reply {
             ),
         ));
     }
-    let outcome = store.reset_access().map_err(|e| refuse(store, &e, None))?;
+    let outcome = store.reset_access().map_err(|e| match &e {
+        // The file itself is damaged: a reset cannot change a file that cannot be read.
+        AccessError::Store(error) if error.is_damaged_file() => Response::new(
+            Status::Error,
+            WireState::from(store.state()),
+            format!(
+                "the database file is damaged ({}), so nothing was changed: stop whoever can write to the volume, then restore a backup into a new volume",
+                error.detail()
+            ),
+        ),
+        AccessError::Store(StoreError::File(seraf_store::FileProblem::Unreadable(error))) => {
+            Response::new(
+                Status::Error,
+                WireState::from(store.state()),
+                format!(
+                    "the database file is damaged ({error}), so nothing was changed: stop whoever can write to the volume, then restore a backup into a new volume"
+                ),
+            )
+        }
+        _ => refuse(store, &e, None),
+    })?;
     ca::refresh(store);
     let mut message = format!(
         "access data reset: all identities, rules, protected environments, certificates, \
@@ -901,7 +1137,18 @@ fn access_reset(store: &Store, generation: u64) -> Reply {
         message.push('\n');
         message.push_str(&warning);
     }
-    Ok(ok(store, message).with_body(encode_generation(outcome.generation)))
+    let (page, next) = store.reset_names_page(0, MAX_RESET_NAMES);
+    let next = next.and_then(|n| u32::try_from(n).ok());
+    Ok(ok(store, message).with_body(encode_reset_body(outcome.generation, &page, next)))
+}
+
+/// A page of the names the last reset listed. A start beyond the last line is an empty last page,
+/// never an error.
+fn reset_names(store: &Store, start: u32) -> Response {
+    let from = usize::try_from(start).unwrap_or(usize::MAX);
+    let (page, next) = store.reset_names_page(from, MAX_RESET_NAMES);
+    let next = next.and_then(|n| u32::try_from(n).ok());
+    ok(store, "names of the last reset").with_body(encode_reset_body(0, &page, next))
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,7 +1274,7 @@ mod tests {
 
     use super::*;
     use crate::control::records::{
-        decode_envs, decode_generation, decode_identities, decode_rules,
+        decode_envs, decode_generation, decode_identities, decode_reset_body, decode_rules,
     };
     use crate::control::server::dispatch;
 
@@ -1272,7 +1519,7 @@ mod tests {
                 Request::IdentityList,
                 Request::RuleList(None),
                 Request::EnvList,
-                Request::AccessVerify,
+                Request::AccessVerify { start: None },
                 Request::AccessReset { generation: 0 },
                 Request::IdentityAdd {
                     name: name("a"),
@@ -1767,7 +2014,7 @@ mod tests {
                 generation: generation(&store),
             },
         );
-        let g = decode_generation(&reset.body).unwrap();
+        let g = decode_reset_body(&reset.body).unwrap().0;
         assert!(
             last_audit(&store)
                 .detail
@@ -1865,7 +2112,7 @@ mod tests {
 
     /// The generation and fingerprint `access verify` prints for a failed check.
     fn verify_numbers(store: &Store) -> (u64, String) {
-        let resp = send(store, Request::AccessVerify);
+        let resp = send(store, Request::AccessVerify { start: None });
         assert_eq!(
             resp.status,
             Status::AccessFailed,
@@ -1888,13 +2135,13 @@ mod tests {
     #[test]
     fn verify_reports_a_good_and_a_bad_data_set() {
         let store = ready();
-        let first = send_ok(&store, Request::AccessVerify);
+        let first = send_ok(&store, Request::AccessVerify { start: None });
         assert!(
             first.message.contains("generation 1"),
             "unexpected response message"
         );
         add(&store, "ci-1", false);
-        let good = send_ok(&store, Request::AccessVerify);
+        let good = send_ok(&store, Request::AccessVerify { start: None });
         let text = String::from_utf8(good.body.to_vec()).unwrap();
         // Each CA row is listed with its pin, so a restored backup can be recognised.
         assert!(text.contains("CAs:\n  ca 1 active sha256:"), "{text}");
@@ -1907,7 +2154,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let broken = tampered(dir.path());
-        let bad = send(&broken, Request::AccessVerify);
+        let bad = send(&broken, Request::AccessVerify { start: None });
         assert_eq!(bad.status, Status::AccessFailed);
         // While the check fails the CA rows are not read, and the text says so.
         let bad_text = String::from_utf8(bad.body.to_vec()).unwrap();
@@ -1923,6 +2170,397 @@ mod tests {
         assert!(text.contains("rows that failed their check"), "{text}");
         assert!(text.contains("identities"), "{text}");
         assert!(text.contains("fingerprint: "), "{text}");
+    }
+
+    /// 205 identities and one rule that fail their check: the plain check shows 200 rows, so it
+    /// shows no fingerprint, and `--all` lists the rule too, in pages.
+    fn many_failed(dir: &Path) -> Store {
+        let path = dir.join("seraf.db");
+        {
+            let store = Store::open(&path).unwrap();
+            init(&store);
+            for i in 0..205 {
+                add(&store, &format!("ci-{i:03}"), false);
+            }
+            send_ok(
+                &store,
+                Request::RuleAdd {
+                    identity: name("ci-000"),
+                    rule: Rule::Repository(Pattern::Exact(repo("web"))),
+                },
+            );
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("UPDATE identities SET kind = 3 - kind", [])
+                .unwrap();
+            conn.execute("UPDATE access_rules SET repository = 'api'", [])
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        send_ok(&store, Request::Unseal(Zeroizing::new(PW.to_vec())));
+        store
+    }
+
+    fn page(store: &Store, start: u32) -> (Response, String, String) {
+        let resp = send(store, Request::AccessVerify { start: Some(start) });
+        let text = String::from_utf8(resp.body.to_vec()).unwrap();
+        let token = text
+            .lines()
+            .find_map(|l| l.strip_prefix(PAGE_TOKEN))
+            .unwrap()
+            .to_owned();
+        (resp, text, token)
+    }
+
+    #[test]
+    fn rows_that_are_not_shown_leave_out_the_fingerprint_and_all_lists_them_in_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = many_failed(dir.path());
+        let plain = send(&store, Request::AccessVerify { start: None });
+        let text = String::from_utf8(plain.body.to_vec()).unwrap();
+        assert_eq!(plain.status, Status::AccessFailed);
+        assert!(!text.contains("fingerprint: "), "{text}");
+        assert!(!text.contains("--fingerprint"), "{text}");
+        assert!(
+            !plain.message.contains("serafd access accept"),
+            "{}",
+            plain.message
+        );
+        assert!(
+            text.contains("6 more rows are not shown. Run `serafd access verify --all` to see every row. The fingerprint for `access accept` is printed only then."),
+            "{text}"
+        );
+        assert!(!text.contains("\n  access_rules "), "the rule is not shown");
+        assert!(
+            plain.message.contains(
+                "some rows are not shown: run `serafd access verify --all` and review every row, or run `serafd access reset` to start the access data over"
+            ),
+            "{}",
+            plain.message
+        );
+        // The listing of every row: pages that end with the fingerprint, with the rule in one.
+        let mut start = 0_u32;
+        let mut tokens = Vec::new();
+        let mut all = String::new();
+        let last = loop {
+            let (resp, text, token) = page(&store, start);
+            tokens.push(token);
+            all.push_str(&text);
+            match resp.message.strip_prefix(PAGE_NEXT) {
+                Some(next) => {
+                    let next: u32 = next.parse().unwrap();
+                    assert!(next > start && next <= 206, "{next}");
+                    start = next;
+                }
+                None => break (resp, text),
+            }
+        };
+        assert!(tokens.len() >= 2 && tokens.windows(2).all(|w| w[0] == w[1]));
+        assert!(all.contains("\n  access_rules "), "{all}");
+        assert_eq!(all.matches("\n  identities ").count(), 205);
+        assert!(last.1.contains("fingerprint: "), "{}", last.1);
+        assert!(
+            last.0.message.contains("serafd access accept"),
+            "{}",
+            last.0.message
+        );
+        // The data changes between two pages: the token differs, and the command stops.
+        let (first, _, token) = page(&store, 0);
+        assert!(first.message.starts_with(PAGE_NEXT));
+        store
+            .execute_batch_for_tests(
+                "UPDATE identities SET created_at = created_at + 1 WHERE name = 'ci-001'",
+            )
+            .unwrap();
+        let (_, _, later) = page(&store, 200);
+        assert_ne!(token, later);
+        // A start after the last row is refused, not read.
+        let far = send(
+            &store,
+            Request::AccessVerify {
+                start: Some(u32::MAX),
+            },
+        );
+        assert_eq!(far.status, Status::BadRequest);
+        let at_end = send(&store, Request::AccessVerify { start: Some(206) });
+        assert_ne!(at_end.status, Status::BadRequest);
+    }
+
+    /// A table the variables are looked up in that does not agree with its constraints stops
+    /// the reset before it deletes a row, in the words of a damaged file.
+    #[test]
+    fn a_reset_that_finds_the_tables_disagree_says_so_in_full_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seraf.db");
+        let store = Store::open(&path).unwrap();
+        init(&store);
+        store
+            .execute_batch_for_tests(
+                "PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON; \
+                 INSERT OR IGNORE INTO repositories (slug, created_at) VALUES ('web', 1); \
+                 INSERT INTO variables (scope, repository_id, environment_id, name, secured, \
+                 current_version, created_at, updated_at) \
+                 SELECT 2, (SELECT id FROM repositories WHERE slug = 'web'), 7, 'BROKEN', 0, 1, 1, 1; \
+                 INSERT INTO variable_lifecycle (scope, repository, environment, name, enabled, \
+                 expires_at, remind_mask, updated_at, mac) \
+                 VALUES (2, 'web', '', 'GONE', 0, NULL, 0, 1, zeroblob(32)); \
+                 PRAGMA ignore_check_constraints = OFF; PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        let resp = send(&store, Request::AccessVerify { start: None });
+        let text = String::from_utf8(resp.body.to_vec()).unwrap();
+        let generation = text
+            .lines()
+            .find_map(|l| l.strip_prefix("generation in the database: "))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        let reply = send(&store, Request::AccessReset { generation });
+        assert_eq!(reply.status, Status::Error);
+        assert_eq!(
+            reply.message,
+            "the database file is damaged (its tables or indexes do not agree), so nothing was changed: stop whoever can write to the volume, then restore a backup into a new volume"
+        );
+    }
+
+    #[test]
+    fn a_reset_lists_every_disabled_variable_in_pages_and_never_cuts_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seraf.db");
+        let store = Store::open(&path).unwrap();
+        init(&store);
+        // Rows with a wrong check value and long names: more than one page of them.
+        store
+            .execute_batch_for_tests(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000) \
+                 INSERT INTO variable_lifecycle (scope, repository, environment, name, enabled, \
+                 expires_at, remind_mask, updated_at, mac) \
+                 SELECT 2, 'web', '', 'V_' || printf('%05d', i) || '_' || \
+                 replace(hex(zeroblob(50)), '0', 'x'), 0, NULL, 0, 1, zeroblob(32) FROM n;",
+            )
+            .unwrap();
+        // The variables they belong to are stored (with no version), so the rows are kept.
+        store
+            .execute_batch_for_tests(
+                "INSERT OR IGNORE INTO repositories (slug, created_at) VALUES ('web', 1); \
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000) \
+                 INSERT INTO variables (scope, repository_id, environment_id, name, secured, \
+                 current_version, created_at, updated_at) \
+                 SELECT 2, (SELECT id FROM repositories WHERE slug = 'web'), NULL, \
+                 'V_' || printf('%05d', i) || '_' || replace(hex(zeroblob(50)), '0', 'x'), \
+                 0, 1, 1, 1 FROM n;",
+            )
+            .unwrap();
+        let (generation, _) = {
+            let resp = send(&store, Request::AccessVerify { start: None });
+            assert_eq!(resp.status, Status::AccessFailed);
+            let text = String::from_utf8(resp.body.to_vec()).unwrap();
+            let g = text
+                .lines()
+                .find_map(|l| l.strip_prefix("generation in the database: "))
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap();
+            (g, text)
+        };
+        let reset = send_ok(&store, Request::AccessReset { generation });
+        let (_, mut next, first) = decode_reset_body(&reset.body).unwrap();
+        let mut lines: Vec<String> = first.lines().map(str::to_owned).collect();
+        let mut pages = 1;
+        while let Some(start) = next {
+            let resp = send_ok(&store, Request::AccessResetNames { start });
+            let (_, n, text) = decode_reset_body(&resp.body).unwrap();
+            assert!(n.is_none_or(|n| n > start));
+            assert!(text.len() <= MAX_RESET_NAMES);
+            lines.extend(text.lines().map(str::to_owned));
+            next = n;
+            pages += 1;
+        }
+        assert!(pages >= 2, "{pages}");
+        // Every name is there, whole, once; the word that says some are left out is not.
+        let names: Vec<&String> = lines.iter().filter(|l| l.contains("V_")).collect();
+        assert_eq!(names.len(), 6000);
+        assert!(names.iter().all(|l| l.trim().ends_with('x')));
+        assert!(!lines.iter().any(|l| l.contains("more line")));
+        assert!(lines.iter().any(|l| l == "variables that were disabled:"));
+        // A start beyond the last line is an empty last page.
+        let far = send_ok(
+            &store,
+            Request::AccessResetNames {
+                start: u32::MAX - 1,
+            },
+        );
+        let (_, n, text) = decode_reset_body(&far.body).unwrap();
+        assert_eq!((n, text), (None, ""));
+    }
+
+    /// A few rows with long names full of control characters push later rows out of the text by
+    /// bytes, with fewer rows than the count limit: the message must not offer `accept` then.
+    #[test]
+    fn rows_left_out_by_size_leave_out_the_accept_command_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seraf.db");
+        let store = Store::open(&path).unwrap();
+        init(&store);
+        store
+            .execute_batch_for_tests(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120) \
+                 INSERT INTO protected_environments (repository, environment, created_at, mac) \
+                 SELECT 'r' || printf('%03d', i), \
+                 replace(hex(zeroblob(255)), '00', char(1)), 1, zeroblob(32) FROM n;",
+            )
+            .unwrap();
+        let resp = send(&store, Request::AccessVerify { start: None });
+        assert_eq!(resp.status, Status::AccessFailed);
+        let text = String::from_utf8(resp.body.to_vec()).unwrap();
+        assert!(
+            text.contains("more rows are not shown"),
+            "{}",
+            &text[text.len() - 600..]
+        );
+        for shown in [&text, &resp.message] {
+            assert!(!shown.contains("--fingerprint"), "{shown}");
+            assert!(!shown.contains("fingerprint: "), "{shown}");
+        }
+    }
+
+    /// The token of a listing changes when one stored check value does, even if the fingerprint
+    /// (made from recomputed values) and the counts stay.
+    #[test]
+    fn the_page_token_follows_the_stored_check_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = many_failed(dir.path());
+        let (_, _, before) = page(&store, 0);
+        let (_, _, again) = page(&store, 200);
+        assert_eq!(before, again);
+        store
+            .execute_batch_for_tests(
+                "UPDATE identities SET mac = zeroblob(32) \
+                 WHERE id = (SELECT max(id) FROM identities)",
+            )
+            .unwrap();
+        let (_, _, after) = page(&store, 0);
+        assert_ne!(before, after);
+    }
+
+    /// A genuine row before a planted one gets its stored check value fixed and a genuine row
+    /// after it gets one broken, between page 1 and page 2: the counts and the fingerprint stay,
+    /// the planted row moves from page 2 to page 1. The listing must stop.
+    #[test]
+    fn a_swap_of_two_stored_check_values_between_pages_stops_the_listing() {
+        use crate::admin::{Stop, verify_all_with};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seraf.db");
+        {
+            let store = Store::open(&path).unwrap();
+            init(&store);
+            for i in 0..205 {
+                add(&store, &format!("ci-{i:03}"), false);
+            }
+        }
+        let hex = |b: &[u8]| {
+            use std::fmt::Write as _;
+            b.iter().fold(String::new(), |mut s, x| {
+                let _ = write!(s, "{x:02x}");
+                s
+            })
+        };
+        let (ids, g1_mac) = {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            let mut stmt = c
+                .prepare("SELECT id, mac FROM identities ORDER BY id")
+                .unwrap();
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            // The first 201 rows fail: the 201st is the first of page 2.
+            c.execute(
+                "UPDATE identities SET mac = zeroblob(32) \
+                 WHERE id IN (SELECT id FROM identities ORDER BY id LIMIT 201)",
+                [],
+            )
+            .unwrap();
+            (
+                rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+                rows[0].1.clone(),
+            )
+        };
+        let store = Store::open(&path).unwrap();
+        send_ok(&store, Request::Unseal(Zeroizing::new(PW.to_vec())));
+        let mut calls = 0;
+        let mut out = Vec::new();
+        let result = verify_all_with(
+            |start| {
+                calls += 1;
+                let resp = send(&store, Request::AccessVerify { start: Some(start) });
+                if calls == 1 {
+                    // After page 1: row 1 gets its right check value back, row 205 loses its.
+                    store
+                        .execute_batch_for_tests(&format!(
+                            "UPDATE identities SET mac = x'{}' WHERE id = x'{}'; \
+                             UPDATE identities SET mac = zeroblob(32) WHERE id = x'{}';",
+                            hex(&g1_mac),
+                            hex(&ids[0]),
+                            hex(&ids[204]),
+                        ))
+                        .unwrap();
+                }
+                Ok(resp)
+            },
+            &mut out,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(Stop::Fail(text)) if text.contains("changed while it was listed")
+            ),
+            "{result:?}"
+        );
+        assert_eq!(calls, 2);
+    }
+
+    /// The order or the state of one job-token row that passes its check can change between
+    /// two pages without changing the counts or the fingerprint: the token follows the list.
+    #[test]
+    fn the_page_token_follows_the_order_and_the_state_of_the_job_token_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seraf.db");
+        {
+            let store = Store::open(&path).unwrap();
+            init(&store);
+            let job = store.store_job_for_tests("ci-job");
+            store.store_job_token_rows_for_tests(job);
+            store.store_more_policies_for_tests(job, 240);
+            add(&store, "ci-1", false);
+        }
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute(
+                "UPDATE identities SET kind = 3 - kind WHERE name = 'ci-1'",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        send_ok(&store, Request::Unseal(Zeroizing::new(PW.to_vec())));
+        let report = store.verify_access().unwrap();
+        let token = page_token(&report);
+        assert_eq!(token, page_token(&store.verify_access().unwrap()));
+        // Two rows of the list change places.
+        let mut moved = report.clone();
+        moved.oidc_rows.swap(3, 4);
+        assert_ne!(token, page_token(&moved));
+        // One row passes its check and is proven current, where it was in doubt.
+        let mut proven = report.clone();
+        proven.oidc_rows[5].state = OidcRowState::Current;
+        assert_ne!(token, page_token(&proven));
+        // The listing itself stays the same size.
+        assert_eq!(moved.oidc_rows.len(), report.oidc_rows.len());
     }
 
     /// A complete older copy verifies on its own. While the server refuses the data, the text
@@ -1989,8 +2627,9 @@ mod tests {
         ];
         let text = report_text(&report);
         assert!(text.len() < MAX_BODY - 64 * 1024, "{}", text.len());
-        assert!(text.contains("next step: ") && text.contains("fingerprint: "));
-        assert_eq!(text.matches(" more\n").count(), 2);
+        // Rows are left out, so the next step is to list them all, and there is no fingerprint.
+        assert!(text.contains("next step: ") && !text.contains("fingerprint: "));
+        assert!(text.contains("more rows are not shown. Run `serafd access verify --all`"));
         assert!(text.contains(" more row(s) of oidc_trust not shown"));
     }
 
@@ -2007,9 +2646,17 @@ mod tests {
         let text = report_text(&report);
         assert!(text.contains("identities row199: differs"), "{text}");
         assert!(!text.contains("identities row200: differs"), "{text}");
-        assert!(text.contains("  and 5 more"), "{text}");
+        assert!(
+            text.contains(
+                "5 more rows are not shown. Run `serafd access verify --all` to see every row. The fingerprint for `access accept` is printed only then."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("fingerprint: "), "{text}");
         report.differences_from_memory = Some((0..200).map(|i| format!("row{i}")).collect());
-        assert!(!report_text(&report).contains(" more"));
+        let all = report_text(&report);
+        assert!(!all.contains(" more rows are not shown"), "{all}");
+        assert!(all.contains("fingerprint: "), "{all}");
     }
 
     #[test]
@@ -2360,7 +3007,7 @@ mod tests {
             reset.message.contains("variables were kept"),
             "unexpected response message"
         );
-        let g = decode_generation(&reset.body).unwrap();
+        let g = decode_reset_body(&reset.body).unwrap().0;
         assert_eq!(
             store.access_status(),
             AccessStatus::Verified { generation: g }

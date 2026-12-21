@@ -298,12 +298,21 @@ fn run(count: usize, plant: Plant, fails: bool, label: &str, limit: Duration) ->
         let shown = text(&verify.stdout);
 
         if broken {
-            // Accepting is refused as before, with the numbers the check printed.
+            // Accepting is refused as before, with the numbers the check printed. The plain
+            // check leaves rows out above 200 and prints no fingerprint then: the numbers come
+            // from the listing of every row.
+            let all = if shown.lines().any(|l| l.starts_with("fingerprint: ")) {
+                shown.clone()
+            } else {
+                assert!(shown.contains("more rows are not shown"), "{shown}");
+                let (all, took) = daemon.cmd(&["access", "verify", "--all"]);
+                note("access verify --all", took);
+                text(&all.stdout)
+            };
             let find = |prefix: &str| {
-                shown
-                    .lines()
+                all.lines()
                     .find_map(|l| l.strip_prefix(prefix))
-                    .unwrap_or_else(|| panic!("no `{prefix}` line in {shown}"))
+                    .unwrap_or_else(|| panic!("no `{prefix}` line in {all}"))
                     .trim()
                     .to_owned()
             };

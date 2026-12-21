@@ -84,6 +84,16 @@ pub enum StoreError {
         "the access data failed its integrity check, so this change was refused: run `serafd access verify`, then `serafd access accept` or `serafd access reset`"
     )]
     AccessIntegrity,
+    /// The access data holds as many rows as it may, and the change would add one.
+    #[error(
+        "the access data is full ({rows} of at most {max} rows), so nothing was changed. Delete identities that are not used any more with `serafd identity rm NAME`; this also deletes their certificates and tokens. Old certificates and tokens are deleted 7 days after they expire"
+    )]
+    AccessFull {
+        /// The rows the change would have left.
+        rows: u64,
+        /// The most rows the access data may hold.
+        max: u64,
+    },
     /// A stored blob has a format version this build does not know.
     #[error(
         "unsupported stored format version {0}: the database was written by a newer serafd; upgrade serafd"
@@ -254,6 +264,33 @@ impl From<rusqlite::types::FromSqlError> for StoreError {
     }
 }
 
+impl StoreError {
+    /// What SQLite says about a failure, without the words the server puts around its errors;
+    /// the text of the error itself for any other.
+    #[must_use]
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Database(rusqlite::Error::SqliteFailure(failure, message)) => {
+                message.clone().unwrap_or_else(|| failure.to_string())
+            }
+            other => other.to_string(),
+        }
+    }
+
+    /// Whether SQLite says the database file is damaged, or is not a database.
+    #[must_use]
+    pub fn is_damaged_file(&self) -> bool {
+        matches!(
+            self,
+            Self::Database(rusqlite::Error::SqliteFailure(failure, _))
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                )
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +317,7 @@ mod tests {
             | StoreError::NoIntactVersion
             | StoreError::WasSecured
             | StoreError::AccessIntegrity
+            | StoreError::AccessFull { .. }
             | StoreError::UnsupportedFormat(_)
             | StoreError::UnknownMasterKey(_)
             | StoreError::CannotUnsecure
@@ -336,6 +374,10 @@ mod tests {
             StoreError::NoIntactVersion,
             StoreError::WasSecured,
             StoreError::AccessIntegrity,
+            StoreError::AccessFull {
+                rows: 20_001,
+                max: 20_000,
+            },
             StoreError::UnsupportedFormat(9),
             StoreError::UnknownMasterKey(2),
             StoreError::CannotUnsecure,
@@ -419,7 +461,7 @@ mod tests {
     #[test]
     fn every_error_says_what_to_do_next() {
         // "name: what happened, then what to do" and a verb of the next step.
-        const STEPS: [&str; 19] = [
+        const STEPS: [&str; 20] = [
             "delete the variable",
             "run `serafd",
             "try again",
@@ -439,6 +481,7 @@ mod tests {
             "Remove ",
             "Give ",
             "or smaller",
+            "Delete identities",
         ];
         for err in every_error() {
             let text = err.to_string();

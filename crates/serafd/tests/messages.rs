@@ -7,7 +7,8 @@
 use clap::CommandFactory;
 use seraf_pki::PkiError;
 use seraf_store::{
-    AccessError, CaInvariant, PassphraseError, RecoveryKeyError, RekeyBlocker, StoreError,
+    AccessError, CaInvariant, OidcRemovalError, OverLimit, PassphraseError, RecoveryKeyError,
+    RekeyBlocker, StoreError, Table,
 };
 use serafd::Cli;
 use serafd::backup;
@@ -87,6 +88,10 @@ fn catalogue() -> Vec<String> {
         StoreError::MigrationBrokeForeignKeys { from: 4, to: 5 },
         StoreError::NotASerafDatabase,
         StoreError::DatabaseLocked,
+        StoreError::AccessFull {
+            rows: 20_001,
+            max: 20_000,
+        },
         StoreError::Random,
         StoreError::KdfMemory,
         StoreError::Io(std::io::Error::other("x")),
@@ -224,6 +229,24 @@ fn catalogue() -> Vec<String> {
         AccessError::CaNoNext,
         AccessError::CaSetDamaged(CaInvariant::NoActive),
         AccessError::CaSetDamaged(CaInvariant::KeyUnreadable),
+        AccessError::AccessOverLimit(OverLimit {
+            table: None,
+            rows: 20_001,
+            max: 20_000,
+        }),
+        AccessError::AccessOverLimit(OverLimit {
+            table: Some(Table::OidcIssuers),
+            rows: 17,
+            max: 16,
+        }),
+        AccessError::RowsUnreadable { rows: 3 },
+        AccessError::CaRowsFailed,
+        AccessError::ResetWouldDropSettings,
+        AccessError::OidcRemoval(OidcRemovalError::OverLimit(OverLimit {
+            table: None,
+            rows: 20_001,
+            max: 20_000,
+        })),
     ] {
         all.push(e.to_string());
     }
