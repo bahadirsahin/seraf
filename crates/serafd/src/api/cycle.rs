@@ -29,7 +29,7 @@ use tonic::transport::Server;
 use tracing::{error, info, warn};
 
 use super::layer::AuthLayer;
-use super::listener::{AcceptLimits, Incoming, spawn_accept};
+use super::listener::{AcceptLimits, Incoming, PoolSize, SeatTimes, spawn_accept};
 use super::pki::{self, LoadError};
 use super::ratelimit::LogLimiter;
 use super::tls::{self, CertResolver};
@@ -50,6 +50,13 @@ const MAX_CONNECTION_AGE_GRACE: Duration = Duration::from_secs(30);
 const MAX_HEADER_LIST_BYTES: u32 = 16 * 1024;
 /// How long a request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The HTTP/2 flow-control window of one stream.
+/// Small windows bound what a client can make the server buffer per stream (the library's default
+/// is 1 MiB), and are far above the size of any request or response of an honest client.
+const STREAM_WINDOW_BYTES: u32 = 128 * 1024;
+/// The HTTP/2 flow-control window of one connection, over all its streams. See also
+/// [`STREAM_WINDOW_BYTES`].
+const CONNECTION_WINDOW_BYTES: u32 = 256 * 1024;
 /// How often a closed port is tried again after a failed bind.
 const BIND_RETRY: Duration = Duration::from_secs(30);
 
@@ -239,6 +246,31 @@ fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(1024)
 }
 
+/// The limits of the listener, from the configuration.
+fn accept_limits(config: &ApiConfig) -> AcceptLimits {
+    AcceptLimits {
+        max_connections: config.max_connections,
+        max_handshakes: config.max_handshakes,
+        unverified: PoolSize {
+            total: config.max_unverified,
+            per_source: config.max_unverified_per_source,
+        },
+        unverified_with_issuer: PoolSize {
+            total: config.max_unverified_with_issuer,
+            per_source: config.max_unverified_per_source_with_issuer,
+        },
+        unverified_wait: config.unverified_wait,
+        max_moved_jobs: config.max_moved_job_connections,
+        handshake_timeout: config.handshake_timeout,
+        times: SeatTimes {
+            lifetime: config.unverified_lifetime,
+            enroll_lifetime: config.enroll_lifetime,
+            key_margin: config.unverified_key_margin,
+            max_age: MAX_CONNECTION_AGE,
+        },
+    }
+}
+
 /// Serves until the cycle ends.
 async fn run(
     session: Session,
@@ -258,16 +290,16 @@ async fn run(
         log,
         ..
     } = session;
-    let limits = AcceptLimits {
-        max_connections: config.max_connections,
-        max_handshakes: config.max_handshakes,
-        max_unverified: config.max_unverified,
-        max_unverified_per_source: config.max_unverified_per_source,
-        handshake_timeout: config.handshake_timeout,
-        unverified_lifetime: config.unverified_lifetime,
-    };
+    let limits = accept_limits(config);
     let (cut, cut_rx) = watch::channel(false);
-    let (accepting, incoming) = spawn_accept(listener, acceptor, limits, &cut_rx, log);
+    let (accepting, incoming) = spawn_accept(
+        listener,
+        acceptor,
+        limits,
+        &cut_rx,
+        log,
+        config.issuers.clone(),
+    );
     drop(cut_rx);
     let (stop_server, stop_signal) = oneshot::channel();
     let epoch = ca.epoch.clone();
@@ -379,6 +411,8 @@ async fn serve(
         .max_encoding_message_size(MAX_RESPONSE_BYTES);
     Server::builder()
         .max_concurrent_streams(MAX_PER_CONNECTION)
+        .initial_stream_window_size(Some(STREAM_WINDOW_BYTES))
+        .initial_connection_window_size(Some(CONNECTION_WINDOW_BYTES))
         .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
         // tonic passes `None` to h2 when these are not set, and h2 reads `None` as "no
         // limit", which switches off its protection against the rapid-reset attack

@@ -80,3 +80,7 @@ Issuers, repository mappings and policies are part of the access data of ADR 001
 - **ADR 0017:** both platforms are supported with certificates, but OIDC at first only for GitHub Actions.
 - **ADR 0018:** the third identity kind, `job`, has no certificate. The CA never issues one for it. "Authorization looks only at the identity, never at the method" no longer holds in full: rules are still written once and work the same, but a token is also bound to its policy (context, protected environments) and may only read.
 - **ADR 0019:** a second credential method, `oidc`. Without a certificate, a token opens the calls that read variables and the caller's own status.
+
+## Amendments
+
+- 2026-12-26: places for requests that wait for an issuer's keys. There are 64 for each issuer and 128 in all, once for the first keys and once for an unknown `kid`. While the token on a connection is not accepted yet, one source (an IPv4 address or an IPv6 /56) can take at most 16 of each. This keeps one source from using up an issuer's places. Jobs behind one address share the 16, but a job needs a place only while its issuer's keys are being fetched. The limits for the connections themselves are in ADR 0019 (2026-12-26).

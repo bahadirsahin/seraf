@@ -207,7 +207,11 @@ impl Shared {
         };
         let cert = match (peer.client_cert.clone(), token) {
             (Some(_), Some(_)) => return Err(ApiError::TwoCredentials),
-            (None, Some(token)) => return self.admit_token(req, peer.addr, token).await,
+            (None, Some(token)) => {
+                return self
+                    .admit_token(req, peer.addr, peer.seat.as_ref(), token)
+                    .await;
+            }
             (None, None) => return Err(ApiError::NoCertificate),
             (Some(cert), None) => cert,
         };

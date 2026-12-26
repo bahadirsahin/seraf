@@ -129,6 +129,7 @@ impl Rig {
             .insert(crate::api::listener::PeerInfo {
                 addr: "127.0.0.1:1".parse().unwrap(),
                 client_cert: client.map(|c| c.chain[0].clone()),
+                seat: None,
             });
         request
     }

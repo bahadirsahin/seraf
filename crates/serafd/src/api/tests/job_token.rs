@@ -139,7 +139,11 @@ fn trust(store: &Store, identity: &str, conditions: TrustConditions) -> OidcTrus
 /// the repository `repo-1` mapped to `web`, the job identity `web-deploy` (repository rule) with
 /// a policy for pushes to `main`, and the job identity `web-prod` (environment rule) with a policy
 /// for the environment `production`.
-fn seed(store: &Store, url: &str) -> (seraf_store::RepositoryId, OidcTrustId, OidcTrustId) {
+fn seed(
+    store: &Store,
+    url: &str,
+    skew: Option<u64>,
+) -> (seraf_store::RepositoryId, OidcTrustId, OidcTrustId) {
     let actor = seraf_auth::audit::Actor::Container;
     store
         .add_oidc_issuer_as(
@@ -147,7 +151,14 @@ fn seed(store: &Store, url: &str) -> (seraf_store::RepositoryId, OidcTrustId, Oi
             &OidcIssuerSpec {
                 name: issuer_name(),
                 preset: None,
-                rules: issuer_rules(url),
+                rules: match skew {
+                    None => issuer_rules(url),
+                    Some(skew) => {
+                        let rules = issuer_rules(url);
+                        let (age, life) = (rules.max_token_age(), rules.max_lifetime());
+                        rules.with_time_limits(skew, age, life).unwrap()
+                    }
+                },
                 keys: StoredKeys::Fetched {
                     allow_private: false,
                 },
@@ -222,6 +233,20 @@ fn job() -> Job {
 
 /// A server with the rows of [`seed`] and a mock issuer that `prepare` may spoil first.
 fn job_with(prepare: impl FnOnce(&MockIssuer)) -> Job {
+    job_cfg(prepare, |_| {})
+}
+
+/// The same, with `tweak` applied to the configuration of the runner API.
+fn job_cfg(prepare: impl FnOnce(&MockIssuer), tweak: impl FnOnce(&mut ApiConfig)) -> Job {
+    job_skewed(None, prepare, tweak)
+}
+
+/// The same, with the issuer's clock skew set to `skew` seconds (the default if `None`).
+fn job_skewed(
+    skew: Option<u64>,
+    prepare: impl FnOnce(&MockIssuer),
+    tweak: impl FnOnce(&mut ApiConfig),
+) -> Job {
     capture_logs();
     let dir = tempfile::tempdir().unwrap();
     let (store, ca_der) = new_store(dir.path());
@@ -231,9 +256,12 @@ fn job_with(prepare: impl FnOnce(&MockIssuer)) -> Job {
     let url = mock.url("/org");
     let keys = IssuerKeys::new(mock.client(), IssuerHub::audit_events(&store));
     let hub = IssuerHub::with_keys(Arc::clone(&store), keys);
-    let (repo, deploy, _) = seed(&store, &url);
+    let (repo, deploy, _) = seed(&store, &url, skew);
     let issuers = Arc::clone(&hub);
-    let fx = launch(dir, store, ca_der, move |c| c.issuers = Some(issuers));
+    let fx = launch(dir, store, ca_der, move |c| {
+        c.issuers = Some(issuers);
+        tweak(c);
+    });
     // What the control server does after `oidc issuer add`.
     fx.poke(false);
     Job {
@@ -1414,6 +1442,7 @@ impl LRig {
             .insert(crate::api::listener::PeerInfo {
                 addr: "127.0.0.1:1".parse().unwrap(),
                 client_cert: client.map(|c| c.chain[0].clone()),
+                seat: None,
             });
         request
     }
@@ -1766,7 +1795,7 @@ async fn keys_that_are_ready_need_no_place_even_when_every_place_is_taken() {
             .iter()
             .flat_map(|id| {
                 (0..each)
-                    .map(|_| places.take(*id).unwrap())
+                    .map(|_| places.take(*id, None).unwrap())
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>()
@@ -2183,6 +2212,7 @@ impl LRig {
             .insert(crate::api::listener::PeerInfo {
                 addr: format!("127.0.0.1:{port}").parse().unwrap(),
                 client_cert: None,
+                seat: None,
             });
         request
     }
@@ -2260,3 +2290,7 @@ fn the_count_of_left_out_lines_comes_before_the_advice() {
             == "; 3 more like it left out since the line before"
     );
 }
+
+// The pools of connections without a certificate, the seats and the waits (step 6b).
+#[path = "pools.rs"]
+mod pools;

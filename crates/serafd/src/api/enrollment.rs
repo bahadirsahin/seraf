@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 use super::Shared;
 use super::errors::ApiError;
 use super::identity::wire_kind;
-use super::listener::source_of;
+use super::listener::{PeerInfo, source_of};
 use super::pki::{self, CaSet};
 use super::variables::peer_addr;
 use crate::ca;
@@ -68,6 +68,14 @@ impl Enrollment {
                 );
             }
             return Err(ApiError::RateLimited { retry_after });
+        }
+        // Both limits passed: the connection may stay open longer, to finish its enrollment.
+        if let Some(seat) = request
+            .extensions()
+            .get::<PeerInfo>()
+            .and_then(|peer| peer.seat.as_ref())
+        {
+            seat.mark_enrolling();
         }
         // The message zeroizes its token when it drops; the text moves into a buffer that
         // does the same.
