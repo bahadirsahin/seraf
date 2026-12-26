@@ -26,8 +26,6 @@
     clippy::format_collect
 )]
 
-use std::sync::Mutex;
-
 use aws_lc_rs::digest;
 use base64ct::{Base64UrlUnpadded, Encoding};
 use proptest::prelude::*;
@@ -49,49 +47,14 @@ const MAX_LOG_LINE: usize = 3500;
 
 // ---- the log ----
 
-static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-static LOG_ONCE: std::sync::Once = std::sync::Once::new();
-
-struct LogWriter;
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        LOG.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
-    type Writer = LogWriter;
-
-    fn make_writer(&'a self) -> LogWriter {
-        LogWriter
-    }
-}
-
-/// Starts the one subscriber of this process (the tests run one per process under nextest).
+/// Starts the log of this test.
 fn start_log() {
-    LOG_ONCE.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::INFO)
-                .with_ansi(false)
-                .with_writer(LogWriter)
-                .finish(),
-        );
-    });
+    crate::test_log::start();
 }
 
-/// The lines logged so far.
+/// The lines this test logged so far.
 fn log_lines() -> Vec<String> {
-    String::from_utf8_lossy(&LOG.lock().unwrap())
-        .lines()
-        .map(str::to_owned)
-        .collect()
+    crate::test_log::text().lines().map(str::to_owned).collect()
 }
 
 fn lines_with(needle: &str) -> usize {
@@ -568,7 +531,9 @@ proptest! {
         }
         // The log: every line after the start is one event (it begins with a timestamp and a
         // level), made of printable ASCII, and not longer than its bound.
-        for line in log_lines().iter().skip(first) {
+        let log = log_lines();
+        assert!(log.len() > first, "nothing was captured");
+        for line in log.iter().skip(first) {
             assert!(starts_like_an_event(line), "{line:?}");
             one_line_of_printable_ascii(line);
             assert!(line.chars().count() <= MAX_LOG_LINE, "{}", line.len());
@@ -1314,7 +1279,12 @@ fn no_token_is_in_any_output_for_any_reason() {
     for w in &r.stores {
         outputs.extend(entry_texts(&w.store));
     }
-    outputs.extend(log_lines());
+    let log = log_lines();
+    assert!(
+        log.iter().any(|l| l.contains("job token refused")),
+        "nothing was captured"
+    );
+    outputs.extend(log);
     assert_no_token(&outputs, &r.tokens);
 }
 

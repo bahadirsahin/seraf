@@ -1168,45 +1168,11 @@ fn the_file_from_a_database_that_is_empty_of_cas_still_works() {
 
 // ---- the log ----------------------------------------------------------------------------------
 
-static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-static LOG_ONCE: std::sync::Once = std::sync::Once::new();
-
-struct LogWriter;
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        LOG.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
-    type Writer = LogWriter;
-
-    fn make_writer(&'a self) -> LogWriter {
-        LogWriter
-    }
-}
-
-/// Everything logged so far by every test, after `run`. One global subscriber: a subscriber
-/// set for one thread would miss a call site that another test registered first. Tests look
-/// for lines with their own directory in them.
+/// Everything this test logged so far, after `run`.
 fn logged(run: impl FnOnce()) -> String {
-    LOG_ONCE.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::INFO)
-                .with_ansi(false)
-                .with_writer(LogWriter)
-                .finish(),
-        );
-    });
+    crate::test_log::start();
     run();
-    String::from_utf8_lossy(&LOG.lock().unwrap()).into_owned()
+    crate::test_log::text()
 }
 
 #[test]
