@@ -436,6 +436,7 @@ To map this repository, an operator runs:
 - It needs the token source, so in GitHub Actions it needs `SERAF_AUDIENCE` and the permission `id-token: write`.
 - **The values are not verified.** This machine has no keys to check them. They are shown as plain ASCII, with codes for anything else, and a missing claim shows `none`. Treat them as hints for the operator, not as proof.
 - The token is never shown. The last two lines appear only if both ids are numbers.
+- **In a public repository everyone can read the job's log,** and so this output. It holds no secret, but it shows the audience. If that is an address you don't want to publish, use another name as the audience, in the job and at the issuer.
 
 ### Change the server's CA
 

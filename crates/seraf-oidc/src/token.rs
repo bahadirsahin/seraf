@@ -152,10 +152,12 @@ impl UnverifiedToken {
     /// it. The signature check and the claim map use the parsed payload, not this.
     #[must_use]
     pub fn claim_for_display(&self, name: &str) -> Option<String> {
-        self.payload
-            .get(name)
-            .and_then(Value::as_str)
-            .map(crate::sanitize_claim)
+        self.claim_text(name).map(crate::sanitize_claim)
+    }
+
+    /// The same claim as written in the token, for [`ClaimsReport`](crate::ClaimsReport).
+    pub(crate) fn claim_text(&self, name: &str) -> Option<&str> {
+        self.payload.get(name).and_then(Value::as_str)
     }
 
     /// The short fingerprint of the signed part (the first 8 bytes of its SHA-256, as 16 hex

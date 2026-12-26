@@ -105,6 +105,32 @@ fn missing_claims_say_none_and_the_workflow_is_the_job_workflow_ref() {
     assert!(r.out.ends_with("--id 123456789 --owner-id 987654\n"));
 }
 
+/// An environment can have the name `none`: another policy may apply than without one.
+#[test]
+fn an_environment_named_none_differs_from_no_environment() {
+    let mut claims = github_claims();
+    claims["environment"] = json!("none");
+    let r = run_with(&token_with(&claims));
+    assert!(
+        r.code == 0 && r.out == FULL.replace("production", "\\u{6e}one"),
+        "{}",
+        r.out
+    );
+}
+
+/// `serafd oidc explain --claims` reads this output with the same type that printed it.
+#[test]
+fn the_output_can_be_read_back() {
+    let r = run_with(&token_with(&github_claims()));
+    let report = seraf_oidc::ClaimsReport::read(r.out.as_bytes()).unwrap();
+    for name in seraf_oidc::ClaimsReport::CLAIMS {
+        assert!(
+            report.claim(name) == github_claims()[name].as_str(),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn a_list_for_the_audience_and_numbers_for_ids_show_none() {
     let mut claims = github_claims();
