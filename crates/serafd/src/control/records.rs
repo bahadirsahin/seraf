@@ -962,17 +962,19 @@ pub(super) fn put_texts(
     Ok(())
 }
 
-pub(super) fn get_texts(cursor: &mut Cursor<'_>) -> Result<Vec<String>, ProtocolError> {
+/// Reads a list written by [`put_texts`] with the same `max`. More texts, or a longer one, than
+/// that writes are refused: every body has exactly one encoding.
+pub(super) fn get_texts(cursor: &mut Cursor<'_>, max: usize) -> Result<Vec<String>, ProtocolError> {
     let count = usize::try_from(u32::from_be_bytes(bad(cursor.array())?))
         .map_err(|_| ProtocolError::BadBody)?;
     // Every text takes at least its two length bytes.
-    if count > cursor.rest.len() / 2 {
+    if count > max || count > cursor.rest.len() / 2 {
         return Err(ProtocolError::BadBody);
     }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let len = usize::from(u16::from_be_bytes(bad(cursor.array())?));
-        if len > cursor.rest.len() {
+        if len > MAX_TEXT || len > cursor.rest.len() {
             return Err(ProtocolError::BadBody);
         }
         let (bytes, rest) = cursor.rest.split_at(len);
@@ -1104,9 +1106,9 @@ impl RekeyPlanRecord {
         if !has_free && free != 0 {
             return Err(ProtocolError::BadBody);
         }
-        let token_identities = get_texts(&mut c)?;
-        let users_signed_out = get_texts(&mut c)?;
-        let blockers = get_texts(&mut c)?;
+        let token_identities = get_texts(&mut c, MAX_LISTED)?;
+        let users_signed_out = get_texts(&mut c, MAX_LISTED)?;
+        let blockers = get_texts(&mut c, MAX_BLOCKERS)?;
         finished(&c)?;
         Ok(Self {
             master_key_id,
@@ -1235,8 +1237,8 @@ impl RekeyOutcomeRecord {
         let generation = get_u64(&mut c)?;
         let users_signed_out_count = get_u32(&mut c)?;
         let recovery_codes_deleted = get_u32(&mut c)?;
-        let tokens_deleted = get_texts(&mut c)?;
-        let users_signed_out = get_texts(&mut c)?;
+        let tokens_deleted = get_texts(&mut c, MAX_LISTED)?;
+        let users_signed_out = get_texts(&mut c, MAX_LISTED)?;
         finished(&c)?;
         Ok(Self {
             previous_master_key_id,
@@ -1421,6 +1423,64 @@ mod tests {
     use seraf_store::Pattern;
 
     use super::*;
+
+    /// Lists with more texts, or longer ones, than an encoder writes: `n` texts of `len` bytes.
+    fn texts(n: usize, len: usize) -> Vec<u8> {
+        let mut out = u32::try_from(n).unwrap().to_be_bytes().to_vec();
+        for _ in 0..n {
+            out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+            out.resize(out.len() + len, b'a');
+        }
+        out
+    }
+
+    #[test]
+    fn a_list_over_its_limit_is_refused_so_that_every_body_has_one_encoding() {
+        // The three lists of a rekey plan, after 53 bytes of numbers.
+        let plan = |a: (usize, usize), b: (usize, usize), c: (usize, usize)| {
+            let mut body = vec![0_u8; 53];
+            for (n, len) in [a, b, c] {
+                body.extend_from_slice(&texts(n, len));
+            }
+            body
+        };
+        let none = (0, 0);
+        for body in [
+            plan((MAX_LISTED, 1), none, none),
+            plan(none, (MAX_LISTED, 1), none),
+            plan(none, none, (MAX_BLOCKERS, 1)),
+            plan(none, none, (1, MAX_TEXT)),
+        ] {
+            let record = RekeyPlanRecord::decode(&body).unwrap();
+            assert!(record.encode().unwrap() == body);
+        }
+        for (i, body) in [
+            plan((MAX_LISTED + 1, 0), none, none),
+            plan(none, (MAX_LISTED + 1, 0), none),
+            plan(none, none, (MAX_BLOCKERS + 1, 0)),
+            plan(none, none, (1, MAX_TEXT + 1)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(RekeyPlanRecord::decode(body).is_err(), "case {i}");
+        }
+        // The two lists of a finished rekey, after 50 bytes of numbers.
+        for (a, b, fits) in [
+            (MAX_LISTED, MAX_LISTED, true),
+            (MAX_LISTED + 1, 0, false),
+            (0, MAX_LISTED + 1, false),
+        ] {
+            let mut body = vec![0_u8; 50];
+            body.extend_from_slice(&texts(a, 1));
+            body.extend_from_slice(&texts(b, 1));
+            let decoded = RekeyOutcomeRecord::decode(&body);
+            assert_eq!(decoded.is_ok(), fits, "{a} and {b}");
+            if let Ok(record) = decoded {
+                assert!(record.encode().unwrap() == body);
+            }
+        }
+    }
 
     #[test]
     fn the_reset_body_carries_the_generation_the_next_page_and_the_lines() {
@@ -2103,6 +2163,40 @@ mod tests {
         let mut bad_flag = body;
         bad_flag[8] = 2;
         assert!(RekeyOutcomeRecord::decode(&bad_flag).is_err());
+    }
+
+    /// The client must be able to read every answer the server can write, however much there is to
+    /// say: more and longer texts than fit, also with characters of several bytes at the cut.
+    #[test]
+    fn an_answer_cut_to_its_limits_can_always_be_read() {
+        for text in [
+            "a".repeat(MAX_TEXT + 1),
+            "€".repeat(MAX_TEXT),
+            String::new(),
+        ] {
+            let many = vec![text; MAX_LISTED + 1];
+            let plan = RekeyPlanRecord {
+                token_identities: many.clone(),
+                users_signed_out: many.clone(),
+                blockers: many.clone(),
+                ..plan_record()
+            };
+            let body = plan.encode().unwrap();
+            let read = RekeyPlanRecord::decode(&body).unwrap();
+            assert_eq!(read.token_identities.len(), MAX_LISTED);
+            assert_eq!(read.blockers.len(), MAX_BLOCKERS);
+            assert!(read.encode().unwrap() == body);
+
+            let outcome = RekeyOutcomeRecord {
+                tokens_deleted: many.clone(),
+                users_signed_out: many,
+                ..outcome_record()
+            };
+            let body = outcome.encode().unwrap();
+            let read = RekeyOutcomeRecord::decode(&body).unwrap();
+            assert_eq!(read.tokens_deleted.len(), MAX_LISTED);
+            assert!(read.encode().unwrap() == body);
+        }
     }
 
     #[test]

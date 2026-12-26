@@ -641,9 +641,9 @@ impl CaPlanRecord {
         let cas = get_cas(&mut c)?;
         let next_ca_id = get_u32(&mut c)?;
         let identities_count = get_u32(&mut c)?;
-        let identities = get_texts(&mut c)?;
+        let identities = get_texts(&mut c, MAX_LISTED)?;
         let unused_tokens = get_u32(&mut c)?;
-        let token_identities = get_texts(&mut c)?;
+        let token_identities = get_texts(&mut c, MAX_LISTED)?;
         let certificates = get_u32(&mut c)?;
         let generation = get_u64(&mut c)?;
         let retired_to_delete = get_u32(&mut c)?;
@@ -833,7 +833,7 @@ impl CaActivateRecord {
         let pin = get_text(&mut c)?;
         let not_after = get_i64(&mut c)?;
         let tokens_kept = get_u32(&mut c)?;
-        let token_identities = get_texts(&mut c)?;
+        let token_identities = get_texts(&mut c, MAX_LISTED)?;
         let generation = get_u64(&mut c)?;
         finished(&c)?;
         if pin.is_empty() || activated_ca_id == 0 || retired_ca_id == 0 {
@@ -1120,6 +1120,38 @@ mod tests {
         // An empty rollover part is the replace plan's layout: zeros.
         let plain = plan().encode().unwrap();
         assert_eq!(CaPlanRecord::decode(&plain).unwrap(), plan());
+    }
+
+    /// As for the rekey answers: whatever the server writes, the client can read.
+    #[test]
+    fn an_answer_cut_to_its_limits_can_always_be_read() {
+        for text in ["a".repeat(3000), "€".repeat(1000), String::new()] {
+            let many = vec![text; MAX_LISTED + 1];
+            let plan = CaPlanRecord {
+                identities: many.clone(),
+                token_identities: many.clone(),
+                ..plan()
+            };
+            let body = plan.encode().unwrap();
+            let read = CaPlanRecord::decode(&body).unwrap();
+            assert_eq!(read.identities.len(), MAX_LISTED);
+            assert_eq!(read.token_identities.len(), MAX_LISTED);
+            assert!(read.encode().unwrap() == body);
+
+            let activate = CaActivateRecord {
+                activated_ca_id: 2,
+                retired_ca_id: 1,
+                pin: format!("sha256:{}", "cd".repeat(32)),
+                not_after: 2_100_000_000,
+                tokens_kept: 201,
+                token_identities: many,
+                generation: 12,
+            };
+            let body = activate.encode().unwrap();
+            let read = CaActivateRecord::decode(&body).unwrap();
+            assert_eq!(read.token_identities.len(), MAX_LISTED);
+            assert!(read.encode().unwrap() == body);
+        }
     }
 
     #[test]
