@@ -1072,13 +1072,13 @@ async fn first_frames(
 }
 
 #[tokio::test]
-async fn the_server_offers_sixteen_streams_and_small_flow_control_windows() {
+async fn the_server_offers_four_streams_and_small_flow_control_windows() {
     let fx = fixture();
     let mut stream = raw_tls(&fx, None).await;
     let (settings, window) = first_frames(&mut stream).await;
-    // SETTINGS_MAX_CONCURRENT_STREAMS (3) and SETTINGS_INITIAL_WINDOW_SIZE (4): 16 streams of
+    // SETTINGS_MAX_CONCURRENT_STREAMS (3) and SETTINGS_INITIAL_WINDOW_SIZE (4): 4 streams of
     // 128 KiB each.
-    assert!(settings.get(&3) == Some(&16), "not 16 streams");
+    assert!(settings.get(&3) == Some(&4), "not 4 streams");
     assert!(
         settings.get(&4) == Some(&(128 * 1024)),
         "the window of a stream differs"

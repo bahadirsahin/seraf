@@ -224,7 +224,12 @@ mod tests {
         store
             .put_enrollment_token(&name, [1; 10], &[2; 32], IdentityKind::Runner, t, t + 900)
             .unwrap();
-        let (old_mk, _) = store.open_keystore(&pass()).unwrap();
+        let (old_mk, _) = Store::open_keystore(
+            &pass(),
+            store.keystore_record().unwrap(),
+            &store.derivation(),
+        )
+        .unwrap();
         store
             .rekey(
                 &pass(),

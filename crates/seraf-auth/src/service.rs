@@ -24,6 +24,7 @@ use crate::session::{CsrfToken, Generation, Session, SessionToken, Stage, idle_s
 use crate::store::{AuditSink, SessionStore, StorageError, UserStore};
 use crate::temp::TempPassword;
 use crate::totp::{self, TotpEnrollment, TotpSecret};
+use crate::turn::Turn;
 use crate::types::{
     CredentialUpdate, NewUser, Role, TempCredential, TotpUpdate, User, UserId, UserState, Username,
 };
@@ -207,7 +208,20 @@ impl Authenticator {
         audit: Arc<dyn AuditSink>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, AuthError> {
-        let hasher = Hasher::new(cfg.password_params)?;
+        Self::new_sharing(cfg, users, sessions, audit, clock, Arc::default())
+    }
+
+    /// Like [`Self::new`], with the turn for large memory that the store's key derivations
+    /// share.
+    pub fn new_sharing(
+        cfg: AuthConfig,
+        users: Arc<dyn UserStore>,
+        sessions: Arc<dyn SessionStore>,
+        audit: Arc<dyn AuditSink>,
+        clock: Arc<dyn Clock>,
+        turn: Arc<Turn>,
+    ) -> Result<Self, AuthError> {
+        let hasher = Hasher::new_sharing(cfg.password_params, turn)?;
         let now = clock.now();
         Ok(Self {
             cfg,

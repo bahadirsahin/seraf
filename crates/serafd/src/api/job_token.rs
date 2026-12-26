@@ -152,6 +152,28 @@ pub fn take_header(headers: &mut http::HeaderMap) -> Header {
     found
 }
 
+/// Gives `req` copies of its own of the headers and the URI. As received they are slices of
+/// the connection's buffer for the whole header block, the token's bytes included, and keep all
+/// of it in memory for as long as the request lives. A part that cannot be copied stays as it
+/// is.
+fn release_header_buffer<B>(req: &mut http::Request<B>) {
+    let mut own = http::HeaderMap::with_capacity(req.headers().len());
+    for (name, value) in req.headers() {
+        let (Ok(name), Ok(mut copy)) = (
+            http::HeaderName::from_bytes(name.as_str().as_bytes()),
+            http::HeaderValue::from_bytes(value.as_bytes()),
+        ) else {
+            return;
+        };
+        copy.set_sensitive(value.is_sensitive());
+        own.append(name, copy);
+    }
+    *req.headers_mut() = own;
+    if let Ok(uri) = req.uri().to_string().parse() {
+        *req.uri_mut() = uri;
+    }
+}
+
 /// Whether a token may make the call.
 #[must_use]
 pub fn path_allowed(path: &str) -> bool {
@@ -499,6 +521,8 @@ impl Shared {
         drop(token);
         let issuer = self.find_issuer(&unverified, addr).await?;
         let (verified, now, permit) = self.verify_token(&issuer, &unverified, addr, seat).await?;
+        // The claims are not needed any more, and a wait follows.
+        drop(unverified);
 
         // The store decides, with the same issuer value and the same clock value. A call that a
         // token may not make is refused right here, after the decision, so that it is noted
@@ -529,7 +553,8 @@ impl Shared {
         }
 
         // The job identity is known only now, so its permit comes after the decision. A request
-        // that waits for it holds nothing else.
+        // that waits for it holds nothing else, and as little memory as it can.
+        release_header_buffer(req);
         let name = principal.name().to_string();
         let Ok(identity_permit) = self
             .identity_calls
@@ -580,6 +605,35 @@ mod tests {
             Header::Present(_) => "present",
             Header::Invalid => "invalid",
         }
+    }
+
+    #[test]
+    fn a_request_keeps_its_headers_and_uri_when_they_are_copied() {
+        let mut req = http::Request::builder()
+            .uri("https://seraf.example:8443/a.B/C?x=1&y=%20")
+            .header("twice", "one")
+            .header("other", "o")
+            .header("twice", "two")
+            .body(())
+            .unwrap();
+        let mut hidden = http::HeaderValue::from_static("h");
+        hidden.set_sensitive(true);
+        req.headers_mut().insert("hidden", hidden);
+        let (headers, uri) = (req.headers().clone(), req.uri().clone());
+
+        release_header_buffer(&mut req);
+
+        assert_eq!(req.headers(), &headers);
+        let twice: Vec<_> = req.headers().get_all("twice").iter().collect();
+        assert_eq!(twice, ["one", "two"]);
+        assert!(req.headers()["hidden"].is_sensitive());
+        assert!(!req.headers()["other"].is_sensitive());
+        assert_eq!(req.uri(), &uri);
+        // The values have a buffer of their own.
+        assert_ne!(
+            req.headers()["other"].as_bytes().as_ptr(),
+            headers["other"].as_bytes().as_ptr()
+        );
     }
 
     #[test]

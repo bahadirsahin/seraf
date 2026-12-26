@@ -2723,6 +2723,9 @@ mod formats;
 // v0.5.0: the limit on requests in progress per identity, and the retry hint.
 mod limits;
 
+// No new connections while keys are derived, and the limit per connection.
+mod door;
+
 // The note of a variable never reaches a runner (ADR 0028).
 mod notes;
 

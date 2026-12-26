@@ -28,6 +28,7 @@ use tokio_rustls::TlsAcceptor;
 use tonic::transport::Server;
 use tracing::{error, info, warn};
 
+use super::door::Door;
 use super::layer::AuthLayer;
 use super::listener::{AcceptLimits, Incoming, PoolSize, SeatTimes, spawn_accept};
 use super::pki::{self, LoadError};
@@ -37,7 +38,7 @@ use super::{ApiConfig, ApiControl, Shared, Signal, enrollment, identity, variabl
 use crate::control::records::{Listener, ListenerReason};
 
 /// Requests in flight on one connection, and streams open on it.
-const MAX_PER_CONNECTION: u32 = 16;
+const MAX_PER_CONNECTION: u32 = 4;
 /// Streams that the server reset because of an error, before h2 sends GOAWAY.
 const MAX_LOCAL_ERROR_RESET_STREAMS: usize = 256;
 /// Streams reset by the client before the server accepted them, before h2 sends GOAWAY.
@@ -76,6 +77,7 @@ struct Session {
 pub(super) async fn supervise(
     store: Arc<Store>,
     config: ApiConfig,
+    door: Arc<Door>,
     control: ApiControl,
     mut changes: watch::Receiver<Signal>,
     mut stopped: oneshot::Receiver<()>,
@@ -94,6 +96,7 @@ pub(super) async fn supervise(
                     session,
                     &store,
                     &config,
+                    &door,
                     &control,
                     &mut changes,
                     seen.session,
@@ -275,10 +278,12 @@ fn accept_limits(config: &ApiConfig) -> AcceptLimits {
 }
 
 /// Serves until the cycle ends.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     session: Session,
     store: &Arc<Store>,
     config: &Arc<ApiConfig>,
+    door: &Arc<Door>,
     control: &ApiControl,
     changes: &mut watch::Receiver<Signal>,
     session_id: u64,
@@ -302,6 +307,7 @@ async fn run(
         &cut_rx,
         log,
         config.issuers.clone(),
+        Arc::clone(door),
     );
     drop(cut_rx);
     let (stop_server, stop_signal) = oneshot::channel();

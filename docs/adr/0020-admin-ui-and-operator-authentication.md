@@ -360,3 +360,7 @@ Every POST, successful or denied, and every sign-in attempt is audited. Page loa
 ### Amendment 2026-12-18: variable lifecycle and webhook settings
 
 [ADR 0024](0024-variable-expiry-disable-and-notifications.md) adds routes for enabling, disabling, the variable page and Settings. `Permission` gains `Settings`, for Admin only. History on the variable page is shown to admins only.
+
+### Amendment 2026-12-26: one turn for large memory
+
+- **Limit.** A password check (64 MiB) and a key derivation of the store (128 MiB) never run at the same time: both take the same turn. The store goes first, so an unseal, a passphrase change or a rekey waits for at most the one check that is running, however many sign-ins wait; a passphrase change and a rekey keep the turn for both of their derivations. Sign-ins wait meanwhile. The limit of one running and four waiting checks, and the "busy" answer, do not change.

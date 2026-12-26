@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64ct::{Base64Unpadded, Encoding as _};
@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::consts::{MAX_WAITING_HASHES, PASSWORD_MAX_BYTES, PASSWORD_MIN_CHARS};
 use crate::crockford;
 use crate::rand::{self, RandomError};
+use crate::turn::Turn;
 use crate::types::Username;
 
 const SALT_LEN: usize = 16;
@@ -224,10 +225,12 @@ fn compute(
     Ok(out)
 }
 
-/// Hashes and verifies passwords: one at a time, with a bounded queue.
+/// Hashes and verifies passwords: one at a time, with a bounded queue. Each run also takes the
+/// [`Turn`] for large memory, which the store's key derivations share.
 pub struct Hasher {
     params: PasswordParams,
     gate: Mutex<()>,
+    turn: Arc<Turn>,
     queued: AtomicUsize,
     runs: AtomicU64,
     dummy: PasswordHash,
@@ -244,10 +247,16 @@ impl fmt::Debug for Hasher {
 impl Hasher {
     /// Creates a hasher and its dummy hash (used for unknown users).
     pub fn new(params: PasswordParams) -> Result<Self, HashError> {
+        Self::new_sharing(params, Arc::default())
+    }
+
+    /// Like [`Self::new`], with the turn for large memory that others share.
+    pub fn new_sharing(params: PasswordParams, turn: Arc<Turn>) -> Result<Self, HashError> {
         params.to_argon2()?;
         let mut hasher = Self {
             params,
             gate: Mutex::new(()),
+            turn,
             queued: AtomicUsize::new(0),
             runs: AtomicU64::new(0),
             dummy: PasswordHash(Zeroizing::new(String::new())),
@@ -295,8 +304,12 @@ impl Hasher {
                 g
             }
         };
+        // Only the one that holds the gate waits for the turn, so the limit on waiters is the
+        // same with and without the store.
+        let turn = self.turn.check();
         self.runs.fetch_add(1, Ordering::SeqCst);
         let out = f();
+        drop(turn);
         drop(guard);
         Ok(out)
     }

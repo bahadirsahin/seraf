@@ -7,12 +7,14 @@
 //!
 //! * [`tls`] and [`verifier`]: the TLS 1.3 configuration and the logging client verifier.
 //! * [`listener`]: accepting connections with a cap and a handshake timeout.
+//! * [`door`]: no new connections while the store derives keys for a change.
 //! * [`layer`]: the revision check, the authentication and the response headers.
 //! * [`job_token`]: a request with a job token (ADR 0027) instead of a certificate.
 //! * [`issuers`]: the signing keys of the token issuers, kept in step with the store.
 //! * [`variables`], [`identity`] and [`enrollment`]: the services.
 //! * [`errors`]: the catalogue of everything a caller can be told.
 
+pub mod door;
 pub mod enrollment;
 pub mod errors;
 pub mod identity;
@@ -78,6 +80,9 @@ pub struct ApiConfig {
     /// How long a connection without a client certificate waits for a free place among
     /// them before it is dropped.
     pub unverified_wait: Duration,
+    /// The most that a key derivation of the unsealed store waits, with new connections held back,
+    /// for the handshakes and the connections without a certificate to end.
+    pub door_wait: Duration,
     /// How long a connection without a client certificate may stay open, as long as no token
     /// on it was accepted and no `Enroll` call on it passed the enrollment rate limits.
     pub unverified_lifetime: Duration,
@@ -123,6 +128,7 @@ impl ApiConfig {
             max_unverified_with_issuer: MAX_UNVERIFIED_WITH_ISSUER,
             max_unverified_per_source_with_issuer: MAX_UNVERIFIED_PER_SOURCE_WITH_ISSUER,
             unverified_wait: UNVERIFIED_WAIT,
+            door_wait: DOOR_WAIT,
             unverified_lifetime: UNVERIFIED_LIFETIME,
             enroll_lifetime: ENROLL_LIFETIME,
             unverified_key_margin: UNVERIFIED_KEY_MARGIN,
@@ -162,6 +168,10 @@ pub const MAX_MOVED_JOB_CONNECTIONS: usize = 64;
 /// `seraf` waits 10 seconds for a connection (`CONNECT_TIMEOUT` in `crates/seraf/src/client.rs`),
 /// so this must stay well below that.
 pub const UNVERIFIED_WAIT: Duration = Duration::from_secs(5);
+/// How long a key derivation of the unsealed store waits at most, with new connections held back, for
+/// the handshakes and the connections without a certificate to end. `seraf` waits 10 seconds
+/// for a connection, so this and the derivations must stay well below that.
+pub const DOOR_WAIT: Duration = Duration::from_secs(5);
 /// How long a connection without a client certificate lives, as long as no job token on it was
 /// accepted and it enrolled nothing. A connection whose token was accepted moves to the main cap
 /// and has no such limit.
@@ -437,6 +447,8 @@ pub struct ApiControl {
 /// A running runner API. Dropping it stops the thread (used by tests; the daemon runs it
 /// until the process exits).
 pub struct RunnerApi {
+    #[cfg(test)]
+    door: Arc<door::Door>,
     control: ApiControl,
     issuers: Option<Arc<IssuerHub>>,
     stop: Option<oneshot::Sender<()>>,
@@ -491,14 +503,21 @@ pub fn start(store: Arc<Store>, config: ApiConfig) -> io::Result<RunnerApi> {
         },
         status: Arc::new(ListenerStatus::new()),
     };
+    // Before the thread, so that no operation can come first. The same door for every cycle.
+    let door = door::Door::new(config.door_wait);
+    store.set_door(Arc::new(door::StoreDoor(Arc::clone(&door))));
     let (stop, stopped) = oneshot::channel();
+    #[cfg(test)]
+    let door_for_tests = Arc::clone(&door);
     let thread = {
         let control = control.clone();
         thread::Builder::new().name("api".into()).spawn(move || {
-            runtime.block_on(cycle::supervise(store, config, control, rx, stopped));
+            runtime.block_on(cycle::supervise(store, config, door, control, rx, stopped));
         })?
     };
     Ok(RunnerApi {
+        #[cfg(test)]
+        door: door_for_tests,
         control,
         issuers,
         stop: Some(stop),
