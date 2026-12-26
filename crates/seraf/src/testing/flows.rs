@@ -11,12 +11,15 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
+use seraf_proto::v1::EnrollRequest;
 use seraf_proto::{HEADER_ID_TOKEN, Reason};
 
 use super::mock_serafd::{Answer, Fail, HOST, Mock, Place, new_ca, now_secs};
 use super::{Case, Ran, fake_token};
 use crate::RetryPolicy;
-use crate::client::IssuerRetry;
+use crate::client::{IssuerRetry, Link, Target};
+use crate::config::ServerAddr;
+use crate::messages::CallInfo;
 use crate::tls::Trust;
 
 const VALUE: &str = "fixture-db-value";
@@ -1776,6 +1779,43 @@ fn a_server_that_always_closes_before_it_speaks_is_tried_three_times_and_named()
         );
     }
     assert!(mock.connections() == 6 && mock.requests() == 0 && mock.early() == 0);
+}
+
+/// Enrollment too: its one-time token goes nowhere until the server speaks. The mock has no
+/// enrollment service, so what gets through is answered with an error and never sent twice.
+#[test]
+fn an_enrollment_waits_for_the_server_and_connects_again_like_the_others() {
+    let mock = Mock::start();
+    let pin = mock.pin();
+    let target = Target {
+        server: ServerAddr::parse(&mock.server()).unwrap(),
+        config_path: "client.toml".into(),
+        ca_path: "ca.pem".into(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let connect = || {
+        let (link, _) = Link::enrollment(target.clone(), mock.ca_pin(), &pin).unwrap();
+        runtime.block_on(async {
+            let policy = failures_to_connect(2);
+            let session = link.connect(&policy, CallInfo::default()).await?;
+            session.enroll(EnrollRequest::default()).await
+        })
+    };
+    mock.next_places(&[Place::Never(ms(400)), Place::After(ms(400))]);
+    let answered = connect().unwrap_err();
+    assert!(!answered.message.contains(CLOSED_TEXT), "{answered:?}");
+    assert!(mock.connections() == 2 && mock.early() == 0);
+
+    mock.next_places(&[Place::Never(ms(20)); 3]);
+    let closed = connect().unwrap_err();
+    assert!(
+        closed.code == 4 && closed.message.ends_with(CLOSED_TEXT),
+        "{closed:?}"
+    );
+    assert!(mock.connections() == 5 && mock.early() == 0);
 }
 
 #[test]

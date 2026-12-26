@@ -343,7 +343,7 @@ Exit codes extend ADR 0010:
 | 5 | incompatible versions |
 | 64 | usage error (2 already means not found) |
 
-Failures to connect are retried twice within five seconds. With a job token, a read call answered `issuer-unavailable` is retried once on a new connection after 1.5 to 2.5 seconds, within the same 30-second time limit. Nothing else is retried.
+Failures to connect are retried twice, after one second and after two. With a job token, a read call answered `issuer-unavailable` is retried once on a new connection after 1.5 to 2.5 seconds, within the same 30-second time limit. Nothing else is retried.
 
 ### Memory
 

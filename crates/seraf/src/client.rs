@@ -37,6 +37,7 @@ use seraf_proto::{
     HEADER_SERVER_VERSION, MAX_RESPONSE_BYTES, MIN_SERVER_API_REVISION,
 };
 use tokio::net::{TcpStream, lookup_host};
+use tokio::task::coop::consume_budget;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tonic::metadata::{Ascii, MetadataMap, MetadataValue};
@@ -54,8 +55,8 @@ use crate::tls::{self, PinHandle, Trust};
 use crate::token::JobToken;
 
 /// How long the TCP connection, the TLS handshake and the wait for the server's first bytes
-/// may take, each. `serafd` keeps a connection without a free place waiting for 5 seconds and
-/// then closes it; the wait here must stay longer than that.
+/// may take, each. `serafd` may keep a connection without a free place waiting for up to
+/// 5 seconds before it closes it; the wait here must stay longer than that.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one request may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -309,7 +310,7 @@ impl Link {
     ///
     /// # Errors
     ///
-    /// The failure of the last attempt (C8 to C13, C27, C30, C31).
+    /// The failure of the last attempt (C8 to C13, C27, C30, C31, C82).
     pub async fn connect(&self, policy: &RetryPolicy, call: CallInfo) -> Result<Session, Failure> {
         let (result, _) = retry(policy, || self.attempt(None)).await;
         let (channel, peer) = result.map_err(|e| e.failure)?;
@@ -493,6 +494,9 @@ impl io::Read for NoWait<'_> {
 async fn server_speaks(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> io::Result<()> {
     let (tcp, session) = stream.get_mut();
     loop {
+        // Reading a socket that always has more never yields by itself, and then no time limit
+        // around this could end it.
+        consume_budget().await;
         // First, for what came together with the end of the handshake.
         let state = session.process_new_packets().map_err(io::Error::other)?;
         if state.plaintext_bytes_to_read() > 0 {
@@ -832,8 +836,9 @@ impl Session {
     /// [`IssuerRetry::limit`].
     ///
     /// The answer of the retry, whatever it is, is the answer. If there is no new connection,
-    /// the first answer stands, except when the new server did not pass the checks: that is
-    /// what the person must hear about. Without a token, `call` runs once, as always.
+    /// the first answer stands, except after a failure that is never retried (the server did
+    /// not pass the checks, or TLS failed in another way): that is what the person must hear
+    /// about. Without a token, `call` runs once, as always.
     async fn read<T, F, Fut>(
         &self,
         info: &CallInfo,
