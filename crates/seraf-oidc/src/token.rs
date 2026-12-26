@@ -47,7 +47,8 @@ fn fingerprint(signing_input: &[u8]) -> String {
 
 /// A token that is well formed but whose signature has not been checked.
 ///
-/// Only [`issuer`](Self::issuer) and [`key_id`](Self::key_id) can be read, so that the
+/// Only [`issuer`](Self::issuer) and [`key_id`](Self::key_id) can be read (and the claims that
+/// [`ClaimsReport`](crate::ClaimsReport) shows to a person), so that the
 /// caller can pick the configured issuer and its keys. Both are **untrusted**: anyone
 /// can write any value. Use them only to look up configuration by exact match, and
 /// never to fetch anything for an issuer that is not configured.
@@ -143,19 +144,12 @@ impl UnverifiedToken {
         &self.kid
     }
 
-    /// One top-level claim as written in the token, if it is a text, made safe to show
-    /// ([`sanitize_claim`](crate::sanitize_claim)). `None` if there is no such claim or it is
-    /// not a text (a number, a list, an object, `null`).
+    /// One top-level claim as written in the token, if it is a text. `None` if there is no such
+    /// claim or it is not a text (a number, a list, an object, `null`).
     ///
-    /// **Not verified**: anyone can write any value, so this is for display only (for
-    /// example to show a person the claims of a token they hold). Never decide anything with
-    /// it. The signature check and the claim map use the parsed payload, not this.
-    #[must_use]
-    pub fn claim_for_display(&self, name: &str) -> Option<String> {
-        self.claim_text(name).map(crate::sanitize_claim)
-    }
-
-    /// The same claim as written in the token, for [`ClaimsReport`](crate::ClaimsReport).
+    /// **Not verified**: anyone can write any value. Only for
+    /// [`ClaimsReport`](crate::ClaimsReport), which shows it to a person. The signature check
+    /// and the claim map use the parsed payload, not this.
     pub(crate) fn claim_text(&self, name: &str) -> Option<&str> {
         self.payload.get(name).and_then(Value::as_str)
     }

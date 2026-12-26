@@ -137,10 +137,29 @@ fn a_name_and_its_id() {
         assert_eq!(read(&r.to_text()).unwrap(), r, "{name:?} {id:?}");
     }
     // More than one way to split it: refused, never guessed.
-    for (name, id) in [("a (id 5)", "6"), ("a", "6 (id 5")] {
+    for (name, id) in [
+        ("a (id 5)", "6"),
+        ("a", "6 (id 5"),
+        // These two print the same text, with two ` (id ` that share a space.
+        ("a (id", "5"),
+        ("a", "(id 5"),
+    ] {
         assert_eq!(
             read(&of(Some(name), Some(id)).to_text()),
             Err(ReportError::BadText { line: 3 })
+        );
+    }
+    // Never printed: a missing id is left out.
+    for text in [
+        "a (id none)",
+        "none (id none)",
+        "a (id \\u{35})",
+        "a\\u{62} (id 5)",
+    ] {
+        assert_eq!(
+            read(&FULL.replace("acme/web-app (id 123456789)", text)),
+            Err(ReportError::BadText { line: 3 }),
+            "{text}"
         );
     }
     // The one case that cannot be told apart; the documentation of `read` says so.
@@ -319,6 +338,12 @@ fn a_token_is_noticed_anywhere_and_never_repeated() {
         format!("{head}\u{e9}"),
         FULL.replace("production", &token),
         FULL.replace("production", head),
+        // The first character was not selected, or something sticks to the front.
+        token[1..].to_owned(),
+        format!("\u{1b}[32m{token}\u{1b}[0m"),
+        format!("\\n{token}"),
+        format!("%22{token}"),
+        format!("x_{token}"),
     ] {
         let error = read(&text).unwrap_err();
         assert_eq!(error, ReportError::LooksLikeToken, "{}", text.len());
@@ -374,10 +399,23 @@ fn value() -> impl Strategy<Value = Option<String>> {
         "a case with its own test",
         |v: &Option<String>| {
             v.as_deref().is_none_or(|v| {
-                !v.contains(ID) && !v.contains(MASK) && !holds_a_token(spell(Some(v)).as_bytes())
+                !v.contains("(id") && !v.contains(MASK) && !holds_a_token(spell(Some(v)).as_bytes())
             })
         },
     )
+}
+
+fn pieces() -> impl Strategy<Value = String> {
+    let piece = proptest::sample::select(vec![
+        " (id ", "(id", ")", " ", "none", "\\u{6e}", "one", "\\u{", "}", "41", "202e", "\\", "a",
+        "5", "acme", "***", "\\[cut]", "\u{e9}", "\r",
+    ]);
+    proptest::collection::vec(piece, 0..8).prop_map(|p| p.concat())
+}
+
+/// The eight lines, without what may be lost at their ends.
+fn eight(text: &str) -> Vec<&str> {
+    text.split('\n').take(8).map(str::trim_end).collect()
 }
 
 proptest! {
@@ -397,13 +435,29 @@ proptest! {
         let _ = ClaimsReport::is_likely(&bytes);
     }
 
-    /// Damaged output: it is refused, or it reads as what its own text says.
+    /// Damaged output: it is refused, or it says what a person sees in it.
     #[test]
     fn a_changed_byte_never_reads_as_something_else(at in 0..FULL.len(), to in any::<u8>()) {
         let mut bytes = FULL.as_bytes().to_vec();
         bytes[at] = to;
         if let Ok(r) = ClaimsReport::read(&bytes) {
+            let text = String::from_utf8(bytes).unwrap();
             let again = r.to_text();
+            prop_assert_eq!(eight(&again), eight(&text));
+        }
+    }
+
+    /// The same for whole values, made of the pieces that mean something to the reader.
+    #[test]
+    fn a_changed_value_never_reads_as_something_else(line in 0..8_usize, value in pieces()) {
+        let text: String = FULL
+            .lines()
+            .enumerate()
+            .map(|(i, l)| if i == line { format!("{}{value}\n", &l[..LABEL_WIDTH]) } else { format!("{l}\n") })
+            .collect();
+        if let Ok(r) = read(&text) {
+            let again = r.to_text();
+            prop_assert_eq!(eight(&again), eight(&text));
             prop_assert_eq!(read(&again), Ok(r));
         }
     }

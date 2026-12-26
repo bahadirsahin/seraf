@@ -218,13 +218,17 @@ impl ClaimsReport {
     /// or CRLF. Either all lines or none begin with the time that GitHub puts into logs
     /// (`2026-12-26T10:00:00.1234567Z `). A value must be spelled exactly as it is printed.
     ///
-    /// One case cannot be told apart: a token whose repository or owner has no id and a *name*
-    /// that ends like `x (id 5)` reads as one with the id 5. More than one ` (id ` in a line is
-    /// refused.
+    /// Two things cannot be noticed:
+    ///
+    /// - A repository or owner without an id whose *name* ends like `x (id 5)` reads as `x` with
+    ///   the id 5. More than one ` (id ` in a line is refused.
+    /// - Spaces at the end of a value that were lost when the text was copied. A label alone,
+    ///   without its padding, is an empty value.
     ///
     /// # Errors
     ///
-    /// The first [`ReportError`]; something that looks like a token comes before the others.
+    /// The first [`ReportError`]. [`ReportError::TooLong`] comes first, then
+    /// [`ReportError::LooksLikeToken`].
     pub fn read(input: &[u8]) -> Result<Self, ReportError> {
         if input.len() > MAX_REPORT_BYTES {
             return Err(ReportError::TooLong);
@@ -299,14 +303,14 @@ impl ClaimsReport {
                 ReportLine::Issuer => put("iss", one(text)?),
                 ReportLine::Audience => put("aud", one(text)?),
                 ReportLine::Repository => {
-                    let (name, id) = split_id(text).ok_or(bad)?;
-                    put("repository", one(name)?);
-                    put("repository_id", id.map(one).transpose()?.flatten());
+                    let (name, id) = read_named(text).ok_or(bad)?;
+                    put("repository", name);
+                    put("repository_id", id);
                 }
                 ReportLine::Owner => {
-                    let (name, id) = split_id(text).ok_or(bad)?;
-                    put("repository_owner", one(name)?);
-                    put("repository_owner_id", id.map(one).transpose()?.flatten());
+                    let (name, id) = read_named(text).ok_or(bad)?;
+                    put("repository_owner", name);
+                    put("repository_owner_id", id);
                 }
                 ReportLine::Ref => put("ref", one(text)?),
                 ReportLine::Environment => put("environment", one(text)?),
@@ -386,18 +390,24 @@ fn labelled(text: &str) -> Option<(usize, &str)> {
     })
 }
 
-/// `NAME (id N)` as the name and the id. `None` if it could be split in more than one way.
-fn split_id(text: &str) -> Option<(&str, Option<&str>)> {
-    let Some((name, rest)) = text.split_once(ID) else {
-        return Some((text, None));
+/// The name and the id that [`named`] prints as `text`. `None` if nothing is printed like that,
+/// or if the text could be split in more than one way.
+fn read_named(text: &str) -> Option<(Option<String>, Option<String>)> {
+    let one = |text: &str| match text {
+        NONE => Some(None),
+        text => read_value(text).map(Some),
     };
-    if rest.contains(ID) {
+    // From both ends, so that two that share a space are noticed too.
+    let at = text.find(ID);
+    if at != text.rfind(ID) {
         return None;
     }
-    Some(match rest.strip_suffix(')') {
-        Some(id) => (name, Some(id)),
-        None => (text, None),
-    })
+    let (name, id) = match at.zip(text.strip_suffix(')')) {
+        Some((at, open)) => (one(&text[..at])?, one(open.get(at + ID.len()..)?)?),
+        None => (one(text)?, None),
+    };
+    // `(id none)` is never printed: without an id there is only the name.
+    (named(name.as_deref(), id.as_deref()) == text).then_some((name, id))
 }
 
 /// The value that is printed as `text`, or `None` if no value is printed like that.
@@ -431,11 +441,17 @@ fn without_time(line: &[u8]) -> Option<&[u8]> {
 }
 
 /// Whether there is something that looks like a token, whole or cut: a word of at least 20
-/// characters of a token that begins with `eyJ`, which is `{"` in base64.
+/// characters of a token in which a part begins with `eyJ`, which is `{"` in base64. Every part
+/// counts, because the first one can have lost its beginning or have something before it.
 fn holds_a_token(input: &[u8]) -> bool {
     input
         .split(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
-        .any(|word| word.len() >= 20 && word.starts_with(b"eyJ"))
+        .any(|word| {
+            word.len() >= 20
+                && word
+                    .split(|b| *b == b'.')
+                    .any(|part| part.starts_with(b"eyJ"))
+        })
 }
 
 // Not in a folder `report`: git ignores that name.
