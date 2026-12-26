@@ -8,3 +8,8 @@ seraf = "seraf"
 serafd = "serafd"
 # mdBook spells one of its own CSS variables "non-existant" (book-theme/seraf-docs.css).
 existant = "existant"
+
+[default.extend-identifiers]
+# Names of the rustls API (a test in crates/seraf/src/client.rs).
+MessageEncrypter = "MessageEncrypter"
+encrypter = "encrypter"

@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use rustls::sign::SigningKey;
-use rustls::{AlertDescription, CertificateError, ClientConfig, RootCertStore};
+use rustls::{AlertDescription, CertificateError, ClientConfig, ClientConnection, RootCertStore};
 use rustls_pki_types::CertificateDer;
 use seraf_pki::{CaPin, PkiError};
 use seraf_proto::v1::enrollment_service_client::EnrollmentServiceClient;
@@ -432,7 +432,8 @@ async fn connect_once_with(
 
     // In TLS 1.3 the client is done before the server has judged its certificate, and before
     // the server has a place for the connection.
-    match timeout(CONNECT_TIMEOUT, server_speaks(&mut stream)).await {
+    let (tcp, session) = stream.get_mut();
+    match timeout(CONNECT_TIMEOUT, server_speaks(tcp, session)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) if is_closed(&e) => {
             return Err(ClientError::retry(messages::closed_before_answering(&addr)));
@@ -468,10 +469,28 @@ async fn connect_once_with(
         .map_err(|_| lost())
 }
 
-/// A synchronous view of a socket that never blocks: `WouldBlock` when nothing is there.
-struct NoWait<'a>(&'a TcpStream);
+/// Where the bytes of the server come from: the socket, or a test's own source.
+trait Source {
+    /// Waits until there may be something to read.
+    async fn ready(&self) -> io::Result<()>;
+    /// Reads without waiting: `WouldBlock` when nothing is there.
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize>;
+}
 
-impl io::Read for NoWait<'_> {
+impl Source for TcpStream {
+    async fn ready(&self) -> io::Result<()> {
+        self.readable().await
+    }
+
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        Self::try_read(self, buf)
+    }
+}
+
+/// A synchronous view of a source that never blocks: `WouldBlock` when nothing is there.
+struct NoWait<'a, S>(&'a S);
+
+impl<S: Source> io::Read for NoWait<'_, S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.try_read(buf)
     }
@@ -491,11 +510,10 @@ impl io::Read for NoWait<'_> {
 /// # Errors
 ///
 /// `UnexpectedEof` when the server closes first, the error of the socket, or the TLS error.
-async fn server_speaks(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> io::Result<()> {
-    let (tcp, session) = stream.get_mut();
+async fn server_speaks<S: Source>(source: &S, session: &mut ClientConnection) -> io::Result<()> {
     loop {
         // Reading a socket that always has more never yields by itself, and then no time limit
-        // around this could end it.
+        // around this could end it. rustls accepts any number of session tickets.
         consume_budget().await;
         // First, for what came together with the end of the handshake.
         let state = session.process_new_packets().map_err(io::Error::other)?;
@@ -505,8 +523,8 @@ async fn server_speaks(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) 
         if state.peer_has_closed() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
-        tcp.readable().await?;
-        match session.read_tls(&mut NoWait(tcp)) {
+        source.ready().await?;
+        match session.read_tls(&mut NoWait(source)) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -1139,6 +1157,8 @@ fn transport_failure(status: &Status, addr: &str, call: &CallInfo) -> Option<Fai
 
 #[cfg(test)]
 mod tests {
+    use rustls::crypto::cipher::{MessageEncrypter, OutboundChunks, OutboundPlainMessage};
+    use rustls::{ConnectionTrafficSecrets, ContentType, ProtocolVersion};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
@@ -1433,6 +1453,124 @@ mod tests {
         assert!(
             request.metadata().get(HEADER_CLIENT_VERSION).unwrap() == env!("CARGO_PKG_VERSION")
         );
+    }
+
+    /// A verified server that sends session tickets without end: always ready, never any
+    /// application data. (rustls itself ends a flood of empty records or of alerts, but not
+    /// one of tickets.) It closes after `until`, so that a wait that ignores its time limit
+    /// ends too, with another result.
+    struct Tickets {
+        sealer: Mutex<(Box<dyn MessageEncrypter>, u64)>,
+        until: Instant,
+    }
+
+    /// `NewSessionTicket` (RFC 8446, 4.6.1): its type and length, a lifetime of an hour, the
+    /// age offset 0, no nonce, a ticket of one byte, no extensions.
+    const TICKET: [u8; 18] = [
+        4, 0, 0, 14, 0, 0, 0x0e, 0x10, 0, 0, 0, 0, 0, 0, 1, 0xaa, 0, 0,
+    ];
+
+    impl Source for Tickets {
+        fn ready(&self) -> impl Future<Output = io::Result<()>> {
+            std::future::ready(Ok(()))
+        }
+
+        fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            if Instant::now() >= self.until {
+                return Ok(0);
+            }
+            let mut state = self.sealer.lock().unwrap();
+            let (sealer, sequence) = &mut *state;
+            let ticket = OutboundPlainMessage {
+                typ: ContentType::Handshake,
+                version: ProtocolVersion::TLSv1_3,
+                payload: OutboundChunks::Single(&TICKET),
+            };
+            let record = sealer.encrypt(ticket, *sequence).unwrap().encode();
+            *sequence += 1;
+            buf[..record.len()].copy_from_slice(&record);
+            Ok(record.len())
+        }
+    }
+
+    /// A finished handshake in memory: the client's side, and the keys of the server's side.
+    fn handshake() -> (ClientConnection, Box<dyn MessageEncrypter>, u64) {
+        let ca = crate::testing::mock_serafd::new_ca();
+        let host = name("127.0.0.1");
+        let creds = ca
+            .issue_server(
+                seraf_pki::ServerRole::Grpc,
+                std::slice::from_ref(&host),
+                rustls_pki_types::UnixTime::now(),
+            )
+            .unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(tls::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(creds.chain.clone(), creds.private_key())
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        config.enable_secret_extraction = true;
+        // The sealer counts records from the first one, so none may be sent before.
+        config.send_tls13_tickets = 0;
+        let mut server = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let (config, _) = tls::job_config(Trust::Pin(ca.certificate().pin())).unwrap();
+        let mut client = ClientConnection::new(config, host).unwrap();
+        while client.is_handshaking() || client.wants_write() || server.wants_write() {
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            let mut unread = wire.as_slice();
+            while !unread.is_empty() {
+                server.read_tls(&mut unread).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            let mut wire = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+            let mut unread = wire.as_slice();
+            while !unread.is_empty() {
+                client.read_tls(&mut unread).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        let suite = server.negotiated_cipher_suite().unwrap().tls13().unwrap();
+        let (sequence, secrets) = server.dangerous_extract_secrets().unwrap().tx;
+        let (ConnectionTrafficSecrets::Aes128Gcm { key, iv }
+        | ConnectionTrafficSecrets::Aes256Gcm { key, iv }
+        | ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv }) = secrets
+        else {
+            panic!("a cipher suite this test does not know");
+        };
+        (client, suite.aead_alg.encrypter(key, iv), sequence)
+    }
+
+    #[test]
+    fn a_server_that_never_stops_sending_tickets_does_not_outlast_the_time_limit() {
+        let (mut client, sealer, sequence) = handshake();
+        rt().block_on(async {
+            let start = Instant::now();
+            let source = Tickets {
+                sealer: Mutex::new((sealer, sequence)),
+                until: start + Duration::from_secs(5),
+            };
+            let limit = Duration::from_millis(100);
+            let result = timeout(limit, server_speaks(&source, &mut client)).await;
+            let took = start.elapsed();
+            let read = source.sealer.lock().unwrap().1 - sequence;
+            assert!(
+                result.is_err(),
+                "ended by itself: {result:?} after {took:?}"
+            );
+            assert!(
+                took >= limit && took < Duration::from_secs(4),
+                "took {took:?}"
+            );
+            assert!(read > 100, "only {read} tickets were read");
+        });
     }
 
     #[test]
