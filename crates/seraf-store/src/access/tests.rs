@@ -21,6 +21,7 @@ use seraf_core::{
     SecretValue, VariableName,
 };
 
+use super::policy::Pattern;
 use super::snapshot::AccessSnapshot;
 use super::*;
 use crate::audit::AuditOutcome;
@@ -31,6 +32,7 @@ use crate::variables::{Target, Variable};
 
 mod bounded_cases;
 mod lifecycle_cases;
+mod list_cases;
 mod refusal_cases;
 mod reset_keeps_cases;
 

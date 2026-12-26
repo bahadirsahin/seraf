@@ -853,6 +853,17 @@ fn a_token_may_only_read() {
             .read_variable_names(&p, &context(None), peer())
             .is_ok()
     );
+    let go_on = std::ops::ControlFlow::Continue(());
+    assert!(
+        w.store
+            .read_variables_each(&p, &context(None), true, &[], peer(), |_| go_on)
+            .is_ok()
+    );
+    assert!(
+        w.store
+            .read_variable_names_each(&p, &context(None), peer(), |_, _| go_on)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -864,9 +875,9 @@ fn every_function_that_takes_a_principal_is_known_to_this_test() {
         .lines()
         .filter(|l| l.contains("principal: &Principal"))
         .count();
-    // authorize, note_reuse, note_denied, audit_secured (private), and the ten public ones.
+    // authorize, note_reuse, note_denied, audit_secured (private), and the twelve public ones.
     assert_eq!(
-        count, 14,
+        count, 16,
         "a function that takes a principal was added or removed"
     );
 }

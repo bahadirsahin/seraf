@@ -5,8 +5,11 @@
 //! the scope, repository, environment and variable name; never passphrases,
 //! keys or values. The table is unencrypted metadata.
 
+use std::fmt::Write as _;
+
 use rusqlite::{Connection, params};
 use seraf_auth::audit::Actor;
+use seraf_core::{Context, VariableName};
 
 use crate::error::StoreError;
 use crate::keystore::now;
@@ -208,6 +211,42 @@ pub(crate) fn subject(
         seraf_core::Scope::Environment => "environment",
     };
     format!("variable:{scope}:{repository}:{environment}:{name}")
+}
+
+/// The detail of the `variable.read` entry of one answer, written as the secured values are
+/// read: one string, however long the list is.
+pub(crate) struct SecuredRead {
+    detail: String,
+    count: usize,
+    /// The variable, while there is exactly one.
+    only: Option<(seraf_core::Scope, VariableName)>,
+}
+
+impl SecuredRead {
+    pub(crate) fn new(ctx: &Context) -> Self {
+        Self {
+            detail: format!("{ctx}; "),
+            count: 0,
+            only: None,
+        }
+    }
+
+    /// Adds one secured value of the answer.
+    pub(crate) fn add(&mut self, name: &VariableName, scope: seraf_core::Scope, version: u32) {
+        if self.count > 0 {
+            self.detail.push_str(", ");
+        }
+        // Writing into a `String` cannot fail.
+        let _ = write!(self.detail, "{name} ({scope:?}, version {version})");
+        self.only = (self.count == 0).then(|| (scope, name.clone()));
+        self.count += 1;
+    }
+
+    /// The detail so far and, if exactly one value was added, its variable; `None` if no
+    /// value was added: then there is nothing to record.
+    pub(crate) fn into_parts(self) -> Option<(String, Option<(seraf_core::Scope, VariableName)>)> {
+        (self.count > 0).then_some((self.detail, self.only))
+    }
 }
 
 /// Writes an entry and ignores any error: a failed attempt must still fail the same way.
