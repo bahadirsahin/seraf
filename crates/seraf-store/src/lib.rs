@@ -31,6 +31,8 @@ mod role_merge;
 mod stop;
 mod store;
 #[cfg(test)]
+mod test_log;
+#[cfg(test)]
 mod v6_upgrade_tests;
 mod variables;
 mod webhook;
