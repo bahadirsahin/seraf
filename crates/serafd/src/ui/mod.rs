@@ -131,12 +131,14 @@ impl Accounts {
 pub fn build_accounts(store: &Arc<Store>, cfg: &UiConfig) -> Result<Accounts, ServeError> {
     let accounts = Arc::new(AuthStore::new(Arc::clone(store)));
     let auth = Arc::new(
-        Authenticator::new(
+        Authenticator::new_sharing(
             cfg.auth.clone(),
             accounts.clone(),
             Arc::new(MemorySessionStore::new()),
             accounts.clone(),
             Arc::clone(&cfg.clock),
+            // A password check and a key derivation of the store never run at once.
+            store.turn(),
         )
         .map_err(|e| ServeError::Io(io::Error::other(format!("cannot set up sign-in: {e}"))))?,
     );
@@ -218,4 +220,31 @@ pub fn start(listener: UnixListener, state: AppState, limits: ServeLimits) -> io
         stop: Some(stop),
         done,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use seraf_auth::password::PasswordParams;
+
+    use super::*;
+
+    #[test]
+    fn a_password_check_takes_the_stores_turn() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut cfg = UiConfig::new(&[]);
+        cfg.auth.password_params = PasswordParams::insecure_for_tests();
+        let accounts = build_accounts(&store, &cfg).unwrap();
+        let turn = store.turn();
+        let deriving = turn.store();
+        let (done, checked) = mpsc::channel();
+        let check = thread::spawn(move || {
+            accounts.auth.hasher().verify_dummy("guess").unwrap();
+            done.send(()).unwrap();
+        });
+        assert!(checked.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(deriving);
+        checked.recv_timeout(Duration::from_secs(60)).unwrap();
+        check.join().unwrap();
+    }
 }

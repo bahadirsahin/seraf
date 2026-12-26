@@ -41,6 +41,7 @@ use tokio_stream::wrappers::{ReceiverStream, WatchStream};
 use tonic::transport::server::Connected;
 use tracing::warn;
 
+use super::door::Door;
 use super::issuers::IssuerHub;
 use super::ratelimit::{AcceptLog, LogLimiter};
 
@@ -538,7 +539,9 @@ pub type Incoming = ReceiverStream<io::Result<TlsConn>>;
 /// is given back: a connection with a verified certificate takes a permit of the main cap
 /// (waiting for one for as long as the handshake timeout); one without waits for a place of the
 /// small pool for as long as `unverified_wait`, keeping its handshake slot, and is dropped if
-/// there is none. The pool is the wide one once `issuers` has an issuer set up. When `cut`
+/// there is none. The pool is the wide one once `issuers` has an issuer set up. While `door`
+/// is closed nothing is accepted (one connection that the system handed over already is held
+/// until it opens), and closing it waits for the handshakes and the small pool. When `cut`
 /// fires, or its sender is dropped, the open connections fail their next read or write and the
 /// waits for a place end, so nothing of the cycle outlives its grace period.
 pub fn spawn_accept(
@@ -548,6 +551,7 @@ pub fn spawn_accept(
     cut: &watch::Receiver<bool>,
     log: Arc<LogLimiter>,
     issuers: Option<Arc<IssuerHub>>,
+    door: Arc<Door>,
 ) -> (JoinHandle<()>, Incoming) {
     let (tx, rx) = mpsc::channel(limits.max_connections.max(1));
     let main = Arc::new(Semaphore::new(limits.max_connections.max(1)));
@@ -555,12 +559,14 @@ pub fn spawn_accept(
     let handshakes = Budget::new(limits.handshakes, limits.handshakes);
     let log = Arc::new(AcceptLog::new(log));
     let budget = Budget::new(limits.unverified, limits.unverified_with_issuer);
+    door.wait_for(&handshakes);
+    door.wait_for(&budget);
     let cut = cut.clone();
     #[cfg(test)]
     let server = listener.local_addr().ok();
     let task = tokio::spawn(async move {
         loop {
-            let (tcp, addr) = match listener.accept().await {
+            let (tcp, addr) = match accept_while_open(&listener, &door).await {
                 Ok(accepted) => accepted,
                 Err(e) => {
                     warn!("cannot accept a connection: {e}");
@@ -568,7 +574,7 @@ pub fn spawn_accept(
                     continue;
                 }
             };
-            let handshake_slot = match handshakes.try_take(addr.ip(), false) {
+            let handshake_slot = match take_while_open(&door, &handshakes, addr.ip()).await {
                 Ok(slot) => slot,
                 Err(full) => {
                     log.no_handshake(addr.ip(), full, limits.handshakes.per_source);
@@ -646,6 +652,36 @@ pub fn spawn_accept(
         }
     });
     (task, ReceiverStream::new(rx))
+}
+
+/// The next connection, taken from the system only while the door is open.
+async fn accept_while_open(
+    listener: &TcpListener,
+    door: &Door,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    loop {
+        door.opened().await;
+        tokio::select! {
+            biased;
+            () = door.closed() => {}
+            accepted = listener.accept() => return accepted,
+        }
+    }
+}
+
+/// A handshake slot for a connection from `ip`, taken only while the door is open: one that was
+/// accepted just as the door closed waits here.
+pub(super) async fn take_while_open(
+    door: &Door,
+    handshakes: &Arc<Budget>,
+    ip: IpAddr,
+) -> Result<BudgetSlot, Full> {
+    loop {
+        if let Some(taken) = door.admit(|| handshakes.try_take(ip, false)) {
+            return taken;
+        }
+        door.opened().await;
+    }
 }
 
 /// What a connection holds once its handshake is over: a permit of the main cap if it has a

@@ -12,6 +12,7 @@ mod auth_rekey;
 mod backup;
 mod crypto;
 mod db;
+mod derive;
 mod error;
 mod file_check;
 #[cfg(fuzzing)]
@@ -60,6 +61,7 @@ pub use access::{
 pub use audit::{Acting, AuditDetail, AuditDetailError, AuditEvent, AuditOutcome};
 pub use auth::AuthStore;
 pub use backup::{BackupSummary, StoreCounts, clean_stale_backups};
+pub use derive::DerivationDoor;
 pub use error::StoreError;
 pub use kdf::KdfParams;
 pub use lifecycle::{

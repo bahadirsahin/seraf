@@ -140,7 +140,8 @@ docker run -d --name serafd ... \
 
 - Open it with `seraf ui --host <tunnel account>@<host>`. See [operations](operations.md#13-the-admin-ui).
 - Sealing the store, or stopping the container, ends every UI session. While the store is sealed the UI shows a page with the command to run: `docker exec -it serafd /serafd unseal`.
-- The UI runs on its own thread inside the same process, so the memory limit still covers it: unsealing (128 MiB) plus one password check (64 MiB) fit `--memory 256m`.
+- The UI runs on its own thread inside the same process, so the memory limit still covers it.
+- Unsealing needs 128 MiB for a second or two, and a password check 64 MiB. They never run at the same time. If the container is stopped for lack of memory, raise `--memory` and `--memory-swap` together and start it again.
 
 ## 4. Building locally
 

@@ -199,8 +199,13 @@ impl Store {
     /// A backup that runs is cancelled at once (its staging file is removed and it fails with
     /// [`StoreError::BackupCancelled`]), and a backup that is asked for later is refused. Only
     /// the backup is interrupted: no other operation is. A seal without this waits for a
-    /// backup. The flag is never reset: the process is going to end.
+    /// backup. The flag is never reset: the process is going to end. A wait at the door of
+    /// [`Store::set_door`] ends too.
     pub fn begin_stop(&self) {
+        // First: the seal must not wait for a derivation that waits at the door.
+        if let Some(door) = self.door() {
+            door.stop();
+        }
         self.stop.begin();
     }
 

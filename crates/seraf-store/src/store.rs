@@ -19,8 +19,9 @@ use crate::crypto::{
     wrap_master_key_for_recovery,
 };
 use crate::db;
+use crate::derive::Derivation;
 use crate::error::StoreError;
-use crate::kdf::{KdfParams, Kek, SALT_LEN, derive_kek, derive_recovery_kek};
+use crate::kdf::{KdfParams, Kek, SALT_LEN, derive_recovery_kek};
 use crate::keystore::{KeystoreRecord, RecoveryRecord, now};
 use crate::notes::{check_notes, reencrypt_notes};
 use crate::passphrase::Passphrase;
@@ -103,12 +104,17 @@ impl KeyState {
 ///
 /// Lock order is always `kdf_gate`, then `keys`, then `conn`. The four
 /// lifecycle operations take `kdf_gate` first, so only one Argon2 run happens
-/// at a time. Data operations hold the `keys` read guard for their whole
+/// at a time. The door and the turn for large memory come between `kdf_gate` and
+/// the other locks (see `derive.rs`). Data operations hold the `keys` read guard for their whole
 /// duration and never copy the master key out.
 pub struct Store {
     conn: Mutex<Connection>,
     keys: RwLock<KeyState>,
     kdf_gate: Mutex<()>,
+    /// The turn for large memory, shared with the password checks.
+    pub(crate) turn: Arc<seraf_auth::turn::Turn>,
+    /// Holds new callers back while an unsealed store derives keys.
+    pub(crate) door: Mutex<Option<Arc<dyn crate::derive::DerivationDoor>>>,
     /// The verified access data (ADR 0019). Lock order: after `keys` and `conn`.
     pub(crate) access: RwLock<AccessState>,
     /// When a throttled audit entry was last written, per identity and reason.
@@ -192,6 +198,8 @@ impl Store {
             conn: Mutex::new(conn),
             keys: RwLock::new(state),
             kdf_gate: Mutex::new(()),
+            turn: Arc::default(),
+            door: Mutex::new(None),
             access: RwLock::new(AccessState::Sealed),
             throttle: Mutex::new(HashMap::new()),
             oidc_throttle: Mutex::new(HashMap::new()),
@@ -287,7 +295,7 @@ impl Store {
 
         let salt: [u8; SALT_LEN] = random()?;
         let mk = MasterKey::generate(INITIAL_MASTER_KEY_ID)?;
-        let kek = derive_kek(passphrase, &salt, params)?;
+        let kek = self.derivation().derive(passphrase, &salt, params)?;
         let record = wrap_record(&kek, &mk, params, &salt)?;
         let recovery_record = wrap_recovery_record(recovery, &mk)?;
 
@@ -337,7 +345,8 @@ impl Store {
             SealState::Uninitialized => return Err(StoreError::NotInitialized),
             SealState::Sealed => {}
         }
-        let (mk, _record) = self.open_keystore(passphrase)?;
+        let record = self.keystore_record()?;
+        let (mk, _record) = Self::open_keystore(passphrase, record, &self.derivation())?;
         let mut keys = self.keys_write();
         // The access data is verified now, but a failure never stops the unseal.
         self.load_access(&mk);
@@ -480,13 +489,23 @@ impl Store {
         if self.state() == SealState::Uninitialized {
             return Err(StoreError::NotInitialized);
         }
-        let (mk, _old) = match self.open_keystore(current) {
+        let failed = |e| Err(self.audit_failure(action::PASSPHRASE_CHANGE, e));
+        let record = match self.keystore_record() {
+            Ok(record) => record,
+            Err(e) => return failed(e),
+        };
+        let derivation = self.derivation_behind_door();
+        let (mk, _old) = match Self::open_keystore(current, record, &derivation) {
             Ok(opened) => opened,
-            Err(e) => return Err(self.audit_failure(action::PASSPHRASE_CHANGE, e)),
+            Err(e) => {
+                drop(derivation);
+                return failed(e);
+            }
         };
         if let KeyState::Unsealed(current) = &*self.keys_read()
             && !current.same_key(&mk)
         {
+            drop(derivation);
             let conn = lock(&self.conn);
             audit::record_best_effort(
                 &conn,
@@ -499,7 +518,8 @@ impl Store {
         new.check_new()?;
 
         let salt: [u8; SALT_LEN] = random()?;
-        let kek = derive_kek(new, &salt, params)?;
+        let kek = derivation.derive(new, &salt, params)?;
+        drop(derivation);
         let record = wrap_record(&kek, &mk, params, &salt)?;
         // The keys guard is held across the write so no data operation sees a half state.
         let _keys = self.keys_write();
@@ -591,7 +611,14 @@ impl Store {
         }
 
         let salt: [u8; SALT_LEN] = random()?;
-        let kek = derive_kek(new_passphrase, &salt, params)?;
+        // While the store is sealed the runner API is closed, so there is no door to close.
+        let derivation = if prior_sealed {
+            self.derivation()
+        } else {
+            self.derivation_behind_door()
+        };
+        let kek = derivation.derive(new_passphrase, &salt, params)?;
+        drop(derivation);
         let record = wrap_record(&kek, &mk, params, &salt)?;
 
         let mut keys = self.keys_write();
@@ -643,7 +670,10 @@ impl Store {
             SealState::Sealed => return Err(StoreError::Sealed),
             SealState::Unsealed => {}
         }
-        let (mk, _record) = match self.open_keystore(passphrase) {
+        let opened = self.keystore_record().and_then(|record| {
+            Self::open_keystore(passphrase, record, &self.derivation_behind_door())
+        });
+        let (mk, _record) = match opened {
             Ok(opened) => opened,
             Err(e) => return Err(self.audit_failure(action::RECOVERY_ROTATE, e)),
         };
@@ -692,7 +722,8 @@ impl Store {
     /// Needs an unsealed store and the current passphrase (ADR 0016: anything that installs a
     /// new way to open the master key needs an existing one). `new` may equal `current`;
     /// `recovery` must be a freshly generated key, which replaces the old one. Argon2 runs
-    /// before any data lock is taken, so runners wait only for the transaction itself.
+    /// before any data lock is taken, so open connections of runners wait only for
+    /// the transaction itself; new ones also wait at the door while the keys are derived.
     ///
     /// Everything happens in one `BEGIN IMMEDIATE` transaction: values, CA keys, operator
     /// credentials, the access data (MACs recomputed, generation + 1, unused enrollment
@@ -724,12 +755,22 @@ impl Store {
             SealState::Sealed => return Err(StoreError::Sealed),
             SealState::Unsealed => {}
         }
-        let (old_mk, _old_record) = match self.open_keystore(current) {
+        let failed = |e| Err(self.audit_failure(action::KEYSTORE_REKEY, e));
+        let record = match self.keystore_record() {
+            Ok(record) => record,
+            Err(e) => return failed(e),
+        };
+        let derivation = self.derivation_behind_door();
+        let (old_mk, _old_record) = match Self::open_keystore(current, record, &derivation) {
             Ok(opened) => opened,
-            Err(e) => return Err(self.audit_failure(action::KEYSTORE_REKEY, e)),
+            Err(e) => {
+                drop(derivation);
+                return failed(e);
+            }
         };
         let same = matches!(&*self.keys_read(), KeyState::Unsealed(mk) if mk.same_key(&old_mk));
         if !same {
+            drop(derivation);
             audit::record_best_effort(
                 &lock(&self.conn),
                 action::KEYSTORE_REKEY,
@@ -743,25 +784,23 @@ impl Store {
             .id()
             .checked_add(1)
             .ok_or(StoreError::RekeyRefused(RekeyBlocker::MasterKeyIdExhausted))?;
-        let previous_recovery = {
-            let conn = lock(&self.conn);
-            let (size, free) = disk_numbers(&conn);
-            if let Some(blocker) = space_blocker(size, free) {
-                return Err(StoreError::RekeyRefused(blocker));
-            }
-            stored_recovery_id(&conn)
-        };
         let passphrase_kept = bool::from(current.as_bytes().ct_eq(new.as_bytes()));
 
         // All slow work is done before any data lock is taken.
         let new_mk = MasterKey::generate(new_id)?;
         let salt: [u8; SALT_LEN] = random()?;
-        let kek = derive_kek(new, &salt, params)?;
+        let kek = derivation.derive(new, &salt, params)?;
+        drop(derivation);
         let record = wrap_record(&kek, &new_mk, params, &salt)?;
         let recovery_record = wrap_recovery_record(recovery, &new_mk)?;
 
         let mut keys = self.keys_write();
         let mut conn = lock(&self.conn);
+        let (size, free) = disk_numbers(&conn);
+        if let Some(blocker) = space_blocker(size, free) {
+            return Err(StoreError::RekeyRefused(blocker));
+        }
+        let previous_recovery = stored_recovery_id(&conn);
         // A rekey reads and rewrites everything, so it starts from the file, not the cache.
         if !self.compare_with_file(&old_mk, &conn)? {
             let e = StoreError::RekeyRefused(RekeyBlocker::AccessNotVerified);
@@ -1151,13 +1190,20 @@ impl Store {
         op(&lock(&self.conn))
     }
 
-    /// Loads the keystore row, checks the passphrase and unwraps the master key.
+    /// The keystore's row. Read it before [`Self::derivation`] or
+    /// [`Self::derivation_behind_door`]: it can wait for a backup, which holds `conn` for long,
+    /// and nobody else should wait for that at the turn or the door.
+    pub(crate) fn keystore_record(&self) -> Result<KeystoreRecord, StoreError> {
+        KeystoreRecord::load(&lock(&self.conn))?.ok_or(StoreError::KeystoreCorrupt)
+    }
+
+    /// Checks the passphrase against `record` and unwraps the master key.
     pub(crate) fn open_keystore(
-        &self,
         passphrase: &Passphrase,
+        record: KeystoreRecord,
+        derivation: &Derivation<'_>,
     ) -> Result<(MasterKey, KeystoreRecord), StoreError> {
-        let record = KeystoreRecord::load(&lock(&self.conn))?.ok_or(StoreError::KeystoreCorrupt)?;
-        let kek = derive_kek(passphrase, &record.salt, record.params)?;
+        let kek = derivation.derive(passphrase, &record.salt, record.params)?;
         if !kek.matches(&record.kek_check) {
             return Err(StoreError::WrongPassphrase);
         }
@@ -1396,7 +1442,9 @@ mod tests {
                 )
                 .unwrap();
         }
-        let (old_mk, _) = store.open_keystore(&old).unwrap();
+        let (old_mk, _) =
+            Store::open_keystore(&old, store.keystore_record().unwrap(), &store.derivation())
+                .unwrap();
         store
             .rekey(
                 &old,
