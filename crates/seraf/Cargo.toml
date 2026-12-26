@@ -12,7 +12,7 @@ publish.workspace = true
 seraf-core.workspace = true
 seraf-pki.workspace = true
 seraf-proto.workspace = true
-# Only `UnverifiedToken::claim_for_display`, for `seraf claims`: no key and no verification here.
+# Only `UnverifiedToken::parse` and `ClaimsReport`, for `seraf claims`: no key and no verification here.
 seraf-oidc = { path = "../seraf-oidc" }
 base64ct.workspace = true
 clap.workspace = true

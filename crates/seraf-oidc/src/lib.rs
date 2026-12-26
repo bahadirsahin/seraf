@@ -12,6 +12,9 @@
 //! 3. [`UnverifiedToken::verify`] checks the signature and claims and returns a
 //!    [`VerifiedToken`]. On [`ErrorClass::UnknownKey`] the caller may refetch keys.
 //!
+//! [`ClaimsReport`] is the output of `seraf claims`, printed and read back. It is never verified
+//! and never becomes a [`VerifiedToken`].
+//!
 //! [`sanitize_claim`] must be used for any claim value that is shown to a person.
 //!
 //! [`issuer`]: UnverifiedToken::issuer
@@ -23,6 +26,7 @@ mod discovery;
 mod error;
 mod json;
 mod keys;
+mod report;
 mod rules;
 mod sanitize;
 mod token;
@@ -33,6 +37,7 @@ pub use discovery::{
 };
 pub use error::{ErrorClass, KeySetError, RulesError, TokenError};
 pub use keys::{KeySet, MAX_KEY_ID_BYTES, MAX_KEY_SET_BYTES, MAX_KEYS};
+pub use report::{ClaimsReport, MAX_REPORT_BYTES, ReportError, ReportLine};
 pub use rules::{
     Algorithm, DEFAULT_MAX_LIFETIME_SECS, DEFAULT_MAX_TOKEN_AGE_SECS, DEFAULT_SKEW_SECS,
     IssuerRules, MAX_AGE_LIMIT_SECS, MAX_SKEW_SECS, MAX_TEXT_BYTES,
