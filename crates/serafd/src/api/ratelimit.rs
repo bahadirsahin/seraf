@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
+use super::listener::{Full, source_of};
+
 /// Lines per window that the production limiter logs.
 pub const LINES_PER_MINUTE: u32 = 20;
 
@@ -89,6 +91,109 @@ impl LogLimiter {
                 );
             }
             info!("{line}");
+        }
+    }
+}
+
+/// How long a source that got its line gets no other one.
+const SOURCE_LINE_WINDOW: Duration = Duration::from_secs(60);
+/// Most sources that [`SourceLines`] remembers.
+const MAX_SOURCE_LINES: usize = 64;
+
+/// One line a minute for each source. It remembers a source for a minute and at most
+/// [`MAX_SOURCE_LINES`] of them; one more than that gets no line, so that a flood can neither
+/// make the table grow nor fill the log.
+#[derive(Debug, Default)]
+struct SourceLines(Mutex<HashMap<IpAddr, Instant>>);
+
+impl SourceLines {
+    /// Whether `source` gets a line at time `now`.
+    fn check(&self, source: IpAddr, now: Instant) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.retain(|_, at| now.saturating_duration_since(*at) < SOURCE_LINE_WINDOW);
+        if seen.contains_key(&source) || seen.len() >= MAX_SOURCE_LINES {
+            return false;
+        }
+        seen.insert(source, now);
+        true
+    }
+}
+
+/// The log lines about connections that are not served. A line that tells an operator which limit
+/// was reached has a limiter of its own, so that a flood of one kind never hides another kind.
+/// Such lines are left out without a count: the ones before them in that minute say it already.
+#[derive(Debug)]
+pub struct AcceptLog {
+    /// Shared with the certificate check: failed handshakes and refused certificates.
+    shared: Arc<LogLimiter>,
+    pool_full: LogLimiter,
+    no_place: LogLimiter,
+    no_permit: LogLimiter,
+    source_full: SourceLines,
+}
+
+impl AcceptLog {
+    /// The limiters of one listener; `shared` is the one for all other lines.
+    #[must_use]
+    pub fn new(shared: Arc<LogLimiter>) -> Self {
+        Self {
+            shared,
+            pool_full: LogLimiter::per_minute(),
+            no_place: LogLimiter::per_minute(),
+            no_permit: LogLimiter::per_minute(),
+            source_full: SourceLines::default(),
+        }
+    }
+
+    /// A line of any other kind, under the shared limit.
+    pub fn other(&self, line: &fmt::Arguments<'_>) {
+        self.shared.info(line);
+    }
+
+    /// The connection was refused before its handshake: `full` says why, and one source may have
+    /// `per_source` places.
+    pub fn no_handshake(&self, from: IpAddr, full: Full, per_source: usize) {
+        match full {
+            Full::Source => self.source_full(from, per_source),
+            Full::Pool => self.pool_full(from),
+        }
+    }
+
+    /// The connection was refused: every place for a handshake is taken.
+    fn pool_full(&self, from: IpAddr) {
+        if self.pool_full.check(Instant::now()).is_some() {
+            info!("refused a connection from {from}: too many handshakes are in progress");
+        }
+    }
+
+    /// The connection was refused: its source has all `max` places for handshakes that one
+    /// source may have.
+    fn source_full(&self, from: IpAddr, max: usize) {
+        if self.source_full.check(source_of(from), Instant::now()) {
+            info!(
+                "refused a connection from {from}: {max} handshakes from this source are already in progress. If many runners share this address, start them a few seconds apart"
+            );
+        }
+    }
+
+    /// The connection was dropped: it has a client certificate, waited for a place among the
+    /// connections that have one and got none.
+    pub fn no_permit(&self, from: IpAddr) {
+        if self.no_permit.check(Instant::now()).is_some() {
+            info!(
+                "dropped a connection from {from}: no free slot among the connections with a client certificate"
+            );
+        }
+    }
+
+    /// The connection was dropped: it waited for a place among those without a client
+    /// certificate and got none.
+    pub fn no_place(&self, from: IpAddr, waited: Duration) {
+        if self.no_place.check(Instant::now()).is_some() {
+            info!(
+                "dropped a connection from {from}: no free place for connections without a client certificate after {} seconds",
+                waited.as_secs()
+            );
         }
     }
 }
@@ -663,6 +768,28 @@ mod tests {
         // The next window opens with the count of what was left out.
         assert_eq!(limiter.check(start + Duration::from_secs(61)), Some(5));
         assert_eq!(limiter.check(start + Duration::from_secs(62)), Some(0));
+    }
+
+    #[test]
+    fn a_source_gets_one_line_a_minute_and_the_table_stays_small() {
+        let lines = SourceLines::default();
+        let start = Instant::now();
+        let ip = |n: u8| IpAddr::from([192, 0, 2, n]);
+        assert!(lines.check(ip(1), start));
+        for _ in 0..1000 {
+            assert!(!lines.check(ip(1), start + Duration::from_secs(59)));
+        }
+        // Another source gets its line all the same.
+        assert!(lines.check(ip(2), start + Duration::from_secs(59)));
+        // A minute after its line, not after its last attempt.
+        assert!(lines.check(ip(1), start + Duration::from_secs(60)));
+        // Many sources: the table stops at its size and is empty again after a minute.
+        let later = start + Duration::from_secs(600);
+        let given = (0..=255).filter(|n| lines.check(ip(*n), later)).count();
+        assert_eq!(given, MAX_SOURCE_LINES);
+        assert_eq!(lines.0.lock().unwrap().len(), MAX_SOURCE_LINES);
+        assert!(lines.check(ip(255), later + Duration::from_secs(60)));
+        assert_eq!(lines.0.lock().unwrap().len(), 1);
     }
 
     #[test]

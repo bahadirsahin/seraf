@@ -16,12 +16,13 @@ use tokio::sync::watch;
 use tokio::time::Instant as Tick;
 
 use super::*;
-use crate::api::listener::{Budget, PeerInfo, PoolSize, Seat, SeatTimes, moved_end};
+use crate::api::listener::{Budget, Full, PeerInfo, PoolSize, Seat, SeatTimes, moved_end};
 use crate::api::places::Places;
+use crate::api::ratelimit::{AcceptLog, LogLimiter};
 use crate::api::{
-    ENROLL_LIFETIME, IDENTITY_WAIT, MAX_UNVERIFIED, MAX_UNVERIFIED_PER_SOURCE,
-    MAX_UNVERIFIED_PER_SOURCE_WITH_ISSUER, MAX_UNVERIFIED_WITH_ISSUER, MAX_WAITERS_PER_SOURCE,
-    UNVERIFIED_KEY_MARGIN, UNVERIFIED_LIFETIME, UNVERIFIED_WAIT,
+    ENROLL_LIFETIME, IDENTITY_WAIT, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_SOURCE, MAX_UNVERIFIED,
+    MAX_UNVERIFIED_PER_SOURCE, MAX_UNVERIFIED_PER_SOURCE_WITH_ISSUER, MAX_UNVERIFIED_WITH_ISSUER,
+    MAX_WAITERS_PER_SOURCE, UNVERIFIED_KEY_MARGIN, UNVERIFIED_LIFETIME, UNVERIFIED_WAIT,
 };
 
 fn size(total: usize, per_source: usize) -> PoolSize {
@@ -1783,10 +1784,9 @@ async fn a_request_that_outlives_its_connection_does_not_keep_the_place_of_the_c
 #[tokio::test]
 async fn the_end_of_the_cycle_ends_a_wait_for_a_permit_that_nothing_else_will_free() {
     use crate::api::listener::{AcceptLimits, place};
-    use crate::api::ratelimit::LogLimiter;
     let limits = AcceptLimits {
         max_connections: 1,
-        max_handshakes: 1,
+        handshakes: size(1, 1),
         unverified: size(1, 1),
         unverified_with_issuer: size(1, 1),
         max_moved_jobs: 1,
@@ -1797,7 +1797,7 @@ async fn the_end_of_the_cycle_ends_a_wait_for_a_permit_that_nothing_else_will_fr
     };
     let budget = Budget::new(limits.unverified, limits.unverified_with_issuer);
     let jobs = Arc::new(Semaphore::new(1));
-    let log = LogLimiter::per_minute();
+    let log = AcceptLog::new(Arc::new(LogLimiter::per_minute()));
     // The permit is held here, not by a connection: the cut does not free it.
     let main = Arc::new(Semaphore::new(1));
     let held = Arc::clone(&main).try_acquire_owned().unwrap();
@@ -2180,4 +2180,185 @@ async fn measure_fifty_real_clients_with_a_first_key_fetch_of_one_second() {
 #[ignore = "measurement: needs the seraf binary (cargo build -p seraf) and takes about 10 seconds"]
 async fn measure_seventy_real_clients_with_keys_that_are_one_second_late() {
     real_clients(70, Duration::from_secs(1)).await;
+}
+
+// ---------------------------------------------------------------------------
+// Handshakes in progress: a limit for each source, and log lines that never hide each other
+// ---------------------------------------------------------------------------
+
+#[test]
+fn one_source_gets_half_of_the_handshake_places_and_the_rest_stays_free() {
+    assert_eq!((MAX_HANDSHAKES, MAX_HANDSHAKES_PER_SOURCE), (256, 128));
+    let config = ApiConfig::new("127.0.0.1:0".parse().unwrap(), Vec::new());
+    let all = size(config.max_handshakes, config.max_handshakes_per_source);
+    let pool = Budget::new(all, all);
+    let mut held: Vec<_> = (0..128)
+        .map(|_| pool.try_take(ip(1), false).unwrap())
+        .collect();
+    assert!(pool.try_take(ip(1), false).unwrap_err() == Full::Source);
+    // An IPv4 address written as IPv6 is the same source.
+    let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+    assert!(pool.try_take(mapped, false).unwrap_err() == Full::Source);
+    // Another source has all it may have, then the pool is full for a third one.
+    held.extend((0..128).map(|_| pool.try_take(ip(2), false).unwrap()));
+    assert!(pool.try_take(ip(3), false).unwrap_err() == Full::Pool);
+    // The first source is told about its own limit, although the pool is full too.
+    assert!(pool.try_take(ip(1), false).unwrap_err() == Full::Source);
+    // A place given back is free again, for any source.
+    held.pop();
+    assert!(pool.try_take(ip(3), false).is_ok());
+}
+
+/// Whether the server closes `stream` without a word.
+async fn refused(mut stream: TcpStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut byte = [0_u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut byte)).await;
+    matches!(read, Ok(Ok(0) | Err(_)))
+}
+
+#[tokio::test]
+async fn a_runner_from_another_source_gets_in_while_one_source_holds_all_it_may_have() {
+    // Both address families on one port: 127.0.0.1 and ::1 are two sources.
+    let fx = fixture_with(|c| {
+        c.listen = "[::]:0".parse().unwrap();
+        c.max_handshakes = 8;
+        c.max_handshakes_per_source = 4;
+        c.handshake_timeout = Duration::from_secs(120);
+    });
+    let port = fx.addr().port();
+    let v4: SocketAddr = ([127, 0, 0, 1], port).into();
+    let v6: SocketAddr = (std::net::Ipv6Addr::LOCALHOST, port).into();
+    let client = fx.runner("ci-1", &web_rules());
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(TcpStream::connect(v4).await.unwrap());
+    }
+    assert!(refused(TcpStream::connect(v4).await.unwrap()).await);
+    let line = "refused a connection from ::ffff:127.0.0.1: 4 handshakes from this source are already in progress. If many runners share this address, start them a few seconds apart";
+    assert!(log_text().contains(line), "{}", log_text());
+    // More refusals add no line, and a runner from the other source is served meanwhile.
+    for _ in 0..10 {
+        assert!(refused(TcpStream::connect(v4).await.unwrap()).await);
+    }
+    assert_eq!(log_text().matches(line).count(), 1);
+    let channel = connect(v6, fx.tls(Some(&client))).await.unwrap();
+    assert!(answer(fx.identities(channel).get_status(GetStatusRequest {}).await) == Answer::Ok);
+    // Places given back are free for the first source again.
+    held.clear();
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(channel) = connect(v4, fx.tls(Some(&client))).await
+            && answer(fx.identities(channel).get_status(GetStatusRequest {}).await) == Answer::Ok
+        {
+            break;
+        }
+        assert!(Instant::now() < end, "the places were not given back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A served connection, a timeout, a failed handshake and a drop after the wait each give the
+/// place back: with one place for a source, one that is not given back would keep the next runner
+/// out for good.
+#[tokio::test]
+async fn a_handshake_place_is_given_back_when_the_handshake_ends() {
+    use tokio::io::AsyncWriteExt;
+    let fx = fixture_with(|c| {
+        c.max_handshakes = 8;
+        c.max_handshakes_per_source = 1;
+        c.max_unverified = 1;
+        c.max_unverified_per_source = 1;
+        c.handshake_timeout = Duration::from_secs(1);
+        c.unverified_wait = Duration::from_millis(300);
+        c.unverified_lifetime = Duration::from_secs(120);
+    });
+    let client = fx.runner("ci-1", &web_rules());
+    let runner_gets_in = async |after: &str| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(channel) = connect(fx.addr(), fx.tls(Some(&client))).await
+                && answer(fx.identities(channel).get_status(GetStatusRequest {}).await)
+                    == Answer::Ok
+            {
+                return;
+            }
+            assert!(Instant::now() < end, "no place after {after}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    runner_gets_in("the start").await;
+    runner_gets_in("a handshake that was served").await;
+    // The client says nothing: the timeout ends it.
+    assert!(refused(TcpStream::connect(fx.addr()).await.unwrap()).await);
+    runner_gets_in("a timeout").await;
+    // Not TLS at all: the handshake fails, with an alert or without.
+    let mut garbage = TcpStream::connect(fx.addr()).await.unwrap();
+    garbage.write_all(&[0; 64]).await.unwrap();
+    runner_gets_in("a failed handshake").await;
+    // The handshake succeeds, then the connection waits for a place and is dropped.
+    let holder = served_once_a_place_is_free(&fx).await;
+    let dropped = || {
+        let line = "dropped a connection from 127.0.0.1: no free place for connections without";
+        log_text().matches(line).count()
+    };
+    let before = dropped();
+    let mut waiting = raw_tls(&fx, None).await;
+    assert!(
+        closed_within(&mut waiting, Duration::from_secs(30))
+            .await
+            .is_some()
+    );
+    assert!(dropped() > before, "something else closed the connection");
+    runner_gets_in("a drop after the wait").await;
+    drop(holder);
+}
+
+#[test]
+fn a_flood_of_one_kind_of_line_never_hides_another_kind_or_another_source() {
+    type Line = fn(&AcceptLog, IpAddr);
+    capture_logs();
+    let from = |net: u8, last: u8| -> IpAddr { [198, 51, net, last].into() };
+    // Each kind of line, with the text it is known by.
+    let kinds: [(&str, Line); 5] = [
+        ("refused a connection from {}: 128 handshakes", |log, ip| {
+            log.no_handshake(ip, Full::Source, 128);
+        }),
+        ("refused a connection from {}: too many", |log, ip| {
+            log.no_handshake(ip, Full::Pool, 128);
+        }),
+        ("dropped a connection from {}: no free place", |log, ip| {
+            log.no_place(ip, Duration::from_secs(5));
+        }),
+        ("dropped a connection from {}: no free slot", |log, ip| {
+            log.no_permit(ip);
+        }),
+        ("TLS handshake from {} failed", |log, ip| {
+            log.other(&format_args!("TLS handshake from {ip} failed"));
+        }),
+    ];
+    for (i, (_, flood)) in kinds.iter().enumerate() {
+        let net = 100 + u8::try_from(i).unwrap();
+        let log = AcceptLog::new(Arc::new(LogLimiter::per_minute()));
+        for _ in 0..500 {
+            flood(&log, from(net, 1));
+        }
+        for (j, (text, line)) in kinds.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let ip = from(net, 10 + u8::try_from(j).unwrap());
+            line(&log, ip);
+            let text = text.replace("{}", &ip.to_string());
+            assert!(log_text().contains(&text), "flood {i} hid line {j}");
+        }
+    }
+    // The line about one source's limit: another source gets its own.
+    let log = AcceptLog::new(Arc::new(LogLimiter::per_minute()));
+    for _ in 0..500 {
+        log.no_handshake(from(110, 1), Full::Source, 128);
+    }
+    log.no_handshake(from(110, 2), Full::Source, 128);
+    let count = |ip: &str| log_text().matches(&format!("from {ip}: 128")).count();
+    assert_eq!((count("198.51.110.1"), count("198.51.110.2")), (1, 1));
 }

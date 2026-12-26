@@ -59,9 +59,11 @@ pub struct ApiConfig {
     pub server_names: Vec<ServerName<'static>>,
     /// Most connections with a verified client certificate at once.
     pub max_connections: usize,
-    /// Most handshakes in progress at once. There is no cap per source: many runners can
-    /// share one address.
+    /// Most handshakes in progress at once.
     pub max_handshakes: usize,
+    /// How many of those one source may have. Many runners can share one address, so it is half
+    /// of all.
+    pub max_handshakes_per_source: usize,
     /// Most established connections at once that have no client certificate, while no issuer
     /// of job tokens is set up.
     pub max_unverified: usize,
@@ -114,7 +116,8 @@ impl ApiConfig {
             listen,
             server_names,
             max_connections: 128,
-            max_handshakes: 256,
+            max_handshakes: MAX_HANDSHAKES,
+            max_handshakes_per_source: MAX_HANDSHAKES_PER_SOURCE,
             max_unverified: MAX_UNVERIFIED,
             max_unverified_per_source: MAX_UNVERIFIED_PER_SOURCE,
             max_unverified_with_issuer: MAX_UNVERIFIED_WITH_ISSUER,
@@ -144,6 +147,11 @@ pub const MAX_UNVERIFIED_PER_SOURCE: usize = 4;
 pub const MAX_UNVERIFIED_WITH_ISSUER: usize = 64;
 /// How many of those one source may have.
 pub const MAX_UNVERIFIED_PER_SOURCE_WITH_ISSUER: usize = 16;
+/// Handshakes in progress at once, over all sources. A connection that waits for a place after
+/// its handshake counts as well.
+pub const MAX_HANDSHAKES: usize = 256;
+/// How many of those one source may have.
+pub const MAX_HANDSHAKES_PER_SOURCE: usize = MAX_HANDSHAKES / 2;
 /// Connections that moved to the main cap because a job token on them was accepted, at once:
 /// half of the main cap, so that jobs never take all of it. One above it stays in the small pool
 /// and is served until its short life ends.

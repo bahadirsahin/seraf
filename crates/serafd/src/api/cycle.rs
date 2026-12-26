@@ -250,7 +250,10 @@ fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
 fn accept_limits(config: &ApiConfig) -> AcceptLimits {
     AcceptLimits {
         max_connections: config.max_connections,
-        max_handshakes: config.max_handshakes,
+        handshakes: PoolSize {
+            total: config.max_handshakes,
+            per_source: config.max_handshakes_per_source,
+        },
         unverified: PoolSize {
             total: config.max_unverified,
             per_source: config.max_unverified_per_source,

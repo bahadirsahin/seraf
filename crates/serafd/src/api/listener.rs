@@ -42,7 +42,7 @@ use tonic::transport::server::Connected;
 use tracing::warn;
 
 use super::issuers::IssuerHub;
-use super::ratelimit::LogLimiter;
+use super::ratelimit::{AcceptLog, LogLimiter};
 
 /// What the layers know about the peer: its address and, if it presented one and rustls
 /// verified it against the CAs, its certificate.
@@ -57,8 +57,7 @@ pub struct PeerInfo {
     pub seat: Option<Arc<Seat>>,
 }
 
-/// The sizes of the pool for connections without a client certificate: all of it, and what one
-/// source may have.
+/// The sizes of a pool: all of it, and what one source may have.
 #[derive(Clone, Copy, Debug)]
 pub struct PoolSize {
     /// Most places over all sources.
@@ -67,8 +66,18 @@ pub struct PoolSize {
     pub per_source: usize,
 }
 
-/// The pool for established connections without a client certificate. It has two sizes: the
-/// narrow one while no issuer of job tokens is set up, the wide one after.
+/// Why a [`Budget`] has no place for a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Full {
+    /// The source has all the places that one source may have.
+    Source,
+    /// All places are taken, and the source has fewer than it may have.
+    Pool,
+}
+
+/// A pool of places with a limit for each source: for established connections without a client
+/// certificate, and for handshakes in progress. The first has two sizes: the narrow one while no
+/// issuer of job tokens is set up, the wide one after.
 #[derive(Debug)]
 pub struct Budget {
     narrow: PoolSize,
@@ -120,16 +129,28 @@ impl Budget {
     /// `wide`.
     #[must_use]
     pub fn take(self: &Arc<Self>, ip: IpAddr, wide: bool) -> Option<BudgetSlot> {
+        self.try_take(ip, wide).ok()
+    }
+
+    /// Takes a place like [`Self::take`], or says what is full.
+    ///
+    /// # Errors
+    ///
+    /// [`Full::Source`] if the source has all it may have, whether or not the pool is full too.
+    pub fn try_take(self: &Arc<Self>, ip: IpAddr, wide: bool) -> Result<BudgetSlot, Full> {
         let size = if wide { self.wide } else { self.narrow };
         let source = source_of(ip);
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
         let mine = used.per_source.get(&source).copied().unwrap_or(0);
-        if used.total >= size.total || mine >= size.per_source {
-            return None;
+        if mine >= size.per_source {
+            return Err(Full::Source);
+        }
+        if used.total >= size.total {
+            return Err(Full::Pool);
         }
         used.total += 1;
         used.per_source.insert(source, mine + 1);
-        Some(BudgetSlot {
+        Ok(BudgetSlot {
             budget: Arc::clone(self),
             source,
         })
@@ -490,8 +511,8 @@ impl AsyncWrite for TlsConn {
 pub struct AcceptLimits {
     /// Most connections with a verified client certificate at once.
     pub max_connections: usize,
-    /// Most handshakes in progress at once, over all sources.
-    pub max_handshakes: usize,
+    /// Most handshakes in progress at once: over all sources, and for one source.
+    pub handshakes: PoolSize,
     /// The pool of connections without a client certificate while no issuer is set up.
     pub unverified: PoolSize,
     /// The same once an issuer is set up.
@@ -513,13 +534,13 @@ pub type Incoming = ReceiverStream<io::Result<TlsConn>>;
 /// Starts accepting on `listener`. Aborting the returned task closes the port.
 ///
 /// A connection gets a handshake slot before its handshake and is shed at once if there is
-/// none. When the handshake is over the slot is given back: a connection with a verified
-/// certificate takes a permit of the main cap (waiting for one for as long as the
-/// handshake timeout); one without waits for a place of the small pool for as long as
-/// `unverified_wait`, keeping its handshake slot, and is dropped if there is none. The pool is
-/// the wide one once `issuers` has an issuer set up. When `cut` fires, or its sender is dropped,
-/// the open connections fail their next read or write and the waits for a place end, so nothing
-/// of the cycle outlives its grace period.
+/// none, or if its source has all that one source may have. When the handshake is over the slot
+/// is given back: a connection with a verified certificate takes a permit of the main cap
+/// (waiting for one for as long as the handshake timeout); one without waits for a place of the
+/// small pool for as long as `unverified_wait`, keeping its handshake slot, and is dropped if
+/// there is none. The pool is the wide one once `issuers` has an issuer set up. When `cut`
+/// fires, or its sender is dropped, the open connections fail their next read or write and the
+/// waits for a place end, so nothing of the cycle outlives its grace period.
 pub fn spawn_accept(
     listener: TcpListener,
     acceptor: TlsAcceptor,
@@ -531,7 +552,8 @@ pub fn spawn_accept(
     let (tx, rx) = mpsc::channel(limits.max_connections.max(1));
     let main = Arc::new(Semaphore::new(limits.max_connections.max(1)));
     let jobs = Arc::new(Semaphore::new(limits.max_moved_jobs));
-    let handshakes = Arc::new(Semaphore::new(limits.max_handshakes.max(1)));
+    let handshakes = Budget::new(limits.handshakes, limits.handshakes);
+    let log = Arc::new(AcceptLog::new(log));
     let budget = Budget::new(limits.unverified, limits.unverified_with_issuer);
     let cut = cut.clone();
     #[cfg(test)]
@@ -546,12 +568,12 @@ pub fn spawn_accept(
                     continue;
                 }
             };
-            let Ok(handshake_slot) = Arc::clone(&handshakes).try_acquire_owned() else {
-                log.info(&format_args!(
-                    "refused a connection from {}: too many handshakes are in progress",
-                    addr.ip()
-                ));
-                continue;
+            let handshake_slot = match handshakes.try_take(addr.ip(), false) {
+                Ok(slot) => slot,
+                Err(full) => {
+                    log.no_handshake(addr.ip(), full, limits.handshakes.per_source);
+                    continue;
+                }
             };
             let (acceptor, tx, main, jobs, budget, log, mut cut, issuers) = (
                 acceptor.clone(),
@@ -611,11 +633,11 @@ pub fn spawn_accept(
                         };
                         let _ = tx.send(Ok(conn)).await;
                     }
-                    Ok(Err(e)) => log.info(&format_args!(
+                    Ok(Err(e)) => log.other(&format_args!(
                         "TLS handshake from {addr} failed: {}",
                         cause(&e)
                     )),
-                    Err(_) => log.info(&format_args!(
+                    Err(_) => log.other(&format_args!(
                         "TLS handshake from {addr} failed: no complete handshake within {} s: the client is too slow or is not speaking TLS",
                         limits.handshake_timeout.as_secs()
                     )),
@@ -648,7 +670,7 @@ pub(super) async fn place(
     issuers: Option<&IssuerHub>,
     limits: &AcceptLimits,
     cut: &mut watch::Receiver<bool>,
-    log: &LogLimiter,
+    log: &AcceptLog,
 ) -> Option<Placed> {
     if has_certificate {
         let wait = timeout(limits.handshake_timeout, Arc::clone(main).acquire_owned());
@@ -657,9 +679,7 @@ pub(super) async fn place(
             () = cut_fired(cut) => None,
         };
         let Some(permit) = permit else {
-            log.info(&format_args!(
-                "dropped a connection from {from}: no free slot among the connections with a client certificate"
-            ));
+            log.no_permit(from);
             return None;
         };
         return Some(Placed {
@@ -672,10 +692,7 @@ pub(super) async fn place(
         .wait_take(from, wide, limits.unverified_wait, cut)
         .await;
     let Some(slot) = waited else {
-        log.info(&format_args!(
-            "dropped a connection from {from}: no free place for connections without a client certificate after {} seconds",
-            limits.unverified_wait.as_secs()
-        ));
+        log.no_place(from, limits.unverified_wait);
         return None;
     };
     Some(Placed {
