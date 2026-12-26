@@ -11,11 +11,15 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
+use seraf_proto::v1::EnrollRequest;
 use seraf_proto::{HEADER_ID_TOKEN, Reason};
 
-use super::mock_serafd::{Answer, Fail, Mock, new_ca, now_secs};
+use super::mock_serafd::{Answer, Fail, HOST, Mock, Place, new_ca, now_secs};
 use super::{Case, Ran, fake_token};
 use crate::RetryPolicy;
+use crate::client::{IssuerRetry, Link, Target};
+use crate::config::ServerAddr;
+use crate::messages::CallInfo;
 use crate::tls::Trust;
 
 const VALUE: &str = "fixture-db-value";
@@ -1110,13 +1114,14 @@ fn answered(fail: Fail) -> (Ran, usize) {
     case.options.retry = RetryPolicy {
         delays: vec![Duration::ZERO, Duration::ZERO],
     };
+    case.options.issuer_retry = Some(quick(Duration::from_secs(5)));
     let r = case.run(&GET);
     let n = mock.requests();
     (r, n)
 }
 
 #[test]
-fn every_reason_has_its_text_and_exit_code_and_is_asked_once() {
+fn every_reason_has_its_text_and_exit_code_and_only_issuer_unavailable_is_asked_twice() {
     let rows: Vec<(Reason, u8, &str)> = vec![
         (
             Reason::BadToken,
@@ -1172,7 +1177,15 @@ fn every_reason_has_its_text_and_exit_code_and_is_asked_once() {
     for (reason, code, text) in rows {
         let (r, requests) = answered(Fail::reason(reason));
         failed(&r, code, text);
-        assert!(requests == 1, "{reason:?} was asked {requests} times");
+        let expected = if reason == Reason::IssuerUnavailable {
+            2
+        } else {
+            1
+        };
+        assert!(
+            requests == expected,
+            "{reason:?} was asked {requests} times"
+        );
     }
 }
 
@@ -1549,4 +1562,349 @@ fn an_answer_that_none_of_the_texts_covers_is_still_cleaned() {
         "{}",
         r.err
     );
+}
+
+// ---- one retry after issuer-unavailable ----
+
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// A pause of 20 to 40 ms and the given limit for the whole call.
+fn quick(limit: Duration) -> IssuerRetry {
+    IssuerRetry {
+        pause_min: ms(20),
+        pause_max: ms(40),
+        limit,
+    }
+}
+
+fn job_with(mock: &Mock, timings: IssuerRetry) -> Case {
+    let mut case = Case::job(mock);
+    case.options.issuer_retry = Some(timings);
+    case
+}
+
+fn issuer_unavailable() -> Answer {
+    Answer::Fail(Fail::reason(Reason::IssuerUnavailable))
+}
+
+const ISSUER_TEXT: &str = "the server cannot check tokens right now because it has no current keys of the issuer: try again in a few minutes, or ask an operator to look at `serafd status`";
+
+#[test]
+fn every_reading_command_of_a_job_asks_once_more_after_issuer_unavailable() {
+    for (args, method) in [
+        (GET.as_slice(), "GetVariable"),
+        (["ls"].as_slice(), "ListVariableNames"),
+        (["export"].as_slice(), "ListVariables"),
+        (["status"].as_slice(), "GetStatus"),
+    ] {
+        let mock = Mock::start();
+        mock.answer_next(&[issuer_unavailable()]);
+        let r = job_with(&mock, quick(Duration::from_secs(5))).run(args);
+        clean(&r);
+        assert!(r.code == 0, "{args:?} got {}: {}", r.code, r.err);
+        let seen = mock.seen();
+        assert!(seen.len() == 2, "{args:?}: {} requests", seen.len());
+        assert!(seen.iter().all(|s| s.method == method
+            && s.token.as_deref() == Some(fake_token("one").as_str())
+            && !s.client_cert));
+        // The retry goes over a new connection, and the old one was closed by then.
+        assert!(mock.connections() == 2, "{args:?}");
+        assert!(mock.open_before() == [0, 0], "{args:?}");
+    }
+}
+
+#[test]
+fn a_second_issuer_unavailable_ends_as_before_and_there_is_no_third_try() {
+    let mock = Mock::start();
+    mock.fail(Fail::reason(Reason::IssuerUnavailable));
+    let r = job_with(&mock, quick(Duration::from_secs(5))).run(&GET);
+    failed(&r, 4, ISSUER_TEXT);
+    assert!(mock.requests() == 2);
+}
+
+#[test]
+fn an_issuer_unavailable_then_another_reason_ends_with_that_reason() {
+    let mock = Mock::start();
+    mock.answer_next(&[issuer_unavailable()]);
+    mock.fail(Fail::reason(Reason::TokenExpired));
+    let r = job_with(&mock, quick(Duration::from_secs(5))).run(&GET);
+    failed(
+        &r,
+        3,
+        "the token in SERAF_ID_TOKEN is too old: request it right before this step",
+    );
+    assert!(mock.requests() == 2);
+}
+
+#[test]
+fn the_retry_waits_for_the_pause_first() {
+    let mock = Mock::start();
+    mock.answer_next(&[issuer_unavailable()]);
+    let timings = IssuerRetry {
+        pause_min: ms(300),
+        pause_max: ms(400),
+        limit: Duration::from_secs(5),
+    };
+    let started = std::time::Instant::now();
+    let r = job_with(&mock, timings).run(&GET);
+    assert!(r.code == 0, "{}", r.err);
+    assert!(started.elapsed() >= ms(300), "{:?}", started.elapsed());
+    assert!(mock.requests() == 2);
+}
+
+#[test]
+fn a_machine_with_a_certificate_is_never_asked_twice() {
+    let mock = Mock::start();
+    let dir = enrolled(&mock);
+    mock.fail(Fail::reason(Reason::IssuerUnavailable));
+    let mut case = Case::empty();
+    case.options.issuer_retry = Some(quick(Duration::from_secs(5)));
+    let r = case.run(&[
+        "--config-dir",
+        dir.path().to_str().unwrap(),
+        "--repo",
+        "web",
+        "get",
+        "DB_PASSWORD",
+    ]);
+    assert!(r.code == 4, "{}", r.err);
+    assert!(mock.requests() == 1);
+}
+
+#[test]
+fn no_retry_when_less_time_is_left_than_the_pause() {
+    let mock = Mock::start();
+    mock.delay(ms(450));
+    mock.answer_next(&[issuer_unavailable()]);
+    let timings = IssuerRetry {
+        pause_min: ms(200),
+        pause_max: ms(250),
+        limit: ms(600),
+    };
+    let r = job_with(&mock, timings).run(&GET);
+    failed(&r, 4, ISSUER_TEXT);
+    assert!(mock.requests() == 1);
+}
+
+#[test]
+fn a_slow_retry_ends_at_the_limit_of_the_whole_call() {
+    let mock = Mock::start();
+    mock.delay(ms(2000));
+    mock.answer_next(&[issuer_unavailable()]);
+    // Without the limit, the two tries alone would take 4 s.
+    let limit = ms(2500);
+    let started = std::time::Instant::now();
+    let r = job_with(&mock, quick(limit)).run(&GET);
+    let took = started.elapsed();
+    assert!(r.code == 4, "{}", r.err);
+    assert!(r.err.contains("no answer from"), "{}", r.err);
+    assert!(mock.requests() == 2);
+    // Connecting is not part of the limit; 1.2 s is room for it on a busy machine, and still
+    // well below the 4 s that two whole tries take.
+    assert!(took < limit + ms(1200), "took {took:?}");
+}
+
+// ---- the server speaks first ----
+
+fn failures_to_connect(delays: usize) -> RetryPolicy {
+    RetryPolicy {
+        delays: vec![ms(10); delays],
+    }
+}
+
+const CLOSED_TEXT: &str = "closed the connection before answering: it has no free place for connections now, or it is restarting. Try again in a minute; if it keeps happening, ask an operator to look in the serafd log for \"dropped a connection from\"";
+
+/// A job and a machine with a certificate, both reading `DB_PASSWORD`.
+fn both_kinds(mock: &Mock, dir: &Path) -> [(Case, Vec<String>); 2] {
+    let get = GET.map(str::to_owned).to_vec();
+    let mut machine = vec![
+        "--config-dir".to_owned(),
+        dir_arg(dir),
+        "--repo".to_owned(),
+        "web".to_owned(),
+    ];
+    machine.extend(get.clone());
+    [(Case::job(mock), get), (Case::empty(), machine)]
+}
+
+fn run_with(case: &Case, args: &[String]) -> Ran {
+    case.run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+#[test]
+fn nothing_is_sent_until_the_server_speaks_however_long_that_takes() {
+    let mock = Mock::start();
+    let dir = enrolled(&mock);
+    for (case, args) in both_kinds(&mock, dir.path()) {
+        mock.next_places(&[Place::After(ms(700))]);
+        let r = run_with(&case, &args);
+        assert!(r.code == 0 && r.out == VALUE, "got {}: {}", r.code, r.err);
+    }
+    assert!(mock.early() == 0, "a request was sent without a place");
+    assert!(mock.connections() == 2 && mock.requests() == 2);
+}
+
+#[test]
+fn a_connection_closed_before_the_server_speaks_is_made_again() {
+    let mock = Mock::start();
+    let dir = enrolled(&mock);
+    for (mut case, args) in both_kinds(&mock, dir.path()) {
+        // The first closes late: a short silence is not yet an accepted connection.
+        mock.next_places(&[Place::Never(ms(400)), Place::Never(Duration::ZERO)]);
+        case.options.retry = failures_to_connect(2);
+        let r = run_with(&case, &args);
+        assert!(r.code == 0 && r.out == VALUE, "got {}: {}", r.code, r.err);
+    }
+    assert!(mock.early() == 0);
+    assert!(mock.connections() == 6 && mock.requests() == 2);
+}
+
+#[test]
+fn a_server_that_always_closes_before_it_speaks_is_tried_three_times_and_named() {
+    let mock = Mock::start();
+    let dir = enrolled(&mock);
+    for (mut case, args) in both_kinds(&mock, dir.path()) {
+        mock.next_places(&[Place::Never(ms(50)); 3]);
+        case.options.retry = failures_to_connect(2);
+        let r = run_with(&case, &args);
+        assert!(r.code == 4 && r.out.is_empty());
+        assert!(
+            r.err
+                .trim_end()
+                .ends_with(&format!("the server at {} {CLOSED_TEXT}", mock.server())),
+            "{}",
+            r.err
+        );
+    }
+    assert!(mock.connections() == 6 && mock.requests() == 0 && mock.early() == 0);
+}
+
+/// Enrollment too: its one-time token goes nowhere until the server speaks. The mock has no
+/// enrollment service, so what gets through is answered with an error and never sent twice.
+#[test]
+fn an_enrollment_waits_for_the_server_and_connects_again_like_the_others() {
+    let mock = Mock::start();
+    let pin = mock.pin();
+    let target = Target {
+        server: ServerAddr::parse(&mock.server()).unwrap(),
+        config_path: "client.toml".into(),
+        ca_path: "ca.pem".into(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let connect = || {
+        let (link, _) = Link::enrollment(target.clone(), mock.ca_pin(), &pin).unwrap();
+        runtime.block_on(async {
+            let policy = failures_to_connect(2);
+            let session = link.connect(&policy, CallInfo::default()).await?;
+            session.enroll(EnrollRequest::default()).await
+        })
+    };
+    mock.next_places(&[Place::Never(ms(400)), Place::After(ms(400))]);
+    let answered = connect().unwrap_err();
+    assert!(!answered.message.contains(CLOSED_TEXT), "{answered:?}");
+    assert!(mock.connections() == 2 && mock.early() == 0);
+
+    mock.next_places(&[Place::Never(ms(20)); 3]);
+    let closed = connect().unwrap_err();
+    assert!(
+        closed.code == 4 && closed.message.ends_with(CLOSED_TEXT),
+        "{closed:?}"
+    );
+    assert!(mock.connections() == 5 && mock.early() == 0);
+}
+
+#[test]
+fn a_server_that_says_nothing_for_ten_seconds_is_no_answer() {
+    let mock = Mock::start();
+    mock.next_places(&[Place::After(Duration::from_secs(12))]);
+    let r = Case::job(&mock).run(&GET);
+    assert!(r.code == 4 && r.err.contains("within 10 s"), "{}", r.err);
+    assert!(mock.requests() == 0 && mock.early() == 0);
+}
+
+#[test]
+fn the_new_connection_of_the_retry_may_wait_for_a_place_too() {
+    let mock = Mock::start();
+    mock.answer_next(&[issuer_unavailable()]);
+    mock.next_places(&[
+        Place::After(Duration::ZERO),
+        Place::Never(ms(300)),
+        Place::After(ms(300)),
+    ]);
+    let mut case = job_with(&mock, quick(Duration::from_secs(5)));
+    case.options.retry = failures_to_connect(2);
+    let r = case.run(&GET);
+    assert!(r.code == 0 && r.out == VALUE, "got {}: {}", r.code, r.err);
+    assert!(mock.connections() == 3 && mock.requests() == 2);
+}
+
+#[test]
+fn without_a_new_connection_the_first_answer_stands() {
+    let mock = Mock::start();
+    mock.answer_next(&[issuer_unavailable()]);
+    mock.next_places(&[Place::After(Duration::ZERO), Place::Never(ms(20))]);
+    let r = job_with(&mock, quick(Duration::from_secs(5))).run(&GET);
+    failed(&r, 4, ISSUER_TEXT);
+    assert!(mock.connections() == 2 && mock.requests() == 1);
+}
+
+#[test]
+fn the_limit_of_the_whole_call_also_ends_the_wait_for_a_new_connection() {
+    let mock = Mock::start();
+    mock.answer_next(&[issuer_unavailable()]);
+    mock.next_places(&[
+        Place::After(Duration::ZERO),
+        Place::After(Duration::from_secs(8)),
+    ]);
+    let started = std::time::Instant::now();
+    let r = job_with(&mock, quick(ms(1000))).run(&GET);
+    let took = started.elapsed();
+    failed(&r, 4, ISSUER_TEXT);
+    assert!(mock.requests() == 1);
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+}
+
+/// The new connection of the retry passes the same checks as the first: a server with a
+/// certificate from another CA gets no token, and the person hears about it. (A wrong name
+/// cannot be tried here: every certificate names the loopback addresses.)
+#[test]
+fn the_new_connection_of_the_retry_is_checked_like_the_first() {
+    for bundle in [false, true] {
+        let mock = Mock::start();
+        let dir = enrolled(&mock);
+        let mut case = job_with(&mock, quick(Duration::from_secs(5)));
+        case.options.retry = failures_to_connect(2);
+        let mut args = vec![];
+        if bundle {
+            // Without a pin, `ca.pem` of the enrolled machine is what the job trusts.
+            case = case
+                .without("SERAF_CA_PIN")
+                .without("SERAF_SERVER")
+                .set("SERAF_AUTH", "job-token");
+            args = vec!["--config-dir".to_owned(), dir_arg(dir.path())];
+        }
+        args.extend(GET.map(str::to_owned));
+        mock.answer_next(&[issuer_unavailable()]);
+        mock.delay(ms(300));
+        let r = std::thread::scope(|scope| {
+            let run = scope.spawn(|| run_with(&case, &args));
+            let started = std::time::Instant::now();
+            while mock.requests() == 0 && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(ms(2));
+            }
+            mock.present(&new_ca(), &[HOST]);
+            run.join().unwrap()
+        });
+        let what = format!("bundle {bundle}: {}", r.err);
+        assert!(r.code == 1 && r.out.is_empty(), "{what}");
+        assert!(!r.err.contains(ISSUER_TEXT), "{what}");
+        // Refused at once: not tried again, and no second request.
+        assert!(mock.connections() == 2 && mock.handshakes() == 1, "{what}");
+        assert!(mock.requests() == 1, "{what}");
+    }
 }

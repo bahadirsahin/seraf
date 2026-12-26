@@ -501,6 +501,18 @@ pub fn connection_lost(addr: &str) -> Failure {
     )
 }
 
+/// C82: the server closed the connection after the handshake, before it sent anything.
+#[must_use]
+pub fn closed_before_answering(addr: &str) -> Failure {
+    Failure::new(
+        exit::UNAVAILABLE,
+        format!(
+            "the server at {} closed the connection before answering: it has no free place for connections now, or it is restarting. Try again in a minute; if it keeps happening, ask an operator to look in the serafd log for \"dropped a connection from\"",
+            echo(addr)
+        ),
+    )
+}
+
 /// C31: the TLS handshake failed for another reason.
 #[must_use]
 pub fn tls_failed(addr: &str, why: &str) -> Failure {
@@ -2125,6 +2137,7 @@ mod tests {
             ),
             ("C29".into(), ca_bundle_unusable(&path("/c/ca.pem")), 1),
             ("C30".into(), connection_lost("ci:8443"), 4),
+            ("C82".into(), closed_before_answering("ci:8443"), 4),
             (
                 "C31".into(),
                 tls_failed("ci:8443", "peer is incompatible"),

@@ -110,7 +110,7 @@ impl Machine {
     ///
     /// # Errors
     ///
-    /// The failure of the last attempt (C8 to C13, C27, C30, C31).
+    /// The failure of the last attempt (C8 to C13, C27, C30, C31, C82).
     pub async fn connect(&self, policy: &RetryPolicy) -> Result<Session, Failure> {
         self.link.connect(policy, self.call_info()).await
     }
@@ -187,6 +187,11 @@ impl Job {
         let link = Link::job(joined.target.clone(), trust, &token)
             .map_err(|_| messages::job_link_not_built(&joined.target.server.display()))?;
         let session = link.connect(&options.retry, joined.call_info()).await?;
+        #[cfg(test)]
+        let session = match options.issuer_retry {
+            Some(timings) => session.with_issuer_retry(timings),
+            None => session,
+        };
         Ok((session, joined))
     }
 }
