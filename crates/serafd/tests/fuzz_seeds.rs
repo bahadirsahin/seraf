@@ -42,9 +42,9 @@ use serafd::control::protocol::{
     write_response,
 };
 use serafd::control::records::{
-    EnvEntry, IdentityEntry, RuleEntry, decode_envs, decode_generation, decode_identities,
-    decode_reset_body, decode_rules, encode_envs, encode_generation, encode_identities,
-    encode_reset_body, encode_rules,
+    EnvEntry, IdentityEntry, RekeyPlanRecord, RuleEntry, decode_envs, decode_generation,
+    decode_identities, decode_reset_body, decode_rules, encode_envs, encode_generation,
+    encode_identities, encode_reset_body, encode_rules,
 };
 use serafd::control::rows_removal::{PlanLine, RemovalPlanRecord};
 use serafd::control::{UserEntry, VarLifecycle, decode_users, encode_users};
@@ -566,6 +566,27 @@ fn control_seeds(out: &mut Vec<Seed>) {
         "envs",
         with_prefix(3, &encode_envs(&[protected]).unwrap()),
     ));
+    // As many blockers as an answer carries, and none more.
+    let rekey = RekeyPlanRecord {
+        master_key_id: 1,
+        values: 12,
+        notes: 3,
+        credentials: 2,
+        ca_keys: 1,
+        generation: 7,
+        unused_tokens: 1,
+        token_identities: vec!["runner-01".to_owned()],
+        users_signed_out_count: 1,
+        users_signed_out: vec!["alice".to_owned()],
+        database_bytes: 65_536,
+        free_bytes: Some(1 << 30),
+        blockers: vec!["b".to_owned(); 50],
+    };
+    out.push(seed(
+        "control_reply",
+        "rekey-plan",
+        with_prefix(11, &rekey.encode().unwrap()),
+    ));
     let plan = RemovalPlanRecord {
         digest: [0x3c; 32],
         rows_total: 5,
@@ -1022,6 +1043,7 @@ fn decodes(target: &str, name: &str, bytes: &[u8]) -> bool {
             5 => decode_list(rest).is_ok_and(|l| !l.entries.is_empty()),
             8 => decode_generation(rest).is_ok(),
             9 => decode_reset_body(rest).is_ok_and(|(_, _, names)| !names.is_empty()),
+            11 => RekeyPlanRecord::decode(rest).is_ok_and(|p| p.blockers.len() == 50),
             20 => RemovalPlanRecord::decode(rest).is_ok_and(|p| !p.rows.is_empty()),
             _ => false,
         },
