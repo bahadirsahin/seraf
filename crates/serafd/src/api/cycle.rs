@@ -17,7 +17,7 @@ use seraf_core::format_utc;
 use seraf_pki::Validity;
 use seraf_proto::v1::{
     enrollment_service_server::EnrollmentServiceServer,
-    identity_service_server::IdentityServiceServer, variable_service_server::VariableServiceServer,
+    identity_service_server::IdentityServiceServer,
 };
 use seraf_proto::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
 use seraf_store::{AccessError, AccessStatus, SealState, Store};
@@ -409,9 +409,8 @@ async fn serve(
     incoming: Incoming,
     stop: oneshot::Receiver<()>,
 ) -> Result<(), tonic::transport::Error> {
-    let variables = VariableServiceServer::new(variables::Variables::new(Arc::clone(&shared)))
-        .max_decoding_message_size(MAX_REQUEST_BYTES)
-        .max_encoding_message_size(MAX_RESPONSE_BYTES);
+    // Sets the same limits as the services below.
+    let variables = variables::VariableServer::new(Arc::clone(&shared));
     let identity = IdentityServiceServer::new(identity::Identities::new(Arc::clone(&shared)))
         .max_decoding_message_size(MAX_REQUEST_BYTES)
         .max_encoding_message_size(MAX_RESPONSE_BYTES);

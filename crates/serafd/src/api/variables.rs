@@ -5,16 +5,28 @@
 //! caller's rules gets one answer whatever exists; "not found" is only said inside an
 //! allowed context.
 
+use std::convert::Infallible;
+use std::marker::PhantomData;
+use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 
 use seraf_core::{Context, EnvironmentName, RepositorySlug, Scope, ValueFormat, VariableName};
-use seraf_proto::v1::variable_service_server::VariableService;
+use seraf_proto::tonic_prost::prost::Message;
+use seraf_proto::tonic_prost::prost::bytes::BufMut;
+use seraf_proto::tonic_prost::{ProstCodec, ProstDecoder};
+use seraf_proto::v1::variable_service_server::{VariableService, VariableServiceServer};
 use seraf_proto::v1::{
     GetVariableRequest, GetVariableResponse, ListVariableNamesRequest, ListVariableNamesResponse,
     ListVariablesRequest, ListVariablesResponse, Variable, VariableInfo,
 };
-use seraf_proto::{MAX_NAMES, MAX_VALUE_BYTES_PER_LIST, v1};
+use seraf_proto::{MAX_NAMES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_VALUE_BYTES_PER_LIST, v1};
+use tonic::body::Body;
+use tonic::codec::{Codec, EncodeBuf, Encoder};
+use tonic::codegen::{BoxFuture, Service, StdError, http};
+use tonic::server::{Grpc, NamedService, UnaryService};
 use tonic::{Request, Response, Status};
+use zeroize::Zeroizing;
 
 use super::Shared;
 use super::errors::ApiError;
@@ -200,18 +212,23 @@ impl VariableService for Variables {
         self.get(request).await.map_err(|e| e.to_status())
     }
 
+    // The server answers the two lists from the encoded bytes (see [`VariableServer`]); these
+    // two decode those bytes for a caller of the trait.
+
     async fn list_variables(
         &self,
         request: Request<ListVariablesRequest>,
     ) -> Result<Response<ListVariablesResponse>, Status> {
-        self.list(request).await.map_err(|e| e.to_status())
+        let answer = self.list(request).await.map_err(|e| e.to_status())?;
+        answer.decoded("ListVariables")
     }
 
     async fn list_variable_names(
         &self,
         request: Request<ListVariableNamesRequest>,
     ) -> Result<Response<ListVariableNamesResponse>, Status> {
-        self.names(request).await.map_err(|e| e.to_status())
+        let answer = self.names(request).await.map_err(|e| e.to_status())?;
+        answer.decoded("ListVariableNames")
     }
 }
 
@@ -255,10 +272,7 @@ impl Variables {
         }
     }
 
-    async fn list(
-        &self,
-        request: Request<ListVariablesRequest>,
-    ) -> Result<Response<ListVariablesResponse>, ApiError> {
+    async fn list(&self, request: Request<ListVariablesRequest>) -> Result<Answer, ApiError> {
         let principal = principal_of(&request)?;
         let peer = peer_addr(&request)?;
         let body = request.into_inner();
@@ -274,71 +288,291 @@ impl Variables {
         let (who, shown) = (principal.name().to_string(), context.to_string());
         let store = Arc::clone(&self.shared.store);
         let include_secured = body.include_secured;
-        let found = self
+        let (flow, answer) = self
             .shared
             .blocking(move || {
-                store.read_variables(&principal, &context, include_secured, &names, peer)
+                let mut list = ListAnswer::default();
+                let flow = store.read_variables_each(
+                    &principal,
+                    &context,
+                    include_secured,
+                    &names,
+                    peer,
+                    |found| list.variable(&found),
+                );
+                (flow, list.answer)
             })
-            .await?
-            .map_err(|e| ApiError::from_access(&e, "ListVariables", &who, Some(&shown)))?;
-        let total: usize = found
-            .iter()
-            .map(|v| answer_bytes(v.name.as_str().len(), value_bytes(v)))
-            .sum();
-        if total > MAX_VALUE_BYTES_PER_LIST {
-            return Err(ApiError::TooLarge);
+            .await?;
+        // The answer is only used if the store says so: it has then written the audit entry.
+        match flow.map_err(|e| ApiError::from_access(&e, "ListVariables", &who, Some(&shown)))? {
+            ControlFlow::Continue(()) => Ok(answer),
+            ControlFlow::Break(()) => Err(ApiError::TooLarge),
         }
-        let mut variables: Vec<Variable> = found.iter().map(wire_variable).collect();
-        variables.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Response::new(ListVariablesResponse { variables }))
     }
 
-    async fn names(
-        &self,
-        request: Request<ListVariableNamesRequest>,
-    ) -> Result<Response<ListVariableNamesResponse>, ApiError> {
+    async fn names(&self, request: Request<ListVariableNamesRequest>) -> Result<Answer, ApiError> {
         let principal = principal_of(&request)?;
         let peer = peer_addr(&request)?;
         let body = request.into_inner();
         let context = resolve_context(body.context, &principal)?;
         let (who, shown) = (principal.name().to_string(), context.to_string());
         let store = Arc::clone(&self.shared.store);
-        let found = self
+        let (flow, mut answer) = self
             .shared
-            .blocking(move || store.read_variable_names_with_expiry(&principal, &context, peer))
-            .await?
-            .map_err(|e| ApiError::from_access(&e, "ListVariableNames", &who, Some(&shown)))?;
-        let total: usize = found
-            .iter()
-            .map(|(v, _)| info_bytes(v.name.as_str().len()))
-            .sum();
-        if total > MAX_VALUE_BYTES_PER_LIST {
-            return Err(ApiError::TooLarge);
-        }
-        let mut variables: Vec<VariableInfo> = found
-            .iter()
-            .map(|(v, expires_at)| VariableInfo {
-                name: v.name.as_str().to_owned(),
-                secured: v.secured,
-                scope: wire_scope(v.scope),
-                version: v.current_version,
-                updated_at: v.updated_at,
-                expires_at: *expires_at,
-                format: wire_format(v.format),
+            .blocking(move || {
+                let mut list = ListAnswer::default();
+                let flow = store.read_variable_names_each(
+                    &principal,
+                    &context,
+                    peer,
+                    |found, expires_at| list.info(&found, expires_at),
+                );
+                (flow, list.answer)
             })
-            .collect();
-        variables.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Response::new(ListVariableNamesResponse {
-            variables,
-            reports_expiry: true,
-        }))
+            .await?;
+        match flow
+            .map_err(|e| ApiError::from_access(&e, "ListVariableNames", &who, Some(&shown)))?
+        {
+            ControlFlow::Continue(()) => {
+                // The field after the list, so it goes last.
+                answer.append(&ListVariableNamesResponse {
+                    variables: Vec::new(),
+                    reports_expiry: true,
+                });
+                Ok(answer)
+            }
+            ControlFlow::Break(()) => Err(ApiError::TooLarge),
+        }
+    }
+}
+
+/// An encoded list answer. It can hold secret values: the memory is wiped when the buffer
+/// grows and when it is dropped.
+#[derive(Default)]
+struct Answer(Zeroizing<Vec<u8>>);
+
+impl Answer {
+    /// Appends the encoding of `message`. A message with one entry of a list adds that entry
+    /// to the list: the encodings of repeated fields concatenate.
+    fn append(&mut self, message: &impl Message) {
+        let needed = self.0.len().saturating_add(message.encoded_len());
+        if needed > self.0.capacity() {
+            // A `Vec` that grows by itself leaves the old allocation behind as it was.
+            let capacity = needed.max(self.0.capacity().saturating_mul(2));
+            let mut grown = Zeroizing::new(Vec::with_capacity(capacity));
+            grown.extend_from_slice(&self.0);
+            self.0 = grown;
+        }
+        // Cannot fail: a `Vec` takes any length.
+        message.encode_raw(&mut *self.0);
+    }
+
+    /// The answer as a message, for a caller of the trait.
+    fn decoded<M: Message + Default>(self, call: &'static str) -> Result<Response<M>, Status> {
+        M::decode(self.0.as_slice())
+            .map(Response::new)
+            .map_err(|e| ApiError::internal(call, &e).to_status())
+    }
+}
+
+/// An answer under construction, one entry at a time, with what its entries count for.
+#[derive(Default)]
+struct ListAnswer {
+    answer: Answer,
+    total: usize,
+}
+
+impl ListAnswer {
+    /// Counts an entry of `bytes`: stops once the list is larger than an answer may be.
+    fn count(&mut self, bytes: usize) -> ControlFlow<()> {
+        self.total = self.total.saturating_add(bytes);
+        if self.total > MAX_VALUE_BYTES_PER_LIST {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn variable(&mut self, found: &seraf_store::Variable) -> ControlFlow<()> {
+        self.count(answer_bytes(found.name.as_str().len(), value_bytes(found)))?;
+        self.answer.append(&ListVariablesResponse {
+            variables: vec![wire_variable(found)],
+        });
+        ControlFlow::Continue(())
+    }
+
+    fn info(
+        &mut self,
+        found: &seraf_store::VariableInfo,
+        expires_at: Option<i64>,
+    ) -> ControlFlow<()> {
+        self.count(info_bytes(found.name.as_str().len()))?;
+        self.answer.append(&ListVariableNamesResponse {
+            variables: vec![VariableInfo {
+                name: found.name.as_str().to_owned(),
+                secured: found.secured,
+                scope: wire_scope(found.scope),
+                version: found.current_version,
+                updated_at: found.updated_at,
+                expires_at,
+                format: wire_format(found.format),
+            }],
+            reports_expiry: false,
+        });
+        ControlFlow::Continue(())
+    }
+}
+
+/// Puts an [`Answer`] on the wire as it is and reads the request as the generated code does.
+struct ListCodec<R>(PhantomData<R>);
+
+impl<R: Message + Default + Send + 'static> Codec for ListCodec<R> {
+    type Encode = Answer;
+    type Decode = R;
+    type Encoder = AnswerEncoder;
+    type Decoder = ProstDecoder<R>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        AnswerEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        ProstCodec::<R, R>::default().decoder()
+    }
+}
+
+struct AnswerEncoder;
+
+impl Encoder for AnswerEncoder {
+    type Item = Answer;
+    type Error = Status;
+
+    fn encode(&mut self, item: Answer, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        dst.put_slice(&item.0);
+        Ok(())
+    }
+}
+
+/// The method of one of the two lists, as a function of the service and the request.
+#[derive(Clone, Copy)]
+struct ListMethod<R> {
+    handler: ListHandler<R>,
+}
+
+type ListHandler<R> = fn(Arc<Variables>, Request<R>) -> ListFuture;
+type ListFuture = BoxFuture<Response<Answer>, Status>;
+
+struct ListCall<R> {
+    method: ListMethod<R>,
+    service: Arc<Variables>,
+}
+
+impl<R> UnaryService<R> for ListCall<R> {
+    type Response = Answer;
+    type Future = ListFuture;
+
+    fn call(&mut self, request: Request<R>) -> Self::Future {
+        (self.method.handler)(Arc::clone(&self.service), request)
+    }
+}
+
+/// The `VariableService` as the server runs it: the two list calls put their encoded answer on
+/// the wire, with the limits of the generated server and, as there, no compression. Every other
+/// path goes to the generated server.
+#[derive(Clone)]
+pub struct VariableServer {
+    service: Arc<Variables>,
+    generated: VariableServiceServer<Variables>,
+}
+
+impl VariableServer {
+    /// The server over `shared`.
+    #[must_use]
+    pub fn new(shared: Arc<Shared>) -> Self {
+        let service = Arc::new(Variables::new(shared));
+        let generated = VariableServiceServer::from_arc(Arc::clone(&service))
+            .max_decoding_message_size(MAX_REQUEST_BYTES)
+            .max_encoding_message_size(MAX_RESPONSE_BYTES);
+        Self { service, generated }
+    }
+
+    fn list_call<R, B>(
+        &self,
+        request: http::Request<B>,
+        method: ListMethod<R>,
+    ) -> BoxFuture<http::Response<Body>, Infallible>
+    where
+        R: Message + Default + Send + 'static,
+        B: tonic::codegen::Body + Send + 'static,
+        B::Error: Into<StdError> + Send + 'static,
+    {
+        let service = Arc::clone(&self.service);
+        Box::pin(async move {
+            let mut grpc = Grpc::new(ListCodec(PhantomData))
+                .max_decoding_message_size(MAX_REQUEST_BYTES)
+                .max_encoding_message_size(MAX_RESPONSE_BYTES);
+            Ok(grpc.unary(ListCall { method, service }, request).await)
+        })
+    }
+}
+
+const LIST_PATH: &str = "/seraf.v1.VariableService/ListVariables";
+const NAMES_PATH: &str = "/seraf.v1.VariableService/ListVariableNames";
+
+impl NamedService for VariableServer {
+    const NAME: &'static str = <VariableServiceServer<Variables> as NamedService>::NAME;
+}
+
+impl<B> Service<http::Request<B>> for VariableServer
+where
+    B: tonic::codegen::Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        match request.uri().path() {
+            LIST_PATH => self.list_call(
+                request,
+                ListMethod {
+                    handler: |service, request| {
+                        Box::pin(async move {
+                            let answer = service.list(request).await;
+                            answer.map(Response::new).map_err(|e| e.to_status())
+                        })
+                    },
+                },
+            ),
+            NAMES_PATH => self.list_call(
+                request,
+                ListMethod {
+                    handler: |service, request| {
+                        Box::pin(async move {
+                            let answer = service.names(request).await;
+                            answer.map(Response::new).map_err(|e| e.to_status())
+                        })
+                    },
+                },
+            ),
+            _ => Service::call(&mut self.generated, request),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+    use seraf_core::{FileName, SecretValue};
+
     use super::*;
-    use tonic_prost::prost::Message;
 
     #[test]
     fn the_overhead_covers_the_encoded_size_of_the_largest_entries() {
@@ -379,5 +613,147 @@ mod tests {
         // 30 000 variables with 128-character names and no value: 4.7 million bytes.
         let total: usize = (0..30_000).map(|_| info_bytes(128)).sum();
         assert!(total > MAX_VALUE_BYTES_PER_LIST);
+    }
+
+    fn text(n: usize) -> SecretValue {
+        SecretValue::new("v".repeat(n)).unwrap()
+    }
+
+    fn scope() -> impl Strategy<Value = Scope> {
+        prop_oneof![
+            Just(Scope::Global),
+            Just(Scope::Repository),
+            Just(Scope::Environment)
+        ]
+    }
+
+    fn format() -> impl Strategy<Value = ValueFormat> {
+        prop_oneof![
+            Just(ValueFormat::Text),
+            Just(ValueFormat::Multiline),
+            Just(ValueFormat::File)
+        ]
+    }
+
+    /// Rows by name, which is the order the store hands them out in.
+    fn rows<T: std::fmt::Debug>(
+        row: impl Strategy<Value = T>,
+    ) -> impl Strategy<Value = BTreeMap<String, T>> {
+        prop::collection::btree_map("[A-Za-z_][A-Za-z0-9_]{0,127}", row, 0..40)
+    }
+
+    proptest! {
+        /// Appending one entry at a time gives the bytes of the message built at once.
+        #[test]
+        fn the_list_of_values_has_the_bytes_of_the_whole_message(
+            list in rows((0..3000usize, any::<bool>(), scope(), any::<u32>(), format(),
+                proptest::option::of("[a-z]{1,128}")))
+        ) {
+            let found: Vec<seraf_store::Variable> = list
+                .into_iter()
+                .map(|(name, (len, secured, scope, version, format, file))| seraf_store::Variable {
+                    name: VariableName::new(name.as_str()).unwrap(),
+                    value: text(len),
+                    secured,
+                    scope,
+                    version,
+                    format,
+                    file_name: file.map(|f| FileName::new(&f).unwrap()),
+                })
+                .collect();
+            let mut list = ListAnswer::default();
+            for v in &found {
+                prop_assert!(list.variable(v).is_continue());
+            }
+            let mut whole: Vec<Variable> = found.iter().map(wire_variable).collect();
+            whole.sort_by(|a, b| a.name.cmp(&b.name));
+            let whole = ListVariablesResponse { variables: whole }.encode_to_vec();
+            prop_assert!(*list.answer.0 == whole, "the bytes differ");
+        }
+
+        #[test]
+        fn the_list_of_names_has_the_bytes_of_the_whole_message(
+            list in rows((any::<bool>(), scope(), any::<u32>(), any::<i64>(),
+                proptest::option::of(any::<i64>()), format()))
+        ) {
+            let mut answer = ListAnswer::default();
+            let mut whole = Vec::new();
+            for (name, (secured, scope, version, updated_at, expires_at, format)) in list {
+                let found = seraf_store::VariableInfo {
+                    name: VariableName::new(name.as_str()).unwrap(),
+                    secured,
+                    scope,
+                    current_version: version,
+                    updated_at,
+                    created_at: 0,
+                    format,
+                    file_name: None,
+                    size_bytes: None,
+                    line_count: None,
+                };
+                prop_assert!(answer.info(&found, expires_at).is_continue());
+                whole.push(VariableInfo {
+                    name,
+                    secured,
+                    scope: wire_scope(scope),
+                    version,
+                    updated_at,
+                    expires_at,
+                    format: wire_format(format),
+                });
+            }
+            answer.answer.append(&ListVariableNamesResponse {
+                variables: Vec::new(),
+                reports_expiry: true,
+            });
+            let whole = ListVariableNamesResponse {
+                variables: whole,
+                reports_expiry: true,
+            };
+            prop_assert!(*answer.answer.0 == whole.encode_to_vec(), "the bytes differ");
+        }
+    }
+
+    #[test]
+    fn a_list_stops_only_above_the_limit() {
+        let mut list = ListAnswer::default();
+        assert!(list.count(MAX_VALUE_BYTES_PER_LIST - 1).is_continue());
+        assert!(list.count(1).is_continue());
+        assert!(list.count(1).is_break());
+    }
+
+    /// An answer that is larger than a response may be gets the status that a message of that
+    /// size gets from the generated code.
+    #[tokio::test]
+    async fn the_response_limit_counts_the_encoded_answer() {
+        struct Fixed(usize);
+        impl UnaryService<ListVariableNamesRequest> for Fixed {
+            type Response = Answer;
+            type Future = BoxFuture<Response<Answer>, Status>;
+            fn call(&mut self, _: Request<ListVariableNamesRequest>) -> Self::Future {
+                let answer = Answer(Zeroizing::new(vec![0; self.0]));
+                Box::pin(async move { Ok(Response::new(answer)) })
+            }
+        }
+        for (len, fits) in [(MAX_RESPONSE_BYTES, true), (MAX_RESPONSE_BYTES + 1, false)] {
+            let request = http::Request::new(Body::new(http_body_util::Full::new(
+                seraf_proto::tonic_prost::prost::bytes::Bytes::from_static(&[0; 5]),
+            )));
+            let response = Grpc::new(ListCodec::<ListVariableNamesRequest>(PhantomData))
+                .max_encoding_message_size(MAX_RESPONSE_BYTES)
+                .unary(Fixed(len), request)
+                .await;
+            let body = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap();
+            let status = body.trailers().and_then(|t| t.get("grpc-status")).cloned();
+            let code = status.map(|s| s.to_str().unwrap().to_owned());
+            let expected = if fits {
+                tonic::Code::Ok
+            } else {
+                tonic::Code::OutOfRange
+            };
+            assert_eq!(code, Some(i32::from(expected).to_string()));
+        }
     }
 }

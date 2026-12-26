@@ -34,15 +34,15 @@ use super::{
 };
 use seraf_auth::audit::Actor;
 
-use crate::audit::{self, ACTOR_SYSTEM, Acting, AuditOutcome, action};
+use crate::audit::{self, ACTOR_SYSTEM, Acting, AuditOutcome, SecuredRead, action};
 use crate::crypto::{MasterKey, open_value, seal_value};
 use crate::error::StoreError;
 use crate::file_check;
 use crate::keystore::now as wall_clock;
 use crate::store::Store;
 use crate::variables::{
-    Gate, TargetName, Variable, VariableInfo, named_variable_exists, resolve_all_in, resolve_in,
-    resolve_info_in, subject_in_context,
+    Gate, TargetName, Variable, VariableInfo, named_variable_exists, resolve_each_in, resolve_in,
+    resolve_info_each_in, subject_in_context,
 };
 
 mod ca_replace;
@@ -53,6 +53,8 @@ pub(crate) mod lifecycle_ops;
 mod oidc_ops;
 mod oidc_removal;
 mod oidc_token;
+#[cfg(test)]
+mod reference;
 pub use oidc_removal::{OidcPlannedRow, OidcRemoval, OidcRemovalOutcome, OidcRemovalPlan};
 pub(crate) use oidc_token::OidcMark;
 
@@ -3328,29 +3330,20 @@ impl Store {
         conn: &Connection,
         principal: &Principal,
         ctx: &Context,
-        values: &[&Variable],
+        read: SecuredRead,
         peer: SocketAddr,
     ) -> Result<(), AccessError> {
-        let secured: Vec<String> = values
-            .iter()
-            .filter(|v| v.secured)
-            .map(|v| format!("{} ({:?}, version {})", v.name, v.scope, v.version))
-            .collect();
-        if secured.is_empty() {
+        let Some((mut detail, one)) = read.into_parts() else {
             return Ok(());
-        }
-        let detail = format!(
-            "{ctx}; {}; {}",
-            secured.join(", "),
-            who_detail(principal, peer)
-        );
-        // The entry names a variable only if it is about exactly one.
+        };
+        detail.push_str("; ");
+        detail.push_str(&who_detail(principal, peer));
         let actor = identity_actor(&principal.name);
-        let one: Vec<&&Variable> = values.iter().filter(|v| v.secured).collect();
-        let written = match one.as_slice() {
-            [v] => {
+        // The entry names a variable only if it is about exactly one.
+        let written = match one {
+            Some((scope, name)) => {
                 let subject =
-                    subject_in_context(v.scope, &ctx.repository, ctx.environment.as_ref(), &v.name);
+                    subject_in_context(scope, &ctx.repository, ctx.environment.as_ref(), &name);
                 audit::record_subject_as(
                     conn,
                     &actor,
@@ -3360,7 +3353,7 @@ impl Store {
                     &subject,
                 )
             }
-            _ => audit::record_as(
+            None => audit::record_as(
                 conn,
                 &actor,
                 action::VARIABLE_READ,
@@ -3368,6 +3361,8 @@ impl Store {
                 &detail,
             ),
         };
+        // SQLite has its copy by now; the text of a long list is large.
+        drop(detail);
         written.map_err(|e| {
             tracing::error!(
                 "cannot write the audit entry for a secured read: the value was not sent; check free space on the volume"
@@ -3424,7 +3419,11 @@ impl Store {
                 now,
             );
             if let Some(v) = &found {
-                Self::audit_secured(conn, principal, ctx, &[v], peer)?;
+                let mut read = SecuredRead::new(ctx);
+                if v.secured {
+                    read.add(&v.name, v.scope, v.version);
+                }
+                Self::audit_secured(conn, principal, ctx, read, peer)?;
             }
             Ok(found)
         })
@@ -3446,6 +3445,39 @@ impl Store {
         names: &[VariableName],
         peer: SocketAddr,
     ) -> Result<Vec<Variable>, AccessError> {
+        let mut found = Vec::new();
+        // Never stopped: every value is collected.
+        let _ = self.read_variables_each(principal, ctx, include_secured, names, peer, |v| {
+            found.push(v);
+            ControlFlow::Continue(())
+        })?;
+        Ok(found)
+    }
+
+    /// [`Store::read_variables`], handing each variable to `each` as it is read, in order of
+    /// their names, so that they do not have to be held all at once.
+    ///
+    /// `each` runs while the store is locked: it must not call the store, wait or block.
+    ///
+    /// The `variable.read` entry is written after the last variable. What `each` was given may
+    /// only leave the server if this returns `Ok(ControlFlow::Continue(()))`.
+    ///
+    /// If `each` returns [`ControlFlow::Break`] the list is refused: it is not called again, no
+    /// further value is read, no `variable.read` entry is written, and this returns
+    /// `Ok(ControlFlow::Break(()))`. Withheld names are noted as for a complete list.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::read_variable`].
+    pub fn read_variables_each(
+        &self,
+        principal: &Principal,
+        ctx: &Context,
+        include_secured: bool,
+        names: &[VariableName],
+        peer: SocketAddr,
+        mut each: impl FnMut(Variable) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, AccessError> {
         self.with_unsealed_as(|mk, conn| {
             let (decision, snap, now) = self.authorize(conn, principal, ctx, peer)?;
             let gate = Gate {
@@ -3453,7 +3485,8 @@ impl Store {
                 now,
             };
             let mut hits = Vec::new();
-            let found = resolve_all_in(
+            let mut read = SecuredRead::new(ctx);
+            let flow = resolve_each_in(
                 mk,
                 conn,
                 &ctx.repository,
@@ -3463,6 +3496,12 @@ impl Store {
                 decision.include_global,
                 Some(&gate),
                 &mut hits,
+                &mut |v| {
+                    if v.secured {
+                        read.add(&v.name, v.scope, v.version);
+                    }
+                    each(v)
+                },
             )?;
             self.queue_withheld(
                 principal.identity,
@@ -3472,9 +3511,10 @@ impl Store {
                 &hits,
                 now,
             );
-            let refs: Vec<&Variable> = found.iter().collect();
-            Self::audit_secured(conn, principal, ctx, &refs, peer)?;
-            Ok(found)
+            if flow.is_continue() {
+                Self::audit_secured(conn, principal, ctx, read, peer)?;
+            }
+            Ok(flow)
         })
     }
 
@@ -3510,18 +3550,45 @@ impl Store {
         ctx: &Context,
         peer: SocketAddr,
     ) -> Result<Vec<(VariableInfo, Option<i64>)>, AccessError> {
+        let mut found = Vec::new();
+        // Never stopped: every name is collected.
+        let _ = self.read_variable_names_each(principal, ctx, peer, |info, expires_at| {
+            found.push((info, expires_at));
+            ControlFlow::Continue(())
+        })?;
+        Ok(found)
+    }
+
+    /// [`Store::read_variable_names_with_expiry`], handing each variable to `each` as it is
+    /// read, in order of their names.
+    ///
+    /// `each` runs while the store is locked: it must not call the store, wait or block. If it
+    /// returns [`ControlFlow::Break`] it is not called again and this returns
+    /// `Ok(ControlFlow::Break(()))`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::read_variable`].
+    pub fn read_variable_names_each(
+        &self,
+        principal: &Principal,
+        ctx: &Context,
+        peer: SocketAddr,
+        mut each: impl FnMut(VariableInfo, Option<i64>) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, AccessError> {
         self.with_unsealed_as(|_, conn| {
             let (decision, snap, now) = self.authorize(conn, principal, ctx, peer)?;
             let gate = Gate {
                 rows: &snap.data.lifecycle,
                 now,
             };
-            Ok(resolve_info_in(
+            Ok(resolve_info_each_in(
                 conn,
                 &ctx.repository,
                 ctx.environment.as_ref(),
                 decision.include_global,
                 Some(&gate),
+                &mut each,
             )?)
         })
     }

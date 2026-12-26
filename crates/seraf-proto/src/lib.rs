@@ -12,11 +12,17 @@
 //!
 //! Only these struct fields are wiped. The buffers that prost encodes into
 //! and decodes from, and the frames tonic sends, are not zeroized, so avoid
-//! cloning these messages and keep their lifetime short.
+//! cloning these messages and keep their lifetime short. (serafd encodes a list
+//! answer into a buffer of its own, which it wipes, before tonic copies it into
+//! the frame.)
 
 use std::fmt;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// The codec and protobuf library the generated code is built on, for a server that puts an
+/// encoded answer on the wire itself.
+pub use tonic_prost;
 
 /// Generated messages and services of the `seraf.v1` package.
 pub mod v1 {

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::ops::ControlFlow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -1684,7 +1685,9 @@ impl Store {
         include_secured: bool,
     ) -> Result<Vec<Variable>, StoreError> {
         self.with_unsealed(|mk, conn| {
-            resolve_all_in(
+            let mut found = Vec::new();
+            // Never stopped: every value is collected.
+            let _ = resolve_each_in(
                 mk,
                 conn,
                 repo,
@@ -1694,7 +1697,12 @@ impl Store {
                 true,
                 None,
                 &mut Vec::new(),
-            )
+                &mut |v| {
+                    found.push(v);
+                    ControlFlow::Continue(())
+                },
+            )?;
+            Ok(found)
         })
     }
 }
@@ -2352,6 +2360,7 @@ impl Gate<'_> {
 }
 
 /// The metadata of one candidate definition, read without its value.
+#[derive(Clone)]
 struct Meta {
     scope: i64,
     repository_id: Option<i64>,
@@ -2379,14 +2388,64 @@ impl Meta {
     }
 }
 
-/// The candidates of a context: every definition that could be seen from it, most specific
-/// scope first within a name. No value column is read.
-const CANDIDATES: &str = "SELECT v.name, v.scope, v.repository_id, v.environment_id, v.secured, \
-                                 v.current_version, v.id, v.updated_at, v.created_at \
-                          FROM variables v \
-                          WHERE ((v.scope = 1 AND ?3 = 1) \
-                             OR (v.scope = 2 AND v.repository_id = ?1) \
-                             OR (v.scope = 3 AND v.repository_id = ?1 AND v.environment_id = ?2))";
+/// The columns [`Meta::read`] takes, after the name.
+macro_rules! select_candidate {
+    () => {
+        "SELECT v.name, v.scope, v.repository_id, v.environment_id, v.secured, \
+         v.current_version, v.id, v.updated_at, v.created_at FROM variables v "
+    };
+}
+
+/// The candidates of a context: every definition that could be seen from it. No value column
+/// is read. With `?1` the repository id, `?2` the environment id (each `NULL` if unknown) and
+/// `?3` whether global definitions are seen, a row is a candidate exactly if
+///
+/// ```text
+/// (scope = 1 AND ?3) OR (scope = 2 AND repository_id = ?1)
+///     OR (scope = 3 AND repository_id = ?1 AND environment_id = ?2)
+/// ```
+///
+/// [`lookup_candidates`], [`ordered_candidates`] and [`irregular_candidates`] read this set.
+const CANDIDATES: &str = concat!(
+    select_candidate!(),
+    "WHERE ((v.scope = 1 AND ?3 = 1) \
+        OR (v.scope = 2 AND v.repository_id = ?1) \
+        OR (v.scope = 3 AND v.repository_id = ?1 AND v.environment_id = ?2))"
+);
+
+/// The candidates whose id columns are what the table's CHECK allows for their scope, ordered
+/// by name, most specific scope first. Each scope is searched with every column of the
+/// identity index before the name fixed, so SQLite merges them without sorting.
+const ORDERED_CANDIDATES: &str = concat!(
+    select_candidate!(),
+    "WHERE v.scope = 1 AND ?3 = 1 AND ifnull(v.repository_id, 0) = 0 \
+        AND ifnull(v.environment_id, 0) = 0 \
+        AND v.repository_id IS NULL AND v.environment_id IS NULL \
+     UNION ALL ",
+    select_candidate!(),
+    "WHERE v.scope = 2 AND ifnull(v.repository_id, 0) = ?1 AND v.repository_id = ?1 \
+        AND ifnull(v.environment_id, 0) = 0 AND v.environment_id IS NULL \
+     UNION ALL ",
+    select_candidate!(),
+    "WHERE v.scope = 3 AND ifnull(v.repository_id, 0) = ?1 AND v.repository_id = ?1 \
+        AND ifnull(v.environment_id, 0) = ?2 AND v.environment_id = ?2 \
+     ORDER BY 1, 2 DESC"
+);
+
+/// The other candidates of [`CANDIDATES`]: rows that break the table's CHECK, and rows whose
+/// ids are stored as text: `=` on a column still finds those, the index expressions do not.
+/// None exist unless the database file was changed outside serafd. They are candidates all
+/// the same, so that a definition that cannot be read fails the list and never uncovers a
+/// broader one.
+const IRREGULAR_CANDIDATES: &str = concat!(
+    select_candidate!(),
+    "WHERE (v.scope = 1 AND ?3 = 1 \
+            AND (v.repository_id IS NOT NULL OR v.environment_id IS NOT NULL)) \
+        OR (v.scope = 2 AND v.repository_id = ?1 \
+            AND (v.environment_id IS NOT NULL OR ifnull(v.repository_id, 0) <> ?1)) \
+        OR (v.scope = 3 AND v.repository_id = ?1 AND v.environment_id = ?2 \
+            AND (ifnull(v.repository_id, 0) <> ?1 OR ifnull(v.environment_id, 0) <> ?2))"
+);
 
 /// How a name resolves in a context.
 enum Walked {
@@ -2694,15 +2753,28 @@ pub(crate) fn resolve_in(
         .map(Some)
 }
 
-/// The candidates of a context grouped by name, in byte order of the names.
-fn grouped_candidates(
-    conn: &Connection,
+/// The arguments of the candidate queries.
+#[derive(Clone, Copy)]
+struct Scopes {
     repo_id: Option<i64>,
     env_id: Option<i64>,
     include_global: bool,
+}
+
+impl Scopes {
+    fn params(self) -> (Option<i64>, Option<i64>, i64) {
+        (self.repo_id, self.env_id, i64::from(self.include_global))
+    }
+}
+
+/// The irregular candidates by name (see [`IRREGULAR_CANDIDATES`]); normally none.
+fn irregular_candidates(
+    conn: &Connection,
+    scopes: Scopes,
 ) -> Result<BTreeMap<String, Vec<Meta>>, StoreError> {
-    let mut stmt = conn.prepare_cached(&format!("{CANDIDATES} ORDER BY v.name, v.scope DESC"))?;
-    let mut rows = stmt.query(params![repo_id, env_id, i64::from(include_global)])?;
+    let mut stmt = conn.prepare_cached(IRREGULAR_CANDIDATES)?;
+    let (repo, env, global) = scopes.params();
+    let mut rows = stmt.query(params![repo, env, global])?;
     let mut groups: BTreeMap<String, Vec<Meta>> = BTreeMap::new();
     while let Some(row) = rows.next()? {
         groups
@@ -2713,15 +2785,160 @@ fn grouped_candidates(
     Ok(groups)
 }
 
+/// What is done with the candidates of one name.
+type EachName<'a> = dyn FnMut(&str, &[Meta]) -> Result<ControlFlow<()>, StoreError> + 'a;
+
+/// Hands the candidates of one name after the other to `each`, in byte order of the names and
+/// the most specific scope first within a name, holding those of one name at a time.
+///
+/// The order comes from an index. Rows out of order mean that it is damaged; that is an error,
+/// because a name that came twice would be decided twice, each time without all its rows.
+/// Returns how many candidates it read, for [`check_complete`], or `None` if `each` stopped it.
+fn ordered_candidates(
+    conn: &Connection,
+    scopes: Scopes,
+    each: &mut EachName<'_>,
+) -> Result<Option<usize>, StoreError> {
+    let mut irregular = irregular_candidates(conn, scopes)?;
+    let mut count: usize = irregular.values().map(Vec::len).sum();
+    let mut stmt = conn.prepare_cached(ORDERED_CANDIDATES)?;
+    let (repo, env, global) = scopes.params();
+    let mut rows = stmt.query(params![repo, env, global])?;
+    let mut name = String::new();
+    let mut metas: Vec<Meta> = Vec::new();
+    loop {
+        let next = match rows.next()? {
+            Some(row) => Some((row.get::<_, String>(0)?, Meta::read(row)?)),
+            None => None,
+        };
+        if !metas.is_empty() && next.as_ref().is_none_or(|(n, _)| *n != name) {
+            if next.as_ref().is_some_and(|(n, _)| *n < name) {
+                return Err(StoreError::Integrity);
+            }
+            // Names that have irregular rows only come first if they sort first.
+            while irregular.first_key_value().is_some_and(|(n, _)| *n < name) {
+                if let Some((n, group)) = irregular.pop_first()
+                    && each(&n, &group)?.is_break()
+                {
+                    return Ok(None);
+                }
+            }
+            if let Some(more) = irregular.remove(&name) {
+                metas.extend(more);
+                metas.sort_by_key(|m| std::cmp::Reverse(m.scope));
+            }
+            if each(&name, &metas)?.is_break() {
+                return Ok(None);
+            }
+            metas.clear();
+        }
+        let Some((n, meta)) = next else { break };
+        name = n;
+        metas.push(meta);
+        count += 1;
+    }
+    for (n, group) in irregular {
+        if each(&n, &group)?.is_break() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(count))
+}
+
+/// Fails unless `read` is the number of [`CANDIDATES`]: that query looks up only the scope in
+/// the index and compares the ids of the rows themselves. A damaged index could hide a
+/// definition from [`ordered_candidates`], and a broader one would then be served instead.
+fn check_complete(conn: &Connection, scopes: Scopes, read: usize) -> Result<(), StoreError> {
+    let (repo, env, global) = scopes.params();
+    let all: i64 = conn
+        .prepare_cached(&format!("SELECT count(*) FROM ({CANDIDATES})"))?
+        .query_row(params![repo, env, global], |r| r.get(0))?;
+    if usize::try_from(all).is_ok_and(|all| all == read) {
+        Ok(())
+    } else {
+        Err(StoreError::Integrity)
+    }
+}
+
+/// The definition of `name` that `metas` holds for `scope`.
+fn meta_at(metas: &[Meta], scope: Scope) -> Result<&Meta, StoreError> {
+    metas
+        .iter()
+        .find(|m| m.scope == i64::from(scope_tag(scope)))
+        .ok_or(StoreError::Integrity)
+}
+
+/// What [`resolve_each_in`] was asked for.
+struct Lookup<'a> {
+    repo: &'a RepositorySlug,
+    env: Option<&'a EnvironmentName>,
+    include_secured: bool,
+    include_global: bool,
+    gate: Option<&'a Gate<'a>>,
+}
+
+impl Lookup<'_> {
+    /// The definition of `name` that is served, if any. A withheld one is added to `hits`.
+    fn winner<'m>(
+        &self,
+        name: &VariableName,
+        metas: &'m [Meta],
+        hits: Option<&mut Vec<Hit>>,
+    ) -> Result<Option<&'m Meta>, StoreError> {
+        let scope = match walk(
+            self.gate,
+            self.repo,
+            self.env,
+            self.include_global,
+            name.as_str(),
+            |s| has_scope(metas, s),
+        ) {
+            Walked::Missing => return Ok(None),
+            Walked::Masked(scope, withheld) => {
+                if let Some(hits) = hits {
+                    hits.push(Hit {
+                        name: name.clone(),
+                        scope,
+                        withheld,
+                    });
+                }
+                return Ok(None);
+            }
+            Walked::Winner(scope) => scope,
+        };
+        let meta = meta_at(metas, scope)?;
+        if !self.include_secured && flag(meta.secured)? {
+            return Ok(None); // hidden winner: no fallback
+        }
+        Ok(Some(meta))
+    }
+
+    /// Reads and opens the current version of `meta`.
+    fn open(
+        &self,
+        mk: &MasterKey,
+        conn: &Connection,
+        meta: &Meta,
+        name: VariableName,
+    ) -> Result<Variable, StoreError> {
+        let stored = read_blob(conn, meta.id, meta.version)?.ok_or(StoreError::Integrity)?;
+        let names = Names::for_lookup(scope_from_tag(meta.scope)?, self.repo, self.env);
+        RawRow::from_meta(meta, meta.version, stored).decrypt(mk, &names, name)
+    }
+}
+
 /// [`Store::resolve_all`] with the global scope optional and an optional filter on names
-/// (empty means all). The filter only narrows what is returned: it never changes which
-/// definition wins.
+/// (empty means all), handing each variable to `each` in byte order of the names. The filter
+/// only narrows what is returned: it never changes which definition wins.
 ///
 /// With a `gate`, withheld names are left out as missing ones are, decided from metadata
 /// before any value is read. The names in `only` that are withheld are added to `hits`; with
 /// no filter, nothing specific was asked for and `hits` stays empty.
+///
+/// Once `each` returns [`ControlFlow::Break`] no further value is read and it is not called
+/// again; `hits` is completed all the same.
 #[allow(clippy::too_many_arguments)] // as `resolve_in`
-pub(crate) fn resolve_all_in(
+pub(crate) fn resolve_each_in(
     mk: &MasterKey,
     conn: &Connection,
     repo: &RepositorySlug,
@@ -2731,80 +2948,84 @@ pub(crate) fn resolve_all_in(
     include_global: bool,
     gate: Option<&Gate<'_>>,
     hits: &mut Vec<Hit>,
-) -> Result<Vec<Variable>, StoreError> {
+    each: &mut dyn FnMut(Variable) -> ControlFlow<()>,
+) -> Result<ControlFlow<()>, StoreError> {
     let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
-    let groups = grouped_candidates(conn, repo_id, env_id, include_global)?;
-    // Every stored name must be valid, whether or not it is asked for.
-    for raw_name in groups.keys() {
-        parse_name(raw_name)?;
-    }
-    let wanted: Vec<String> = if only.is_empty() {
-        groups.keys().cloned().collect()
-    } else {
-        let mut names: Vec<String> = only.iter().map(|n| n.as_str().to_owned()).collect();
-        names.sort_unstable();
-        names.dedup();
-        names
+    let scopes = Scopes {
+        repo_id,
+        env_id,
+        include_global,
     };
-    let mut out = Vec::new();
-    for raw_name in wanted {
-        let name = parse_name(&raw_name)?;
-        let metas = groups.get(&raw_name).map_or(&[][..], Vec::as_slice);
-        let scope = match walk(gate, repo, env, include_global, &raw_name, |s| {
-            has_scope(metas, s)
-        }) {
-            Walked::Missing => continue,
-            Walked::Masked(scope, withheld) => {
-                if !only.is_empty() {
-                    hits.push(Hit {
-                        name,
-                        scope,
-                        withheld,
-                    });
-                }
-                continue;
-            }
-            Walked::Winner(scope) => scope,
-        };
-        let meta = metas
-            .iter()
-            .find(|m| m.scope == i64::from(scope_tag(scope)))
-            .ok_or(StoreError::Integrity)?;
-        if !include_secured && flag(meta.secured)? {
-            continue; // hidden winner: no fallback
+    let lookup = Lookup {
+        repo,
+        env,
+        include_secured,
+        include_global,
+        gate,
+    };
+    let mut wanted: BTreeMap<&str, (&VariableName, Vec<Meta>)> =
+        only.iter().map(|n| (n.as_str(), (n, Vec::new()))).collect();
+    // Every stored name must be valid, whether or not it is asked for, and this is checked
+    // before any value is read. The definitions that are asked for by name are kept.
+    let read = ordered_candidates(conn, scopes, &mut |raw, metas| {
+        parse_name(raw)?;
+        if let Some((_, kept)) = wanted.get_mut(raw) {
+            kept.extend_from_slice(metas);
         }
-        let stored = read_blob(conn, meta.id, meta.version)?.ok_or(StoreError::Integrity)?;
-        let names = Names::for_lookup(scope_from_tag(meta.scope)?, repo, env);
-        out.push(RawRow::from_meta(meta, meta.version, stored).decrypt(mk, &names, name)?);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    if let Some(read) = read {
+        check_complete(conn, scopes, read)?;
     }
-    Ok(out)
+    let mut flow = ControlFlow::Continue(());
+    if only.is_empty() {
+        ordered_candidates(conn, scopes, &mut |raw, metas| {
+            let name = parse_name(raw)?;
+            if let Some(meta) = lookup.winner(&name, metas, None)? {
+                flow = each(lookup.open(mk, conn, meta, name)?);
+            }
+            Ok(flow)
+        })?;
+        return Ok(flow);
+    }
+    for (name, metas) in wanted.into_values() {
+        if let Some(meta) = lookup.winner(name, &metas, Some(&mut *hits))?
+            && flow.is_continue()
+        {
+            flow = each(lookup.open(mk, conn, meta, name.clone())?);
+        }
+    }
+    Ok(flow)
 }
 
-/// The names, scopes and versions of what [`resolve_all_in`] would find, secured ones
+/// The names, scopes and versions of what [`resolve_each_in`] would find, secured ones
 /// included, each with the expiry of the winning definition's lifecycle row (a served
-/// variable may have one). No value is read or decrypted.
-pub(crate) fn resolve_info_in(
+/// variable may have one), handed to `each` in byte order of the names until it returns
+/// [`ControlFlow::Break`]. No value is read or decrypted.
+pub(crate) fn resolve_info_each_in(
     conn: &Connection,
     repo: &RepositorySlug,
     env: Option<&EnvironmentName>,
     include_global: bool,
     gate: Option<&Gate<'_>>,
-) -> Result<Vec<(VariableInfo, Option<i64>)>, StoreError> {
+    each: &mut dyn FnMut(VariableInfo, Option<i64>) -> ControlFlow<()>,
+) -> Result<ControlFlow<()>, StoreError> {
     let (repo_id, env_id) = resolve_ids(conn, repo, env)?;
-    let groups = grouped_candidates(conn, repo_id, env_id, include_global)?;
-    let mut out = Vec::new();
-    for (raw_name, metas) in &groups {
+    let scopes = Scopes {
+        repo_id,
+        env_id,
+        include_global,
+    };
+    let mut flow = ControlFlow::Continue(());
+    let read = ordered_candidates(conn, scopes, &mut |raw_name, metas| {
         let name = parse_name(raw_name)?;
         let scope = match walk(gate, repo, env, include_global, raw_name, |s| {
             has_scope(metas, s)
         }) {
             Walked::Winner(scope) => scope,
-            Walked::Missing | Walked::Masked(..) => continue,
+            Walked::Missing | Walked::Masked(..) => return Ok(flow),
         };
-        let meta = metas
-            .iter()
-            .find(|m| m.scope == i64::from(scope_tag(scope)))
-            .ok_or(StoreError::Integrity)?;
+        let meta = meta_at(metas, scope)?;
         let expires_at = gate
             .and_then(|g| g.row_at(scope, repo, env, raw_name))
             .and_then(|l| l.expires_at);
@@ -2822,19 +3043,22 @@ pub(crate) fn resolve_info_in(
             .optional()?
             .unwrap_or((None, None, None, None));
         let shown = Shown::from_columns(shown.0, shown.1, shown.2, shown.3, ShortBlob::Refuse)?;
-        out.push((
-            shown.info(
-                name,
-                flag(meta.secured)?,
-                scope_from_tag(meta.scope)?,
-                version_from(meta.version)?,
-                meta.updated_at,
-                meta.created_at,
-            ),
-            expires_at,
-        ));
+        let info = shown.info(
+            name,
+            flag(meta.secured)?,
+            scope_from_tag(meta.scope)?,
+            version_from(meta.version)?,
+            meta.updated_at,
+            meta.created_at,
+        );
+        flow = each(info, expires_at);
+        Ok(flow)
+    })?;
+    // `each` has the names by now, but the caller gets an error and must not use them.
+    if let Some(read) = read {
+        check_complete(conn, scopes, read)?;
     }
-    Ok(out)
+    Ok(flow)
 }
 
 /// Looks up the repository and environment ids; unknown ones become `None`.
@@ -2898,20 +3122,168 @@ fn reencrypt_all(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod reference;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::BTreeSet;
+
+    use rusqlite::config::DbConfig;
+    use rusqlite::{Connection, params};
+
+    use super::{CANDIDATES, IRREGULAR_CANDIDATES, ORDERED_CANDIDATES};
+
+    /// Lets the id columns of `variables` hold any type, as an edited file could.
+    pub(crate) const ID_COLUMNS_TAKE_ANYTHING: &str = "PRAGMA writable_schema = ON; \
+        UPDATE sqlite_schema SET sql = replace(replace(sql, \
+            'repository_id   INTEGER', 'repository_id   ANY'), \
+            'environment_id  INTEGER', 'environment_id  ANY') \
+        WHERE type = 'table' AND name = 'variables'; \
+        PRAGMA writable_schema = RESET;";
+    /// Puts back the table's own text; the rows stay as they are.
+    pub(crate) const ID_COLUMNS_TAKE_INTEGERS: &str = "PRAGMA writable_schema = ON; \
+        UPDATE sqlite_schema SET sql = replace(replace(sql, \
+            'repository_id   ANY', 'repository_id   INTEGER'), \
+            'environment_id  ANY', 'environment_id  INTEGER') \
+        WHERE type = 'table' AND name = 'variables'; \
+        PRAGMA writable_schema = RESET;";
+
+    /// Runs `sql` as someone who edits the file with another tool: without the protection of
+    /// the schema that serafd's own connections have.
+    pub(crate) fn edit(conn: &Connection, sql: &str) {
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)
+            .unwrap();
+        conn.execute_batch(sql).unwrap();
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .unwrap();
+    }
+
+    const QUERIES: [&str; 3] = [CANDIDATES, ORDERED_CANDIDATES, IRREGULAR_CANDIDATES];
+
     #[test]
     fn the_candidate_query_never_reads_versions_or_the_format_columns() {
         // ADR 0026: a withheld or missing name costs what it did before formats, so the
-        // query that finds the candidates must not touch a version row or its new columns.
-        let sql = super::CANDIDATES.to_ascii_lowercase();
-        for word in [
-            "variable_versions",
-            "format",
-            "file_name",
-            "line_count",
-            "value_blob",
-        ] {
-            assert!(!sql.contains(word), "CANDIDATES reads {word}");
+        // queries that find the candidates must not touch a version row or its new columns.
+        for query in QUERIES {
+            let sql = query.to_ascii_lowercase();
+            for word in [
+                "variable_versions",
+                "format",
+                "file_name",
+                "line_count",
+                "value_blob",
+            ] {
+                assert!(!sql.contains(word), "a candidate query reads {word}");
+            }
+        }
+    }
+
+    fn plan(conn: &Connection, query: &str) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map(params![1, 1, 1], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// With the bundled SQLite, neither query holds its rows to sort them.
+    #[test]
+    fn the_list_queries_are_answered_without_sorting() {
+        let conn = crate::db::open_in_memory().unwrap();
+        for query in [ORDERED_CANDIDATES, IRREGULAR_CANDIDATES] {
+            let plan = plan(&conn, query);
+            println!("{plan:#?}");
+            assert!(
+                plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
+        let ordered = plan(&conn, ORDERED_CANDIDATES);
+        let searches = ordered
+            .iter()
+            .filter(|s| s.contains("variables_identity"))
+            .count();
+        assert_eq!(searches, 3, "{ordered:?}");
+    }
+
+    /// The ordered and the irregular candidates are, between them, exactly the candidates,
+    /// with no row in both: for every scope and every shape of the id columns.
+    #[test]
+    fn ordered_and_irregular_candidates_split_the_candidates() {
+        // NULL, 0, the context's own, another one.
+        const IDS: [Option<i64>; 4] = [None, Some(0), Some(1), Some(2)];
+        // What a column can hold, and the id it equals.
+        const STORED: [(&str, Option<i64>); 9] = [
+            ("NULL", None),
+            ("0", Some(0)),
+            ("1", Some(1)),
+            ("2", Some(2)),
+            ("'0'", Some(0)),
+            ("'1'", Some(1)),
+            ("'01'", Some(1)),
+            ("'x'", None),
+            ("x'31'", None),
+        ];
+        let conn = crate::db::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON; PRAGMA foreign_keys = OFF")
+            .unwrap();
+        edit(&conn, ID_COLUMNS_TAKE_ANYTHING);
+        let mut rows = Vec::new();
+        for scope in [1_i64, 2, 3] {
+            for (repository_sql, repository) in STORED {
+                for (environment_sql, environment) in STORED {
+                    let name = format!("V{}", rows.len());
+                    conn.execute(
+                        &format!(
+                            "INSERT INTO variables (scope, repository_id, environment_id, name, \
+                             secured, current_version, created_at, updated_at) \
+                             VALUES (?1, {repository_sql}, {environment_sql}, ?2, 0, 1, 0, 0)"
+                        ),
+                        params![scope, name],
+                    )
+                    .unwrap();
+                    rows.push((name, scope, repository, environment));
+                }
+            }
+        }
+        edit(&conn, ID_COLUMNS_TAKE_INTEGERS);
+        let names = |query: &str, repo: Option<i64>, env: Option<i64>, global: i64| {
+            let found: Vec<String> = conn
+                .prepare(query)
+                .unwrap()
+                .query_map(params![repo, env, global], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let set: BTreeSet<String> = found.iter().cloned().collect();
+            assert_eq!(set.len(), found.len(), "a row twice in {query}");
+            set
+        };
+        for repo in IDS {
+            for env in IDS {
+                for global in [0, 1] {
+                    // SQL's equality: nothing equals NULL.
+                    let is = |a: Option<i64>, b: Option<i64>| a.is_some() && a == b;
+                    let expected: BTreeSet<String> = rows
+                        .iter()
+                        .filter(|(_, scope, r, e)| match scope {
+                            1 => global == 1,
+                            2 => is(*r, repo),
+                            _ => is(*r, repo) && is(*e, env),
+                        })
+                        .map(|(name, ..)| name.clone())
+                        .collect();
+                    let ordered = names(ORDERED_CANDIDATES, repo, env, global);
+                    let irregular = names(IRREGULAR_CANDIDATES, repo, env, global);
+                    assert!(ordered.is_disjoint(&irregular));
+                    assert_eq!(names(CANDIDATES, repo, env, global), expected);
+                    let both: BTreeSet<String> = ordered.union(&irregular).cloned().collect();
+                    assert_eq!(both, expected, "{repo:?} {env:?} {global}");
+                }
+            }
         }
     }
 }
