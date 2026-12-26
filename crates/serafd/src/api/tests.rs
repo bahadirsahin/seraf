@@ -1886,38 +1886,58 @@ async fn many_runners_behind_one_address_can_handshake_at_once() {
 
 #[test]
 fn the_unverified_budget_counts_sources_and_gives_slots_back() {
-    use super::listener::Budget;
+    use super::listener::{Budget, PoolSize};
     use std::net::IpAddr;
-    let budget = Budget::new(5, 2);
+    let size = |total, per_source| PoolSize { total, per_source };
+    let budget = Budget::new(size(5, 2), size(5, 2));
     let a: IpAddr = "192.0.2.1".parse().unwrap();
     let b: IpAddr = "192.0.2.2".parse().unwrap();
-    let held = [budget.take(a), budget.take(a)];
+    let held = [budget.take(a, false), budget.take(a, false)];
     assert!(held.iter().all(Option::is_some));
-    assert!(budget.take(a).is_none(), "a third slot for one source");
+    assert!(
+        budget.take(a, false).is_none(),
+        "a third slot for one source"
+    );
     // Another source is not affected by the first one.
-    let other = [budget.take(b), budget.take(b)];
+    let other = [budget.take(b, false), budget.take(b, false)];
     assert!(other.iter().all(Option::is_some));
     assert!(budget.in_use() == 4);
     // The total holds as well.
-    let last = budget.take("192.0.2.3".parse().unwrap());
+    let last = budget.take("192.0.2.3".parse().unwrap(), false);
     assert!(last.is_some());
-    assert!(budget.take("192.0.2.4".parse().unwrap()).is_none());
+    assert!(budget.take("192.0.2.4".parse().unwrap(), false).is_none());
     drop(held);
-    assert!(budget.take(a).is_some());
+    assert!(budget.take(a, false).is_some());
     drop(other);
     drop(last);
     // IPv4-mapped IPv6 counts as the IPv4 address, and an IPv6 source as its /56.
-    let budget = Budget::new(10, 1);
-    let v4 = budget.take(a);
+    let budget = Budget::new(size(10, 1), size(10, 1));
+    let v4 = budget.take(a, false);
     assert!(v4.is_some());
-    assert!(budget.take("::ffff:192.0.2.1".parse().unwrap()).is_none());
-    let v6 = budget.take("2001:db8::1".parse().unwrap());
+    assert!(
+        budget
+            .take("::ffff:192.0.2.1".parse().unwrap(), false)
+            .is_none()
+    );
+    let v6 = budget.take("2001:db8::1".parse().unwrap(), false);
     assert!(v6.is_some());
     // Same /56 (the fourth group is 0 to 255 in its first byte) counts as one source.
-    assert!(budget.take("2001:db8:0:ff::2".parse().unwrap()).is_none());
-    assert!(budget.take("2001:db8:0:1::1".parse().unwrap()).is_none());
+    assert!(
+        budget
+            .take("2001:db8:0:ff::2".parse().unwrap(), false)
+            .is_none()
+    );
+    assert!(
+        budget
+            .take("2001:db8:0:1::1".parse().unwrap(), false)
+            .is_none()
+    );
     // The next /56 is another source.
-    assert!(budget.take("2001:db8:0:100::1".parse().unwrap()).is_some());
+    assert!(
+        budget
+            .take("2001:db8:0:100::1".parse().unwrap(), false)
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -1999,6 +2019,7 @@ async fn enroll_has_its_own_permits_and_callers_without_a_certificate_use_none_o
         request.extensions_mut().insert(super::listener::PeerInfo {
             addr: "127.0.0.1:1".parse().unwrap(),
             client_cert: None,
+            seat: None,
         });
         request
     };
@@ -2049,6 +2070,7 @@ async fn enroll_has_its_own_permits_and_callers_without_a_certificate_use_none_o
         .insert(super::listener::PeerInfo {
             addr: "127.0.0.1:1".parse().unwrap(),
             client_cert: Some(client.chain[0].clone()),
+            seat: None,
         });
     let mut runner_service = service.clone();
     let response = tokio::time::timeout(
@@ -2186,6 +2208,7 @@ async fn through_shared(
     request.extensions_mut().insert(super::listener::PeerInfo {
         addr: "127.0.0.1:1".parse().unwrap(),
         client_cert: cert,
+        seat: None,
     });
     let response = service.ready().await.unwrap().call(request).await.unwrap();
     let header = |name: &str| {

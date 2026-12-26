@@ -22,7 +22,14 @@
 //! 4. `authenticate_token` gives the principal, and a call that a token may not make (anything
 //!    but [`ALLOWED_PATHS`]) is `no-trust` right there, noted by the store as it notes every
 //!    refused token.
-//! 5. The permits: the job identity's (16 at once, waiting up to 10 seconds, then
+//! 5. The connection moves: a token that the store accepted for an allowed call moves its
+//!    connection from the small pool of connections without a certificate to the main cap
+//!    ([`Seat::promote`]), before the wait for the identity's permit. It only tries: with no free
+//!    place in the main cap, or none in the share of it that moved connections may use
+//!    ([`MAX_MOVED_JOB_CONNECTIONS`](super::MAX_MOVED_JOB_CONNECTIONS)), the connection stays where
+//!    it is and the request is served. A moved connection ends when this token expires, at the
+//!    latest at the maximum age of a connection; a later token on it does not extend that.
+//! 6. The permits: the job identity's (16 at once, waiting up to 10 seconds, then
 //!    `too-many-requests` with the identity's name), then a shared one. **This order differs
 //!    from the one for certificates**: the identity is known only after the store's decision, so
 //!    the identity's permit cannot come first. A request that waits for it holds no shared
@@ -38,7 +45,10 @@
 //!
 //! A request that waits for an issuer's keys (up to ten seconds) holds neither a check permit nor
 //! a shared one, and it takes a place only if it really has to wait: keys that are ready, and an
-//! answer after an unknown key id that is ready, cost no place. At most
+//! answer after an unknown key id that is ready, cost no place. On a connection that has not
+//! moved the wait ends half a second before the connection does, with `issuer-unavailable`
+//! (`keys-pending` in the audit log), and the place is counted for the connection's source too,
+//! at most [`MAX_WAITERS_PER_SOURCE`](super::MAX_WAITERS_PER_SOURCE) for one source. At most
 //! [`MAX_KEY_WAITERS`](super::MAX_KEY_WAITERS) wait for first keys at once, and at most
 //! [`MAX_UNKNOWN_KEY_WAITERS`](super::MAX_UNKNOWN_KEY_WAITERS) wait for a refetch after an
 //! unknown key id; these are separate places, so the second kind can never use up the first.
@@ -60,21 +70,24 @@
 //! wait for its keys. This is accepted, because jobs need the refetch of keys after a rotation.
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use seraf_oidc::{ErrorClass, TokenError, UnverifiedToken};
 use seraf_proto::{HEADER_ID_TOKEN, MAX_ID_TOKEN_BYTES};
 use seraf_store::{AccessError, TokenIssuer};
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::{Instant, timeout_at};
 use tonic::body::Body;
 use tonic::codegen::http;
 use tracing::warn;
 
 use super::errors::ApiError;
 use super::layer::Admitted;
+use super::listener::Seat;
 use super::places::Places;
 use super::{IDENTITY_WAIT, MAX_IN_FLIGHT_PER_IDENTITY, Shared};
 use crate::issuer_keys::{KeysInUse, KeysUnavailable, Refetched};
@@ -185,12 +198,14 @@ where
 }
 
 /// Polls `call` once. If it is ready, its answer is returned and no place is taken. If it has to
-/// wait, it takes a place for `issuer` and then waits for the same call, with the place held
-/// until it ends or is dropped. No place is `full`.
+/// wait, it takes a place for `issuer` (and for the source in `wait`, if there is one) and then waits for the
+/// same call, with the place held until it ends, is dropped, or the time in `wait` passes. No place is
+/// `full`; giving up is `keys-pending`.
 async fn wait_in_place<F: Future>(
     mut call: Pin<&mut F>,
     places: &Arc<Places>,
     issuer: [u8; 16],
+    wait: Wait,
     full: &'static str,
 ) -> Result<F::Output, &'static str> {
     if let Poll::Ready(answer) =
@@ -198,10 +213,31 @@ async fn wait_in_place<F: Future>(
     {
         return Ok(answer);
     }
-    let Some(_place) = places.take(issuer) else {
+    let Some(_place) = places.take(issuer, wait.source) else {
         return Err(full);
     };
-    Ok(call.await)
+    match wait.give_up {
+        Some(at) => timeout_at(at, call).await.map_err(|_| "keys-pending"),
+        None => Ok(call.await),
+    }
+}
+
+/// What a connection that has not moved adds to a wait: the source its place is counted under, and
+/// when the wait ends. Both are empty for a connection that moved or has a certificate.
+#[derive(Clone, Copy, Default)]
+struct Wait {
+    source: Option<IpAddr>,
+    give_up: Option<Instant>,
+}
+
+impl Wait {
+    /// For a request on the connection with `seat`, as it stands now.
+    fn of(seat: Option<&Arc<Seat>>) -> Self {
+        seat.map_or_else(Self::default, |seat| Self {
+            source: seat.unmoved_source(),
+            give_up: seat.key_wait_end(),
+        })
+    }
 }
 
 /// The part of a log line that says how many like it were left out, with its separator.
@@ -279,24 +315,46 @@ impl Shared {
 
     /// The keys of an issuer, waiting if there are none yet. No permit is held here, and no
     /// place unless the call has to wait.
-    async fn keys_of(&self, id: [u8; 16]) -> Result<KeysInUse, &'static str> {
+    async fn keys_of(
+        &self,
+        id: [u8; 16],
+        seat: Option<&Arc<Seat>>,
+    ) -> Result<KeysInUse, &'static str> {
         let Some(hub) = &self.issuers else {
             return Err("keys-not-configured");
         };
         let call = pin!(hub.keys().current(id));
-        wait_in_place(call, &self.key_waiters, id, "keys-waiting-full")
-            .await?
-            .map_err(unavailable_code)
+        wait_in_place(
+            call,
+            &self.key_waiters,
+            id,
+            Wait::of(seat),
+            "keys-waiting-full",
+        )
+        .await?
+        .map_err(unavailable_code)
     }
 
     /// The keys after a token named a key that the set did not have. A wait for the refetch
     /// takes a place of its own kind.
-    async fn newer_keys_of(&self, id: [u8; 16], seen: u64) -> Result<Refetched, &'static str> {
+    async fn newer_keys_of(
+        &self,
+        id: [u8; 16],
+        seen: u64,
+        seat: Option<&Arc<Seat>>,
+    ) -> Result<Refetched, &'static str> {
         let Some(hub) = &self.issuers else {
             return Err("keys-not-configured");
         };
         let call = pin!(hub.keys().after_unknown_key(id, seen));
-        wait_in_place(call, &self.unknown_key_waiters, id, "refetch-waiting-full").await
+        wait_in_place(
+            call,
+            &self.unknown_key_waiters,
+            id,
+            Wait::of(seat),
+            "refetch-waiting-full",
+        )
+        .await
     }
 
     /// One signature check against `keys` at a clock value taken now, under a check permit.
@@ -381,11 +439,12 @@ impl Shared {
         issuer: &TokenIssuer,
         unverified: &UnverifiedToken,
         addr: SocketAddr,
+        seat: Option<&Arc<Seat>>,
     ) -> Result<(seraf_oidc::VerifiedToken, i64, OwnedSemaphorePermit), ApiError> {
         let id = issuer.row().id.to_bytes();
         let fingerprint = unverified.fingerprint();
         // No permit is held while waiting for keys.
-        let keys = match self.keys_of(id).await {
+        let keys = match self.keys_of(id, seat).await {
             Ok(keys) => keys,
             Err(code) => return Err(self.keys_missing(issuer, code, fingerprint, addr).await),
         };
@@ -393,7 +452,7 @@ impl Shared {
         // A key that the set does not have: one refetch and one more check, never a loop.
         if matches!(&result, Err(e) if e.class() == ErrorClass::UnknownKey) {
             drop(permit);
-            match self.newer_keys_of(id, keys.version).await {
+            match self.newer_keys_of(id, keys.version, seat).await {
                 Ok(Refetched::Newer(newer)) => {
                     (result, now, permit) = self.verify_once(issuer, unverified, &newer).await?;
                 }
@@ -426,6 +485,7 @@ impl Shared {
         &self,
         req: &mut http::Request<Body>,
         addr: SocketAddr,
+        seat: Option<&Arc<Seat>>,
         token: IdToken,
     ) -> Result<Arc<Admitted>, ApiError> {
         let unverified = match UnverifiedToken::parse(token.as_bytes()) {
@@ -438,12 +498,15 @@ impl Shared {
         // Parsed: the text is wiped now.
         drop(token);
         let issuer = self.find_issuer(&unverified, addr).await?;
-        let (verified, now, permit) = self.verify_token(&issuer, &unverified, addr).await?;
+        let (verified, now, permit) = self.verify_token(&issuer, &unverified, addr, seat).await?;
 
         // The store decides, with the same issuer value and the same clock value. A call that a
         // token may not make is refused right here, after the decision, so that it is noted
         // against the issuer and the job identity.
         let allowed = path_allowed(req.uri().path());
+        // The token stays valid until its expiry plus the issuer's clock skew, as the check above
+        // counts it; the connection lives as long, so a token accepted inside the skew is not cut.
+        let expires_at = verified.expires_at().saturating_add(issuer.rules().skew());
         let store = Arc::clone(&self.store);
         let (decided, permit) = run_checked(permit, move || {
             let principal = store.authenticate_token(&issuer, &verified, now, addr)?;
@@ -457,6 +520,13 @@ impl Shared {
         drop(permit);
         let principal =
             decided.map_err(|e| ApiError::from_access(&e, "authenticate", "a job token", None))?;
+        let token_life = Duration::from_secs(expires_at.saturating_sub(unix_u64(now)));
+
+        // A token that the store accepted for an allowed call: the connection moves to the main
+        // cap, if that has room. Nothing waits here, and nothing from the token is used.
+        if let Some(seat) = seat {
+            seat.promote(token_life);
+        }
 
         // The job identity is known only now, so its permit comes after the decision. A request
         // that waits for it holds nothing else.

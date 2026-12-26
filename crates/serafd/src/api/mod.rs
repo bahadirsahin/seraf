@@ -62,12 +62,32 @@ pub struct ApiConfig {
     /// Most handshakes in progress at once. There is no cap per source: many runners can
     /// share one address.
     pub max_handshakes: usize,
-    /// Most established connections at once that have no client certificate.
+    /// Most established connections at once that have no client certificate, while no issuer
+    /// of job tokens is set up.
     pub max_unverified: usize,
-    /// Most of those from one source (an IPv4 address or an IPv6 /56).
+    /// Most of those from one source (an IPv4 address or an IPv6 /56), while no issuer is set
+    /// up.
     pub max_unverified_per_source: usize,
-    /// How long a connection without a client certificate may stay open.
+    /// The same as `max_unverified`, once an issuer is set up: jobs connect without a
+    /// certificate until their token is accepted.
+    pub max_unverified_with_issuer: usize,
+    /// The same as `max_unverified_per_source`, once an issuer is set up.
+    pub max_unverified_per_source_with_issuer: usize,
+    /// How long a connection without a client certificate waits for a free place among
+    /// them before it is dropped.
+    pub unverified_wait: Duration,
+    /// How long a connection without a client certificate may stay open, as long as no token
+    /// on it was accepted and no `Enroll` call on it passed the enrollment rate limits.
     pub unverified_lifetime: Duration,
+    /// How long such a connection may stay open once an `Enroll` call on it passed both
+    /// enrollment rate limits.
+    pub enroll_lifetime: Duration,
+    /// How long before the end of such a connection a wait for an issuer's keys is given up,
+    /// so that the answer can still be sent.
+    pub unverified_key_margin: Duration,
+    /// Most connections without a client certificate at once that moved to the main cap because
+    /// a job token on them was accepted. The rest of `max_connections` stays for certificates.
+    pub max_moved_job_connections: usize,
     /// How long a client has to finish its TLS handshake.
     pub handshake_timeout: Duration,
     /// How often the server certificate is checked for renewal.
@@ -95,9 +115,15 @@ impl ApiConfig {
             server_names,
             max_connections: 128,
             max_handshakes: 256,
-            max_unverified: 16,
-            max_unverified_per_source: 4,
-            unverified_lifetime: Duration::from_secs(30),
+            max_unverified: MAX_UNVERIFIED,
+            max_unverified_per_source: MAX_UNVERIFIED_PER_SOURCE,
+            max_unverified_with_issuer: MAX_UNVERIFIED_WITH_ISSUER,
+            max_unverified_per_source_with_issuer: MAX_UNVERIFIED_PER_SOURCE_WITH_ISSUER,
+            unverified_wait: UNVERIFIED_WAIT,
+            unverified_lifetime: UNVERIFIED_LIFETIME,
+            enroll_lifetime: ENROLL_LIFETIME,
+            unverified_key_margin: UNVERIFIED_KEY_MARGIN,
+            max_moved_job_connections: MAX_MOVED_JOB_CONNECTIONS,
             handshake_timeout: Duration::from_secs(5),
             refresh_interval: Duration::from_secs(3600),
             shutdown_grace: Duration::from_secs(5),
@@ -109,6 +135,33 @@ impl ApiConfig {
     }
 }
 
+/// Connections without a client certificate at once while no issuer of job tokens is set up.
+pub const MAX_UNVERIFIED: usize = 16;
+/// How many of those one source may have (an IPv4 address or an IPv6 /56).
+pub const MAX_UNVERIFIED_PER_SOURCE: usize = 4;
+/// Connections without a client certificate at once once an issuer is set up: every job starts
+/// with one, until its token is accepted and the connection moves to the main cap.
+pub const MAX_UNVERIFIED_WITH_ISSUER: usize = 64;
+/// How many of those one source may have.
+pub const MAX_UNVERIFIED_PER_SOURCE_WITH_ISSUER: usize = 16;
+/// Connections that moved to the main cap because a job token on them was accepted, at once:
+/// half of the main cap, so that jobs never take all of it. One above it stays in the small pool
+/// and is served until its short life ends.
+pub const MAX_MOVED_JOB_CONNECTIONS: usize = 64;
+/// How long a connection waits for a free place among those without a client certificate, keeping
+/// its place among the handshakes, before it is dropped. The server sends nothing on it until
+/// then, so a client can tell a dropped connection from a served one by the server's first bytes.
+/// `seraf` waits 10 seconds for a connection (`CONNECT_TIMEOUT` in `crates/seraf/src/client.rs`),
+/// so this must stay well below that.
+pub const UNVERIFIED_WAIT: Duration = Duration::from_secs(5);
+/// How long a connection without a client certificate lives, as long as no job token on it was
+/// accepted and it enrolled nothing. A connection whose token was accepted moves to the main cap
+/// and has no such limit.
+pub const UNVERIFIED_LIFETIME: Duration = Duration::from_secs(10);
+/// How long such a connection lives once an `Enroll` call on it passed both rate limits.
+pub const ENROLL_LIFETIME: Duration = Duration::from_secs(30);
+/// How long before its end a connection that has not moved gives up a wait for an issuer's keys.
+pub const UNVERIFIED_KEY_MARGIN: Duration = Duration::from_millis(500);
 /// Requests in progress at once from authenticated callers, over all connections.
 pub const MAX_IN_FLIGHT: usize = 64;
 /// Requests in progress at once from one identity: a quarter of [`MAX_IN_FLIGHT`], so
@@ -121,15 +174,18 @@ pub const IDENTITY_WAIT: Duration = Duration::from_secs(10);
 pub const MAX_TOKEN_CHECKS: usize = 4;
 /// Requests with a job token that wait for an issuer's first keys at once; above it they are
 /// answered `issuer-unavailable`.
-pub const MAX_KEY_WAITERS: usize = 32;
+pub const MAX_KEY_WAITERS: usize = 128;
 /// How many of those one issuer may use, so that one issuer cannot use them all.
 pub const MAX_KEY_WAITERS_PER_ISSUER: usize = MAX_KEY_WAITERS / 2;
 /// Requests with a job token that wait for a refetch of keys after an unknown key id at once.
 /// They have places of their own, so that they never use up the places of the requests that
 /// wait for an issuer's first keys.
-pub const MAX_UNKNOWN_KEY_WAITERS: usize = 16;
+pub const MAX_UNKNOWN_KEY_WAITERS: usize = 128;
 /// How many of those one issuer may use.
 pub const MAX_UNKNOWN_KEY_WAITERS_PER_ISSUER: usize = MAX_UNKNOWN_KEY_WAITERS / 2;
+/// How many places for waiting for keys (of either kind) one source may hold, counted only for
+/// connections that have not moved to the main cap.
+pub const MAX_WAITERS_PER_SOURCE: usize = 16;
 /// `Enroll` calls in progress at once. They come from callers without a certificate and
 /// have their own limit, so they never take permits that authenticated calls need.
 pub const MAX_ENROLLS_IN_FLIGHT: usize = 4;
@@ -206,10 +262,15 @@ impl Shared {
             ca: None,
             issuers: None,
             token_checks: Arc::new(Semaphore::new(MAX_TOKEN_CHECKS)),
-            key_waiters: places::Places::new(MAX_KEY_WAITERS, MAX_KEY_WAITERS_PER_ISSUER),
+            key_waiters: places::Places::new(
+                MAX_KEY_WAITERS,
+                MAX_KEY_WAITERS_PER_ISSUER,
+                MAX_WAITERS_PER_SOURCE,
+            ),
             unknown_key_waiters: places::Places::new(
                 MAX_UNKNOWN_KEY_WAITERS,
                 MAX_UNKNOWN_KEY_WAITERS_PER_ISSUER,
+                MAX_WAITERS_PER_SOURCE,
             ),
             unknown_issuer_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),
             unreadable_token_log: ratelimit::LogLimiter::new(1, Duration::from_secs(60)),

@@ -16,7 +16,12 @@
 //!   keys back.
 //!
 //! With no issuer there is no connection and no timer: the cache starts nothing then.
+//!
+//! [`IssuerHub::any_set_up`] says whether the cache serves at least one issuer. The listener
+//! reads it on every attempt to take a place for a connection without a certificate: jobs
+//! connect that way, so the pool is wider once an issuer is set up.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use seraf_store::{IssuerKeys as StoredKeys, IssuerRow, Store};
@@ -77,6 +82,8 @@ pub struct IssuerHub {
     /// Held while the rows are read and the cache is configured or cleared. `true` once
     /// stopped.
     stopped: Mutex<bool>,
+    /// Whether the cache serves an issuer. Written under the `stopped` lock, read without it.
+    set_up: AtomicBool,
 }
 
 impl IssuerHub {
@@ -95,6 +102,7 @@ impl IssuerHub {
             keys,
             store,
             stopped: Mutex::new(false),
+            set_up: AtomicBool::new(false),
         }))
     }
 
@@ -105,6 +113,7 @@ impl IssuerHub {
             keys,
             store,
             stopped: Mutex::new(false),
+            set_up: AtomicBool::new(false),
         })
     }
 
@@ -122,6 +131,13 @@ impl IssuerHub {
         &self.keys
     }
 
+    /// Whether at least one issuer is set up and usable, as of the last refresh. False after a
+    /// seal, a failed access check and a stop.
+    #[must_use]
+    pub fn any_set_up(&self) -> bool {
+        self.set_up.load(Ordering::Acquire)
+    }
+
     /// Reads the usable issuers and configures the cache with them; clears it if the store is
     /// sealed or its access data failed its check. Call it after anything that can change the
     /// issuer rows or the state of the store. Does not wait for the network.
@@ -130,11 +146,13 @@ impl IssuerHub {
         if *stopped {
             return;
         }
-        match self.store.oidc_issuers_in_use() {
-            Ok(rows) => self
-                .keys
-                .configure(rows.iter().filter_map(source_of).collect()),
-            Err(_) => self.keys.clear(),
+        if let Ok(rows) = self.store.oidc_issuers_in_use() {
+            let sources: Vec<_> = rows.iter().filter_map(source_of).collect();
+            self.set_up.store(!sources.is_empty(), Ordering::Release);
+            self.keys.configure(sources);
+        } else {
+            self.set_up.store(false, Ordering::Release);
+            self.keys.clear();
         }
     }
 
@@ -142,6 +160,7 @@ impl IssuerHub {
     pub fn stop(&self) {
         let mut stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
         *stopped = true;
+        self.set_up.store(false, Ordering::Release);
         self.keys.clear();
     }
 }

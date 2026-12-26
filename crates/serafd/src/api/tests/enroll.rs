@@ -591,6 +591,7 @@ async fn one_source_gets_three_enrolls_a_minute_and_cannot_drain_the_total() {
             .insert(crate::api::listener::PeerInfo {
                 addr: format!("{source}:5000").parse().unwrap(),
                 client_cert: None,
+                seat: None,
             });
         request
     };
