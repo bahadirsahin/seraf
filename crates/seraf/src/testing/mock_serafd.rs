@@ -54,9 +54,10 @@ use seraf_proto::{
     HEADER_API_REVISION, HEADER_ID_TOKEN, HEADER_IDENTITY, HEADER_REASON, HEADER_RETRY_AFTER,
     HEADER_SERVER_VERSION, Reason,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tonic::transport::Server;
 use tonic::transport::server::Connected;
@@ -72,6 +73,16 @@ pub enum Answer {
     Ok,
     /// An error, as the real server sends it.
     Fail(Fail),
+}
+
+/// What the mock does with a connection after the handshake, before it sends anything of its
+/// own (rustls has sent its session tickets by then, as in `serafd`).
+#[derive(Clone, Copy, Debug)]
+pub enum Place {
+    /// Waits this long, as for a free place, then serves the connection.
+    After(Duration),
+    /// Waits this long, then closes the connection.
+    Never(Duration),
 }
 
 /// An error answer.
@@ -150,6 +161,16 @@ struct State {
     variables: Mutex<Vec<(String, String)>>,
     /// File variables: the name and the stored base64 text.
     files: Mutex<Vec<(String, String)>>,
+    /// What happens to the next connections, one each; then they are served at once.
+    places: Mutex<VecDeque<Place>>,
+    /// Another certificate for the connections from now on.
+    config: Mutex<Option<Arc<ServerConfig>>>,
+    /// Connections on which the client sent something before the mock did.
+    early: AtomicUsize,
+    /// Connections that are open now.
+    open: AtomicUsize,
+    /// For each connection, in order: how many others were open when its handshake ended.
+    open_before: Mutex<Vec<usize>>,
     /// TCP connections, also those whose handshake failed.
     connections: AtomicUsize,
     /// Handshakes that succeeded.
@@ -176,31 +197,7 @@ impl Mock {
 
     /// A server whose certificate comes from `ca` and names `names`.
     pub fn start_with(ca: Arc<Ca>, names: &[&str]) -> Self {
-        let names: Vec<ServerName<'static>> = names
-            .iter()
-            .map(|n| ServerName::try_from((*n).to_owned()).unwrap())
-            .collect();
-        let creds = ca
-            .issue_server(ServerRole::Grpc, &names, UnixTime::now())
-            .unwrap();
-        let chain = creds.chain.clone();
-        let mut roots = RootCertStore::empty();
-        roots.add(ca.certificate().der().clone()).unwrap();
-        let provider = Arc::new(default_provider());
-        // A client certificate is optional: jobs show none, machines show one.
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-                .allow_unauthenticated()
-                .build()
-                .unwrap();
-        let mut config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&TLS13])
-            .unwrap()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(creds.chain.clone(), creds.private_key())
-            .unwrap();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-
+        let (config, chain) = server_config(&ca, names);
         let listener = std::net::TcpListener::bind((HOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -221,24 +218,46 @@ impl Mock {
             runtime.block_on(async move {
                 let listener = TcpListener::from_std(listener).unwrap();
                 let (tx, rx) = mpsc::channel::<io::Result<Conn>>(16);
-                let acceptor = TlsAcceptor::from(Arc::new(config));
+
                 let accept_state = Arc::clone(&serve_state);
                 tokio::spawn(async move {
                     while let Ok((tcp, _)) = listener.accept().await {
                         accept_state.connections.fetch_add(1, Ordering::SeqCst);
-                        let (acceptor, tx, st) =
-                            (acceptor.clone(), tx.clone(), Arc::clone(&accept_state));
+                        let now = accept_state
+                            .config
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        let acceptor =
+                            TlsAcceptor::from(now.unwrap_or_else(|| Arc::clone(&config)));
+                        let (tx, st) = (tx.clone(), Arc::clone(&accept_state));
                         tokio::spawn(async move {
                             // A refused handshake ends here: no request can follow.
-                            let Ok(tls) = acceptor.accept(tcp).await else {
+                            let Ok(mut tls) = acceptor.accept(tcp).await else {
                                 return;
                             };
                             st.handshakes.fetch_add(1, Ordering::SeqCst);
+                            let open = Open::new(&st);
+                            let place = st
+                                .places
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .pop_front();
+                            if let Some(Place::After(wait) | Place::Never(wait)) = place {
+                                let byte = timeout(wait, tls.read_u8()).await;
+                                if matches!(byte, Ok(Ok(_))) {
+                                    st.early.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if byte.is_ok() || matches!(place, Some(Place::Never(_))) {
+                                    return;
+                                }
+                            }
                             let client_cert = tls.get_ref().1.peer_certificates().is_some();
                             let _ = tx
                                 .send(Ok(Conn {
                                     io: tls,
                                     info: PeerInfo { client_cert },
+                                    _open: open,
                                 }))
                                 .await;
                         });
@@ -312,6 +331,38 @@ impl Mock {
             .delay
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = delay;
+    }
+
+    /// What happens to the next connections after the handshake, one each, in this order.
+    pub fn next_places(&self, places: &[Place]) {
+        self.state
+            .places
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(places);
+    }
+
+    /// Shows a certificate from `ca` for `names` on every connection from now on.
+    pub fn present(&self, ca: &Ca, names: &[&str]) {
+        *self
+            .state
+            .config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(server_config(ca, names).0);
+    }
+
+    /// Connections on which the client sent something while it had no place.
+    pub fn early(&self) -> usize {
+        self.state.early.load(Ordering::SeqCst)
+    }
+
+    /// For each finished handshake, in order: how many other connections were open.
+    pub fn open_before(&self) -> Vec<usize> {
+        self.state
+            .open_before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Every request fails with `fail`.
@@ -419,6 +470,11 @@ impl Mock {
         )
         .unwrap();
         std::fs::write(dir.join("ca.pem"), self.ca_pem()).unwrap();
+        // Set, not left to the umask: another test in this process may have changed it.
+        for name in ["client.toml", "ca.pem"] {
+            let mode = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(dir.join(name), mode).unwrap();
+        }
         let creds = dir.join("credentials.pem");
         std::fs::write(
             &creds,
@@ -464,6 +520,63 @@ struct PeerInfo {
 struct Conn {
     io: tokio_rustls::server::TlsStream<TcpStream>,
     info: PeerInfo,
+    _open: Open,
+}
+
+/// Counts a connection as open for as long as it lives.
+struct Open(Arc<State>);
+
+impl Open {
+    fn new(state: &Arc<State>) -> Self {
+        let before = state.open.fetch_add(1, Ordering::SeqCst);
+        state
+            .open_before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(before);
+        Self(Arc::clone(state))
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The TLS setup with a certificate from `ca` for `names`, and the chain it shows.
+fn server_config(
+    ca: &Ca,
+    names: &[&str],
+) -> (
+    Arc<ServerConfig>,
+    Vec<rustls_pki_types::CertificateDer<'static>>,
+) {
+    let names: Vec<ServerName<'static>> = names
+        .iter()
+        .map(|n| ServerName::try_from((*n).to_owned()).unwrap())
+        .collect();
+    let creds = ca
+        .issue_server(ServerRole::Grpc, &names, UnixTime::now())
+        .unwrap();
+    let chain = creds.chain.clone();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.certificate().der().clone()).unwrap();
+    let provider = Arc::new(default_provider());
+    // A client certificate is optional: jobs show none, machines show one.
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(creds.chain.clone(), creds.private_key())
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    (Arc::new(config), chain)
 }
 
 impl Connected for Conn {

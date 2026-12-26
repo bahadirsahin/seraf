@@ -4,10 +4,12 @@
 //! that every way a connection can fail is classified here and gets its own message
 //! (C8 to C13) and exit code. gRPC then runs over the finished stream.
 //!
-//! Failures to connect are retried: twice, after one second and after two. With a job token,
-//! a read call answered `issuer-unavailable` is asked once more after 1.5 to 2.5 seconds,
-//! within the same 30 seconds as the first try ([`IssuerRetry`]). Any other answer from the
-//! server, even an error, is never retried.
+//! Failures to connect are retried: twice, after one second and after two. A connection
+//! counts as made once the server has sent its first bytes ([`server_speaks`]); until then
+//! `seraf` sends nothing, so a connection closed before that is safe to make again. With a
+//! job token, a read call answered `issuer-unavailable` is asked once more on a new
+//! connection after 1.5 to 2.5 seconds, within the same 30 seconds as the first try
+//! ([`IssuerRetry`]). Any other answer from the server, even an error, is never retried.
 
 use std::error::Error as StdError;
 use std::future::Future;
@@ -51,7 +53,9 @@ use crate::messages::{self, CallInfo, CallKind, SignedIn};
 use crate::tls::{self, PinHandle, Trust};
 use crate::token::JobToken;
 
-/// How long the TCP connection and, separately, the TLS handshake may take.
+/// How long the TCP connection, the TLS handshake and the wait for the server's first bytes
+/// may take, each. `serafd` keeps a connection without a free place waiting for 5 seconds and
+/// then closes it; the wait here must stay longer than that.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one request may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -196,6 +200,7 @@ pub struct Target {
 /// How `seraf` shows itself to the server, and what it trusts: the TLS setup with its
 /// check of the server, ready to connect. Its fields are private and each constructor
 /// builds a complete one, so no caller assembles a combination by hand.
+#[derive(Clone)]
 pub struct Link {
     target: Target,
     tls: Arc<ClientConfig>,
@@ -210,6 +215,7 @@ pub struct Link {
 }
 
 /// The pin check of a pinned connection (an enrollment or a job).
+#[derive(Clone)]
 struct Pinned {
     handle: PinHandle,
     /// The pin as the person wrote it, for the message.
@@ -305,25 +311,45 @@ impl Link {
     ///
     /// The failure of the last attempt (C8 to C13, C27, C30, C31).
     pub async fn connect(&self, policy: &RetryPolicy, call: CallInfo) -> Result<Session, Failure> {
-        let channel = match &self.pinned {
-            None => connect_with(&self.target, &self.tls, policy, self.job).await?,
-            Some(pinned) => {
-                let (result, _) = retry(policy, || async {
-                    connect_once_with(&self.target, Arc::clone(&self.tls), self.job)
-                        .await
-                        .map_err(|e| refine(e, pinned, &self.target))
-                })
-                .await;
-                result.map_err(|e| e.failure)?
-            }
-        };
+        let (result, _) = retry(policy, || self.attempt(None)).await;
+        let (channel, peer) = result.map_err(|e| e.failure)?;
+        // Only a job's read call is ever asked again, so only a job keeps the way back.
+        let again = self.headers.has_token().then(|| Reconnect {
+            link: self.clone(),
+            policy: policy.clone(),
+            peer,
+        });
         Ok(Session::new(
             channel,
             call,
             self.target.server.display(),
             self.headers.clone(),
+            again,
         ))
     }
+
+    /// One attempt, with the pin's verdict if the pin check refused the server. `peer` is the
+    /// address to use; without it the name is looked up.
+    async fn attempt(
+        &self,
+        peer: Option<SocketAddr>,
+    ) -> Result<(Channel, SocketAddr), ClientError> {
+        connect_once_with(&self.target, Arc::clone(&self.tls), self.job, peer)
+            .await
+            .map_err(|e| match &self.pinned {
+                Some(pinned) => refine(e, pinned, &self.target),
+                None => e,
+            })
+    }
+}
+
+/// What a job needs to connect once more: the same link, so the same name, trust and token,
+/// and the address that the first connection went to.
+#[derive(Clone)]
+struct Reconnect {
+    link: Link,
+    policy: RetryPolicy,
+    peer: SocketAddr,
 }
 
 /// Replaces a connection failure with the pin's verdict when the pin check refused the
@@ -363,35 +389,30 @@ pub async fn connect(
     tls: &Arc<ClientConfig>,
     policy: &RetryPolicy,
 ) -> Result<Channel, Failure> {
-    connect_with(target, tls, policy, false).await
-}
-
-async fn connect_with(
-    target: &Target,
-    tls: &Arc<ClientConfig>,
-    policy: &RetryPolicy,
-    job: bool,
-) -> Result<Channel, Failure> {
-    let (result, _) = retry(policy, || connect_once_with(target, Arc::clone(tls), job)).await;
+    let (result, _) = retry(policy, || connect_once(target, Arc::clone(tls))).await;
     result.map_err(|e| e.failure)
 }
 
-/// One attempt: resolve, connect, handshake, then gRPC over the stream.
+/// One attempt: resolve, connect, handshake, wait for the server's first bytes, then gRPC
+/// over the stream.
 ///
 /// # Errors
 ///
 /// A [`ClientError`] that says whether trying again could help.
 pub async fn connect_once(target: &Target, tls: Arc<ClientConfig>) -> Result<Channel, ClientError> {
-    connect_once_with(target, tls, false).await
+    connect_once_with(target, tls, false, None)
+        .await
+        .map(|(channel, _)| channel)
 }
 
 async fn connect_once_with(
     target: &Target,
     tls: Arc<ClientConfig>,
     job: bool,
-) -> Result<Channel, ClientError> {
+    peer: Option<SocketAddr>,
+) -> Result<(Channel, SocketAddr), ClientError> {
     let addr = target.server.display();
-    let tcp = tcp_connect(target).await?;
+    let (tcp, peer) = tcp_connect(target, peer).await?;
     let mut stream = match timeout(
         CONNECT_TIMEOUT,
         TlsConnector::from(tls).connect(target.server.server_name(), tcp),
@@ -408,9 +429,20 @@ async fn connect_once_with(
         }
     };
 
-    // In TLS 1.3 the client is done before the server has judged its certificate.
-    if let Err(e) = early_alert(&mut stream).await {
-        return Err(classify_handshake(&e, target, job));
+    // In TLS 1.3 the client is done before the server has judged its certificate, and before
+    // the server has a place for the connection.
+    match timeout(CONNECT_TIMEOUT, server_speaks(&mut stream)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) if is_closed(&e) => {
+            return Err(ClientError::retry(messages::closed_before_answering(&addr)));
+        }
+        Ok(Err(e)) => return Err(classify_handshake(&e, target, job)),
+        Err(_) => {
+            return Err(ClientError::retry(messages::timeout(
+                &addr,
+                CONNECT_TIMEOUT.as_secs(),
+            )));
+        }
     }
 
     // The stream is ready: hand it to tonic, once.
@@ -431,11 +463,9 @@ async fn connect_once_with(
             }
         }))
         .await
+        .map(|channel| (channel, peer))
         .map_err(|_| lost())
 }
-
-/// How long to wait for the server's verdict on this machine's certificate.
-const VERDICT_WAIT: Duration = Duration::from_millis(250);
 
 /// A synchronous view of a socket that never blocks: `WouldBlock` when nothing is there.
 struct NoWait<'a>(&'a TcpStream);
@@ -446,40 +476,72 @@ impl io::Read for NoWait<'_> {
     }
 }
 
-/// Looks for a TLS alert that the server sent after the handshake.
+/// Waits for the server's first bytes after the handshake. Nothing is sent before.
 ///
-/// With TLS 1.3 the client finishes its handshake before the server checks the client's
-/// certificate, so a refusal arrives as an alert after `connect` has returned, and a
-/// request written at once would only see a broken pipe. A server that accepts speaks
-/// first (HTTP/2 settings), so the wait ends as soon as it does. What is read here stays
-/// inside the TLS session for the request that follows.
-async fn early_alert(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> io::Result<()> {
+/// The server speaks first (HTTP/2 settings), as soon as the connection has a place. Until
+/// then the handshake proves little: with TLS 1.3 the client finishes it before the server
+/// checks the client's certificate, so a refusal arrives as an alert after `connect` has
+/// returned, and a server without a free place closes the connection. A request written
+/// before that would only be lost, and nobody could tell whether it was read.
+///
+/// Only application data counts: session tickets and other TLS messages say nothing about a
+/// place. What is read here stays inside the TLS session for the request that follows.
+///
+/// # Errors
+///
+/// `UnexpectedEof` when the server closes first, the error of the socket, or the TLS error.
+async fn server_speaks(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> io::Result<()> {
     let (tcp, session) = stream.get_mut();
-    if timeout(VERDICT_WAIT, tcp.readable()).await.is_err() {
-        // Silence: nothing was refused.
-        return Ok(());
-    }
     loop {
+        // First, for what came together with the end of the handshake.
+        let state = session.process_new_packets().map_err(io::Error::other)?;
+        if state.plaintext_bytes_to_read() > 0 {
+            return Ok(());
+        }
+        if state.peer_has_closed() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        tcp.readable().await?;
         match session.read_tls(&mut NoWait(tcp)) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-            Ok(_) => {
-                session.process_new_packets().map_err(io::Error::other)?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
         }
     }
 }
 
-async fn tcp_connect(target: &Target) -> Result<TcpStream, ClientError> {
+/// Whether the other side ended the connection without a TLS error that says why.
+fn is_closed(error: &io::Error) -> bool {
+    rustls_cause(error).is_none()
+        && matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+        )
+}
+
+/// Connects to `peer`, or to the first address of the target that answers. Returns the
+/// address too.
+async fn tcp_connect(
+    target: &Target,
+    peer: Option<SocketAddr>,
+) -> Result<(TcpStream, SocketAddr), ClientError> {
     let host = target.server.host.as_str();
     let port = target.server.port;
     let addr = target.server.display();
     let work = async {
-        let addrs: Vec<SocketAddr> = lookup_host((host, port))
-            .await
-            .map_err(|_| ClientError::retry(messages::cannot_resolve(host, &target.config_path)))?
-            .collect();
+        let addrs: Vec<SocketAddr> = match peer {
+            Some(peer) => vec![peer],
+            None => lookup_host((host, port))
+                .await
+                .map_err(|_| {
+                    ClientError::retry(messages::cannot_resolve(host, &target.config_path))
+                })?
+                .collect(),
+        };
         if addrs.is_empty() {
             return Err(ClientError::retry(messages::cannot_resolve(
                 host,
@@ -492,7 +554,7 @@ async fn tcp_connect(target: &Target) -> Result<TcpStream, ClientError> {
                 Ok(stream) => {
                     // A failure to set it only costs a little latency.
                     let _ = stream.set_nodelay(true);
-                    return Ok(stream);
+                    return Ok((stream, candidate));
                 }
                 Err(e) => last = Some(e),
             }
@@ -689,13 +751,16 @@ impl Interceptor for Headers {
 type Intercepted = InterceptedService<Channel, Headers>;
 
 /// A connection that is ready for calls.
-#[derive(Clone)]
 pub struct Session {
-    channel: Channel,
+    /// `None` only while a job's read call waits to be asked again, and after it could not
+    /// connect again.
+    channel: Mutex<Option<Channel>>,
     call: CallInfo,
     addr: String,
     headers: Headers,
     issuer_retry: IssuerRetry,
+    /// How to connect again; only a job has it.
+    again: Option<Reconnect>,
 }
 
 /// The server's API revision in a response, checked against what this client needs (C24).
@@ -732,13 +797,20 @@ pub struct NameList {
 impl Session {
     /// A session over `channel`. `call` holds the facts that messages quote. Only a
     /// [`Link`] makes one, so every session went through a constructor's TLS setup.
-    fn new(channel: Channel, call: CallInfo, addr: String, headers: Headers) -> Self {
+    fn new(
+        channel: Channel,
+        call: CallInfo,
+        addr: String,
+        headers: Headers,
+        again: Option<Reconnect>,
+    ) -> Self {
         Self {
-            channel,
+            channel: Mutex::new(Some(channel)),
             call,
             addr,
             headers,
             issuer_retry: IssuerRetry::default(),
+            again,
         }
     }
 
@@ -751,46 +823,85 @@ impl Session {
     }
 
     /// One read call. With a job token, an answer `issuer-unavailable` is asked once more
-    /// after a random pause, if the time left is longer than the pause; the first try, the
-    /// pause and the retry together end within [`IssuerRetry::limit`]. The answer of the
-    /// retry, whatever it is, is the answer. Without a token, `call` runs once, as always.
-    async fn read<T, F, Fut>(&self, mut call: F) -> Result<tonic::Response<T>, Status>
+    /// after a random pause, if the time left is longer than the pause.
+    ///
+    /// The retry goes over a new connection, because the server closes the old one soon after
+    /// that answer: the old one is dropped before the pause, and the new one goes to the same
+    /// address with the same checks of the server. Failures to connect are retried as always.
+    /// The first try, the pause, the new connection and the retry together end within
+    /// [`IssuerRetry::limit`].
+    ///
+    /// The answer of the retry, whatever it is, is the answer. If there is no new connection,
+    /// the first answer stands, except when the new server did not pass the checks: that is
+    /// what the person must hear about. Without a token, `call` runs once, as always.
+    async fn read<T, F, Fut>(
+        &self,
+        info: &CallInfo,
+        mut call: F,
+    ) -> Result<tonic::Response<T>, Failure>
     where
-        F: FnMut() -> Fut,
+        F: FnMut(Channel) -> Fut,
         Fut: Future<Output = Result<tonic::Response<T>, Status>>,
     {
-        if !self.headers.has_token() {
-            return call().await;
-        }
+        let channel = self.channel()?;
+        let Some(again) = &self.again else {
+            return call(channel).await.map_err(|s| self.fail(&s, info));
+        };
         let deadline = Instant::now() + self.issuer_retry.limit;
         // The same code as the channel's own request timeout, so that `fail` gives the same
         // text ("no answer ... within 30 s"); it maps a timeout by the code alone.
         let timed_out = |_| Err(Status::deadline_exceeded("timeout"));
-        match timeout_at(deadline, call()).await.unwrap_or_else(timed_out) {
-            Err(status) if is_issuer_unavailable(&status) => {
-                let pause = self.issuer_retry.pause(random_u32());
-                if deadline.saturating_duration_since(Instant::now()) <= pause {
-                    return Err(status);
-                }
-                sleep(pause).await;
-                timeout_at(deadline, call()).await.unwrap_or_else(timed_out)
-            }
-            answer => answer,
+        let first = timeout_at(deadline, call(channel))
+            .await
+            .unwrap_or_else(timed_out);
+        let status = match first {
+            Err(status) if is_issuer_unavailable(&status) => status,
+            answer => return answer.map_err(|s| self.fail(&s, info)),
+        };
+        let refused = self.fail(&status, info);
+        let pause = self.issuer_retry.pause(random_u32());
+        if deadline.saturating_duration_since(Instant::now()) <= pause {
+            return Err(refused);
         }
+        self.set_channel(None);
+        sleep(pause).await;
+        let connect = retry(&again.policy, || again.link.attempt(Some(again.peer)));
+        let channel = match timeout_at(deadline, connect).await {
+            Ok((Ok((channel, _)), _)) => channel,
+            Ok((Err(e), _)) if !e.retryable => return Err(e.failure),
+            Ok((Err(_), _)) | Err(_) => return Err(refused),
+        };
+        self.set_channel(Some(channel.clone()));
+        timeout_at(deadline, call(channel))
+            .await
+            .unwrap_or_else(timed_out)
+            .map_err(|s| self.fail(&s, info))
     }
 
-    fn variables(&self) -> VariableServiceClient<Intercepted> {
-        VariableServiceClient::with_interceptor(self.channel.clone(), self.headers.clone())
+    fn channel(&self) -> Result<Channel, Failure> {
+        self.channel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| messages::connection_lost(&self.addr))
+    }
+
+    fn set_channel(&self, channel: Option<Channel>) {
+        *self.channel.lock().unwrap_or_else(PoisonError::into_inner) = channel;
+    }
+
+    fn variables(&self, channel: Channel) -> VariableServiceClient<Intercepted> {
+        VariableServiceClient::with_interceptor(channel, self.headers.clone())
             .max_decoding_message_size(MAX_RESPONSE_BYTES)
     }
 
-    fn identities(&self) -> IdentityServiceClient<Intercepted> {
-        IdentityServiceClient::with_interceptor(self.channel.clone(), self.headers.clone())
+    fn identities(&self, channel: Channel) -> IdentityServiceClient<Intercepted> {
+        IdentityServiceClient::with_interceptor(channel, self.headers.clone())
             .max_decoding_message_size(MAX_RESPONSE_BYTES)
     }
 
-    fn enrollment(&self) -> EnrollmentServiceClient<Intercepted> {
-        EnrollmentServiceClient::with_interceptor(self.channel.clone(), self.headers.clone())
+    fn enrollment(&self, channel: Channel) -> EnrollmentServiceClient<Intercepted> {
+        EnrollmentServiceClient::with_interceptor(channel, self.headers.clone())
             .max_decoding_message_size(MAX_RESPONSE_BYTES)
     }
 
@@ -806,7 +917,7 @@ impl Session {
             ..self.call.clone()
         };
         let response = self
-            .enrollment()
+            .enrollment(self.channel()?)
             .enroll(request)
             .await
             .map_err(|s| self.fail(&s, &call))?;
@@ -825,7 +936,7 @@ impl Session {
             ..self.call.clone()
         };
         let response = self
-            .identities()
+            .identities(self.channel()?)
             .renew(RenewRequest { csr })
             .await
             .map_err(|s| self.fail(&s, &call))?;
@@ -840,7 +951,7 @@ impl Session {
     /// The failure to show, with its exit code.
     pub async fn unenroll(&self) -> Result<(), Failure> {
         let response = self
-            .identities()
+            .identities(self.channel()?)
             .unenroll(UnenrollRequest {})
             .await
             .map_err(|s| self.fail(&s, &self.call))?;
@@ -898,13 +1009,12 @@ impl Session {
             version,
         };
         let response = self
-            .read(|| {
-                let mut client = self.variables();
+            .read(&call, |channel| {
+                let mut client = self.variables(channel);
                 let request = request.clone();
                 async move { client.get_variable(request).await }
             })
-            .await
-            .map_err(|s| self.fail(&s, &call))?;
+            .await?;
         check_server_revision(response.metadata())?;
         response
             .into_inner()
@@ -935,13 +1045,12 @@ impl Session {
             names: names.to_vec(),
         };
         let response = self
-            .read(|| {
-                let mut client = self.variables();
+            .read(&call, |channel| {
+                let mut client = self.variables(channel);
                 let request = request.clone();
                 async move { client.list_variables(request).await }
             })
-            .await
-            .map_err(|s| self.fail(&s, &call))?;
+            .await?;
         check_server_revision(response.metadata())?;
         Ok(response.into_inner().variables)
     }
@@ -960,13 +1069,12 @@ impl Session {
             context: Some(context.wire.clone()),
         };
         let response = self
-            .read(|| {
-                let mut client = self.variables();
+            .read(&call, |channel| {
+                let mut client = self.variables(channel);
                 let request = request.clone();
                 async move { client.list_variable_names(request).await }
             })
-            .await
-            .map_err(|s| self.fail(&s, &call))?;
+            .await?;
         check_server_revision(response.metadata())?;
         let answer = response.into_inner();
         Ok(NameList {
@@ -982,12 +1090,11 @@ impl Session {
     /// The failure to show, with its exit code.
     pub async fn status(&self) -> Result<(GetStatusResponse, Option<String>), Failure> {
         let response = self
-            .read(|| {
-                let mut client = self.identities();
+            .read(&self.call, |channel| {
+                let mut client = self.identities(channel);
                 async move { client.get_status(GetStatusRequest {}).await }
             })
-            .await
-            .map_err(|s| self.fail(&s, &self.call))?;
+            .await?;
         check_server_revision(response.metadata())?;
         let server_version = response
             .metadata()
@@ -1257,7 +1364,7 @@ mod tests {
     }
 
     async fn tcp_connect_for_test(t: &Target) -> Result<(), ClientError> {
-        tcp_connect(t).await.map(|_| ())
+        tcp_connect(t, None).await.map(|_| ())
     }
 
     #[test]
