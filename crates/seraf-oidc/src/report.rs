@@ -406,7 +406,7 @@ fn read_named(text: &str) -> Option<(Option<String>, Option<String>)> {
         Some((at, open)) => (one(&text[..at])?, one(open.get(at + ID.len()..)?)?),
         None => (one(text)?, None),
     };
-    // `(id none)` is never printed: without an id there is only the name.
+    // `(id none)` is not how a missing id is printed: then there is only the name.
     (named(name.as_deref(), id.as_deref()) == text).then_some((name, id))
 }
 

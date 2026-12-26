@@ -149,7 +149,7 @@ fn a_name_and_its_id() {
             Err(ReportError::BadText { line: 3 })
         );
     }
-    // Never printed: a missing id is left out.
+    // Not the spelling of a missing id or of these values.
     for text in [
         "a (id none)",
         "none (id none)",
@@ -162,7 +162,7 @@ fn a_name_and_its_id() {
             "{text}"
         );
     }
-    // The one case that cannot be told apart; the documentation of `read` says so.
+    // The one split that cannot be noticed; the documentation of `read` says so.
     let r = read(&of(Some("a (id 5)"), None).to_text()).unwrap();
     assert_eq!(r, of(Some("a"), Some("5")));
 }
